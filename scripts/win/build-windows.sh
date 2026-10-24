@@ -96,7 +96,8 @@ cp -R "$ROOT/overlay/studio-frontend/." "$FB/"
 for f in brand-box.svg brand-box-small.svg brand-lockup.svg; do cp "$ROOT/src/renderer/$f" "$FB/public/$f"; done
 cp "$ROOT/src/renderer/brand-box.svg" "$FB/public/favicon.svg"
 for p in "$ROOT"/patches/studio-frontend/*.patch; do ( cd "$FB" && patch -p1 --forward --quiet < "$p" ); done
-( cd "$FB" && npm ci --no-audit --no-fund && VITE_API_BASE= VITE_GRAPH_CONSOLE=ontological VITE_PORTAL_GRAPH=ontology \
+# npm install, not ci: Studio's lock file lacks the Windows-only optional packages (@emnapi/*); this is a build copy
+( cd "$FB" && npm install --no-audit --no-fund && VITE_API_BASE= VITE_GRAPH_CONSOLE=ontological VITE_PORTAL_GRAPH=ontology \
     npx vite build --outDir "$(W "$RT/frontend")" --emptyOutDir )
 
 step "installer"
