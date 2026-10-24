@@ -20,6 +20,9 @@ W() { cygpath -m "$1"; }                               # C:/… form, which ever
 CACHE="$ROOT/.cache"; DL="$CACHE/dl"; SRC="$ROOT/sources"; RT="$ROOT/runtime"
 PG_VERSION="${PG_VERSION:-16.15}"; PGVECTOR_VERSION="${PGVECTOR_VERSION:-0.8.7}"; PGRX_VERSION="${PGRX_VERSION:-0.19.2}"
 mkdir -p "$DL" "$RT/bin"
+# Git Bash's /usr/bin/link (coreutils) would shadow MSVC's link.exe for cargo: MSVC's tools first
+if [ -n "${VCToolsInstallDir:-}" ]; then export PATH="$(cygpath -u "$VCToolsInstallDir")bin/HostX64/x64:$PATH"; fi
+command -v link | grep -qi msvc || { echo "MSVC link.exe is not first on PATH ($(command -v link))" >&2; exit 1; }
 step() { echo; echo "── $* ──"; }
 # curl may be Windows' own curl.exe, which needs a Windows path
 get() { [ -s "$DL/$2" ] || curl -sSfL --retry 3 -o "$(W "$DL/$2")" "$1"; }
