@@ -16,6 +16,7 @@ const tabs = require('./tabs')
 const tray = require('./tray')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
+const { createCodeApps } = require('./codeapps')
 
 const T0 = Date.now()
 const timings = {}
@@ -87,6 +88,7 @@ let sec = null
 let agent = null // who runs Studio's agent turns — services.resolveAgent
 let kineticEnv = null // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
 let kineticUp = false
+let codeapps = null // code apps (codeapps.js) — their agent runs are stopped at quit
 let phase = 'starting'
 let lastError = null
 
@@ -147,7 +149,14 @@ async function boot() {
   progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
   const bridge = createBridge(() => driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines() })
   const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
-  server = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge,
+  // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
+  codeapps = createCodeApps({
+    dir: path.join(userData, 'codeapps'), driver: () => driver, graph: pg.GRAPH, webPort: ports.web, log,
+    runtimeDir: path.join(rt.resources, 'codeapp', 'runtime'), templateDir: path.join(rt.resources, 'codeapp', 'template'),
+    rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
+    spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, kineticEnv, path.join(rt.resources, 'code_app_turn.py')),
+  })
+  server = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge, codeapps,
     kineticOn: () => externalKinetic || kineticUp, jwks: () => kinetic.jwks(sec),
     status: () => ({ phase, timings, ports, userData, error: lastError, pids: procs.running() }) })
   // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
@@ -334,6 +343,7 @@ async function shutdown() {
   stopping = (async () => {
     log('shutdown')
     tray.destroy()
+    try { if (codeapps) codeapps.stopAll() } catch {}
     try { if (server) server.close() } catch {}
     try { if (driver) await driver.close() } catch {}
     // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).

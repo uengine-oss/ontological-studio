@@ -19,6 +19,7 @@ const STUDIO_VIEWS = { build: '온톨로지 구축', act: '질의·액션', boar
 function shellUrl() { return `http://127.0.0.1:${ctx.ports.web}/lite-shell/` }
 function urlFor(t) {
   if (t.kind === 'portal') return `http://127.0.0.1:${ctx.ports.portal}/`
+  if (t.kind === 'app') return `http://127.0.0.1:${ctx.ports.web}/apps/${encodeURIComponent(t.app)}/`
   const q = new URLSearchParams()
   for (const k of ['view', 'session', 'ds']) if (t[k]) q.set(k, String(t[k]))
   const qs = q.toString()
@@ -26,9 +27,11 @@ function urlFor(t) {
 }
 function titleFor(t) {
   if (t.kind === 'portal') return 'Ontological Portal'
+  if (t.kind === 'app') return t.title || '앱'
   return t.title || STUDIO_VIEWS[t.view] || 'Ontological Studio'
 }
-const isStudio = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/`) && !url.includes('/lite-shell/')
+const isStudio = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/`) && !url.includes('/lite-shell/') && !isApp(url)
+const isApp = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/apps/`)
 const isPortal = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.portal}/`)
 
 class TabWindow {
@@ -63,20 +66,27 @@ class TabWindow {
   /** A link that wants a new window: ours becomes a tab, anything else goes to the browser. */
   routeOpen(url) {
     if (isPortal(url)) this.open({ kind: 'portal' })
+    else if (isApp(url)) this.open({ kind: 'app', app: url.split('/apps/')[1].split('/')[0] })
     else if (isStudio(url)) this.open({ kind: 'studio' })
     else shell.openExternal(url)
     return { action: 'deny' }
   }
 
   open(target, { activate = true } = {}) {
-    const t = { kind: target.kind === 'portal' ? 'portal' : 'studio' }
+    const t = { kind: target.kind === 'portal' || target.kind === 'app' ? target.kind : 'studio' }
+    if (t.kind === 'app') {
+      // a code app (codeapps.js): its own tab, without the shell's preload — generated code gets no shell API
+      t.app = String(target.app || '')
+      if (!/^[a-z0-9-]{4,64}$/.test(t.app)) return null
+      if (target.title) t.title = String(target.title)
+    }
     if (t.kind === 'studio') {
       if (STUDIO_VIEWS[target.view]) t.view = target.view
       if (target.session) t.session = String(target.session)
       if (target.ds) t.ds = String(target.ds)
       if (target.title) t.title = String(target.title)
     }
-    const view = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, preload: PRELOAD } })
+    const view = new WebContentsView({ webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, ...(t.kind === 'app' ? {} : { preload: PRELOAD }) } })
     view.setBackgroundColor('#14171c')
     const tab = { id: `t${++seq}`, target: t, view, title: titleFor(t), loading: true }
     this.adopt(tab, activate)
@@ -93,7 +103,7 @@ class TabWindow {
     // Studio keeps document.title = its current view (overlay tab bridge); the portal's own
     // title says "Ontological Studio", which is not what the tab should read.
     wc.on('page-title-updated', (_e, title) => {
-      if (tab.target.kind === 'studio' && title && !/^ONTOLOGIC Studio$/.test(title)) { tab.title = title; this.sync() }
+      if ((tab.target.kind === 'studio' || tab.target.kind === 'app') && title && !/^ONTOLOGIC Studio$/.test(title)) { tab.title = title; this.sync() }
     })
     wc.on('did-start-loading', () => { tab.loading = true; this.sync() })
     wc.on('did-stop-loading', () => { tab.loading = false; this.sync() })

@@ -1,0 +1,52 @@
+/* Ontological Studio — 코드 앱 기본 토큰. Studio·포털과 같은 팔레트, 낮/밤 두 벌.
+   og.js 가 <html data-theme> 를 Studio 의 설정에 맞춘다. 앱은 이 변수로 칠한다. */
+:root,
+:root[data-theme='dark'] {
+  --og-bg: #14171c;
+  --og-panel: #191d24;
+  --og-raised: #20252e;
+  --og-line: #2c333e;
+  --og-line-2: #3d4756;
+  --og-fg: #e6eaf0;
+  --og-dim: #93a1b3;
+  --og-mute: #6f7b8b;
+  --og-accent: #18b6a0;
+  --og-on-accent: #08201c;
+  --og-blue: #4c8bf5;
+  --og-warn: #e0a33e;
+  --og-danger: #e0554c;
+  --og-ok: #3fbf86;
+  --og-purple: #8d8ff5;
+  --og-soft: rgba(24, 182, 160, 0.12);
+  --og-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+:root[data-theme='light'] {
+  --og-bg: #f6f8fa;
+  --og-panel: #ffffff;
+  --og-raised: #eef1f5;
+  --og-line: #d8dee6;
+  --og-line-2: #c3ccd7;
+  --og-fg: #1a2029;
+  --og-dim: #5a6778;
+  --og-mute: #7a8594;
+  --og-accent: #0e8273;
+  --og-on-accent: #ffffff;
+  --og-blue: #2f6fe0;
+  --og-warn: #a8670a;
+  --og-danger: #c93a31;
+  --og-ok: #1c8a55;
+  --og-purple: #6a55d8;
+  --og-soft: rgba(14, 130, 115, 0.09);
+  --og-shadow: 0 10px 28px rgba(20, 30, 45, 0.14);
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--og-bg);
+  color: var(--og-fg);
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre, .og-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }

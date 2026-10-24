@@ -6,8 +6,11 @@
  *   입력창: 문장과 `@자원` 칩. `@` 를 치면 후보가 뜬다.
  *   아래: 골든 퀘스천 — 누르면 입력창에 보탠다.
  *
- * "앱 만들기" 는 멘션한 클래스마다 엔진이 위젯을 정해 놓고(결정적), 남은 말이 있으면
- * 에이전트가 구성안을 낸다. 구성안은 사람이 "적용" 해야 반영된다.
+ * 만드는 것은 둘 중 하나다.
+ *   대시보드 — 멘션한 클래스마다 엔진이 위젯을 정해 놓고(결정적), 남은 말이 있으면 에이전트가
+ *              구성안을 낸다. 구성안은 사람이 "적용" 해야 반영된다.
+ *   코드 앱  — 에이전트(cliagents: Claude Code · Codex)가 앱 코드를 쓴다(퀵 앱처럼). 미리보기·파일·
+ *              이어서 고치기는 CodeAppView.
  */
 import { computed, ref } from 'vue'
 import MentionTree from './MentionTree.vue'
@@ -26,6 +29,7 @@ const drawerOpen = ref(true)
 const name = ref('')
 const text = ref('')
 const resources = ref([])
+const mode = ref('board') // 'board' | 'code'
 
 const candidates = computed(() => candidatesFor(props.classes))
 const examples = computed(() => {
@@ -46,7 +50,7 @@ function pick ({ node, parent }) { composer.value && composer.value.insert(node,
 
 function make () {
   if (props.busy || empty.value) return
-  emit('make', { name: name.value.trim(), text: text.value.trim(), resources: resources.value })
+  emit('make', { mode: mode.value, name: name.value.trim(), text: text.value.trim(), resources: resources.value })
 }
 
 defineExpose({ clear: () => { composer.value && composer.value.clear(); name.value = '' } })
@@ -56,8 +60,8 @@ defineExpose({ clear: () => { composer.value && composer.value.clear(); name.val
   <section class="am" data-testid="app-maker">
     <div class="am-head">
       <strong>말로 만드는 온톨로지 앱</strong>
-      <span>왼쪽 자원을 문장 안으로 끌어다 놓거나 <kbd>@</kbd> 로 부르세요. 멘션한 클래스는 바로 위젯이 되고,
-        나머지 말은 에이전트가 구성안으로 냅니다.</span>
+      <span>왼쪽 자원을 문장 안으로 끌어다 놓거나 <kbd>@</kbd> 로 부르세요. <b>대시보드</b>는 멘션한 클래스가 바로 위젯이 되고
+        나머지 말은 에이전트가 구성안으로 냅니다. <b>코드 앱</b>은 에이전트가 앱의 코드를 직접 씁니다.</span>
     </div>
     <div class="am-row">
       <aside class="am-drawer" :class="{ open: drawerOpen }">
@@ -81,18 +85,23 @@ defineExpose({ clear: () => { composer.value && composer.value.clear(); name.val
                   @click="composer && composer.insertText(q + ' ')">{{ q }}</button>
         </div>
         <div class="am-bottom">
+          <div class="am-mode" role="tablist" data-testid="app-mode">
+            <button type="button" :class="{ on: mode === 'board' }" data-testid="app-mode-board" @click="mode = 'board'">대시보드</button>
+            <button type="button" :class="{ on: mode === 'code' }" data-testid="app-mode-code" @click="mode = 'code'">코드 앱</button>
+          </div>
           <button type="button" class="am-toggle" :class="{ on: drawerOpen }" data-testid="app-drawer"
                   @click="drawerOpen = !drawerOpen">
             ▤ {{ drawerOpen ? '자원 닫기' : '온톨로지 자원' }}
             <span v-if="resources.length" class="am-n">{{ resources.length }}</span>
           </button>
           <span class="am-hint">
-            <template v-if="widgetsToBe">위젯 {{ widgetsToBe }}개를 바로 놓고{{ text.replace(/@\S+/g, '').trim() ? ', 나머지는 에이전트에게 묻습니다' : '' }}.</template>
+            <template v-if="mode === 'code'">에이전트가 Vue 앱 코드를 쓰고 미리보기로 띄웁니다 — 몇 분 걸립니다.</template>
+            <template v-else-if="widgetsToBe">위젯 {{ widgetsToBe }}개를 바로 놓고{{ text.replace(/@\S+/g, '').trim() ? ', 나머지는 에이전트에게 묻습니다' : '' }}.</template>
             <template v-else-if="!empty">에이전트가 클래스를 골라 구성안을 냅니다.</template>
             <template v-else>⌘/Ctrl + Enter 로도 만듭니다.</template>
           </span>
           <button class="am-go" type="submit" data-testid="app-make" :disabled="busy || empty">
-            {{ busy ? '만드는 중…' : '앱 만들기 →' }}
+            {{ busy ? '만드는 중…' : mode === 'code' ? '코드로 앱 만들기 →' : '앱 만들기 →' }}
           </button>
         </div>
       </form>
@@ -126,6 +135,10 @@ defineExpose({ clear: () => { composer.value && composer.value.clear(); name.val
   border: 1px solid var(--bd-line-2); background: var(--bd-surface-2); color: var(--bd-fg-2); }
 .am-ex:hover { border-color: var(--accent-line); color: var(--og-accent); }
 .am-bottom { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-top: 1px solid var(--bd-line-faint); }
+.am-mode { display: inline-flex; padding: 2px; border-radius: 7px; border: 1px solid var(--bd-line-2); background: var(--bd-surface-2); }
+.am-mode button { font-size: 11.5px; padding: 4px 10px; border: 0; border-radius: 5px; cursor: pointer; background: transparent; color: var(--bd-fg-dim); }
+.am-mode button.on { background: var(--bd-panel); color: var(--og-accent); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+.am-head b { color: var(--bd-fg-2); font-weight: 600; }
 .am-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 5px 10px; border-radius: 6px;
   cursor: pointer; border: 1px solid var(--bd-line-2); background: var(--bd-surface); color: var(--bd-fg-2); }
 .am-toggle.on { border-color: var(--accent-line); color: var(--og-accent); background: var(--accent-soft); }

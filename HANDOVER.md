@@ -100,6 +100,15 @@
   팔레트 클래스·속성 → AI 입력창 칩, 속성 → 캔버스 위젯, 백스페이스로 칩 통째 삭제, 테마 전환 시 차트 재렌더.
 - 손대지 않은 것: 구성안의 "적용"은 여전히 사람 몫(원래 설계). 위젯의 규칙 배지(O1 등)·추천 사유는 축을 바꿔도 처음 추천 그대로 남는다.
 
+### 6차 — 코드 앱 · 영상 · 웹사이트 (2026-10-24)
+- 사용자: "아이나루같이 앱의 코드를 생성하는 기능도 있나? 없다면 추가하고 영상". → **코드 앱**(README 「온톨로지 앱」). 홈 카드 이름은 「온톨로지 앱」.
+- 영상(모두 YouTube 일부 공개, 안치윤 목소리): ① 문서로 구축·질의 https://youtu.be/qRZ8bE8Ffsg ② 골든 커맨드·액션 https://youtu.be/np3Q9484lYo
+  ③ 온톨로지 앱(대시보드·코드 앱) https://youtu.be/Lq4ZL_8vMtk — `demo/ontology-app/`(record.js 가 새 데이터 폴더에서 실제로 돌리고 장면마다 화면을 검사, facts.json 에 화면이 말한 값).
+- 설치 파일 배포: 공개 저장소 **`uengine-oss/ontological-studio-releases`**(README + 릴리스 자산 `Ontological-Studio-mac-arm64.dmg`, `Ontological-Studio-Setup-win-x64.exe`,
+  웹사이트는 `releases/latest/download/<파일>` 로 링크). 소스 저장소를 공개로 바꾸는 것은 사용자가 허락했지만 자동 모드 권한에 막혀 사용자가 직접 해야 한다
+  (`gh repo edit uengine-oss/ontological-studio --visibility public --accept-visibility-change-consequences`). 바꾸면 릴리스 저장소는 없애도 된다.
+- 웹사이트(uengine-new.github.io): `contents/ontologystudio.html` 제품 내용을 이 앱 기준으로 교체, Ontological DB 소개 페이지 추가.
+
 ## 3. 소스 출처 (재빌드 시 기준)
 
 | 구성 | 경로 | 브랜치 / 커밋 (작성 시점) |

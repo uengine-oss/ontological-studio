@@ -198,6 +198,12 @@ function runStudioScript(rt, dirs, ports, sec, kineticEnv, script, log, input) {
   })
 }
 
+/** Same environment as runStudioScript, but the child is handed back to stream its output (code apps). */
+function spawnStudioScript(rt, dirs, ports, sec, kineticEnv, script, opts = {}) {
+  const env = studioEnv(rt, dirs, ports, sec, resolveAgent(readUserEnv(dirs.userEnv)), kineticEnv)
+  return require('child_process').spawn(python(rt), [script], { cwd: dirs.userData, env, windowsHide: true, ...opts })
+}
+
 /** Writes KEY=value lines into studio.env, replacing an existing (or commented-out) line. */
 function updateUserEnv(file, values) {
   let lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n') : []
@@ -301,4 +307,4 @@ async function resetSampleFabric(driver, log, dirs, why) {
   fs.rmSync(path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph'), { force: true })
 }
 
-module.exports = { python, baseEnv, augmentedPath, startBolt, startPortal, startStudio, runStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }
+module.exports = { python, baseEnv, augmentedPath, startBolt, startPortal, startStudio, runStudioScript, spawnStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }

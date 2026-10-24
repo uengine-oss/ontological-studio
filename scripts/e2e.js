@@ -114,6 +114,14 @@ async function main() {
     result.checks.kinetic = await ds.evaluate(() => fetch('/api/act/health').then((r) => r.json()))
     result.checks.systems = await ds.evaluate(() => fetch('/api/act/systems').then((r) => r.json()).then((l) => l.map((s) => s.name)))
     result.checks.sampleSchema = await ds.evaluate(() => fetch('/api/schemas').then((r) => r.json()).then((j) => (j.schemas || []).some((s) => s.name === '공급망 운영 (예제)')))
+    // code apps (codeapps.js): the read-only query endpoint the generated apps use, and its runtime
+    result.checks.codeapps = await ds.evaluate(async () => {
+      const q = (cypher) => fetch('/codeapps/api/query', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cypher }) })
+      const read = await (await q('MATCH (s:Supplier) RETURN count(s) AS n')).json()
+      const write = await q("MATCH (s:Supplier) SET s.name = 'x' RETURN s")
+      const sdk = await fetch('/apps/_runtime/og.js')
+      return { suppliers: read.rows && read.rows[0] ? read.rows[0].n : null, writeStatus: write.status, sdk: sdk.status }
+    })
     {
       // a plan only (nothing runs): kinetic-action selects the targets in the Ontological graph
       const kinetic = require(path.join(ROOT, 'src', 'main', 'kinetic.js'))
@@ -151,12 +159,13 @@ async function main() {
       && result.checks.virtualNodeRows > 0 && /dropped/.test(result.checks.virtualNodeDropped || '')
       && result.checks.kinetic.reachable === true && result.checks.systems.length >= 3 && result.checks.sampleSchema
       && result.checks.plan.status === 'awaiting_approval' && result.checks.plan.allowed.length === 2
+      && result.checks.codeapps.suppliers > 0 && result.checks.codeapps.writeStatus === 403 && result.checks.codeapps.sdk === 200
   } finally {
     const tq = Date.now()
     await app.close()
     result.quitMs = Date.now() - tq
     fs.writeFileSync(path.join(DOCS, 'e2e-result.json'), JSON.stringify(result, null, 2))
-    console.log(JSON.stringify({ ok: result.ok, uiReadyMs: result.uiReadyMs, quitMs: result.quitMs, bolt: result.checks.bolt && result.checks.bolt.length, homeRows: result.checks.homeRows, tabs: result.checks.tabs && result.checks.tabs.tabs.map((t) => t.title), virtualNodeRows: result.checks.virtualNodeRows, systems: result.checks.systems, plan: result.checks.plan }, null, 2))
+    console.log(JSON.stringify({ ok: result.ok, uiReadyMs: result.uiReadyMs, quitMs: result.quitMs, bolt: result.checks.bolt && result.checks.bolt.length, homeRows: result.checks.homeRows, tabs: result.checks.tabs && result.checks.tabs.tabs.map((t) => t.title), virtualNodeRows: result.checks.virtualNodeRows, systems: result.checks.systems, plan: result.checks.plan, codeapps: result.checks.codeapps }, null, 2))
   }
 }
 function defaultUserData() {

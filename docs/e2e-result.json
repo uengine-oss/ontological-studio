@@ -1,7 +1,7 @@
 {
   "mode": "packaged",
   "checks": {
-    "homeRows": 5,
+    "homeRows": 8,
     "neo4jStatus": {
       "status": "connected"
     },
@@ -191,15 +191,18 @@
       }
     ]
   },
-  "uiReadyMs": 8435,
+  "uiReadyMs": 10013,
   "status": {
     "phase": "ready",
     "timings": {
-      "postgres": 697,
-      "ontological": 933,
-      "kinetic": 4123,
-      "studio": 4936,
-      "uiLoaded": 4999
+      "postgres": 1275,
+      "bootstrap": 1637,
+      "ontological": 1835,
+      "fabricSeed": 1982,
+      "kinetic": 4255,
+      "studio": 4883,
+      "sampleOntology": 6595,
+      "uiLoaded": 6652
     },
     "ports": {
       "pg": 27432,
@@ -213,47 +216,47 @@
       "wms": 27842,
       "crm": 27843
     },
-    "userData": "/Users/uengine/Library/Application Support/Ontological Studio",
+    "userData": "/private/tmp/claude-501/-Users-uengine-uengine-platform/e85af2c6-cf77-4ac2-b4bd-2682442fb43d/scratchpad/pkg-e2e-ud",
     "error": null,
     "pids": [
       {
         "name": "postgres",
-        "pid": 73379
+        "pid": 10785
       },
       {
         "name": "bolt",
-        "pid": 73389
+        "pid": 10836
       },
       {
         "name": "portal",
-        "pid": 73390
+        "pid": 10837
       },
       {
         "name": "erp",
-        "pid": 73392
+        "pid": 10861
       },
       {
         "name": "wms",
-        "pid": 73393
+        "pid": 10862
       },
       {
         "name": "crm",
-        "pid": 73394
+        "pid": 10863
       },
       {
         "name": "kinetic",
-        "pid": 73395
+        "pid": 10864
       },
       {
         "name": "mcp",
-        "pid": 73396
+        "pid": 10865
       },
       {
         "name": "backend",
-        "pid": 73397
+        "pid": 10866
       }
     ]
   },
   "ok": true,
-  "quitMs": 3888
+  "quitMs": 4067
 }

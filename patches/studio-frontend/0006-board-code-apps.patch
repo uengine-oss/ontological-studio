@@ -1,0 +1,132 @@
+diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGallery.vue
+--- a/src/features/board/BoardGallery.vue	2026-10-24 23:31:46
++++ b/src/features/board/BoardGallery.vue	2026-10-24 23:31:46
+@@ -43,6 +43,9 @@
+       </div>
+     </section>
+ 
++    <!-- Ontological Studio: 에이전트가 코드를 쓴 앱 (lite/board/CodeAppList) -->
++    <CodeAppList :refresh="codeRefresh" @open="$emit('open-code', $event)" />
++    <h4 v-if="!loading && items.length" class="gl-section">대시보드 <span>{{ items.length }}</span></h4>
+     <p v-if="loading" class="gl-empty">불러오는 중…</p>
+     <p v-else-if="!items.length" class="gl-empty" data-testid="gallery-empty">
+       아직 만든 앱이 없습니다. 위에서 말로 만들거나 모델 전체로 자동 구성하세요.
+@@ -76,6 +79,7 @@
+ <script setup>
+ import { ref } from 'vue'
+ import AppMaker from '../../lite/board/AppMaker.vue'
++import CodeAppList from '../../lite/board/CodeAppList.vue'
+ 
+ const props = defineProps({
+   items: { type: Array, default: () => [] },
+@@ -85,8 +89,9 @@
+   log: { type: Array, default: () => [] },
+   classes: { type: Array, default: () => [] },
+   making: { type: Boolean, default: false },
++  codeRefresh: { type: Number, default: 0 },
+ })
+-const emit = defineEmits(['open', 'new', 'compose', 'delete', 'make'])
++const emit = defineEmits(['open', 'new', 'compose', 'delete', 'make', 'open-code'])
+ 
+ const model = ref(props.models.length ? props.models[0].name : '')
+ const pending = ref(null)
+@@ -139,6 +144,9 @@
+   white-space: pre-wrap; word-break: break-word; }
+ .gl-log-line.tool_result { color: var(--bd-ok); }
+ .gl-log-line.error { color: var(--bd-danger); }
++.gl-section { margin: 22px 0 0; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; color: var(--bd-fg-mute); }
++.gl-section span { font-weight: 400; margin-left: 4px; }
++.gl-section + .gl-list { margin-top: 8px; }
+ .gl-empty { margin: 40px 0; font-size: 13px; color: var(--bd-fg-faint); text-align: center; }
+ .gl-list { list-style: none; margin: 20px 0 0; padding: 0; display: grid;
+   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+--- a/src/features/board/BoardPanel.vue	2026-10-24 23:31:46
++++ b/src/features/board/BoardPanel.vue	2026-10-24 23:31:46
+@@ -9,13 +9,19 @@
+       :log="composeLog"
+       :classes="board.classes.value"
+       :making="making"
++      :code-refresh="codeRefresh"
+       @make="makeApp"
++      @open-code="openCodeApp"
+       @open="openDashboard"
+       @new="startNew"
+       @compose="runCompose"
+       @delete="removeDashboard"
+     />
+ 
++    <!-- Ontological Studio: 코드 앱 — 에이전트가 쓴 앱의 대화·미리보기·파일 -->
++    <CodeAppView v-else-if="view === 'codeapp'" :app-id="codeAppId" :candidates="codeCandidates"
++                 @back="backToGallery" />
++
+   <div v-else class="board">
+     <aside class="board-left">
+       <ObjectPalette
+@@ -156,6 +162,8 @@
+ import WidgetChart from './WidgetChart.vue'
+ import { displayName } from './label.js'
+ import { useBoard } from './useBoard.js'
++import CodeAppView from '../../lite/board/CodeAppView.vue'
++import { createApp as createCodeApp, startTurn as startCodeTurn } from '../../lite/board/codeapps.js'
+ import { candidatesFor, classesToAdd, nodeFromDrop, parseRef, resourceBlock, widgetNode, withoutMentions } from '../../lite/board/mentions.js'
+ 
+ const props = defineProps({
+@@ -190,6 +198,8 @@
+ const askTurns = ref([])
+ const askPanel = ref(null)
+ const making = ref(false)
++const codeAppId = ref('')
++const codeRefresh = ref(0)
+ let grid = null
+ 
+ /** 필터로 쓸 만한 속성 — 기간(temporal)과 범주. 고유값이 너무 많으면 뺀다. */
+@@ -412,6 +422,7 @@
+ async function backToGallery() {
+   teardownGrid()
+   view.value = 'gallery'
++  codeRefresh.value++
+   await refreshGallery()
+ }
+ 
+@@ -474,6 +485,30 @@
+   if (cls) addClass(cls)
+ }
+ 
++// ── 코드 앱 (lite/board/CodeAppView) ────────────────────────────────
++const codeCandidates = computed(() => candidatesFor(board.classes.value))
++
++/** 에이전트가 앱 코드를 쓴다. 폴더를 만들고 첫 턴을 시작한 뒤 코드 앱 화면으로 간다. */
++async function makeCodeApp({ name: appName, text, resources }) {
++  if (making.value) return
++  making.value = true
++  try {
++    const made = await createCodeApp(appName, text, resources)
++    await startCodeTurn(made.id, text, resources)
++    openCodeApp(made.id)
++  } catch (e) {
++    composeLog.value = [{ kind: 'error', message: `코드 앱을 시작하지 못했습니다: ${e.message}` }]
++  } finally {
++    making.value = false
++  }
++}
++
++function openCodeApp(id) {
++  teardownGrid()
++  codeAppId.value = id
++  view.value = 'codeapp'
++}
++
+ // ── 멘션 (lite/board) ────────────────────────────────────────────────
+ const mentionCandidates = computed(() => candidatesFor(board.classes.value, widgets.value, titleOf))
+ 
+@@ -493,7 +528,8 @@
+  * 말로 만드는 앱. 멘션한 클래스(와 멘션한 속성의 클래스)는 엔진이 바로 위젯을 정하고,
+  * 남은 말이 있으면 에이전트가 구성안을 낸다 — 적용은 사람이 누른다 (AD: 패치는 승인 후).
+  */
+-async function makeApp({ name: appName, text, resources }) {
++async function makeApp({ mode, name: appName, text, resources }) {
++  if (mode === 'code') return makeCodeApp({ name: appName, text, resources })
+   if (making.value) return
+   making.value = true
+   try {

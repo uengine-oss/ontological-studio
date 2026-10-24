@@ -1,7 +1,8 @@
 'use strict'
 // One local origin for the UI: the Studio SPA, /api and /mcp reverse-proxied to
 // the Python processes (SSE streams pass through untouched), /app/* for shell
-// info, and /fabric-bridge/* for the data-fabric compatible catalog.
+// info, /fabric-bridge/* for the data-fabric compatible catalog, /codeapps/api/* and
+// /apps/* for code apps.
 const http = require('http')
 const fs = require('fs')
 const path = require('path')
@@ -49,7 +50,7 @@ const KINETIC_ABSENT = {
 // Studio, so it reads the same theme setting and the same /api.
 const SHELL_DIR = path.join(__dirname, '..', 'renderer', 'shell')
 
-function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks }) {
+function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks, codeapps }) {
   const server = http.createServer((req, res) => {
     const u = req.url
     if (u === '/lite-shell' || u.startsWith('/lite-shell/')) {
@@ -66,6 +67,9 @@ function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks }
     if (u === '/app/portal-info') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ url: `http://127.0.0.1:${ports.portal}`, graph })) }
     if (u === '/app/status') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(status())) }
     if (u.startsWith('/fabric-bridge/')) return bridge(req, res, u.slice('/fabric-bridge'.length))
+    // code apps (codeapps.js): their API and the apps themselves
+    if (codeapps && u.startsWith('/codeapps/api/')) return codeapps.handle(req, res, u.slice('/codeapps/api'.length))
+    if (codeapps && (u === '/apps' || u.startsWith('/apps/'))) return codeapps.serve(req, res, u.slice('/apps'.length))
     // Paths the SPA's datasource panel uses (the full desktop's gateway shim).
     if (u.startsWith('/api/gateway/data-fabric/')) return bridge(req, res, u.slice('/api/gateway/data-fabric'.length))
     if (u.startsWith('/api/gateway/text2sql/')) return bridge(req, res, u.slice('/api/gateway'.length))

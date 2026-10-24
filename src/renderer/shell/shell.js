@@ -41,7 +41,7 @@ const CARDS = [
   { title: '질의·액션', desc: '온톨로지에 묻고, 지시하면 액션을 계획·실행합니다.', icon: 'act', c: 'blue', target: { kind: 'studio', view: 'act' }, llm: true },
   { title: '데이터소스', desc: '원천 DB 를 연결하고 가상 노드로 노출합니다.', icon: 'datasources', c: 'amber', target: { kind: 'studio', view: 'datasources' } },
   { title: 'Ontological Portal', desc: 'Cypher 콘솔 · 스키마 지도 · 시점 조회.', icon: 'browser', c: 'green', target: { kind: 'portal' } },
-  { title: '대시보드', desc: '발행된 온톨로지로 만든 화면.', icon: 'board', c: 'violet', target: { kind: 'studio', view: 'board' } },
+  { title: '온톨로지 앱', desc: '대시보드나 코드 앱을 말로 만듭니다.', icon: 'board', c: 'violet', target: { kind: 'studio', view: 'board' } },
   { title: '품질 검수', desc: '구축이 남긴, 사람이 판단할 것.', icon: 'quality', c: 'pink', target: { kind: 'studio', view: 'quality' } },
   { title: '시스템 등록', desc: '키네틱 액션이 부를 서비스.', icon: 'systems', c: 'slate', target: { kind: 'studio', view: 'systems' }, kinetic: true },
   { title: '설정', desc: 'studio.env — 에이전트 · LLM 키.', icon: 'gear', c: 'slate', action: 'settings' },
@@ -50,7 +50,7 @@ const FILTERS = [
   { key: 'all', label: '전체', side: '최근 항목', icon: 'clock' },
   { key: 'schema', label: '온톨로지', icon: 'node' },
   { key: 'session', label: '대화', icon: 'act' },
-  { key: 'board', label: '대시보드', icon: 'board' },
+  { key: 'board', label: '앱', icon: 'board' },
   { key: 'datasource', label: '데이터소스', icon: 'datasources' },
 ]
 
@@ -69,6 +69,7 @@ function openTarget(target) {
 // ── tab strip ──
 function tabIcon(t) {
   if (t.kind === 'portal') return 'browser'
+  if (t.kind === 'app') return 'board'
   return LABEL_VIEW[t.title] || t.view || 'build'
 }
 function renderTabs() {
@@ -215,9 +216,10 @@ async function getJSON(u) {
   try { const r = await fetch(u, { cache: 'no-store' }); return r.ok ? await r.json() : null } catch { return null }
 }
 async function load() {
-  const [sessions, schemas, boards, fabric, neo, inf] = await Promise.all([
+  const [sessions, schemas, boards, fabric, neo, inf, codeapps] = await Promise.all([
     getJSON('/api/sessions'), getJSON('/api/schemas'), getJSON('/api/board/dashboards'),
     getJSON('/fabric-bridge/fabric/overview'), getJSON('/api/neo4j/status'), S ? S.info().catch(() => ({})) : {},
+    getJSON('/codeapps/api/apps'),
   ])
   info = inf || {}
   const next = []
@@ -234,6 +236,10 @@ async function load() {
   }
   for (const b of (boards && (boards.dashboards || boards.items)) || []) {
     next.push({ type: 'board', name: b.title || b.name || b.id, kind: '대시보드', info: b.schema_name || b.schema || '', date: when(b.updated_at || b.created_at), icon: 'board', c: 'violet', target: { kind: 'studio', view: 'board' } })
+  }
+  // code apps (src/main/codeapps.js) open as their own tab
+  for (const a of (codeapps && codeapps.apps) || []) {
+    next.push({ type: 'board', name: a.name, kind: '코드 앱', info: a.running ? '에이전트 작업 중' : `수정 ${a.turns}회`, date: when(a.updated_at), icon: 'board', c: 'violet', target: { kind: 'app', app: a.id, title: a.name } })
   }
   const nodes = (fabric && fabric.virtual_nodes) || []
   for (const d of (fabric && fabric.datasources) || []) {

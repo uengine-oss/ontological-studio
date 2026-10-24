@@ -143,6 +143,16 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
   (축 supplier_id·합계 / ship_status·건수, 종류 선 → 막대).
 - **편집 화면**: 「AI 로 고치기」 입력창도 같은 멘션 입력창이다 — 클래스·속성·위젯을 `@` 로, 왼쪽 팔레트의 클래스나 펼친 속성(▸)을 끌어다 놓아도 된다.
   위젯 머리의 `@` 는 그 위젯을 멘션한다. 속성을 캔버스에 놓으면 그 클래스의 위젯이 생긴다. 보낼 때 「[사람이 고른 자원]」 블록과 대시보드 id 를 붙인다.
+- **코드 앱** (ainaru 퀵 앱처럼 에이전트가 앱 코드를 쓴다 — `src/main/codeapps.js`, `resources/code_app_turn.py`, `resources/codeapp/`,
+  `overlay/…/lite/board/CodeAppView.vue`·`CodeAppList.vue`·`codeapps.js`, `patches/studio-frontend/0006`): 입력창에서 「코드 앱」을 고르고 만들면
+  CLI 코딩 에이전트(cliagents: Claude Code · Codex)가 `<userData>/codeapps/<id>/` 에서 Vue 앱(`index.html`·`app.js`·`style.css`, 빌드 없음)을 쓴다.
+  - 데이터: 앱은 `/apps/_runtime/og.js` 의 `query(cypher)` 로 **읽기 전용** Cypher 를 부른다(`POST /codeapps/api/query` → Bolt, 쓰기 절은 403).
+    라이브러리(Vue 3.5 · ECharts 6)와 테마 토큰(`og.css`, Studio 의 낮/밤 설정을 따름)도 앱이 싣고 있어 오프라인에서 뜬다.
+  - 에이전트: 규칙은 `resources/codeapp/AGENTS.md`(앱 폴더에 CLAUDE.md·AGENTS.md 로 복사). Claude Code 는 파일 도구와 `curl`·`node --check` 만 쓰고
+    사용자 설정의 훅·MCP 는 물려받지 않는다. 첫 턴은 앱이 정한 `--session-id`, 이어서 고칠 때는 `--resume`.
+  - 화면: 왼쪽 대화(질의 시험·파일 작성이 흐름, 멘션 입력으로 이어서 고치기), 오른쪽 미리보기(파일이 바뀔 때마다 다시 뜸)·파일, 「앱 탭으로 열기」
+    (셸 API 가 없는 탭, `tabs.js` kind `app`). 홈의 최근 항목에도 뜬다.
+  - 실측: 「협력사 리스크 보드」 2분 22초(질의 3개 시험 → 파일 3개 17 KB), 「3일 넘는 지연은 빨간 배지·맨 위에 미결 합계」 고치기 68초.
 - **낮/밤 테마**: 보드는 원래 다크 고정 색 155곳이었다 → `--bd-*` 토큰(`lite-theme.css`)으로 바꿔 앱 테마를 따른다. 차트(ECharts, 캔버스라 CSS 변수를 못 읽음)는
   옵션을 만들 때 테마 색을 고르고(`charts/palette.js` `tc()`), 테마가 바뀌면 다시 그린다(`WidgetChart.vue`).
 - **백엔드 수정** (`patches/studio-backend/`): `0001` 발행 스키마의 관리용 속성(`created_at` 등) 제외·속성 조회 대체 경로(보드에 「0속성」·적재 시각 축이 나오던 것),
@@ -419,10 +429,10 @@ resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
 overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js},
-                          src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js} (온톨로지 앱 — 멘션 입력)
+                          src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js} (온톨로지 앱)
 patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
                           0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김, 0004 보드 낮/밤 테마,
-                          0005 보드 멘션 입력·앱 만들기·팔레트 속성)
+                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱)
 patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
@@ -430,6 +440,9 @@ scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh 
                           test-fabric-engines.sh + fabric-engines.js + fabric-engines/*.sql (바깥 DB 실측)
 demo/doc-build-ask/       시연 영상: 문서 한 장 → 구축 → 발행 → 질의 (record.js · ElevenLabs 나레이션 · build_video.py)
 demo/golden-command-action/ 시연 영상: 골든 커맨드 → 구축 에이전트가 액션 생성·검증 → 질의 → 승인·실행 → 패브릭에서 확인 → 취소
+demo/ontology-app/        시연 영상: @멘션 → 대시보드(위젯·구성안·적용·테마) → 코드 앱(에이전트가 코드 작성·미리보기·고치기·파일·앱 탭)
+src/main/codeapps.js      코드 앱: 저장소·에이전트 턴(SSE)·읽기 전용 질의·/apps 정적 제공
+resources/codeapp/        코드 앱 규칙(AGENTS.md)·시작 틀·런타임(og.js · og.css · vue.js · echarts.min.js)
 build/icon.png            앱 아이콘 (npm run icon 으로 생성)
 docs/                     스크린샷, e2e-result.json, measurements.json
 ```
