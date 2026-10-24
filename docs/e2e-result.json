@@ -1,7 +1,7 @@
 {
-  "mode": "dev",
+  "mode": "packaged",
   "checks": {
-    "homeRows": 8,
+    "homeRows": 5,
     "neo4jStatus": {
       "status": "connected"
     },
@@ -20,31 +20,13 @@
           "database": "erp"
         },
         {
-          "name": "fin",
-          "engine": "sqlserver",
-          "display_name": "fin",
-          "database": "fin"
-        },
-        {
-          "name": "mes",
-          "engine": "mysql",
-          "display_name": "mes",
-          "database": "mes"
-        },
-        {
-          "name": "qms",
-          "engine": "oracle",
-          "display_name": "qms",
-          "database": "qms"
-        },
-        {
           "name": "wms",
           "engine": "postgres",
           "display_name": "wms",
           "database": "wms"
         }
       ],
-      "count": 6
+      "count": 3
     },
     "sample": {
       "columns": [
@@ -67,22 +49,22 @@
           "S-CN-01"
         ],
         [
-          0,
-          "2026-08-12",
+          7,
+          "2026-09-12",
           "NORMAL",
-          "PO-003",
-          "DELIVERED",
-          "SHP-04",
-          "S-KR-01"
+          "PO-001",
+          "IN_TRANSIT",
+          "SHP-02",
+          "S-CN-01"
         ],
         [
-          1,
-          "2026-08-16",
+          9,
+          "2026-09-15",
           "NORMAL",
-          "PO-004",
-          "DELIVERED",
-          "SHP-05",
-          "S-KR-02"
+          "PO-002",
+          "CUSTOMS_HOLD",
+          "SHP-03",
+          "S-CN-01"
         ]
       ]
     },
@@ -128,7 +110,7 @@
     "virtualNodeRows": 9,
     "virtualNodeDropped": "virtual node PoLine dropped",
     "kinetic": {
-      "url": "http://127.0.0.1:62426",
+      "url": "http://127.0.0.1:27830",
       "identity": {
         "configured": true,
         "sub": "lite-user",
@@ -140,7 +122,6 @@
       "reachable": true
     },
     "systems": [
-      "ext-petstore",
       "sample-crm",
       "sample-erp",
       "sample-wms"
@@ -210,69 +191,69 @@
       }
     ]
   },
-  "uiReadyMs": 4097,
+  "uiReadyMs": 8435,
   "status": {
     "phase": "ready",
     "timings": {
-      "postgres": 810,
-      "ontological": 1019,
-      "kinetic": 2615,
-      "studio": 3115,
-      "uiLoaded": 3194
+      "postgres": 697,
+      "ontological": 933,
+      "kinetic": 4123,
+      "studio": 4936,
+      "uiLoaded": 4999
     },
     "ports": {
-      "pg": 60611,
-      "bolt": 60612,
-      "portal": 60613,
-      "backend": 60614,
-      "mcp": 60615,
-      "web": 60616,
-      "kinetic": 62426,
-      "erp": 62427,
-      "wms": 62428,
-      "crm": 62429
+      "pg": 27432,
+      "bolt": 27687,
+      "portal": 27474,
+      "backend": 27800,
+      "mcp": 27810,
+      "web": 27900,
+      "kinetic": 27830,
+      "erp": 27841,
+      "wms": 27842,
+      "crm": 27843
     },
-    "userData": "/private/tmp/claude-501/-Users-uengine-uengine-platform/e85af2c6-cf77-4ac2-b4bd-2682442fb43d/scratchpad/k1/ud",
+    "userData": "/Users/uengine/Library/Application Support/Ontological Studio",
     "error": null,
     "pids": [
       {
         "name": "postgres",
-        "pid": 64211
+        "pid": 73379
       },
       {
         "name": "bolt",
-        "pid": 64221
+        "pid": 73389
       },
       {
         "name": "portal",
-        "pid": 64222
+        "pid": 73390
       },
       {
         "name": "erp",
-        "pid": 64232
+        "pid": 73392
       },
       {
         "name": "wms",
-        "pid": 64233
+        "pid": 73393
       },
       {
         "name": "crm",
-        "pid": 64234
+        "pid": 73394
       },
       {
         "name": "kinetic",
-        "pid": 64235
+        "pid": 73395
       },
       {
         "name": "mcp",
-        "pid": 64236
+        "pid": 73396
       },
       {
         "name": "backend",
-        "pid": 64237
+        "pid": 73397
       }
     ]
   },
   "ok": true,
-  "quitMs": 3841
+  "quitMs": 3888
 }

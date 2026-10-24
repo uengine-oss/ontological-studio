@@ -80,6 +80,10 @@ uv pip install --python "$PY" -r "$(W "$CACHE/studio-req2.txt")" --break-system-
 cp -R "$SRC/ontology-studio/backend" "$SRC/ontology-studio/skills" "$RT/studio/app/"
 cp -R "$SRC/ontology-studio/cliagents/src/cliagents" "$RT/studio/app/"
 ( cd "$RT/studio/app" && PYTHONPATH="$(W "$RT/studio/app")" "$PY" -c 'import backend.src.host.app, backend.src.modules.ontology_mcp.__main__' )
+# Studio's sandbox runs subprocess(["bash", …]): Windows looks in python.exe's own folder before
+# System32 (where WSL's bash.exe launcher sits) and before PATH — so bash goes next to python.exe too
+cp "$RT/bin/bash.exe" "$RT/studio/python/bash.exe"
+( cd "$RT/studio/app" && "$PY" -c "import subprocess; r = subprocess.run(['bash', '-lc', \"printf '__sandbox_ready__'\"], capture_output=True, text=True); print(r.returncode, repr(r.stdout), r.stderr[:200]); assert r.stdout == '__sandbox_ready__'" )
 
 step "kinetic-action + the sample systems' packages"
 rm -rf "$RT/kinetic"; mkdir -p "$RT/kinetic/app"

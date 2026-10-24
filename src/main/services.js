@@ -141,6 +141,11 @@ function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
     SANDBOX_BACKEND: 'local', LOCAL_SANDBOX_ROOT: dirs.sandbox, SANDBOX_WORKDIR: '/workspace',
     BACKEND_HOST: '127.0.0.1', BACKEND_PORT: String(ports.backend),
     ANSWER_TOOLS_VIA_MCP: user.ANSWER_TOOLS_VIA_MCP || 'true',
+    // The real-data tools of Studio's MCP (ontology_graph_cypher, ontology_get_datasource_schema …)
+    // are registered only with this on. The dashboard profiles every class with them and the
+    // question agent follows relationships with them, so this app turns it on. The MCP listens on
+    // 127.0.0.1 only; an outside AI client connected to it can read source rows — studio.env can turn it off.
+    MCP_ALLOW_DATASOURCE_EXPANSION: user.MCP_ALLOW_DATASOURCE_EXPANSION || 'true',
     ANSWER_MCP_TRANSPORT: 'http', ANSWER_MCP_URL: `http://127.0.0.1:${ports.mcp}/mcp`,
     BOARD_MCP_TRANSPORT: 'http', BOARD_MCP_URL: `http://127.0.0.1:${ports.mcp}/mcp`,
     MAIN_LOG_PATH: path.join(dirs.logDir, 'backend', 'app_flow.jsonl'),
