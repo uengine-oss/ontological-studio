@@ -1,0 +1,12 @@
+# built or downloaded — scripts/build-*.sh, scripts/win/build-windows.sh
+node_modules/
+.cache/
+runtime/
+dist/
+vendor/
+# demo recordings and narration audio (re-made by each demo's scripts)
+demo/*/capture/
+demo/*/out/
+demo/*/narration/
+.DS_Store
+*.log

@@ -1,0 +1,45 @@
+/* Ontological Studio additions to the Ontological portal: the app's mark in the rail, and the
+   natural-language bar under the query box (lite-nl.js). */
+.rail-logo img { display: block; width: 30px; height: 30px; filter: invert(1); }
+
+#nl-btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
+#nl-btn:hover { color: var(--accent); }
+#editor-wrap.nl-busy { box-shadow: 0 0 0 1px var(--accent) inset; }
+
+#nl-bar { margin: 6px 16px 0; padding: 8px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5;
+  background: var(--bg-2, #1b2028); color: var(--fg-dim, #93a1b3); border: 1px solid var(--line, #2c333e); }
+#nl-bar.hidden { display: none; }
+#nl-bar b { color: var(--fg, #e6eaf0); font-weight: 600; }
+#nl-bar.ok { border-color: color-mix(in srgb, var(--accent, #18b6a0) 45%, transparent); }
+#nl-bar.warn { border-color: var(--warn); }
+#nl-bar.bad { border-color: var(--err); }
+#nl-bar .nl-tag { display: inline-block; margin-right: 8px; padding: 0 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
+  color: var(--accent, #18b6a0); background: color-mix(in srgb, var(--accent, #18b6a0) 14%, transparent); }
+#nl-bar .nl-q { color: var(--fg, #e6eaf0); }
+#nl-bar .nl-note { margin-left: 10px; }
+#nl-bar .nl-meta { float: right; margin-left: 12px; opacity: .8; }
+#nl-bar .nl-err { margin-top: 6px; font-family: var(--mono, ui-monospace, monospace); color: var(--err); white-space: pre-wrap; }
+#nl-bar .nl-spin { display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent, #18b6a0) 30%, transparent); border-top-color: var(--accent, #18b6a0);
+  animation: nl-spin .8s linear infinite; }
+@keyframes nl-spin { to { transform: rotate(360deg); } }
+
+/* Cypher assist (lite-cypher.js): colours from a <pre> under a transparent textarea, same box */
+.cy-box { flex: 1; position: relative; min-width: 0; display: flex; }
+.cy-box #editor, #cy-mirror { margin: 0; padding: 2px 0; font-family: var(--mono); font-size: 14px; line-height: 1.6;
+  white-space: pre-wrap; overflow-wrap: break-word; tab-size: 4; letter-spacing: normal; }
+.cy-box #editor { flex: 1; position: relative; z-index: 1; color: transparent; caret-color: var(--fg); background: transparent; }
+.cy-box #editor::selection { background: rgba(76,139,245,.35); color: transparent; }
+#cy-mirror { position: absolute; inset: 0; color: var(--fg); pointer-events: none; overflow: hidden; }
+.cy-kw { color: #c792ea; font-weight: 600; } .cy-lb { color: #18b6a0; } .cy-rt { color: #4c8bf5; }
+.cy-st { color: #e0a33e; } .cy-nu { color: #f78c6c; } .cy-pa { color: #89ddff; } .cy-fn { color: #82aaff; }
+.cy-cm { color: #6b7684; font-style: italic; }
+#cy-pop { position: fixed; z-index: 50; min-width: 220px; max-width: 420px; max-height: 260px; overflow-y: auto; margin: 0; padding: 4px;
+  list-style: none; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.4);
+  font-family: var(--mono); font-size: 13px; }
+#cy-pop.hidden { display: none; }
+#cy-pop li { display: flex; justify-content: space-between; gap: 16px; padding: 4px 8px; border-radius: 5px; color: var(--fg); cursor: pointer; }
+#cy-pop li em { font-style: normal; color: var(--fg-dim); font-size: 11.5px; }
+#cy-pop li.on { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+#cy-pop li.k-label span { color: #18b6a0; } #cy-pop li.k-rel span { color: #4c8bf5; } #cy-pop li.k-kw span { color: #c792ea; }
+#cy-pop li.k-fn span { color: #82aaff; }

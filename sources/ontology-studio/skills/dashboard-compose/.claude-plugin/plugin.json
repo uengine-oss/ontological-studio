@@ -1,0 +1,9 @@
+{
+  "name": "dashboard-compose",
+  "version": "1.0.0",
+  "description": "발행된 온톨로지와 골든 퀘스천으로 대시보드를 처음부터 구성한다",
+  "author": { "name": "uEngine" },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": ["ontology", "dashboard", "golden-questions", "board"]
+}

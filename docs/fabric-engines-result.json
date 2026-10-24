@@ -1,0 +1,174 @@
+{
+  "sources": {
+    "mes": {
+      "engine": "mysql",
+      "host": "127.0.0.1",
+      "create_ms": 44,
+      "create": "datasource mes (mysql): 1 tables as mes.*",
+      "columns": [
+        "wo_no character varying(20)",
+        "item_id character varying(20)",
+        "qty integer",
+        "status character varying(20)",
+        "due_date date",
+        "line character varying(10)",
+        "note character varying(100)"
+      ],
+      "virtual_node": "virtual node WorkOrder ← mes.work_order (7 properties)",
+      "preview": [
+        [
+          "2026-09-20",
+          "I-FG",
+          "L1",
+          "정상 투입",
+          50,
+          "RELEASED",
+          "WO-2601"
+        ],
+        [
+          "2026-09-18",
+          "I-FG",
+          "L2",
+          "PCB 기판 입고 대기",
+          30,
+          "WAITING_PART",
+          "WO-2602"
+        ],
+        [
+          "2026-09-05",
+          "I-CAB",
+          "L3",
+          null,
+          500,
+          "DONE",
+          "WO-2603"
+        ]
+      ],
+      "ok": true
+    },
+    "qms": {
+      "engine": "oracle",
+      "host": "127.0.0.1",
+      "create_ms": 141,
+      "create": "datasource qms (oracle): 1 tables as qms.*",
+      "columns": [
+        "insp_id character varying(20)",
+        "item_id character varying(20)",
+        "supplier_id character varying(20)",
+        "result character varying(10)",
+        "defect_rate numeric(5,2)",
+        "inspected_at timestamp(0) without time zone",
+        "note character varying(100)"
+      ],
+      "virtual_node": "virtual node Inspection ← qms.inspection (7 properties)",
+      "preview": [
+        [
+          4.2,
+          "IQ-0903",
+          "2026-09-03T00:00:00+09:00",
+          "I-PCB",
+          "납땜 불량",
+          "FAIL",
+          "S-CN-01"
+        ],
+        [
+          0.3,
+          "IQ-0905",
+          "2026-09-05T00:00:00+09:00",
+          "I-MAG",
+          "정상",
+          "PASS",
+          "S-CN-02"
+        ],
+        [
+          0.8,
+          "IQ-0830",
+          "2026-08-30T00:00:00+09:00",
+          "I-CAB",
+          "포장 파손 경미",
+          "PASS",
+          "S-KR-02"
+        ]
+      ],
+      "ok": true
+    },
+    "fin": {
+      "engine": "sqlserver",
+      "host": "127.0.0.1",
+      "create_ms": 25,
+      "create": "datasource fin (sqlserver): 1 tables as fin.*",
+      "columns": [
+        "invoice_no character varying(20)",
+        "po_id character varying(20)",
+        "amount_usd numeric(12,2)",
+        "status character varying(10)",
+        "due_date date",
+        "note character varying(100)"
+      ],
+      "virtual_node": "virtual node Invoice ← fin.invoice (6 properties)",
+      "preview": [
+        [
+          82000,
+          "2026-09-30",
+          "INV-001",
+          "선적 지연 확인 후 지급",
+          "PO-001",
+          "UNPAID"
+        ],
+        [
+          15000,
+          "2026-08-31",
+          "INV-002",
+          null,
+          "PO-003",
+          "PAID"
+        ],
+        [
+          60000,
+          "2026-10-10",
+          "INV-003",
+          "통관 서류 대기",
+          "PO-005",
+          "UNPAID"
+        ]
+      ],
+      "ok": true
+    }
+  },
+  "queries": {
+    "Oracle 검사 FAIL → ERP 협력사 → ERP 발주 → SQL Server 송장": {
+      "ms": 130,
+      "rows": [
+        {
+          "insp": "IQ-0903",
+          "note": "납땜 불량",
+          "supplier": "Shenzhen Goldline PCB",
+          "po": "PO-001",
+          "invoice": "INV-001",
+          "paid": "UNPAID",
+          "inv_note": "선적 지연 확인 후 지급"
+        }
+      ],
+      "error": null,
+      "pass": true
+    },
+    "MySQL 부품 대기 작업지시 → ERP 품목": {
+      "ms": 23,
+      "rows": [
+        {
+          "wo": "WO-2602",
+          "note": "PCB 기판 입고 대기",
+          "item": "완제품 컨트롤러"
+        },
+        {
+          "wo": "WO-2604",
+          "note": "PCB 납땜 불량 로트 격리",
+          "item": "완제품 컨트롤러"
+        }
+      ],
+      "error": null,
+      "pass": true
+    }
+  },
+  "ok": true
+}

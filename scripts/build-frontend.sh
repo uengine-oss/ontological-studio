@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Studio SPA for this package: the Studio checkout's frontend, plus this
+# package's overlay (new files) and patches (changes to existing files), built
+# into runtime/frontend. The checkout is only read; the build happens in .cache/.
+#   overlay/studio-frontend/   copied over the source tree (src/lite/*: datasource tab, theme, icons)
+#   patches/studio-frontend/   applied in order; a patch that no longer applies stops the build
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+SRC="${ONTOLOGY_STUDIO_SRC:-/Users/uengine/ontologic/ontology-studio}"
+FB="$CACHE/build/frontend"; mkdir -p "$FB"
+rsync -a --delete --exclude node_modules --exclude 'dist*' "$SRC/frontend/" "$FB/"
+rsync -a "$ROOT/overlay/studio-frontend/" "$FB/"
+# brand artwork (scripts/make-brand.py): boxed mark for the rail and favicon, lockup for the home
+for f in brand-box.svg brand-box-small.svg brand-lockup.svg; do cp "$ROOT/src/renderer/$f" "$FB/public/$f"; done
+cp "$ROOT/src/renderer/brand-box.svg" "$FB/public/favicon.svg"
+for p in "$ROOT"/patches/studio-frontend/*.patch; do
+  ( cd "$FB" && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }
+done
+# Same-origin (/api proxied by the shell), graph console = Ontological portal.
+( cd "$FB" && { [ -d node_modules/vite ] || npm ci --no-audit --no-fund >/dev/null; } \
+   && VITE_API_BASE= VITE_GRAPH_CONSOLE=ontological VITE_PORTAL_GRAPH=ontology npx vite build --outDir "$ROOT/runtime/frontend" --emptyOutDir >/dev/null )
+du -sh "$ROOT/runtime/frontend"

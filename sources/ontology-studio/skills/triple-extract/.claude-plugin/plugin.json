@@ -1,0 +1,9 @@
+{
+  "name": "triple-extract",
+  "version": "1.1.0",
+  "description": "문서 청크에서 온톨로지 제약을 지키는 엔터티·관계·속성 후보를 근거 인용과 함께 추출한다",
+  "author": { "name": "uEngine" },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": ["ontology", "extraction", "knowledge-graph", "hitl"]
+}

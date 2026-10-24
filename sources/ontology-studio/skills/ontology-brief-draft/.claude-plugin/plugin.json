@@ -1,0 +1,9 @@
+{
+  "name": "ontology-brief-draft",
+  "version": "1.0.0",
+  "description": "소스를 살펴보고 구축 의도와 Golden Question 초안을 제안한다 (읽기 전용)",
+  "author": { "name": "uEngine" },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": ["ontology", "knowledge-graph", "golden-question", "discovery"]
+}

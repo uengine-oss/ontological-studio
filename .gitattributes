@@ -1,0 +1,9 @@
+# Scripts and patches must keep LF on Windows checkouts too (bash, patch -p1)
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.mp4 binary
+*.wav binary
+*.zip binary

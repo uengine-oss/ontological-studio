@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Ontology Studio runtime: relocatable CPython 3.12 + locked deps + backend
+# source (runtime/studio), and the SPA (runtime/frontend). The Studio checkout
+# is only read: sources are copied out, the SPA is built in .cache/.
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+SRC="${ONTOLOGY_STUDIO_SRC:-/Users/uengine/ontologic/ontology-studio}"
+PYV="${PYTHON_VERSION:-3.12}"
+OUT="$ROOT/runtime/studio"; PY="$OUT/python"; APP="$OUT/app"
+rm -rf "$OUT"; mkdir -p "$PY" "$APP"
+
+uv python install "$PYV" >/dev/null
+MP="$(uv python find --managed-python "$PYV")"
+cp -a "$(cd "$(dirname "$MP")/.." && pwd)"/. "$PY"/
+# Trim what a server never imports (tests, idle, tkinter, headers, static libs).
+rm -rf "$PY"/lib/python3.*/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3} "$PY"/include "$PY"/lib/libpython*.a \
+       "$PY"/lib/python3.*/config-* "$PY"/lib/tcl* "$PY"/lib/tk* "$PY"/lib/itcl* "$PY"/share 2>/dev/null || true
+
+uv export --locked --no-dev --no-emit-project --project "$SRC" -o "$OUT/req.raw.txt" >/dev/null
+grep -v '^-e ' "$OUT/req.raw.txt" > "$OUT/requirements.txt"; rm "$OUT/req.raw.txt"
+uv pip install --python "$PY/bin/python3" -r "$OUT/requirements.txt" --break-system-packages --link-mode copy --compile-bytecode >/dev/null
+
+# pip is only needed to build the runtime, not to run it.
+rm -rf "$PY"/lib/python3.*/site-packages/pip "$PY"/lib/python3.*/site-packages/pip-*.dist-info
+# console-script shims carry the build machine's absolute shebang; the app runs `python3 -m`.
+( cd "$PY/bin" && ls | grep -v -E '^python3?(\.[0-9]+)?$' | xargs rm -f )
+
+rsync -a --exclude __pycache__ --exclude '*.pyc' --exclude logs --exclude data --exclude tests "$SRC/backend" "$APP/"
+rsync -a --exclude __pycache__ "$SRC/skills" "$APP/"
+rsync -a --exclude __pycache__ --exclude '*.pyc' "$SRC/cliagents/src/cliagents" "$APP/"
+# Bytecode that stays valid after the bundle is copied (mtimes change, the app runs
+# with PYTHONDONTWRITEBYTECODE=1): unchecked-hash pycs are used without a stat check.
+"$PY/bin/python3" -m compileall -q -j0 --invalidation-mode unchecked-hash "$PY/lib" "$APP" >/dev/null || true
+( cd "$APP" && PYTHONPATH="$APP" "$PY/bin/python3" -c 'import backend.src.host.app, backend.src.modules.ontology_mcp.__main__' )
+
+du -sh "$PY" "$APP"
+# SPA (with this package's overlay and patches)
+bash "$ROOT/scripts/build-frontend.sh"

@@ -1,0 +1,9 @@
+{
+  "name": "ontology-answer",
+  "version": "1.1.0",
+  "description": "구축된 온톨로지를 조회해 질문에 답한다 (읽기 전용)",
+  "author": { "name": "uEngine" },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": ["ontology", "knowledge-graph", "neo4j", "query"]
+}

@@ -1,0 +1,219 @@
+/* ── Ontological Studio theme ─────────────────────────────────────────────
+   Studio and the Ontological portal ship in one window here, so Studio takes the
+   portal's look: its palette (portal/web/style.css :root), teal accent, line icons,
+   flat surfaces, small uppercase section labels, monospace for data.
+   Loaded after styles.css; mostly remaps Studio's own tokens, then fixes the places
+   where Studio hard-codes a colour or puts white text on the accent.
+   The portal is dark only; the light theme below is the same system in light. */
+
+/* portal tokens, per theme */
+:root,
+:root[data-theme='dark'] {
+  --og-bg: #14171c;
+  --og-bg-2: #191d24;
+  --og-bg-3: #20252e;
+  --og-line: #2c333e;
+  --og-line-2: #3d4756;
+  --og-fg: #e6eaf0;
+  --og-fg-dim: #93a1b3;
+  --og-accent: #18b6a0;
+  --og-accent-2: #4c8bf5;
+  --og-warn: #e0a33e;
+  --og-err: #e0554c;
+  --og-green: #3fbf86;
+  --og-purple: #8d8ff5;
+  --og-hover: rgba(255, 255, 255, 0.04);
+  --og-canvas: #111419;
+  --on-accent: #08201c;
+  --accent-soft: rgba(24, 182, 160, 0.12);
+  --accent-line: rgba(24, 182, 160, 0.45);
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --og-bg: #ffffff;
+  --og-bg-2: #f4f6f9;
+  --og-bg-3: #e9edf2;
+  --og-line: #d8dee6;
+  --og-line-2: #c3ccd7;
+  --og-fg: #1a2029;
+  --og-fg-dim: #5a6778;
+  --og-accent: #0e8273;
+  --og-accent-2: #2f6fe0;
+  --og-warn: #a8670a;
+  --og-err: #c93a31;
+  --og-green: #1c8a55;
+  --og-purple: #6a55d8;
+  --og-hover: rgba(0, 0, 0, 0.04);
+  --og-canvas: #f6f8fa;
+  --on-accent: #ffffff;
+  --accent-soft: rgba(14, 130, 115, 0.09);
+  --accent-line: rgba(14, 130, 115, 0.45);
+  --shadow-pop: 0 12px 32px rgba(20, 30, 45, 0.16);
+  color-scheme: light;
+}
+
+/* Studio's tokens, mapped. Listed with both theme selectors so they outrank
+   styles.css's own per-theme blocks (same specificity, later file). */
+:root,
+:root[data-theme='dark'],
+:root[data-theme='light'] {
+  --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+  --bg: var(--og-bg);
+  --surface: var(--og-bg-2);
+  --surface2: var(--og-bg-3);
+  --surface-hover: var(--og-bg-3);
+  --border: var(--og-line);
+  --text: var(--og-fg);
+  --text-muted: var(--og-fg-dim);
+  --accent: var(--og-accent);
+  --green: var(--og-green);
+  --yellow: var(--og-warn);
+  --purple: var(--og-purple);
+  --neo4j: var(--og-accent-2);
+  --datasource: var(--og-warn);
+  --bg-secondary: var(--og-bg-2);
+  --bg-hover: var(--og-hover);
+  --text-primary: var(--og-fg);
+  --text-secondary: var(--og-fg-dim);
+  --canvas-bg: var(--og-canvas);
+  --color-danger: var(--og-err);
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection { background: var(--accent-soft); }
+
+/* thin scrollbars, as in a console */
+* { scrollbar-width: thin; scrollbar-color: var(--og-line-2) transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--og-line); border-radius: 4px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--og-line-2); }
+::-webkit-scrollbar-track { background: transparent; }
+
+:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
+
+input, select, textarea { accent-color: var(--accent); }
+
+/* ── rail: the portal's rail, with labels kept (Studio has seven views) ── */
+.nav-rail {
+  width: 72px;
+  padding: 12px 6px 10px;
+  gap: 2px;
+  background: var(--surface);
+}
+.nav-rail-brand { padding: 2px 0 12px; margin-bottom: 8px; }
+/* brand: OL mark in a box, one colour (scripts/make-brand.py → src/renderer, copied to public/ by build-frontend.sh) */
+.nav-rail-brand-mark { width: 32px; height: 32px; background: url('/brand-box.svg') center / contain no-repeat; }
+:root[data-theme='dark'] .nav-rail-brand-mark { filter: invert(1); }
+.nav-rail-brand-mark svg { display: none; }
+.nav-rail-btn {
+  gap: 5px;
+  padding: 9px 2px 8px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text-muted);
+  transition: background 0.12s, color 0.12s;
+}
+.nav-rail-btn:hover:not(:disabled) { background: var(--surface2); color: var(--text); }
+.nav-rail-btn.active {
+  background: var(--surface2);
+  color: var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.nav-rail-icon { font-size: 0; display: inline-flex; }
+.nav-rail-icon.lite-icon { width: 21px; height: 21px; }
+.nav-rail-label { font-size: 10.5px; line-height: 1.25; letter-spacing: -0.01em; }
+.nav-rail-btn.active .nav-rail-label { font-weight: 600; }
+.nav-rail-status { gap: 2px; padding-top: 10px; }
+.nav-rail-btn-mini { padding: 7px 4px; }
+.nav-rail-btn-mini .lite-icon { width: 18px; height: 18px; }
+
+/* connection badge → the portal's connection dot with its name */
+.nav-rail-status .neo4j-status {
+  flex-direction: column;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  padding: 2px 0 6px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.neo4j-status.connected { color: var(--accent); }
+.neo4j-status.connected .status-dot { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.neo4j-status.disconnected { color: var(--og-err); }
+
+/* ── headings: plain, no gradient text ── */
+.welcome h1,
+.build-brief-title {
+  background: none;
+  -webkit-text-fill-color: currentColor;
+  color: var(--text);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.welcome-mode {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.example-btn { border-radius: 8px; background: var(--surface); }
+.example-btn:hover { border-color: var(--accent-line); background: var(--accent-soft); }
+
+/* section labels in the portal's manner */
+.right-panel-header h3 {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+}
+
+/* ── tabs: segmented, active = accent text on a raised chip (portal frame tabs) ── */
+.right-panel-tabs { background: var(--bg); border: 1px solid var(--border); border-radius: 7px; }
+.right-tab-btn { border-radius: 5px; font-size: 12px; }
+.right-tab-btn.active { background: var(--surface2); color: var(--accent); font-weight: 600; }
+.view-mode-btn.active { background: var(--surface2) !important; color: var(--accent) !important; }
+
+/* ── accent fills: dark text on teal, as the portal's primary button ── */
+.check-done,
+.btn-send,
+.btn-traverse,
+.ds-btn.primary,
+.brief-step.current .brief-step-no,
+.btn-step-next,
+.build-quality-btn,
+.node-badge,
+.badge-neo4j {
+  color: var(--on-accent) !important;
+}
+.btn-step-next, .ds-btn.primary, .btn-send { font-weight: 600; }
+.btn-build-start,
+.btn-file-dl {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.msg-avatar { background: var(--surface2); color: var(--accent); border: 1px solid var(--border); }
+.msg-bubble {
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+/* quality view: text tabs, no emoji (the rail and the portal use line icons) */
+.q-pill > span[aria-hidden='true'] { display: none; }
+
+/* the portal panel embeds the portal itself; match its frame */
+.portal-conninfo {
+  background: var(--surface) !important;
+  border-bottom: 1px solid var(--border) !important;
+  color: var(--text-muted) !important;
+  font-size: 12px !important;
+}
+.portal-conninfo strong { color: var(--text-muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; font-size: 10.5px; margin-right: 4px; }
+.portal-conninfo a { color: var(--accent) !important; }
+.analyzer-frame { background: var(--og-bg) !important; }

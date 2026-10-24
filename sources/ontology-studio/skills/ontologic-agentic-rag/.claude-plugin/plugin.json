@@ -1,0 +1,17 @@
+{
+  "name": "ontologic-agentic-rag",
+  "version": "1.3.0",
+  "description": "그래프 탐색과 데이터소스 JIT 스키마를 결합해 답한다 (읽기 전용)",
+  "author": {
+    "name": "uEngine"
+  },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": [
+    "ontology",
+    "knowledge-graph",
+    "neo4j",
+    "agentic-rag",
+    "text2sql"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ontology-studio-search": {
+      "type": "http",
+      "url": "${ONTOLOGY_STUDIO_MCP_URL:-http://127.0.0.1:8100}/mcp"
+    }
+  }
+}

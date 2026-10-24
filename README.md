@@ -1,0 +1,400 @@
+# Ontological Studio — 데스크톱 앱
+
+(이전 이름: Ontology Studio Lite. 프로젝트 폴더·내부 식별자 `lite-*`·`ONTOLOGY_LITE_*` 는 그대로다.
+옛 데이터 폴더 `~/Library/Application Support/Ontology Studio Lite` 는 새 앱이 처음 뜰 때 `Ontological Studio` 로 옮긴다.)
+
+Ontology Studio 를 **Neo4j 없이**, **Docker/Podman 없이** 돌리는 macOS(Apple Silicon) Electron 앱이다.
+그래프 저장소는 Ontological DB(데이터 패브릭 내장)이고, PostgreSQL 은 **하나만** 띄운다.
+그 하나가 Ontological 의 저장소이면서 예제 업무 데이터(ERP·WMS·CRM)를 담은 원천 DB 이기도 하다.
+
+![홈 — 무엇을 하고 싶으신가요?](docs/00-home.png)
+
+창은 **탭형**이다. 타이틀바가 곧 탭 줄이고, 첫 탭은 홈(입구)이다. Studio 의 각 화면과 Ontological 포털을
+탭으로 나란히 띄우고, 탭을 새 창으로 떼어 낼 수 있다(§1 「창과 탭」).
+화면은 Ontological 포털과 같은 디자인(팔레트·청록 강조색·선 아이콘·작은 대문자 라벨·데이터는 고정폭 글꼴)으로 맞췄다(§1 「화면」).
+
+![데이터소스 탭 — Ontological 데이터 패브릭](docs/04-datasource-tab.png)
+
+## 1. 구성
+
+```
+Electron main (Ontological Studio.app)
+ ├─ 창(TabWindow, src/main/tabs.js) — 기본 타이틀바 없음, 신호등이 앱의 38px 탭 줄 안에 놓인다
+ │    ├─ 셸 페이지  /lite-shell/   탭 줄 + 홈(입구)            ← 창 자신의 webContents
+ │    └─ 탭마다 WebContentsView   Studio 인스턴스(/?view=… · ?session=… · ?ds=…) 또는 포털(:27474)
+ ├─ PostgreSQL 16.15  (자식 프로세스, 127.0.0.1 TCP 만, 유닉스 소켓 없음)
+ │    ├─ DB ogstudio   ← Ontological 확장(ontological + vector) + 원천 커넥터 postgres_fdw · mysql_fdw · oracle_fdw · tds_fdw
+ │    │                  그래프 `ontology` = Studio 가 온톨로지를 만드는 곳, 그래프 `sample` = 예제의 가상 노드·관계
+ │    └─ DB sample     ← 예제 업무 데이터: 스키마 erp / wms / crm (읽기 전용 롤 fabric_ro, 서비스 롤 sample_svc)
+ │          ▲  postgres_fdw 루프백 (같은 인스턴스)
+ │          └─ CREATE DATASOURCE erp|wms|crm … / CREATE VIRTUAL NODE … (데이터는 복사하지 않음)
+ ├─ ontological-bolt   Bolt 게이트웨이 (Rust, 6~7 MB RSS) → ogstudio
+ ├─ ontological portal Ontological 콘솔 + 관리 API(/api/cypher, /api/schema-change …)
+ │                     Electron 자신의 Node 로 실행 (ELECTRON_RUN_AS_NODE=1, Node 별도 번들 없음)
+ ├─ Studio backend     FastAPI (번들 CPython 3.12) — NEO4J_URI=bolt://…ontological-bolt
+ ├─ Studio MCP         ontology_mcp (HTTP) — 질의응답·보드가 경유하는 표준 MCP
+ ├─ kinetic-action     액션 실행기 (FastAPI + MCP, 직접 모드: 등록 시스템의 base_url 을 직접 부르고 인증을 붙인다)
+ │                     계획 → 정책(CEL) → 사람 승인 → 단계 실행(사가) → 실패 시 역순 보상 · 취소. 상태는 <userData>/kinetic.db
+ ├─ 예제 시스템 3개    sample-erp(X-API-Key) · sample-wms(Basic) · sample-crm(Bearer) — FastAPI, 각자 DB sample 의 자기 스키마만 고친다
+ └─ 로컬 origin (main 프로세스 안의 http 서버)
+      /             Studio SPA (VITE_GRAPH_CONSOLE=ontological 빌드, 이 패키지의 overlay·patch 포함)
+      /lite-shell/  셸 페이지 (src/renderer/shell — 같은 origin 이라 /api·테마 설정을 함께 쓴다)
+      /api, /mcp    → backend / MCP 리버스 프록시 (SSE 그대로 통과)
+      /app/*        portal-info · status
+      /fabric-bridge, /api/gateway/{data-fabric,text2sql}
+                    → **패브릭 브리지**: Studio 가 data-fabric/text2sql 서비스에 묻던 카탈로그
+                      질문(데이터소스·테이블·컬럼·샘플)을 Bolt 패브릭 문장으로 답한다
+      /fabric-bridge/fabric/*
+                    → 「데이터소스」 탭: 데이터소스 연결·해제·새로 읽기, 가상 노드·관계 생성·삭제 (아래)
+      /kinetic-idp/jwks.json
+                    → kinetic-action 이 토큰을 검증하는 공개키. 앱이 설치별 RSA 키로 Studio·에이전트 토큰을 발급한다
+```
+
+없어진 것: Neo4j, MindsDB, data-fabric(:8004)·neo4j-text2sql(:8020) 서비스, Docker/Podman VM.
+
+### 계층 규칙
+Studio 는 Ontological 내부(SQL 함수·og_catalog)를 직접 건드리지 않는다. 통로는 두 개뿐이다.
+
+- **Bolt** — Studio backend/MCP(neo4j 드라이버), 패브릭 브리지·첫 실행 시드(neo4j-driver JS).
+  패브릭은 `SHOW DATASOURCES`, `SHOW TABLES FROM erp`, `CREATE VIRTUAL NODE …`, `MATCH …` **문장**으로만 다룬다.
+- **관리 API** — `ONTOLOGICAL_ADMIN_DEV_URL` = 포털.
+
+예외는 설치 단계(initdb, `CREATE DATABASE`, `CREATE EXTENSION`, 그래프·`_Entity` 루트 타입 생성, 예제 DB 적재)뿐이며,
+ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 하던 일과 같다 (`src/main/postgres.js`).
+
+### 창과 탭
+- **홈(입구)** — "무엇을 하고 싶으신가요?" 카드 8개(온톨로지 구축 · 질의·액션 · 데이터소스 · Ontological Portal ·
+  대시보드 · 품질 검수 · 시스템 등록 · 설정)와 최근 항목 표(대화 · 온톨로지 · 대시보드 · 데이터소스, 종류별 거르기·검색).
+  카드에는 상태 배지가 붙는다(쓸 수 있는 에이전트 없음 → 「에이전트 설정 필요」, kinetic 없음 → 「별도 서비스」). 왼쪽 아래는 Ontological 연결과 에이전트(Claude Code / Codex / 내장).
+- **탭** — 카드·최근 항목·링크가 새 탭을 연다. Studio 탭은 독립된 Studio 인스턴스라 각자 다른 화면·대화를 들고 있고,
+  포털 탭은 포털 그대로다. 탭 제목은 Studio 의 현재 화면을 따라간다. 홈의 행을 누르면 그 대화(`?session=`)나
+  그 데이터소스(`?ds=`)로 바로 연다(`patches/studio-frontend` 의 AppShell 시작 화면 처리).
+- **창** — 탭 오른쪽 클릭 「새 창으로 분리」(다시 읽지 않고 옮긴다), 탭 줄의 새 창 버튼(⌘N).
+- **단축키** — ⌘T 홈 · ⌘W 탭 닫기(홈에서는 창 닫기) · ⌘1 홈, ⌘2~8 탭, ⌘9 마지막 탭 · ⌃Tab/⌃⇧Tab · ⌘R 탭 새로고침 · ⌥⌘I 탭 개발자 도구.
+  가운데 클릭으로 탭 닫기.
+- **테마** — 탭 줄의 해/달 버튼. 같은 origin 의 `localStorage['os-theme']` 하나를 셸과 모든 Studio 탭이 같이 쓰고, 바뀌면 열린 탭이 즉시 따라간다.
+- preload(`src/preload/index.js`)가 `window.liteShell` 만 노출한다. 탭 조작은 그 창의 셸 페이지가 부를 때만,
+  설정 파일·로그 열기는 정해진 대상만 받는다(main 이 보낸 쪽을 확인).
+
+### 액션 (키네틱 레이어)과 예제 시스템
+
+질의만이 아니라 지시도 된다. 「질의·액션」 탭에서 "3일 넘게 늦어진 입고 선적을 긴급 처리해 줘 (사유: 생산 차질 우려)"라고 하면
+에이전트가 액션 계획을 세우고(대상 2건, 정책 판정), 사람이 계획 카드에서 **승인**한 뒤 "실행해"라고 하면 실행된다.
+"방금 한 처리를 취소해 줘"는 성공한 단계를 역순으로 되돌린다(보상).
+
+- **예제 시스템** (`resources/sample/services/`, `src/main/kinetic.js`) — 실제 회사 시스템처럼 각자 다른 인증을 요구한다.
+  | 시스템 | 하는 일 (operationId) | 인증 |
+  |---|---|---|
+  | `sample-erp` 구매 ERP | 발주 보류·해제(`holdPurchaseOrder`·`releasePurchaseOrder`), 협력사 납기 독촉·철회(`createExpediteRequest`·`withdrawExpediteRequest`) | X-API-Key |
+  | `sample-wms` 물류 WMS | 선적 조회·우선순위 변경(`setShipmentPriority`) | Basic |
+  | `sample-crm` 고객 CRM | 고객 안내 발송·철회(`createNotice`·`withdrawNotice`) | Bearer |
+  
+  서비스는 예제 업무 DB 의 자기 스키마(erp/wms/crm)만 고친다. 패브릭은 같은 테이블을 읽으므로 **액션 결과가 가상 노드와
+  「데이터소스」 탭에 그대로 보인다**(예: `wms.shipment.priority` 가 URGENT). 첫 시작에 kinetic-action 에 자동 등록되고
+  (`시스템 등록` 화면에서 볼 수 있다), 비밀 값은 설치별로 만들어 `secrets.json` 에 두고 kinetic-action 환경변수로만 넘긴다.
+- **예제 온톨로지 「공급망 운영 (예제)」** (`resources/sample/seed_ontology.py`) — 첫 시작에 Studio 의 코드(session_store ·
+  batch_ingest · publish · action_dry_run)로 만든다. 인스턴스는 패브릭(그래프 `sample` 의 가상 노드)에서 Bolt 로 읽어 적재한다.
+  클래스 7개(Supplier·Item·PurchaseOrder·Shipment·Customer·SalesOrder·Claim), 관계 6개, 액션 3개, 골든 퀘스천 3개, 골든 커맨드 4개.
+  | 액션 | 단계 (보상) | 되쓰기 |
+  |---|---|---|
+  | `Shipment.expediteShipment` 긴급 출하 처리 | WMS 우선순위 URGENT (이전 값으로) → ERP 협력사 납기 독촉 (철회) | priority |
+  | `PurchaseOrder.holdPurchaseOrder` 발주 보류 | ERP 보류 (해제) | status |
+  | `Customer.notifyCustomer` 고객 안내 | CRM 안내 발송 (철회) | — |
+  
+  정책: 역할 `scm_operator`(에이전트 토큰), 입고 끝난 선적·미결 아닌 발주는 제외. 모든 계획은 사람 승인이 필요하다(`confirm_threshold` 0).
+  골든 커맨드 3개는 시드 때 dry-run 으로 검증해 둔다(빌드 보고서의 검증 표시).
+- **신원** — 이 패키지에는 IdP 가 없다. 앱이 RSA 키 하나(`secrets.json`)로 토큰을 발급하고 공개키를 `/kinetic-idp/jwks.json` 에 둔다.
+  Studio(승인·시스템 등록) `lite-user`: kinetic_admin·kinetic_approver, 에이전트 `lite-agent`: scm_operator. 토큰 수명 30일(시작할 때마다 새로).
+- **바깥 시스템·데이터소스** — 둘 다 된다(실측). kinetic-action 은 직접 모드라 등록한 base_url 을 그대로 부른다:
+  공개 API(Swagger Petstore)를 등록해 연결 테스트(스펙 19개 operation, health 200, 207 ms)와 조회 호출이 됐다.
+  데이터소스는 postgres_fdw 로 네트워크 너머 PostgreSQL 에 붙는다: EBI RNAcentral 공개 DB 에서 118개 테이블을 들여와
+  가상 노드로 읽었다. 이때 원천 계정이 `pg_collation` 을 못 읽어 가져오기가 실패해서, 이 패키지가 Ontological 에
+  `import_collate 'false'` 패치를 더했다(`patches/ontological/0002`). 외부 MySQL 은 아직 안 된다(아래 제한 사항).
+- studio.env 에 `KINETIC_URL` 을 넣으면 내장 실행기 대신 그 서비스를 쓴다(토큰도 직접 넣는다).
+
+### Ontological 포털 — 로고 · 자연어 질의 · Cypher 자동완성
+포털(Ontological 의 그래프 콘솔)은 원본 그대로 싣고, 이 앱의 것만 더한다(`overlay/portal/web/lite/`,
+`patches/portal/0001` 이 index.html 에서 불러온다, `scripts/build-portal.sh`).
+
+- **로고**: 레일의 ◎ 대신 이 앱의 박스 마크(다크에서 반전), 파비콘도 같다.
+- **자연어 → Cypher** (`lite-nl.js` → preload `liteShell.nl2cypher` → `src/main/nl2cypher.js`): 질의 칸에 Cypher 대신 말로 쓰면
+  (첫 단어가 Cypher 키워드가 아니면, 또는 ✨ · ⇧⌘Enter) 고른 그래프의 스키마(포털 `/api/schema` + 패브릭의
+  `SHOW VIRTUAL RELATIONSHIPS` 로 가상 관계의 양 끝·조인 키)와 함께 **CLI 에이전트(cliagents: Claude Code · Codex) 한 턴**
+  (`resources/agent_turn.py`, Studio 대시보드와 같은 호출 — 도구·MCP 없음)에 묻는다. 돌아온 Cypher 는 그래프에서 한 번 실행해
+  보고(Bolt, 읽기), 실패하면 엔진 메시지를 주고 한 번 고치게 한 뒤 포털이 실행한다. 쓰기 문장은 실행하지 않고 칸에만 둔다.
+  프롬프트에 Ontological 이 받는 Cypher 범위(함수 목록, 노드마다 라벨, WHERE 의 라벨 술어 금지 등)를 적어 둔다.
+  실측: 「3일 넘게 늦어진 입고 선적은 어느 협력사의 어느 발주 건이야?」 12.8 초,
+  「납땜 불량으로 검사에 불합격한 협력사의 미지급 송장은?」(Oracle·PostgreSQL·SQL Server 가상 노드를 잇는 질의) 30 초.
+  앱 밖(브라우저)에서는 이 기능만 꺼지고 포털은 원래대로다.
+- **Cypher 자동완성·구문 색** (`lite-cypher.js`, 브라우저에서도 동작): `(n:` → 노드 라벨, `[r:` → 관계 타입, `n.` → n 의 라벨의 속성(타입 표시),
+  그 밖에는 키워드·Ontological 이 아는 함수·질의 안의 변수. ↑↓ · Tab/Enter · Esc · Ctrl+Space. 색은 textarea 아래에 같은 상자의
+  `<pre>` 를 깔아 칠하므로 포털의 기존 키(히스토리 ↑↓, ⌘Enter)는 그대로다.
+
+### 「데이터소스」 탭
+Studio 의 데이터소스 메뉴는 원래 robo-data-frontend(MindsDB·robo-analyzer 필요)를 iframe 으로 끼웠다.
+Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패키지가 만든 Vue 화면
+(`overlay/studio-frontend/src/lite/FabricDataSourcePanel.vue`)이 패브릭을 직접 다룬다.
+
+| 화면 | 하는 일 | 보내는 패브릭 문장 (Bolt) |
+|---|---|---|
+| 데이터소스 목록 · 연결 | PostgreSQL 원천 연결(이름·호스트·포트·DB·스키마·계정) | `SHOW DATASOURCES`, `CREATE DATASOURCE … WITH ENGINE = 'postgres', PARAMETERS = {…}` |
+| 데이터소스 상세 | 테이블 목록, 새로 읽기, 해제 | `SHOW TABLES FROM erp`, `REFRESH DATASOURCE erp`, `DROP DATASOURCE erp` |
+| 테이블 상세 | 컬럼·타입·NOT NULL·KEY, 미리보기 20행 | `SHOW COLUMNS FROM erp.item`(이 패키지가 추가), `MATCH (n:Item) RETURN n LIMIT 20` |
+| 가상 노드로 노출 | 노드 타입 이름·KEY·속성 선택/이름 바꾸기 | `CREATE VIRTUAL NODE PoLine FROM erp.po_line KEY po_line_id PROPERTIES (…, qty AS quantity)` |
+| 가상 그래프 | 데이터소스별 지도, 노드·관계 목록·삭제, 관계 만들기 | `SHOW VIRTUAL NODES`, `SHOW VIRTUAL RELATIONSHIPS`, `CREATE VIRTUAL RELATIONSHIP …`, `DROP VIRTUAL …` |
+
+- 화면은 문장을 조립하지 않는다. 브리지에 `dry: true` 로 물어 **실제로 실행될 문장**을 미리 보여 주고, 실행한 문장과 결과를 아래 「실행한 문장」에 남긴다. 비밀번호는 Bolt 파라미터로만 가고 화면에는 `'••••'` 로 보인다.
+- 브리지는 구조화된 요청 하나에서 문장 하나만 만든다(식별자 검사, 값은 파라미터). 임의 SQL·임의 Cypher 는 받지 않는다(`POST /api/query` 등은 여전히 501).
+- 안전장치는 엔진 것이다: 가상 노드가 읽고 있는 데이터소스 해제, 관계가 잇고 있는 노드 삭제는 엔진이 거절하고, 화면은 그 메시지를 한국어 안내로 바꿔 원문과 함께 보인다.
+- 원천 엔진: PostgreSQL · MySQL/MariaDB · Oracle · SQL Server(아래 「바깥 데이터베이스」). 연결 폼은 엔진마다 필요한 칸을 바꾼다
+  (Oracle 은 서비스 이름·소유자 스키마). 데이터소스 이름은 엔진 규칙대로 영문 소문자·숫자·밑줄.
+
+### 바깥 데이터베이스 — 데이터 패브릭 엔진
+데이터 패브릭은 원천을 복사하지 않고 그 자리에서 읽는다. 원천이 어디 있든(같은 PC·사내망·인터넷) 접속만 되면 된다.
+| 엔진 (`ENGINE =`) | 커넥터 · 클라이언트 | 매개변수 | 실측 (2026-10-24) |
+|---|---|---|---|
+| `postgres` | postgres_fdw | host·port·database·schema·user·password | 예제 DB, EBI RNAcentral 공개 DB(인터넷) 118개 테이블 |
+| `mysql` (`mariadb`) | mysql_fdw 2.9.3 + MariaDB Connector/C 3.4(LGPL) + OpenSSL 3.5 | host·port·database·user·password | MySQL 8.0(Docker), EBI Rfam 공개 MySQL(인터넷) 64개 테이블 |
+| `oracle` | oracle_fdw 2.9.0 + Oracle Instant Client 23 Basic Light | host·port·service·schema(소유자, 보통 대문자)·user·password | Oracle Database 23ai Free(Docker) |
+| `sqlserver` (`mssql`) | tds_fdw 2.0.5 + FreeTDS 1.5(LGPL), TDS 7.2 | host·port·database·schema(기본 dbo)·user·password | Azure SQL Edge(Docker, SQL Server 엔진·같은 TDS) |
+
+- 한글: 네 엔진 모두 원천의 한글이 그대로 온다(MySQL utf8mb4, Oracle AL32UTF8·NVARCHAR2, SQL Server NVARCHAR — 엔진이 커넥터의 문자셋을 정해 둔다).
+- **여러 DB 를 한 질의로**: 바깥 테이블도 가상 노드가 되고, 가상 관계로 예제 ERP 와 이을 수 있다. 실측 질의 —
+  Oracle 수입검사(FAIL, 「납땜 불량」) → ERP 협력사 → ERP 발주 → SQL Server 미지급 송장(「선적 지연 확인 후 지급」)을 한 Cypher 로 141 ms.
+- 이 패키지가 Ontological 에 더한 것(`patches/ontological/0002`·`0003`): `oracle`·`sqlserver` 엔진, `mariadb` 별칭,
+  원천 가져오기 옵션(postgres `import_collate 'false'` — 카탈로그 권한이 좁은 계정, mysql `import_enum_as_text` — ENUM 컬럼),
+  커넥터 문자셋, SQL Server 는 TDS 7.2(7.3 이상에서는 DATE·DATETIME2 가 FreeTDS 고정 형식 문자열로 와서 PostgreSQL 날짜로 읽히지 않는다 —
+  7.2 에서는 서버가 ISO 문자열로 보낸다. SQL Server 2005 이상·Azure SQL 이 7.2 를 쓴다). MySQL 원격 서버의 TLS 인증서는 MySQL 클라이언트 기본값처럼 **검증하지 않고 암호화만** 한다
+  (`MARIADB_TLS_DISABLE_PEER_VERIFICATION`, Connector/C 3.4 는 기본이 검증이라 자체 서명 인증서 서버가 거절됐다).
+- 다시 재 보기: `bash scripts/test-fabric-engines.sh` — 테스트 서버 셋(MySQL·Oracle·SQL Server)을 Docker 로 띄워 데이터를 넣고,
+  새 데이터 폴더로 앱을 띄워 연결·컬럼·가상 노드·미리보기·여러 DB 질의를 확인한다(`docs/fabric-engines-result.json`).
+  `--internet` 은 EBI 공개 서버까지, `--down` 은 컨테이너 삭제. SQL Server 2022 이미지는 amd64 전용이라 Docker Desktop 의
+  Rosetta 옵션이 꺼져 있으면 Azure SQL Edge 로 대신한다.
+- Oracle Instant Client 는 Oracle 의 무료 배포 조건으로 함께 싣는다(Basic Light: 영문 메시지, UTF-8·Latin 문자셋). 다른 클라이언트
+  라이브러리는 LGPL(MariaDB Connector/C, FreeTDS)·Apache-2.0(OpenSSL) — 동적 라이브러리로 싣는다.
+
+### 화면 (Ontological 포털과 같은 디자인)
+- `overlay/studio-frontend/src/lite/lite-theme.css` — 포털의 토큰(`#14171c`·`#191d24`·`#20252e`·`#2c333e`, 강조 `#18b6a0`·`#4c8bf5`)을 Studio 토큰에 매핑. 강조색 버튼은 포털처럼 어두운 글자, 그라데이션 제목 제거, 탭·배지·스크롤바 정리. 라이트 테마는 같은 체계의 밝은 판(포털 자체는 다크 전용이라 라이트에서도 포털 영역은 어둡다).
+- `LiteIcon.vue` — 레일의 이모지(🏗 💬 📊 …)를 포털과 같은 선 아이콘(24px 격자, 1.6 획)으로 교체.
+- 부팅 화면(`src/renderer/boot.html`)도 같은 팔레트, 단계별 소요 시간 표시.
+- **브랜드(무채색)** — O 와 L 이 맞물린 마크(L 가로획 끝은 45° 사선)를 검은 둥근 박스에서 **파낸** 형태와,
+  박스 + "Ontology Studio" 워드마크(Roboto Bold, Apache-2.0, 윤곽선으로 변환)의 로크업. 한 색(검정 + 투명)이라
+  다크 테마에서는 CSS `invert` 로 뒤집는다. `scripts/make-brand.py --font Roboto-Bold.ttf` 가
+  `src/renderer/brand-box.svg`(레일·파비콘) · `brand-box-small.svg`(틈을 넓힌 작은 크기용) · `brand-lockup.svg`(홈·부팅)를 만들고,
+  `build-frontend.sh` 가 SPA public 으로 복사한다. `npm run icon` 이 앱 아이콘 `build/icon.png`(검은 타일에 흰 마크)와
+  메뉴 막대 아이콘 `resources/tray/`(18pt 박스, 단색 템플릿 `trayTemplate` + 다른 OS 용 흰색 `tray`)를 그린다.
+  색 있는 마크(`brand-mark.svg`)는 기하 원본으로 남겨 두었다.
+- **메뉴 막대(트레이)** — `src/main/tray.js`. 상태(시작 단계·실행 중·실패)와 에이전트, 홈 열기 · 포털 탭 · 데이터소스 탭 · 새 창, studio.env · 로그 열기, 종료.
+  창을 닫으면 앱도 종료한다(트레이에 남겨 백그라운드로 돌리지는 않는다).
+- Studio 원본은 고치지 않는다. `scripts/build-frontend.sh` 가 원본을 `.cache/build/frontend` 로 복사한 뒤
+  `overlay/studio-frontend/`(새 파일)를 덮고 `patches/studio-frontend/*.patch`(기존 파일 변경: AppShell 의 아이콘·데이터소스 패널 선택, main.js 의 테마 import)를 적용해 빌드한다. 패치가 안 맞으면 빌드가 멈춘다.
+
+### 소스 출처 (원본 저장소는 수정하지 않음)
+| 구성요소 | 출처 | 방법 |
+|---|---|---|
+| Ontological 엔진·Bolt·포털 | `/Users/uengine/ontological-fabric` (exp/virtual-fabric, 9df7acc) + ontology-studio/ontological-db 의 `9b88b3a`(Studio 용 Neo4j 호환 수정) + 이 패키지의 `patches/ontological/*.patch`(`SHOW COLUMNS` 문장과 회귀 테스트) | `git archive` + `git apply` + `patch` → `vendor/ontological` |
+| PostgreSQL 16.15, pgvector 0.8.7 | 공식 소스 tarball | 소스 빌드 (ICU·OpenSSL·readline 없음 → macOS 시스템 라이브러리 외 의존 없음) |
+| Ontology Studio backend·skills·cliagents·frontend | `/Users/uengine/ontologic/ontology-studio` (feat/kinetic-action-layer) | 복사 후 빌드 (`uv export --locked`). SPA 는 `overlay/` + `patches/studio-frontend/` 를 얹어 빌드 |
+| 예제 데이터 | Ontological virtual_fabric 튜토리얼 (erp.sql + wms_crm.sql 을 PostgreSQL 스키마로 이식) | `resources/sample/sample.sql` |
+
+## 2. 실행
+
+### 설치 (macOS, Apple Silicon)
+`dist/Ontological Studio-0.1.0-arm64.dmg`(240 MB)를 열고 앱을 Applications 폴더로 끌어 놓는다. 같은 내용의
+`…-arm64-mac.zip` 도 있다. 개발 중에는 `open "dist/mac-arm64/Ontological Studio.app"`.
+
+- **서명·공증이 없다**(Apple Developer ID 인증서가 없음). 인터넷에서 받은 DMG 의 앱을 처음 열면 macOS 가 막는다 —
+  앱을 우클릭 › 열기, 또는 시스템 설정 › 개인정보 보호 및 보안 › 「그래도 열기」. 한 번 허용하면 다음부터는 그냥 열린다.
+  앱 안의 PostgreSQL·Python·Bolt 등은 격리 표시가 붙어 있어도 막히지 않는다(실측: 런타임 실행 파일·라이브러리 전부에
+  `com.apple.quarantine` 을 붙이고 띄워도 정상 기동). 그래도 막히면 `xattr -dr com.apple.quarantine "/Applications/Ontological Studio.app"`.
+- 배포용으로는 Developer ID 서명 + 공증(notarytool)을 해야 한다 — 인증서·계정이 생기면 `electron-builder.yml` 의
+  `mac.identity`·`hardenedRuntime`·`notarize` 만 켜면 된다(안의 실행 파일도 모두 서명 대상).
+- Intel Mac 판은 없다(런타임 전체를 x86_64 로 다시 빌드해야 한다).
+- DMG 창 배경은 `npm run icon` 이 `build/dmg-background{,@2x}.png` 로 그린다(로크업 + Applications 로 가는 화살표).
+부팅 화면이 단계(PostgreSQL → 첫 실행 준비 → Ontological → Studio)를 보여 준 뒤 홈(입구)으로 바뀐다.
+첫 실행에는 예제 DB 를 만들고 패브릭에 등록한다(`resources/sample/fabric.cypher`, Bolt 로 전송).
+종료(⌘Q·창 닫기)하면 backend·MCP → portal·bolt → PostgreSQL(SIGINT, fast shutdown + checkpoint) 순으로 내린다.
+
+**에이전트**(온톨로지 구축·질의 대화)는 ONTOLOGIC Studio 데스크톱과 같은 규칙을 따른다. 기본은
+`AGENT_BACKEND=cliagents` 이고, 이 PC 의 코딩 CLI(Claude Code, 또는 Codex)가 Studio 의 스킬(`skills/`)을
+받아 실행한다. Studio 도구는 백엔드에 붙은 agent-bridge MCP(`/mcp/agent-bridge/<mode>/`)로 쓴다. CLI 가 자기
+로그인을 쓰므로 API 키가 필요 없다. Finder 로 띄운 앱은 PATH 가 짧아서 `/opt/homebrew/bin`·`~/.local/bin`·
+`~/.claude/local` 등을 덧붙여 찾는다. CLI 가 없으면 내장 에이전트(deepagents)로 실행하고 그 이유를 홈에 보여 준다.
+내장 에이전트는 `studio.env` 의 `OPENAI_API_KEY`(또는 `OPENAI_BASE_URL`)가 있어야 대화가 된다.
+에이전트는 메뉴 **런타임 › 에이전트** 에서 바꾼다. 바꾸면 `studio.env` 에 쓰고 Studio 백엔드·MCP 만 다시 띄운다.
+스캔 문서 OCR·임베딩·품질 추출은 cliagents 에서도 OpenAI 키로 직접 부르므로, 키가 없으면 그 기능만 동작하지 않는다.
+그래프·패브릭 조회는 에이전트 없이 동작한다.
+
+### 데이터·포트
+| 항목 | 위치/값 |
+|---|---|
+| 사용자 데이터 | `~/Library/Application Support/Ontological Studio/` (`ONTOLOGICAL_STUDIO_USER_DATA` · 예전 `ONTOLOGY_LITE_USER_DATA` 로 변경) |
+| PostgreSQL 데이터 | `<userData>/pgdata` |
+| 비밀번호 | `<userData>/secrets.json` (0600, 설치별 무작위 생성 — superuser `og`, 읽기 전용 `fabric_ro`, 서비스 `sample_svc`, 예제 시스템 키, kinetic 서명 키) |
+| 액션 상태 | `<userData>/kinetic.db` (kinetic-action: 시스템 등록·계획·실행·감사 로그, SQLite) |
+| 로그 | `<userData>/logs/` (desktop · postgres · bolt · portal · backend · mcp · kinetic · erp · wms · crm, `boot-timings.json`) |
+| 포트 (선호값, 사용 중이면 빈 포트로) | PG 27432 · Bolt 27687 · 포털 27474 · backend 27800 · MCP 27810 · UI 27900 · kinetic 27830 · ERP 27841 · WMS 27842 · CRM 27843 — 한 번 정해지면 `ports.json` 에 고정. `ONTOLOGY_LITE_<이름>_PORT` 로 지정 가능. 예제 시스템 포트가 바뀌면 등록 주소를 고친다 |
+
+모두 `127.0.0.1` 에만 바인딩한다. PostgreSQL 인증은 scram-sha-256.
+
+### 개발 실행 / 빌드
+```bash
+npm install
+npm run build:runtime     # = scripts/build-all.sh (약 1분, 툴체인 캐시가 있을 때)
+                          #   fetch-sources → build-toolchain(rust·cargo-pgrx, .cache/ 안에만 설치)
+                          #   → build-postgres → build-ontological → fix-dylibs → build-fdw → build-studio → build-kinetic
+bash scripts/build-frontend.sh   # SPA 만 다시 빌드 (오버레이·패치 포함, 수 초) — 화면 작업할 때
+npm start                 # electron . (runtime/ 를 그대로 사용)
+npm run dist              # electron-builder → dist/mac-arm64/*.app + zip (arm64, 서명 없음)
+npm run e2e               # Playwright(_electron)로 패키지 앱 검증 + docs/ 스크린샷
+npm run measure           # 실측 → docs/measurements.json
+python3 scripts/make-brand.py --font <Roboto-Bold.ttf>   # 로고 SVG (박스·로크업)
+npm run icon              # brand-box*.svg → build/icon.png (앱 아이콘) + resources/tray/ (메뉴 막대)
+```
+빌드는 `~/.cargo`, `~/.rustup`, `~/.pgrx`, Homebrew 를 건드리지 않는다(`scripts/env.sh`).
+쉘에 `ELECTRON_RUN_AS_NODE=1` 이 있으면 `env -u ELECTRON_RUN_AS_NODE npm start` 로 실행한다.
+
+## 3. 실측 (2026-10-24, Apple M4 Max · 128 GB · macOS 26.0.1, 패키지 앱)
+
+`scripts/measure.py` — 앱 프로세스 트리 전체(Electron 4개 + 자식 전부)의 RSS, 60초 구간 CPU 시간 차분, du.
+
+### 디스크
+| 항목 | 크기 |
+|---|---|
+| 다운로드(zip) | **177 MB** |
+| 설치(.app) | **497 MB** — Electron 233 MB · Python 런타임+의존성 201 MB · PostgreSQL+확장 27 MB · SPA 3 MB · Bolt 2 MB · 포털 1 MB |
+| 첫 실행 후 데이터 | **79 MB** (pgdata 72 MB, 대부분 WAL 세그먼트와 템플릿 DB) |
+
+### 기동 시간 (프로세스 시작 → 첫 화면 로드 완료 · 탭 구조 이전에 잰 값)
+| | 첫 실행(빈 데이터) | 이후 실행 |
+|---|---|---|
+| P 코어 (기본) | **6.0 s** (PG 0.7 · 확장/예제 DB 0.3 · Ontological 0.2 · 패브릭 시드 0.1 · Studio 4.2) | **5.4 s** |
+| E 코어만 (`taskpolicy -b`, 저사양 근사) | 20.2 s | 17.5 s |
+
+대부분은 Studio backend(파이썬 import)가 차지한다. DB 계층(PostgreSQL+Bolt+포털)은 1초 안에 준비된다.
+
+### 메모리(RSS)·CPU — 화면 로드 후 60초 유휴
+| 프로세스 | 수 | RSS (이후 실행) | RSS (첫 실행) |
+|---|---|---|---|
+| Electron main / renderer / GPU / network | 4 | 156 / 130 / 69 / 45 MB | 162 / 191 / 88 / 46 MB |
+| Studio backend (python) | 1 | 192 MB | 197 MB |
+| Studio MCP (python) | 1 | 106 MB | 106 MB |
+| Ontological portal (node) | 1 | 64 MB | 65 MB |
+| Ontological Bolt | 1 | **7 MB** | 7 MB |
+| PostgreSQL (postmaster + backend/worker) | 8 | 49 MB | 112 MB (11) |
+| **합계** | 16 | **816 MB** | 973 MB |
+| 기동 중 최대 | | 834 MB | 878 MB |
+| 유휴 CPU (전체) | | **0.2 %** | 6.1 % (첫 60초: Chromium 캐시 생성) |
+
+RSS 는 공유 라이브러리 페이지를 프로세스마다 중복 계산하므로 실제 점유는 이보다 작다.
+부하: 3-hop 패브릭 질의(PG 원천 3개 테이블 조인)를 Bolt 로 200회 — p50 2.0 ms, p95 3.2 ms, 이후 RSS 변화 없음.
+종료: 0.3~0.5 s, 남은 프로세스 0.
+
+### 권장 최소 사양
+| | 최소 | 권장 | 근거 |
+|---|---|---|---|
+| CPU | Apple Silicon (M1 이상, arm64) | M1 이상 | E 코어만으로도 20 s 안에 기동 |
+| RAM | **4 GB** | **8 GB** | 앱 전체 유휴 0.8 GB·최대 0.9 GB. 문서 추출·에이전트 대화(LLM 응답·PDF 파싱)와 macOS 자체 몫을 더한 값 |
+| 디스크 | **1 GB** 여유 | 2 GB 이상 | 앱 0.5 GB + 데이터 0.08 GB + 업로드 문서·그래프 증가분 |
+| OS | macOS 13 이상 (빌드 대상) | — | 실측은 macOS 26 |
+| 네트워크 | 불필요 (LLM 기능만 필요) | — | 모든 포트 127.0.0.1 |
+
+비교: 같은 저장소의 기존 데스크톱(`ontology-studio/desktop`, Podman + Neo4j + MindsDB…)은 DMG 2.3 GB,
+Podman VM 기본 6 GB, 문서상 권장 RAM 16 GB / 최소 8 GB 이다.
+
+## 4. 검증 (E2E)
+
+`npm run e2e` (Playwright `_electron` 로 패키지 앱을 띄움) 결과 — `docs/e2e-result.json`:
+
+- Studio 화면 로드 (`docs/01-studio-home.png`) — 「온톨로지 구축 › 소스」에 패브릭 데이터소스 crm · erp · wms 표시
+- `GET /api/neo4j/status` → `connected` (Studio backend → Bolt → Ontological)
+- `GET /api/datasources` → 3개, `…/wms/tables/shipment/sample` → 실제 행 (Studio → 패브릭 브리지 → Bolt → postgres_fdw → sample DB)
+- erp 선택 시 스키마(테이블 4개)와 「테이블 구조로 바로 생성」 노출 (`docs/02-studio-datasource-erp.png`)
+- 첫 화면은 홈(`docs/00-home.png`) — 최근 항목에 패브릭 데이터소스 3개. 이후는 모두 홈 카드로 연 탭에서 한다
+  (구축 · 데이터소스 · 포털 세 탭이 동시에 열려 있는 것까지 확인. 스크린샷은 셸의 탭 줄과 활성 탭을 합성한 창 모습).
+- **포털 탭**에서 그래프 `sample` 을 골라 다음 질의를 입력·실행 → 4행 (`docs/03-portal-fabric-query.png`), 같은 질의를 Bolt(neo4j-driver)로 다시 보내 같은 4행 확인
+  ```cypher
+  MATCH (sh:Shipment)-[:SHIPS]->(po:PurchaseOrder)-[:ORDERED_FROM]->(s:Supplier)
+  WHERE sh.delay_days > 0
+  RETURN sh.shipment_no, sh.ship_status, sh.delay_days, po.po_id, s.name ORDER BY sh.delay_days DESC
+  ```
+- 「데이터소스」 탭 (`docs/04-datasource-tab.png`, `docs/05-virtual-graph.png`):
+  `SHOW COLUMNS` 로 erp.purchase_order 컬럼 5개(타입 `numeric(12,2)` 등, `po_id` KEY), 노출 안 된 erp.po_line 을 화면의 폼으로
+  가상 노드로 만들어 9행 미리보기, 이어서 `DROP VIRTUAL NODE` 로 되돌림.
+- 액션 레이어: `/api/act/health` 연결됨(신원 lite-user), `/api/act/systems` 에 sample-erp·wms·crm, 스키마 「공급망 운영 (예제)」 존재,
+  kinetic-action 에 `Shipment.expediteShipment`(지연 > 3일) 계획을 만들면 SHP-02·SHP-03 두 건이 승인 대기(실행은 하지 않음).
+- 실행까지(별도 실측, 개발 실행): 질의·액션 탭에서 Claude Code 에이전트가 계획(39초) → 계획 카드에서 승인 → "실행해"(16초):
+  두 선적 모두 WMS·ERP 단계 성공, 패브릭에서 priority URGENT 확인 → "취소해 줘"(13초): 역순 보상, NORMAL 로 복귀·ERP 독촉 WITHDRAWN.
+- 종료 후 남은 프로세스 없음. zip 을 다른 경로에 풀어 실행해도 동작(재배치 확인, 바이너리에 빌드 경로 참조 없음).
+
+## 5. 제한 사항
+
+- **원천 DB 에 임의 SQL 을 보내는 경로는 없다.** Studio 의 text2sql `direct-sql`·MindsDB 문장(`POST /api/query`)은
+  브리지가 501 로 거절한다. 따라서 「데이터소스 기반 가상 클래스」처럼 SQL 을 직접 실행하던 Studio 기능은 동작하지 않는다.
+  Ontological 에서는 원천 조회를 가상 노드(Cypher)로 한다. 이 경로를 Studio 에 붙이려면 Studio 쪽 변경(가상 노드 질의) 또는
+  Ontological 의 공식 SQL 게이트웨이(`sql-gateway/`) 사용 여부를 정해야 한다.
+- 컬럼 정보는 이 패키지가 Ontological 에 더한 `SHOW COLUMNS FROM <ds>.<table>` 로 모든 테이블에 대해 준다(원천 타입·NOT NULL,
+  KEY 는 가상 노드의 키). 원천의 PK·FK 는 postgres_fdw 가 들여오지 않으므로 없다.
+- 「온톨로지 구축」의 「테이블 구조로 바로 생성」(`/api/schema/generate-from-catalog`)은 동작하지 않는다. 이 기능은 패브릭이 아니라
+  그래프 안의 카탈로그 노드 `(:Table)-[:HAS_COLUMN]->(:Column)`(전체판에서는 robo-analyzer 가 씀)를 읽는데 Lite 에는 그 노드가 없다.
+  빈 상태에서 그 Cypher 는 Ontological 에서 `operator does not exist: text = jsonb` 로 실패한다(엔진 호환 결함).
+- 데이터소스 엔진은 PostgreSQL·MySQL/MariaDB·Oracle·SQL Server. MindsDB(엔진은 안다)·그 밖의 DB(DB2·Snowflake 등)는 커넥터가 없다.
+  실제 SQL Server 2022 는 이 PC(Rosetta 꺼짐)에서 못 띄워 Azure SQL Edge 로 쟀다.
+- 예제의 가상 노드·관계는 그래프 `sample` 에 있다(데이터소스는 전역). Studio 가 온톨로지를 만드는 `ontology` 그래프에 두었더니
+  문서로 만든 `Supplier` 클래스가 읽기 전용 가상 `Supplier` 와 부딪혀 적재·발행이 실패했다. 예전 설치는 첫 기동 때 자동으로 옮긴다.
+  포털에서 예제를 보려면 그래프 선택에서 `sample` 을 고른다. 「데이터소스」 탭은 그래프별로 보여 주고, 노출할 그래프를 고르게 한다.
+- 데이터소스는 생성 당시 PostgreSQL 포트를 기억한다. 포트는 고정되지만, 다른 프로그램이 그 포트를 차지해 바뀌면
+  예제 가상 노드·데이터소스를 지우고 다시 등록한다(사용자가 그 데이터소스에 만든 가상 노드도 지워짐).
+- 코드 분석 화면(robo-data-frontend, robo-analyzer/catalog)은 넣지 않았다. 「데이터소스」 메뉴는 위의 패브릭 화면으로 바뀌었다.
+- 키네틱 실행기는 직접 모드로만 돈다 — Spring api-gateway(Java)는 넣지 않았다. 시스템 인증은 kinetic-action 이 붙인다(api_key·basic·bearer·
+  OAuth2 client credentials·login_token). 게이트웨이의 경로 정책·레이트 리밋은 없다. `ER_RERANK_URL` 기본값은 이 PC 의 다른 서비스에 닿지 않도록 막아 둔다.
+- **클래스 이름은 온톨로지(스키마)를 넘어 전역이다**(Studio 의 설계). 예제 온톨로지와 사용자가 만든 온톨로지에 같은 이름의 클래스(예: Supplier)가
+  있으면 인스턴스가 한 라벨에 섞이고, 한쪽이 발행한 유일 키와 겹치는 인스턴스는 적재되지 않는다(실측: 문서로 만든 '대성케이블'이 이미 있는 폴더에서
+  예제 Supplier S-KR-02 가 건너뛰어짐 — 시드 로그에 남는다). 액션 대상은 조건(where)에 맞는 노드만이라 예제 액션은 영향받지 않았다.
+- 종료가 3~4초 걸린다 — Studio 백엔드가 kinetic-action 으로 이어진 연결 하나를 정리하느라 graceful shutdown 상한(3초)까지 기다린다.
+- **발행 버튼이 없다.** 이 Studio 판의 화면에는 스키마 발행 기능이 없고, 구축 에이전트는 Golden Command 가 있을 때만
+  `schema_publish` 를 부른다. 문서로만 구축하면 질의 쪽 `graph://schema` 가 "발행된 온톨로지가 없다"고 답한다.
+  지금은 구축 대화창에 "발행해 줘"라고 지시하면 에이전트가 발행한다(시연 영상도 이 방법).
+- 데이터 폴더(`ONTOLOGY_LITE_USER_DATA`)마다 인스턴스가 하나씩 뜬다. 다른 폴더로 띄우면 평소 쓰는 앱 옆에서 따로 돌고, 빈 포트를 잡는다.
+- 「품질 검수」 등 일부 화면 안쪽의 안내용 이모지(🎉 등)는 그대로 두었다. 레일·상단 탭의 아이콘만 바꿨다.
+- Studio 탭 하나가 렌더러 프로세스 하나다(유휴 약 130 MB 안팎). §3 의 메모리 실측은 탭 구조 이전(Studio 한 화면) 값이며 다시 재지 않았다.
+  지금은 시작 화면이 홈(가벼운 셸 페이지)이라 처음 띄운 상태는 그보다 작고, 탭을 열 때마다 늘어난다.
+- 운영 DB(배포 대상)가 따로 없다. `ONTOLOGICAL_ADMIN_PROD_URL` 은 기본적으로 연결되지 않는 주소이므로 개발→운영 배포 기능은 비활성.
+- 에이전트 대화는 Claude Code·Codex CLI 가 있으면 키 없이 된다. 없으면 `studio.env` 에 키를 넣는다. `load_dotenv()` 가 설치 위치 위쪽의
+  `.env` 를 줍지 않도록 `PYTHON_DOTENV_DISABLED=1` 로 실행한다.
+- macOS arm64 만 빌드했다. 서명·공증 없음. Windows/Linux 는 같은 구조로 가능하지만(PG·확장·Bolt 재빌드 필요) 하지 않았다.
+- 크기의 대부분은 Electron(233 MB)과 파이썬 런타임(201 MB; cryptography·Pillow·pdf 파서 등), kinetic-action 의존성(101 MB, 같은 CPython 위의
+  별도 site 폴더)이다. 앱 619 MB · zip 199 MB. 더 줄이려면 이것들을 손봐야 한다.
+
+## 6. 파일
+
+```
+src/main/index.js         부팅 순서·메뉴·종료, 셸 동작(설정·로그 열기, 상태 정보)
+src/main/tabs.js          탭형 창: 셸 페이지 + 탭별 WebContentsView, 새 창 분리, 단축키, IPC
+src/preload/index.js      window.liteShell (탭 조작·셸 동작 — main 이 보낸 쪽을 확인)
+src/main/postgres.js      initdb·기동·설치 단계(확장·그래프·예제 DB)
+src/main/services.js      Bolt·포털·Studio backend/MCP 기동, 패브릭 시드(Bolt), 에이전트 선택(cliagents/deepagents)
+src/main/kinetic.js       kinetic-action·예제 시스템 기동, 서명 키·토큰·JWKS, 예제 시스템 등록
+src/main/fabric-bridge.js data-fabric/text2sql 호환 카탈로그 + 데이터소스 탭 쓰기(/fabric/*), 모두 Bolt 패브릭 문장
+src/main/web.js           로컬 origin (SPA·프록시·브리지, JWKS)
+src/main/procs.js         자식 프로세스·준비 대기·고아 회수
+src/main/ports.js         포트 할당 (선호 → 빈 포트, 고정)
+src/renderer/boot.html    부팅 화면
+src/renderer/shell/       셸 페이지: 탭 줄(타이틀바) + 홈(입구) — index.html · shell.css · shell.js
+src/renderer/brand-*.svg  로고: box·box-small·lockup (make-brand.py 생성, 무채색), brand-mark.svg 는 색 있는 기하 원본
+src/main/tray.js          메뉴 막대 아이콘과 메뉴
+resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
+resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
+                          services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
+overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js}
+patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
+                          0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김)
+patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
+resources/studio.env.example
+scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py
+                          test-fabric-engines.sh + fabric-engines.js + fabric-engines/*.sql (바깥 DB 실측)
+demo/doc-build-ask/       시연 영상: 문서 한 장 → 구축 → 발행 → 질의 (record.js · ElevenLabs 나레이션 · build_video.py)
+demo/golden-command-action/ 시연 영상: 골든 커맨드 → 구축 에이전트가 액션 생성·검증 → 질의 → 승인·실행 → 패브릭에서 확인 → 취소
+build/icon.png            앱 아이콘 (npm run icon 으로 생성)
+docs/                     스크린샷, e2e-result.json, measurements.json
+```

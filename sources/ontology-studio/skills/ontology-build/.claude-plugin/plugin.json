@@ -1,0 +1,9 @@
+{
+  "name": "ontology-build",
+  "version": "1.2.0",
+  "description": "문서·데이터소스에서 온톨로지와 지식그래프를 구축한다",
+  "author": { "name": "uEngine" },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": ["ontology", "knowledge-graph", "neo4j", "data-fabric"]
+}

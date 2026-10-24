@@ -1,0 +1,18 @@
+diff -ruN a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+--- a/src/features/chat/ChatPanel.vue	2026-10-24 17:27:49
++++ b/src/features/chat/ChatPanel.vue	2026-10-24 17:27:49
+@@ -389,9 +389,13 @@
+   item.feedback = value
+ }
+ 
++// Graph-layer tools are labelled with the store this build talks to (as Neo4jStatusBadge
++// does): with VITE_GRAPH_CONSOLE=ontological they go to Ontological DB, not Neo4j.
++const GRAPH_TOOL_LABEL = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'ONTOLOGICAL' : 'NEO4J'
++
+ function toolBadgeLabel(name) {
+   if (props.isDatasourceTool(name)) return 'DATA'
+-  if (props.isNeo4jTool(name)) return 'NEO4J'
++  if (props.isNeo4jTool(name)) return GRAPH_TOOL_LABEL
+   return 'TOOL'
+ }
+ 

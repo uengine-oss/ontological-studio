@@ -1,0 +1,51 @@
+diff -ruN a/src/features/kinetic/KineticPlanCard.vue b/src/features/kinetic/KineticPlanCard.vue
+--- a/src/features/kinetic/KineticPlanCard.vue	2026-10-24 19:02:53
++++ b/src/features/kinetic/KineticPlanCard.vue	2026-10-24 19:02:53
+@@ -233,11 +233,13 @@
+ })
+ const rows = computed(() => allRows.value.slice(0, MAX_ROWS))
+ const truncatedRows = computed(() => allRows.value.length > MAX_ROWS)
++const INTERNAL_PROPS = new Set(['created_at', 'updated_at', 'embedding'])
+ const propColumns = computed(() => {
+   const seen = []
+   for (const row of rows.value) {
+     for (const key of Object.keys(row.props || {})) {
+-      if (!seen.includes(key) && key !== '$key') seen.push(key)
++      // 적재 시각·출처 같은 내부 속성은 대상 비교에 쓸모가 없다 (Lite)
++      if (!seen.includes(key) && key !== '$key' && !key.startsWith('_') && !INTERNAL_PROPS.has(key)) seen.push(key)
+       if (seen.length >= 3) return seen
+     }
+   }
+diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue	2026-10-24 19:02:53
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue	2026-10-24 19:02:53
+@@ -398,7 +398,7 @@
+                 </div>
+               </div>
+               <p class="build-brief-subhint">
+-                예: “온도가 80도를 넘는 설비를 점검 모드로 바꿔 줘 (사유 포함)”, “방금 점검 전환을 취소해 줘”.
++                예: “3일 넘게 늦어진 입고 선적을 긴급 처리해 줘 (사유 포함)”, “방금 한 처리를 취소해 줘”.
+                 에이전트가 등록 시스템의 API 를 탐색해 단계·보상을 갖춘 액션을 만들고 dry-run 으로 검증합니다.
+               </p>
+               <div class="golden-question-list">
+diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-10-24 19:02:53
++++ b/src/shared/hooks/useOntologyStudio.js	2026-10-24 19:02:53
+@@ -80,12 +80,13 @@
+     key: 'act',
+     label: '질의·액션',
+     description: '구축된 온톨로지에 질문하고, 지시하면 정의된 액션을 계획해 승인·확인을 거쳐 외부 시스템에 실행합니다. 실행한 것은 "취소해"로 되돌릴 수 있습니다.',
+-    inputPlaceholder: '질문하거나 지시하세요. 예: 온도가 80도를 넘는 설비는? / 그 설비들 점검 모드로 바꿔 줘 (사유: 과열 점검)',
++    // Lite: 예시는 함께 들어 있는 예제 온톨로지 「공급망 운영 (예제)」 의 것
++    inputPlaceholder: '질문하거나 지시하세요. 예: 3일 넘게 늦어진 입고 선적은? / 그 선적들 긴급 처리해 줘 (사유: 생산 차질 우려)',
+     allowsFiles: false,
+     examples: [
+-      '온도가 80도를 넘는 설비는 어떤 것들이야?',
+-      '온도가 80도를 넘는 설비를 점검 모드로 바꿔 줘. 사유는 과열 점검.',
+-      '방금 점검 전환을 취소해 줘.',
++      '3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사 건이야?',
++      '3일 넘게 늦어진 입고 선적을 긴급 처리해 줘. 사유는 생산 차질 우려.',
++      '방금 한 긴급 처리를 취소해 줘.',
+       '어떤 액션을 쓸 수 있어?',
+     ],
+   },

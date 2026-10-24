@@ -1,0 +1,126 @@
+diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
+--- a/src/host/AppShell.vue	2026-10-24 15:48:02
++++ b/src/host/AppShell.vue	2026-10-24 17:27:59
+@@ -59,7 +59,7 @@
+         :title="item.label"
+         @click="setView(item.id)"
+       >
+-        <span class="nav-rail-icon" aria-hidden="true">{{ item.icon }}</span>
++        <LiteIcon class="nav-rail-icon" :name="item.id" />
+         <span class="nav-rail-label">{{ item.label }}</span>
+       </button>
+ 
+@@ -71,7 +71,7 @@
+           class="nav-rail-btn nav-rail-btn-mini"
+           :title="theme === 'dark' ? '라이트 모드로 전환' : '다크 모드로 전환'"
+           @click="toggleTheme"
+-        ><span class="nav-rail-icon">{{ theme === 'dark' ? '☀️' : '🌙' }}</span></button>
++        ><LiteIcon class="nav-rail-icon" :name="theme === 'dark' ? 'sun' : 'moon'" /></button>
+         <!--
+           에이전트 설정. 첫 실행에만 묻고 그 뒤로 바꿀 길이 없었다 — `deepagents` 로 잡힌
+           설치본은 계속 LLM 키를 요구하는데, 사용자에게는 이유도 해법도 화면에 없었다.
+@@ -82,12 +82,12 @@
+           class="nav-rail-btn nav-rail-btn-mini"
+           :title="agentButtonTitle"
+           @click="reconfigureAgent"
+-        ><span class="nav-rail-icon">&#x2699;</span></button>
++        ><LiteIcon class="nav-rail-icon" name="gear" /></button>
+         <button
+           class="nav-rail-btn nav-rail-btn-mini"
+           title="새로고침"
+           @click="refreshAll"
+-        ><span class="nav-rail-icon">&#x21bb;</span></button>
++        ><LiteIcon class="nav-rail-icon" name="refresh" /></button>
+       </div>
+ 
+       <!-- 만든 곳 표기. 제품명에서 「uEngine」 을 뗐으니(제품 마크와 회사 마크가 한 줄에
+@@ -112,7 +112,8 @@
+     -->
+     <BoardPanel v-if="view === 'board'" :api-base="apiBase" :compose-for="boardComposeFor"
+                 class="fullscreen-view" @composed="boardComposeFor = ''" />
+-    <AnalyzerDataSourcePanel v-else-if="view === 'datasources'" class="fullscreen-view" />
++    <component :is="dataSourcePanel" v-else-if="view === 'datasources'" class="fullscreen-view"
++               @open-portal="setView('browser')" />
+     <SystemRegistryPanel v-else-if="view === 'systems'" class="fullscreen-view" :api-base="apiBase" />
+     <QualityPanel v-else-if="view === 'quality'" class="fullscreen-view" :api-base="apiBase"
+                   :schemas="schemas" :initial-schema-id="selectedSchemaId || ''"
+@@ -217,7 +218,7 @@
+             <input type="checkbox" v-model="resetSandbox" /> 샌드박스 파일시스템
+           </label>
+           <label class="reset-option">
+-            <input type="checkbox" v-model="resetNeo4j" /> Neo4j 데이터
++            <input type="checkbox" v-model="resetNeo4j" /> {{ GRAPH_STORE_NAME }} 데이터
+           </label>
+           <div class="reset-menu-actions">
+             <button class="btn-reset-confirm btn-danger" :disabled="!resetSandbox && !resetNeo4j" @click="executeReset">선택 항목 초기화</button>
+@@ -429,6 +430,10 @@
+ 
+ <script setup>
+ import AnalyzerDataSourcePanel from '../features/datasources/AnalyzerDataSourcePanel.vue'
++// Ontology Studio Lite: the datasource tab manages Ontological's built-in data fabric,
++// and the rail uses line icons in the Ontological portal's style.
++import FabricDataSourcePanel from '../lite/FabricDataSourcePanel.vue'
++import LiteIcon from '../lite/LiteIcon.vue'
+ import SystemRegistryPanel from '../features/kinetic/SystemRegistryPanel.vue'
+ import Neo4jBrowserPanel from '../features/datasources/Neo4jBrowserPanel.vue'
+ import OntologicalPortalPanel from '../features/datasources/OntologicalPortalPanel.vue'
+@@ -672,7 +677,10 @@
+  * `VITE_GRAPH_CONSOLE=ontological` 로 빌드하면 포털 버전이 나온다. 기본값은 Neo4j 다.
+  */
+ const GRAPH_CONSOLE = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'ontological' : 'neo4j'
++const GRAPH_STORE_NAME = GRAPH_CONSOLE === 'ontological' ? 'Ontological' : 'Neo4j'
+ const graphConsolePanel = GRAPH_CONSOLE === 'ontological' ? OntologicalPortalPanel : Neo4jBrowserPanel
++// With Ontological the data fabric is in the graph database itself — no robo-data-frontend.
++const dataSourcePanel = GRAPH_CONSOLE === 'ontological' ? FabricDataSourcePanel : AnalyzerDataSourcePanel
+ 
+ const navItems = [
+   { id: 'build', label: '온톨로지 구축', icon: '🏗', conversational: true },
+@@ -692,6 +700,22 @@
+ ]
+ 
+ const view = ref(mode.value)
++
++// Ontology Studio Lite: a tab can start on a view or a conversation (?view=…, ?session=…),
++// which is how the desktop home opens things. The conversation is opened once the session
++// list has arrived, so it is not raced by the first load of the default session.
++const startAt = new URLSearchParams(window.location.search)
++onMounted(() => {
++  const v = startAt.get('view')
++  if (v && navItems.some((item) => item.id === v)) setView(v)
++  const s = startAt.get('session')
++  if (!s) return
++  const has = () => [buildSessions.value, actSessions.value, answerSessions.value].some((list) => (list || []).some((x) => x.id === s))
++  if (has()) return openSession(s)
++  const stop = watch([buildSessions, actSessions, answerSessions], () => {
++    if (has()) { stop(); openSession(s) }
++  })
++})
+ //: 대화 모드인 뷰 — 레일에서 고르면 세션 모드도 함께 바뀐다.
+ const CONVERSATIONAL_VIEWS = ['build', 'answer', 'act']
+ 
+@@ -890,7 +914,7 @@
+ async function executeReset() {
+   const targets = []
+   if (resetSandbox.value) targets.push('샌드박스 파일시스템')
+-  if (resetNeo4j.value) targets.push('Neo4j 데이터')
++  if (resetNeo4j.value) targets.push(`${GRAPH_STORE_NAME} 데이터`)
+   if (!targets.length) return
+ 
+   if (!confirm(`다음 항목이 초기화됩니다:\n- ${targets.join('\n- ')}\n\n정말 초기화하시겠습니까?`)) {
+diff -ruN a/src/main.js b/src/main.js
+--- a/src/main.js	2026-10-24 15:48:02
++++ b/src/main.js	2026-10-24 16:15:51
+@@ -2,6 +2,8 @@
+ 
+ import App from './App.vue'
+ import './styles.css'
++import './lite/lite-theme.css'
++import { connectLiteShell } from './lite/tab-bridge.js'
+ import { applyTheme, readStoredTheme } from './shared/hooks/useTheme.js'
+ 
+ // Apply the stored (or default light) theme before mount to avoid a flash of
+@@ -9,3 +11,4 @@
+ applyTheme(readStoredTheme())
+ 
+ createApp(App).mount('#app')
++connectLiteShell()

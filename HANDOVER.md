@@ -1,0 +1,168 @@
+# 인수인계 — Ontological Studio (데스크톱, 이전 이름 Ontology Studio Lite)
+
+> 작성 2026-10-24, 같은 날 2차 작업 반영. 이 문서는 다른 채팅에서 이 작업을 이어 하기 위한 요약이다.
+> 구조·실행·실측·제한 사항의 상세는 [README.md](README.md) 에 있다. 이 문서는 "무엇을 왜 했고, 지금 어디까지 왔고, 다음에 무엇을 정해야 하는가"만 다룬다.
+
+## 1. 요청과 결정
+
+**1차 요청(2026-10-24):** "온톨로지 스튜디오를 실행하기 좋은 사이즈로 만들려면 neo4j 보다는 ontological db 에 데이터 패브릭 기능이 다 포함됐고, postgres 도 하나만 띄우면 데이터 샘플 db 도 되니 좀 더 가볍게 포장 가능하리라 보이니까 그렇게 하여 일렉트론화 해보자. 최소 사양을 확인하고."
+
+이에 따라 정한 것:
+- **그래프 저장소**: Neo4j 대신 Ontological DB 를 쓴다. 데이터 패브릭이 들어 있는 `exp/virtual-fabric` 판이다.
+- **PostgreSQL 은 하나만** 띄운다. `ogstudio` DB 는 Ontological 저장소, `sample` DB 는 예제 원천(ERP·WMS·CRM)이다. 패브릭은 같은 인스턴스의 `sample` 을 postgres_fdw 로 읽는다.
+- **Docker·Podman 은 쓰지 않는다.** PostgreSQL·확장·Bolt 는 소스 빌드해 앱 안에 넣고, Python 은 CPython 3.12 를 번들한다. 포털은 Electron 의 Node 로 실행한다.
+- **빠진 서비스**: MindsDB, data-fabric(:8004), neo4j-text2sql(:8020). 이들이 하던 카탈로그 질의는 Electron main 안의 **패브릭 브리지**가 Bolt 패브릭 문장으로 대신 답한다.
+- **계층 규칙**: Studio → Ontological 통로는 Bolt 와 관리 API 뿐이다. 설치 단계만 예외다. 메모 `ontological-layering` 참조.
+
+**2차 요청(같은 날, 이어서):**
+1. "데이터소스 기능은 ontological db 에 있으므로 데이터소스 탭도 지원해주면 좋겠어."
+2. "UI 를 전반적으로 세련되게 … 온톨로지칼 포탈과 아예 일관성을 맞춰볼까?"
+3. 타이틀바를 VS Code 처럼(신호등이 앱 상단 바 안에) → 이어서 "여러 개의 창을 써야 할 수 있다. 온톨로지칼 포탈과 스튜디오를 같이 탭으로 띄워둘 수 있어야" + 이음오피스 같은 탭형 타이틀바, "초기 포탈 입구도 이렇게(홈 화면)".
+4. 참고 이미지(사슬처럼 맞물린 O + 둥근 사각)로 로고 변경 → 정정: "그건 기존 그림이니 똑같이 하면 안 되고, 우리는 **OL** 이어야 한다. 컬러도 지금 톤(녹색-보라)" → "L 이 너무 길다, O 높이에 맞추자" → "OL 말고 ㅇㅌ — 온톨의 ㅇ과 ㅌ" → 다시 "**OL 로 되돌리고, L 의 끝부분을 사선으로 잘라 달라**".
+5. "일렉트론 시스템 트레이 아이콘에도 적용".
+6. "예제(이음오피스)같이 로고를 박스에 채워 넣고 로고 폰트도 베껴서 … **무채색**으로".
+7. "간단한 문서 기반으로 온톨로지 구축 과정과 질의 과정을 영상/음성 녹화 (음성은 일레븐랩스, .env 설정으로)".
+
+이에 따라 정한 것:
+- **데이터소스 탭은 패브릭 문장으로 직접 구현**한다(robo-data-frontend 대신 새 Vue 화면). 브리지에 쓰기 경로를 더했지만 *구조화된 요청 → 문장 하나*만 만든다. 임의 SQL·임의 Cypher 는 여전히 받지 않는다.
+- 컬럼 타입이 필요해서 **Ontological 에 `SHOW COLUMNS FROM <ds>.<table>` 문장을 추가**했다. 원본 저장소는 그대로이고 `patches/ontological/` 패치로만 넣는다(회귀 테스트 포함).
+- **디자인은 포털 쪽에 맞춘다**: 포털 팔레트(`#14171c` 계열, 청록 `#18b6a0`)를 Studio 토큰에 매핑, 이모지 아이콘 → 선 아이콘. Studio 원본은 고치지 않고 `overlay/` + `patches/studio-frontend/` 로 빌드 때 얹는다.
+- **창 구조는 탭형**: 창의 바탕 페이지(셸 = 탭 줄 + 홈)에 탭마다 `WebContentsView` 를 겹친다. Studio 탭은 독립 인스턴스, 포털은 별도 탭. 새 창으로 분리 가능. 기본 타이틀바 없음(신호등이 탭 줄 안).
+- **로고는 OL**: O(보라 `#7c6ff2`)와 L(청록 `#19b8a1`)이 같은 높이로 맞물린다. L 의 세로획이 O 안을 지나고, O 중심선 위에서는 O 가, 아래에서는 L 이 앞. L 가로획 끝은 45° 사선(위 모서리가 더 나감). 중간에 ㅇㅌ(ㅌ 가로획 셋을 엮은 안)도 그려 썼다가 사용자가 OL 로 되돌렸다. 원본 파일 하나(`src/renderer/brand-mark.svg`)를 모든 곳이 쓴다.
+- **트레이**: 같은 로고를 메뉴 막대용 단색 템플릿으로(밝은/어두운 막대 자동). 창을 닫으면 앱이 끝나는 동작은 그대로 두었다.
+- **무채색 브랜드**: 마크를 검은 둥근 박스에서 파내고, 워드마크는 이음오피스 로크업이 쓰는 서체와 같은 **Roboto Bold**(Apache-2.0)를 윤곽선으로 바꿔 쓴다. 이음오피스의 그림(마크)은 쓰지 않는다 — 형식(박스 + 워드마크)과 서체만 따랐다. 생성기 `scripts/make-brand.py`, 다크 테마는 `invert`.
+- **시연 영상**: `demo/doc-build-ask/`. 벽시계로 녹화하지 않고 실제 실행 중 화면을 찍어, 장면 길이는 ElevenLabs 나레이션 실측 길이로 맞춘다(실행 구간은 배속 표기 타임랩스). 키와 목소리는 상위 `.env` 의 `ELEVENLABS_API_KEY`·`VOICE_ID`(키는 목소리 조회 권한이 없어 합성만 된다).
+
+## 2. 현재 상태 — 동작함
+
+| 항목 | 상태 |
+|---|---|
+| 프로젝트 | `/Users/uengine/uengine-platform/ontology-studio-desktop` (**git 저장소 아님**, 커밋 이력 없음) |
+| 패키지 | `dist/mac-arm64/Ontology Studio Lite.app`, `dist/Ontology Studio Lite-0.1.0-arm64-mac.zip` (macOS arm64, 서명·공증 없음, **앱 아이콘 있음**) |
+| E2E | 패키지 앱으로 통과. 홈 → 카드로 「온톨로지 구축」·「데이터소스」·「Ontological Portal」 탭 3개를 동시에 열고 각 탭에서 검증(SHOW COLUMNS 타입·KEY, 폼으로 가상 노드 생성 → 9행 → 삭제로 원복, 포털 3-hop 질의 4행 = Bolt 4행), 액션 레이어(kinetic 연결·예제 시스템 3개·예제 온톨로지·expediteShipment 계획 2건 승인 대기). 종료 후 잔여 프로세스 0. `docs/e2e-result.json` + 스크린샷 `00`~`05` |
+| 실측 (M4 Max, 1차) | zip 177 MB, .app 497 MB(2차 후에도 같음), 데이터 79 MB. 기동 5.4~6.0 s. 유휴 RSS 816 MB → `docs/measurements.json`. **탭 구조 이후 다시 재지 않았다**(Studio 탭 하나 ≈ 렌더러 하나) |
+| 권장 최소 사양 | Apple Silicon M1+, RAM 4 GB(권장 8 GB), 디스크 1 GB(권장 2 GB), macOS 13+ |
+
+기존 저장소는 하나도 수정·커밋·푸시하지 않았다. 실행 중인 다른 서비스도 건드리지 않았다(앱은 127.0.0.1:27432~27900 만 사용).
+
+### 3차 — 에이전트 기본값과 액션 레이어 (2026-10-24)
+- **에이전트 기본은 cliagents + Claude Code** — ONTOLOGIC Studio 데스크톱과 같은 규칙(`services.resolveAgent`). 이 PC 의 CLI 가 Studio 스킬로 구축·질의·액션을 돌리고, Studio 도구는 agent-bridge MCP 로 쓴다. 키가 필요 없다. CLI 가 없으면 deepagents 로 내려가고 홈에 이유를 보인다. Finder 로 띄운 앱의 짧은 PATH 를 보정한다. 메뉴 「런타임 › 에이전트」로 바꾸면 Studio 프로세스 둘만 다시 띄운다. 이전 Lite 는 deepagents 고정이었고 첫 시연 영상도 OpenAI 경로였다. Claude Code 로 문서 구축→발행→질의를 키 없이 다시 돌려 통과(초안 51초·구축 361초·발행 50초·답 30초).
+- **kinetic-action 내장** (`src/main/kinetic.js`, `scripts/build-kinetic.sh`): Studio 와 같은 CPython 3.12 에 별도 site 폴더(`runtime/kinetic/site`). 직접 모드(api-gateway·Java 없음), 상태는 `<userData>/kinetic.db`. IdP 대신 앱이 RSA 키로 토큰을 발급하고 JWKS 를 로컬 origin 에 둔다. Studio 와 나란히 기동.
+- **예제 시스템 3개** (`resources/sample/services/`, 테이블·계정 `services.sql`): ERP(X-API-Key)·WMS(Basic)·CRM(Bearer), 각자 DB sample 의 자기 스키마만 고친다 → 액션 결과가 패브릭에 그대로 보인다. 첫 시작에 자동 등록, 포트가 바뀌면 등록 주소 갱신.
+- **예제 온톨로지 「공급망 운영 (예제)」** (`resources/sample/seed_ontology.py`): Studio 코드로 클래스 7·관계 6·인스턴스(패브릭에서 읽음)·액션 3(긴급 출하 처리 2단계 사가, 발주 보류, 고객 안내)·골든 퀘스천 3·골든 커맨드 4, 발행 후 dry-run 검증. 표시 파일 `pgdata/.ontology-lite-sample-ontology`(지우면 다음 시작에 다시 만든다 — 같은 이름 스키마가 있으면 그것을 고친다).
+- **예전 설치 업그레이드**: `.ontology-lite-services` 표시가 없으면 services.sql → 예제 데이터소스 재등록(새 컬럼을 들이려고; REFRESH 는 새 테이블만 들인다) → 시스템 등록 → 예제 온톨로지. 기본 데이터 폴더에서 실제로 돌았다.
+- **실측**: 질의·액션 탭에서 Claude Code 로 계획 39초 → 승인 → 실행 16초(두 선적 WMS·ERP 성공, 패브릭 URGENT) → 취소 13초(역순 보상). 외부 시스템(Swagger Petstore 공개 API) 연결 테스트·조회 성공, 외부 PostgreSQL(EBI RNAcentral 공개 DB) 118개 테이블 가져와 가상 노드로 읽음 — 이 과정에서 `pg_collation` 권한 문제로 Ontological 패치 `0002`(import_collate 'false') 추가.
+- 프런트 패치 `0003`: 질의·액션 입력 예시를 예제 온톨로지 것으로, 계획 카드 대상 표에서 `created_at` 같은 내부 속성 열 숨김.
+- **바깥 데이터베이스(데이터 패브릭 엔진)**: MySQL/MariaDB(mysql_fdw + MariaDB Connector/C + OpenSSL), Oracle(oracle_fdw + Instant Client 23 Basic Light), SQL Server(tds_fdw + FreeTDS)를 `scripts/build-fdw.sh` 로 `.cache/fdw` 에서 빌드해 runtime/pg 에 넣는다. 엔진에는 `oracle`·`sqlserver` 분기·`mariadb` 별칭·커넥터 문자셋·가져오기 옵션(패치 0003). 브리지·데이터소스 탭 연결 폼이 엔진별 칸을 안다. 실측: Docker 의 MySQL 8.0·Oracle 23ai Free·Azure SQL Edge(SQL Server 2022 이미지는 Rosetta 없이 못 뜸), 인터넷의 EBI MySQL·PostgreSQL. Oracle 검사→ERP 협력사→ERP 발주→SQL Server 송장 한 Cypher 141 ms, 한글 정상. 다시 재기: `bash scripts/test-fabric-engines.sh [--internet|--down]`(컨테이너 이름 lite-test-*, 비밀번호 `.cache/fabric-engines/pw.env`). MySQL 원격 TLS 는 MySQL 클라이언트처럼 검증 없이 암호화(`MARIADB_TLS_DISABLE_PEER_VERIFICATION`, postgres 프로세스 env).
+- **골든 커맨드 영상** `demo/golden-command-action/`: 시드된 예제에서 「발주 보류」 액션을 API 로 지운 뒤, 구축(소스=시스템 sample-erp, 대상=예제 온톨로지)에서 Claude Code 가 골든 커맨드로 액션(ERP 보류 + 해제 보상, 정책 OPEN·scm_operator)을 만들고 dry-run 검증 → 질의 → 계획·승인·실행 → 데이터소스 탭에서 ERP 원천 ON_HOLD → 취소로 OPEN. 시험 실행에서 구축 264초.
+- 시연 영상 나레이션 목소리를 안치윤(ElevenLabs voice `1PdAOcPlPTz12RwMyFVp`)으로 바꿔 첫 영상을 다시 만들었다(2:56). 대본 12장면은 실제 동작에 맞게 고쳤다(에이전트는 관계를 따라가기보다 노드의 사실을 찾아 맞춘다).
+
+### 2차에서 바뀐 것 (요약)
+- **데이터소스 탭** (`overlay/studio-frontend/src/lite/FabricDataSourcePanel.vue`): 데이터소스 목록·연결(CREATE DATASOURCE)·새로 읽기·해제, 테이블별 컬럼/타입/NOT NULL/KEY, 미리보기, 「가상 노드로 노출」 폼(속성 선택·이름 바꾸기), 가상 그래프 지도(데이터소스별 열), 관계 만들기·삭제. 실행 전에 브리지 dry-run 으로 **실제 실행될 문장**을 보여 주고, 실행 기록을 남긴다. 엔진의 거절 메시지는 한국어 안내 + 원문으로 보인다.
+- **브리지** (`src/main/fabric-bridge.js`): `/fabric-bridge/fabric/*` GET(overview·tables·columns·preview)과 POST/DELETE(datasource·refresh·virtual-node·virtual-relationship). 식별자 검사, 값은 Bolt 파라미터(비밀번호 포함), `{dry:true}` 지원. 데이터소스 이름은 엔진 규칙대로 소문자.
+- **Ontological 패치** (`patches/ontological/0001-fabric-show-columns.patch`): `SHOW COLUMNS FROM ds.table` → column·type·nullable·key. `scripts/fetch-sources.sh` 가 적용한다.
+- **포털 디자인 테마** (`lite-theme.css`, `LiteIcon.vue`), 부팅 화면 재디자인, 레일 상태 배지 정리.
+- **탭형 셸** (`src/main/tabs.js`, `src/preload/index.js`, `src/renderer/shell/`): 홈(카드 8개 + 최근 항목 표 + 연결·에이전트 상태), 탭, 새 창 분리, 단축키, 테마 동기화. Studio 는 `?view=`·`?session=`·`?ds=` 로 원하는 화면에서 시작한다(AppShell 패치).
+- **OL 로고·앱 아이콘·트레이** (`src/renderer/brand-mark.svg`, `scripts/make-icon.js` → `build/icon.png` + `resources/tray/*`, `npm run icon`; 트레이 메뉴 `src/main/tray.js`).
+- **이 PC 의 다른 서비스로 새는 기본 주소 차단**: `KINETIC_URL`·`KINETIC_MCP_URL`·`ER_RERANK_URL` 기본값이 :9000/:8095 였는데, 이 PC 의 :9000 에 다른 Java 서비스가 떠 있어 「시스템 등록」이 거기서 `bearer token required` 를 받고 있었다. 이제 studio.env 에 넣지 않으면 막히고, 「시스템 등록」은 "Lite 에 없음" 안내를 보인다.
+- 정적 파일 캐시: 해시가 붙은 `/assets/*` 만 영구 캐시, 나머지(셸·로고·index)는 매번 재검증 — 업데이트 뒤 옛 셸이 남지 않게.
+- 도구 이름표: 채팅의 그래프 도구 배지가 `NEO4J` 로 고정돼 있던 것을 Lite 빌드에서는 `ONTOLOGICAL` 로(`patches/studio-frontend/0002-…`), 초기화 메뉴의 "Neo4j 데이터"도 "Ontological 데이터"로. 실제 경로는 처음부터 Studio 온톨로지 MCP → Bolt → Ontological 이었다.
+- 단일 인스턴스 잠금을 데이터 폴더 지정 **뒤로** 옮겼다 — 데이터 폴더가 다르면 따로 뜬다(시연·테스트를 평소 앱 옆에서).
+- **예제 가상 노드를 그래프 `sample` 로 분리**: 같은 `ontology` 그래프에 있던 예제의 `Supplier` 등 가상 타입이 문서로 만든 클래스와 이름이 부딪혀 적재(WRITE_FAILED)와 발행(`cannot create index on relation`)이 실패했다(시연 녹화 중 발견). 시드는 `IN sample`, 예전 설치는 첫 기동 때 옮김(`.ontology-lite-fabric-sample-graph` 표시), 브리지·데이터소스 탭·E2E 는 그래프를 인식한다.
+- 포트가 바뀌었을 때의 예제 데이터소스 재등록 버그 둘을 고쳤다: 관계 정리 필터가 `Type.prop` 형식을 몰라 노드 삭제가 거절되던 것, 그리고 실패해도 "새 포트" 표시를 먼저 써 두어 다음 기동이 재등록을 건너뛰던 것.
+
+### 4차 — 이름·포털·설치 프로그램 (2026-10-24)
+- **이름 Ontological Studio** (포털의 이름과 같다). 앱·창·트레이·부팅·홈·로크업(`make-brand.py` WORD)·DMG·appId(`org.uengine.ontological-studio`).
+  데이터 폴더는 `~/Library/Application Support/Ontological Studio` — 옛 `Ontology Studio Lite` 폴더는 첫 기동에 옮긴다(그 앱이 실행 중이면 그대로 씀, `index.js` migrateUserData).
+  내부 식별자(`lite-shell`, `liteShell`, `ONTOLOGY_LITE_*`, 표시 파일 `.ontology-lite-*`, 프로젝트 폴더 이름)는 바꾸지 않았다.
+- **포털 추가물** (`overlay/portal/web/lite/`, `patches/portal/0001`, `scripts/build-portal.sh`): 박스 로고, 자연어 → Cypher(cliagents 한 턴,
+  `src/main/nl2cypher.js` + `resources/agent_turn.py`, 그래프에서 시험 실행 + 1회 고침), Cypher 자동완성·구문 색(`lite-cypher.js`).
+  가상 관계의 양 끝은 포털 `/api/schema` 에 없어서(roles 빈 배열) 패브릭 `SHOW VIRTUAL RELATIONSHIPS` 로 채운다 — 이것이 없으면 에이전트가 끝을 지어내 실패했다.
+- **macOS 설치 프로그램** `dist/Ontological Studio-0.1.0-arm64.dmg` (Applications 로 끌어 놓기, 배경 `build/dmg-background*.png`). 서명·공증 없음(인증서 없음) —
+  첫 실행은 「그래도 열기」. 앱 안 실행 파일은 격리 표시가 있어도 막히지 않음을 실측했다.
+- **Windows**: GitHub Actions(Windows 러너)로 하기로 정함(사용자 선택). 이식할 것 — Studio 로컬 샌드박스가 `bash` 를 요구(없으면 백엔드가 안 뜸),
+  PostgreSQL 종료(SIGINT 없음 → pg_ctl), 실행 파일 경로(`python.exe`·`.exe`), 고아 회수(`ps` 대신), 창 제목줄(titleBarOverlay), CLI 탐지(PATHEXT).
+
+## 3. 소스 출처 (재빌드 시 기준)
+
+| 구성 | 경로 | 브랜치 / 커밋 (작성 시점) |
+|---|---|---|
+| Ontological 엔진·Bolt·포털 | `/Users/uengine/ontological-fabric` | `exp/virtual-fabric` @ `9df7acc` (작업 트리 깨끗) |
+| Studio 용 Neo4j 호환 수정 | `/Users/uengine/ontologic/ontology-studio/ontological-db` | `chore/local-changes-20261022` @ `9b88b3a` → 패치로 적용(`vendor/neo4j-compat-fixes.patch`) |
+| 이 패키지의 Ontological 변경 | `patches/ontological/*.patch` | SHOW COLUMNS + `engine/tests/sql/14_fabric_statements.sql` 검사 |
+| Ontology Studio (backend·frontend·skills·cliagents) | `/Users/uengine/ontologic/ontology-studio` | `feat/kinetic-action-layer` @ `4d6844d` |
+| 이 패키지의 Studio SPA 변경 | `overlay/studio-frontend/` (새 파일), `patches/studio-frontend/*.patch` (AppShell.vue·main.js) | `scripts/build-frontend.sh` 가 얹는다. 패치가 안 맞으면 빌드가 멈춘다 |
+| PostgreSQL 16.15, pgvector 0.8.7 | 공식 tarball | `.cache/` 안에서 소스 빌드 |
+| 예제 데이터 | virtual_fabric 튜토리얼 이식 | `resources/sample/sample.sql`, `fabric.cypher` |
+
+- `vendor/` 는 생성물이다(`fetch-sources.sh` 가 매번 지우고 다시 만든다). 손으로 바꿀 것은 `patches/` 에 둔다.
+- 패치를 다시 만들 때: 원본을 `git archive` 로 풀어 두 벌(a/b)을 만들고 b 를 고친 뒤 `diff -ruN a b`. 1차·2차 모두 이렇게 만들었다.
+
+## 4. 이어서 작업하는 법
+
+```bash
+cd /Users/uengine/uengine-platform/ontology-studio-desktop
+env -u ELECTRON_RUN_AS_NODE npm start      # 개발 실행 (runtime/ 사용)
+bash scripts/build-frontend.sh              # Studio SPA 만 다시 빌드 (수 초) — 화면 작업은 이것으로
+npm run build:runtime                       # 전부 재빌드 (툴체인 캐시 있으면 ~1분)
+npm run icon                                # brand-mark.svg → build/icon.png + resources/tray/
+npm run dist                                # .app + zip
+npm run e2e && npm run measure              # 검증 · 실측 갱신
+open "dist/mac-arm64/Ontology Studio Lite.app"
+```
+- **실행 주의**:
+  - 이 PC 의 쉘에는 `ELECTRON_RUN_AS_NODE=1` 이 걸려 있다. 빼지 않으면 Electron 이 Node 로 떠서 창이 안 뜬다.
+  - 화면 확인은 별도 데이터 폴더로 띄우면 사용자 데이터를 건드리지 않는다: `ONTOLOGY_LITE_USER_DATA=<임시폴더> node scripts/e2e.js --dev`.
+  - `--remote-debugging-port=9333` 은 쓰지 말 것 — 이 PC 의 다른 Chrome(다른 작업)이 9333 을 쓰고 있다.
+  - 탭은 `WebContentsView` 라 `page.screenshot()` 하나로는 창 전체가 안 찍힌다. e2e 의 `snap()` 처럼 셸(탭 줄)과 활성 탭을 합성한다. `screencapture -l` 은 화면 기록 권한이 없어 실패한다.
+- **데이터와 초기화**:
+  - 사용자 데이터는 `~/Library/Application Support/Ontology Studio Lite/` 에 있다(pgdata, logs, `secrets.json`, `ports.json`). 처음부터 다시 보려면 이 폴더를 지운다.
+  - 같은 위치의 `Ontology Studio/`(Lite 아님)는 기존 Podman 데스크톱 것이다. 건드리지 않는다.
+  - 패키지 E2E 는 기본 데이터 폴더를 쓴다. 가상 노드 `PoLine` 을 만들었다가 지워 원래대로 둔다.
+- **로그**: `<userData>/logs/` 의 desktop·postgres·bolt·portal·backend·mcp 로그와 `boot-timings.json`.
+- **에이전트**: 기본은 cliagents + Claude Code — ONTOLOGIC Studio 데스크톱(`ontology-studio/desktop/src/main/studio.js` `resolveAgentBackend`)과 같은 규칙이다(`services.resolveAgent`). 이 PC 의 CLI 가 Studio 스킬로 구축·질의를 실행하고, Studio 도구는 agent-bridge MCP 로 쓴다. 키가 필요 없다. CLI 가 없으면 내장 에이전트(deepagents, `OPENAI_API_KEY` 필요)로 내려가고 홈에 이유를 보인다. 메뉴 「런타임 › 에이전트」로 바꾸면 Studio 프로세스 둘만 다시 띄운다. 예전 Lite 는 기본이 deepagents 여서 키 없이는 대화가 안 됐고, 시연 영상도 그 경로(OpenAI)로 찍었다. 상위 폴더의 `.env` 를 집어 오지 않도록 `PYTHON_DOTENV_DISABLED=1` 로 실행한다(의도한 동작).
+
+## 5. 다음에 정할 것 / 남은 일 (우선순위 순)
+
+1. **원천 데이터에 SQL 을 직접 보내던 Studio 기능을 어떻게 할지**(가장 큰 공백, 그대로).
+   - 막힌 경로: Studio 의 text2sql `direct-sql`, MindsDB 문장(`POST /api/query`) → 브리지 501. 「데이터소스 기반 가상 클래스」 등이 동작하지 않는다.
+   - 선택지 (a) Studio 를 Ontological **가상 노드(Cypher)** 질의로 바꾼다(계층 규칙에 맞다). (b) Ontological 의 `sql-gateway/` 를 붙인다.
+   - → 사용자 결정이 필요하다. 데이터소스 탭이 생겨 (a) 쪽 재료(가상 노드 생성·미리보기)는 갖춰졌다.
+2. **「테이블 구조로 바로 생성」은 여전히 동작하지 않는다 — 원인이 확인됐다.**
+   - 이 기능(`/api/schema/generate-from-catalog`, LLM 불필요)은 패브릭이 아니라 그래프 안의 카탈로그 노드 `(:Table)-[:HAS_COLUMN]->(:Column)`·`REFERENCES`·`FK_TO_TABLE` 를 읽는다(`backend/src/modules/ontology/schema_ontology.py`). 전체판에서는 robo-analyzer 가 그 노드를 쓴다. Lite 에는 없다.
+   - 빈 상태에서 그 Cypher 를 Ontological 이 `operator does not exist: text = jsonb` 로 실패시킨다(엔진의 Neo4j 호환 결함, 따로 고칠 거리).
+   - 안: 셸이 `SHOW TABLES`/`SHOW COLUMNS` 로 그 카탈로그 노드를 Bolt 로 동기화(데이터소스 연결·새로 읽기 때). PK·FK 는 fdw 가 안 들여오므로 KEY 만 있다.
+3. **발행 버튼이 없다.** 이 Studio 판 화면에는 스키마 발행이 없고, 구축 에이전트는 Golden Command 가 있을 때만 `schema_publish` 를 부른다. 문서로만 구축하면 질의가 "발행된 온톨로지가 없다"로 끝난다. 지금은 구축 대화에 "발행해 줘" 로 우회(시연 영상도 그렇게 찍음). 정할 것: 구축 끝에 자동 발행할지, 화면에 발행 버튼을 둘지(overlay/patch 로 가능).
+4. **원천 엔진**: PostgreSQL·MySQL/MariaDB·Oracle·SQL Server 가 된다(3차). 남은 것 — 실제 SQL Server 2022 로 재기(Rosetta 켠 Docker 나 실서버), MindsDB·DB2·Snowflake 등 다른 엔진, MySQL TLS 검증을 데이터소스별로 켤지(지금은 전역 해제), Instant Client 배포 조건 법무 확인.
+4-1. **클래스 이름 충돌**: Studio 의 클래스는 스키마를 넘어 전역이라, 예제 온톨로지와 사용자 온톨로지의 같은 이름 클래스(Supplier·Shipment 등)는 인스턴스가 섞이고, 발행된 유일 키와 겹치는 인스턴스는 적재되지 않는다(시드 로그에 남음). Studio 쪽 설계 문제 — 스키마별 라벨 네임스페이스가 필요하면 Studio 결정.
+4-2. **Ontological 호환 결함(발견)**: `db.schema.visualization()` 이 없어 관계의 `observed_in_graph` 가 늘 false 로 보인다(엣지는 실제로 있다). `head()` 함수, `WHERE NOT a:Label` 도 지원하지 않는다.
+4-3. **종료 3~4초**: Studio 백엔드가 kinetic 으로 이어진 연결 하나 때문에 graceful shutdown 상한(3초)까지 기다린다.
+5. **탭 구조 이후 실측을 다시 해야 한다**(`npm run measure`). Studio 탭마다 렌더러 하나가 는다. 최소 사양 문구가 바뀔 수 있다.
+6. **포털은 다크 전용**이라 라이트 테마에서도 포털 탭/화면은 어둡다. 맞추려면 포털 CSS 에 라이트 판을 패치로 넣어야 한다.
+7. **운영 DB 가 없다.** 개발→운영 배포 기능은 꺼져 있다.
+8. **배포 준비**: 서명·공증(Apple Developer ID) 없음, DMG 없음(아이콘은 이제 있음). Windows·Linux 판은 같은 구조로 가능하나 PG·확장·Bolt 재빌드 필요.
+9. **크기 줄이기**: 대부분이 Electron 233 MB · Python 201 MB · kinetic 의존성 101 MB 다(앱 619 MB, zip 199 MB).
+10. **디자인 잔여**: 「품질 검수」 등 일부 화면 안쪽의 안내용 이모지, 보드 차트의 고정 팔레트는 그대로다. 로고는 무채색(검정 박스 + 파낸 마크)이고 강조색은 포털의 청록이다. 트레이에 남겨 창 없이 백그라운드로 돌릴지(지금은 창을 닫으면 종료)도 정하지 않았다.
+11. **이 PC 정리(선택)**: `.cache` 2.3 GB, `node_modules` 564 MB, `dist` 650 MB, `runtime` 280 MB.
+12. **버전 관리**: 프로젝트가 git 저장소가 아니다. 저장소를 만들지, 기존 `ontology-studio` 저장소의 `desktop-lite/` 로 넣을지 정해야 한다. `patches/`·`overlay/` 구조는 어느 쪽이든 그대로 쓸 수 있다.
+
+## 6. 하지 말 것
+- 원본 저장소(`ontological-fabric`, `ontologic/ontology-studio`, `ontological-db`)를 직접 고치거나 커밋하지 않는다. 바꿀 것은 `patches/`·`overlay/` 나 이 프로젝트에서 한다.
+- Studio 가 Ontological 내부 SQL(`og_catalog` 등)을 직접 부르게 만들지 않는다(계층 규칙). 브리지도 패브릭 **문장**만 보낸다.
+- 브리지에 임의 SQL/Cypher 실행 경로를 열지 않는다. 새 쓰기 기능은 "구조화된 요청 → 문장 하나 + dry-run" 모양으로 더한다.
+- 패키지에 없는 서비스의 기본 주소(:9000, :8095 등)를 열어 두지 않는다 — 이 PC 의 다른 서비스로 샌다.
+- 참고로 받은 로고 그림을 그대로 쓰지 않는다(다른 제품의 것). 로고는 `src/renderer/brand-mark.svg` 하나만 고치고 `npm run icon` 으로 아이콘을 다시 만든다.
+- 이 PC 에서 돌고 있는 다른 서비스와 포트를 건드리지 않는다:
+  - Supabase 54321/5432x
+  - process-gpt 8099/8888/8890/8895/8896/1192/5390
+  - pgpt-pro 5180/8787
+  - agent-share 8797
+  - :9000 의 Java 서비스, :9333 의 Chrome 디버깅 포트
+  - Docker 컨테이너
+
+## 7. 새 채팅 첫 메시지 예시
+
+```
+/Users/uengine/uengine-platform/ontology-studio-desktop 의 HANDOVER.md 와 README.md 를 읽고
+Ontology Studio Lite 작업을 이어서 하자. 먼저 5장 1번(원천 SQL 경로)과 2번(카탈로그 노드 동기화)을 같이 놓고 선택지를 비교해 줘.
+```

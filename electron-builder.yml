@@ -1,0 +1,105 @@
+appId: org.uengine.ontological-studio
+productName: Ontological Studio
+directories:
+  output: dist
+  buildResources: build
+asar: true
+files:
+  - src/**
+  - package.json
+extraResources:
+  - from: resources
+    to: resources
+    filter: ["**/*", "!**/__pycache__/**"]
+  - from: runtime/kinetic
+    to: runtime/kinetic
+  - from: runtime/bin
+    to: runtime/bin
+  - from: runtime/portal
+    to: runtime/portal
+  - from: runtime/studio
+    to: runtime/studio
+    filter: ["**/*", "!requirements.txt"]
+  - from: runtime/frontend
+    to: runtime/frontend
+    # robo-data-frontend (code analysis UI) needs services this package does not ship
+    filter: ["**/*", "!analyzer/**"]
+  - from: runtime/pg
+    to: runtime/pg
+    # server + client tools needed at runtime; no headers, static libs, PGXS or dev tools
+    filter:
+      - "**/*"
+      - "!include/**"
+      - "!lib/*.a"
+      - "!lib/pgxs/**"
+      - "!lib/postgresql/pgxs/**"
+      - "!lib/pkgconfig/**"
+      - "!lib/libecpg*"
+      - "!lib/libpgtypes*"
+      - "!bin/ecpg"
+      - "!bin/pgbench"
+      - "!bin/pg_config"
+      - "!bin/pg_test_*"
+      - "!bin/pg_upgrade"
+      - "!bin/pg_rewind"
+      - "!bin/pg_receivewal"
+      - "!bin/pg_recvlogical"
+      - "!bin/pg_basebackup"
+      - "!bin/pg_waldump"
+      - "!bin/pg_amcheck"
+      - "!bin/pg_checksums"
+      - "!bin/pg_verifybackup"
+      - "!bin/pg_archivecleanup"
+      - "!share/doc/**"
+      - "!share/man/**"
+      # Windows (EDB binaries): no headers, import libraries, debug symbols or docs
+      - "!doc/**"
+      - "!symbols/**"
+      - "!**/*.pdb"
+      - "!lib/*.lib"
+      # Oracle Instant Client: only what OCI (oracle_fdw) loads — no C++/JDBC libraries, no tools
+      - "!lib/oracle/libocci*"
+      - "!lib/oracle/libocijdbc*"
+      - "!lib/oracle/adrci"
+      - "!lib/oracle/genezi"
+      - "!lib/oracle/uidrvci"
+mac:
+  target:
+    - target: dir
+      arch: arm64
+    - target: dmg
+      arch: arm64
+    - target: zip
+      arch: arm64
+  category: public.app-category.developer-tools
+  icon: build/icon.png   # npm run icon (rendered from src/renderer/brand-mark.svg)
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+# Installer window: the app and an Applications link, over build/dmg-background{,@2x}.png
+# (npm run icon). Icon centres match the arrow drawn in scripts/make-icon.js (DMG).
+dmg:
+  title: Ontological Studio
+  artifactName: Ontological Studio-${version}-${arch}.dmg
+  background: build/dmg-background.png
+  icon: build/icon.png
+  iconSize: 96
+  window: { width: 540, height: 380 }
+  contents:
+    - { x: 140, y: 200, type: file }
+    - { x: 400, y: 200, type: link, path: /Applications }
+# Windows: NSIS installer for the current user (no admin rights needed), runtime from
+# scripts/win/build-windows.sh. Unsigned — SmartScreen shows 「추가 정보 › 실행」 on first run.
+win:
+  target:
+    - target: nsis
+      arch: x64
+  icon: build/icon.png
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  artifactName: Ontological Studio Setup ${version}.${ext}
+  shortcutName: Ontological Studio
+  installerLanguages: [ko_KR, en_US]
+  language: "1042"

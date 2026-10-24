@@ -1,0 +1,59 @@
+diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+--- a/engine/src/fabric/mod.rs	2026-10-24 19:06:05
++++ b/engine/src/fabric/mod.rs	2026-10-24 19:06:05
+@@ -146,8 +146,8 @@
+             }
+             Spi::run(&format!("CREATE SCHEMA IF NOT EXISTS {local}")).expect("schema");
+             Spi::run(&format!(
+-                "IMPORT FOREIGN SCHEMA {} FROM SERVER {} INTO {local}",
+-                ident(&remote), ident(&srv)
++                "IMPORT FOREIGN SCHEMA {} FROM SERVER {} INTO {local}{}",
++                ident(&remote), ident(&srv), import_options(&engine)
+             ))
+             .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
+             protect_server(&srv);
+@@ -193,6 +193,17 @@
+     }
+ }
+ 
++/// postgres_fdw copies each column's collation by default, which means reading the remote
++/// `pg_collation` catalog — and read-only accounts on locked-down servers may not see it
++/// ("permission denied for table pg_collation"). Reading through the fabric does not need
++/// the remote collations, so they are not imported.
++fn import_options(engine: &str) -> &'static str {
++    match engine {
++        "postgres" | "postgresql" => " OPTIONS (import_collate 'false')",
++        _ => "",
++    }
++}
++
+ /// The remote schema a datasource is about, if its parameters name one.
+ fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
+     match engine {
+@@ -283,8 +294,8 @@
+         format!(" EXCEPT ({})", have.iter().map(|t| ident(t)).collect::<Vec<_>>().join(", "))
+     };
+     Spi::run(&format!(
+-        "IMPORT FOREIGN SCHEMA {}{except} FROM SERVER {} INTO {}",
+-        ident(&remote), ident(&srv), ident(name)
++        "IMPORT FOREIGN SCHEMA {}{except} FROM SERVER {} INTO {}{}",
++        ident(&remote), ident(&srv), ident(name), import_options(&engine)
+     ))
+     .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
+     protect_server(&srv);
+@@ -380,9 +391,13 @@
+     if exists {
+         return (lschema, rtable.to_string());
+     }
++    let engine = one::<String>("SELECT engine FROM og_catalog.datasource WHERE name = $1", &[datasource.into()])
++        .ok()
++        .flatten()
++        .unwrap_or_default();
+     Spi::run(&format!(
+-        "IMPORT FOREIGN SCHEMA {} LIMIT TO ({}) FROM SERVER {} INTO {}",
+-        ident(rschema), ident(rtable), ident(&srv), ident(&lschema)
++        "IMPORT FOREIGN SCHEMA {} LIMIT TO ({}) FROM SERVER {} INTO {}{}",
++        ident(rschema), ident(rtable), ident(&srv), ident(&lschema), import_options(&engine)
+     ))
+     .unwrap_or_else(|e| error!("failed to import {remote} from '{datasource}': {e}"));
+     protect_server(&srv);

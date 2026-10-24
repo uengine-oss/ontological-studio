@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ontology-studio-brief-draft": {
+      "type": "http",
+      "url": "${ONTOLOGY_STUDIO_URL:-http://127.0.0.1:8000}/mcp/agent-bridge/brief_draft/"
+    }
+  }
+}

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ontology-studio-backend"
+version = "0.1.0"
+description = "Backend service for Ontology Studio."
+requires-python = ">=3.12"
+dependencies = [
+    "deepagents",
+    "fastapi",
+    "httpx",
+    "langchain-core",
+    "langchain-openai",
+    "neo4j",
+    "openai",
+    "pdfplumber",
+    "pypdf",
+    "pyyaml",
+    "python-dotenv",
+    "python-multipart",
+    "tiktoken",
+    "uvicorn",
+    "langgraph-checkpoint-sqlite>=3.0.3",
+    "mcp>=1.2.0",
+    # External coding agents (Claude Code / Codex) behind one strategy
+    # interface, vendored as a submodule so this and other projects can
+    # share it (see cliagents/README.md).
+    "cliagents>=0.1.0",
+]
+
+[tool.uv.sources]
+cliagents = { path = "cliagents", editable = true }
+
+[project.scripts]
+ontology-studio-backend = "backend.src.host.main:main"
+ontology-studio-mcp = "backend.src.modules.ontology_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+
+[tool.setuptools.package-data]
+"backend.src.modules.agent_session" = ["skills/*.md"]

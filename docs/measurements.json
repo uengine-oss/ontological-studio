@@ -1,0 +1,210 @@
+{
+  "machine": "Apple M4 Max",
+  "ram_gb": 128,
+  "macos": "26.0.1",
+  "disk": {
+    "app_bundle_mb": 497.0,
+    "zip_mb": 177.0,
+    "user_data_mb": 79.2,
+    "pgdata_mb": 71.8
+  },
+  "runs": [
+    {
+      "fresh_data_dir": true,
+      "ui_ready_s": 5.97,
+      "boot_timings_ms": {
+        "postgres": 689,
+        "bootstrap": 971,
+        "ontological": 1142,
+        "fabricSeed": 1275,
+        "studio": 5476,
+        "uiLoaded": 5591
+      },
+      "peak_rss_during_boot_mb": 877.8,
+      "idle_after_s": 60,
+      "idle": {
+        "processes": 19,
+        "rss_total_mb": 972.8,
+        "by_process": {
+          "electron gpu": {
+            "count": 1,
+            "rss_mb": 87.5
+          },
+          "electron helper (network/utility)": {
+            "count": 1,
+            "rss_mb": 45.7
+          },
+          "electron main": {
+            "count": 1,
+            "rss_mb": 161.5
+          },
+          "electron renderer": {
+            "count": 1,
+            "rss_mb": 191.2
+          },
+          "ontological-bolt": {
+            "count": 1,
+            "rss_mb": 7.2
+          },
+          "ontological-portal (node)": {
+            "count": 1,
+            "rss_mb": 64.8
+          },
+          "postgres (backend/worker)": {
+            "count": 10,
+            "rss_mb": 102.3
+          },
+          "postgres (postmaster)": {
+            "count": 1,
+            "rss_mb": 9.8
+          },
+          "studio-backend (python)": {
+            "count": 1,
+            "rss_mb": 196.5
+          },
+          "studio-mcp (python)": {
+            "count": 1,
+            "rss_mb": 106.4
+          }
+        },
+        "cpu_percent_total": 6.09,
+        "cpu_percent_by_process": {
+          "electron gpu": 0.9,
+          "electron helper (network/utility)": 0.1,
+          "electron main": 2.46,
+          "electron renderer": 1.93,
+          "ontological-bolt": 0.0,
+          "ontological-portal (node)": 0.03,
+          "postgres (backend/worker)": 0.0,
+          "postgres (postmaster)": 0.0,
+          "studio-backend (python)": 0.43,
+          "studio-mcp (python)": 0.23
+        }
+      },
+      "workload": null,
+      "quit_s": 0.49,
+      "leftover_processes": 0
+    },
+    {
+      "fresh_data_dir": false,
+      "ui_ready_s": 5.37,
+      "boot_timings_ms": {
+        "postgres": 342,
+        "ontological": 515,
+        "studio": 4746,
+        "uiLoaded": 4874
+      },
+      "peak_rss_during_boot_mb": 834.3,
+      "idle_after_s": 60,
+      "idle": {
+        "processes": 16,
+        "rss_total_mb": 816.2,
+        "by_process": {
+          "electron gpu": {
+            "count": 1,
+            "rss_mb": 68.7
+          },
+          "electron helper (network/utility)": {
+            "count": 1,
+            "rss_mb": 45.2
+          },
+          "electron main": {
+            "count": 1,
+            "rss_mb": 155.6
+          },
+          "electron renderer": {
+            "count": 1,
+            "rss_mb": 130.2
+          },
+          "ontological-bolt": {
+            "count": 1,
+            "rss_mb": 6.7
+          },
+          "ontological-portal (node)": {
+            "count": 1,
+            "rss_mb": 63.6
+          },
+          "postgres (backend/worker)": {
+            "count": 7,
+            "rss_mb": 39.7
+          },
+          "postgres (postmaster)": {
+            "count": 1,
+            "rss_mb": 9.7
+          },
+          "studio-backend (python)": {
+            "count": 1,
+            "rss_mb": 191.5
+          },
+          "studio-mcp (python)": {
+            "count": 1,
+            "rss_mb": 105.5
+          }
+        },
+        "cpu_percent_total": 0.2,
+        "cpu_percent_by_process": {
+          "electron gpu": 0.0,
+          "electron helper (network/utility)": 0.0,
+          "electron main": 0.0,
+          "electron renderer": 0.03,
+          "ontological-bolt": 0.0,
+          "ontological-portal (node)": 0.0,
+          "postgres (backend/worker)": 0.0,
+          "postgres (postmaster)": 0.0,
+          "studio-backend (python)": 0.07,
+          "studio-mcp (python)": 0.1
+        }
+      },
+      "workload": {
+        "queries": 200,
+        "p50_ms": 2.02,
+        "p95_ms": 3.2,
+        "rss_total_mb_after": 816.6,
+        "by_process": {
+          "electron gpu": {
+            "count": 1,
+            "rss_mb": 68.7
+          },
+          "electron helper (network/utility)": {
+            "count": 1,
+            "rss_mb": 45.2
+          },
+          "electron main": {
+            "count": 1,
+            "rss_mb": 155.6
+          },
+          "electron renderer": {
+            "count": 1,
+            "rss_mb": 130.2
+          },
+          "ontological-bolt": {
+            "count": 1,
+            "rss_mb": 7.1
+          },
+          "ontological-portal (node)": {
+            "count": 1,
+            "rss_mb": 63.6
+          },
+          "postgres (backend/worker)": {
+            "count": 7,
+            "rss_mb": 39.7
+          },
+          "postgres (postmaster)": {
+            "count": 1,
+            "rss_mb": 9.7
+          },
+          "studio-backend (python)": {
+            "count": 1,
+            "rss_mb": 191.5
+          },
+          "studio-mcp (python)": {
+            "count": 1,
+            "rss_mb": 105.5
+          }
+        }
+      },
+      "quit_s": 0.32,
+      "leftover_processes": 0
+    }
+  ]
+}

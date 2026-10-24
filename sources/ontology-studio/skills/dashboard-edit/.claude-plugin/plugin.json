@@ -1,0 +1,9 @@
+{
+  "name": "dashboard-edit",
+  "version": "1.0.0",
+  "description": "발행된 온톨로지로 만든 대시보드를 대화로 고친다 (스펙 패치만, 코드 실행 없음)",
+  "author": { "name": "uEngine" },
+  "repository": "https://github.com/uengine-oss/ontology-studio",
+  "license": "Apache-2.0",
+  "keywords": ["ontology", "dashboard", "visualization", "board"]
+}
