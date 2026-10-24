@@ -211,6 +211,19 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
   `mac.identity`·`hardenedRuntime`·`notarize` 만 켜면 된다(안의 실행 파일도 모두 서명 대상).
 - Intel Mac 판은 없다(런타임 전체를 x86_64 로 다시 빌드해야 한다).
 - DMG 창 배경은 `npm run icon` 이 `build/dmg-background{,@2x}.png` 로 그린다(로크업 + Applications 로 가는 화살표).
+
+### 설치 (Windows x64)
+`Ontological Studio Setup 0.1.0.exe`(NSIS, 현재 사용자 설치 — 관리자 권한 없이). GitHub Actions 가 만든다:
+저장소 `uengine-oss/ontological-studio`(비공개)의 `.github/workflows/windows.yml` → `scripts/win/build-windows.sh`
+(Windows 러너: MSVC · Rust · Node · uv) → 패키지 E2E → 아티팩트 `ontological-studio-windows`.
+- 런타임: PostgreSQL 16.15(EDB 바이너리) + pgvector(nmake) + Ontological 확장(pgrx, MSVC) · Bolt(.exe) · 포털 · CPython 3.12(uv) ·
+  Studio · kinetic-action · busybox-w32 의 `bash.exe`(Studio 로컬 샌드박스가 `bash -lc` 를 요구한다).
+- Windows 에서 다른 점(코드): PostgreSQL 을 `pg_ctl` 로 띄우고 내린다(관리자 권한으로는 postgres.exe 가 안 뜨고, SIGINT 가 없다),
+  `python.exe`·`.exe` 경로, 고아 회수는 PowerShell 로 명령줄 확인, CLI 탐지는 PATHEXT(`claude.cmd`), 창은 titleBarOverlay(오른쪽 창 버튼).
+- 아직 Windows 에 없는 것: MySQL·Oracle·SQL Server 커넥터(연결 폼이 이 설치에 없는 엔진을 흐리게 보인다). 서명이 없어 처음 실행 때
+  SmartScreen 의 「추가 정보 › 실행」이 필요하다. Claude Code 를 Windows 에서 쓰려면 Git for Windows(bash)가 필요하다(Claude Code 의 요구).
+- 빌드 원천: CI 는 다른 비공개 저장소에 접근하지 않는다 — `sources/` 에 빌드가 쓰는 원천의 정확한 커밋을 담아 둔다
+  (`scripts/snapshot-sources.sh`, 출처는 `sources/SOURCES.md`). 원천을 올리면 스냅숏을 다시 만들어 커밋한다.
 부팅 화면이 단계(PostgreSQL → 첫 실행 준비 → Ontological → Studio)를 보여 준 뒤 홈(입구)으로 바뀐다.
 첫 실행에는 예제 DB 를 만들고 패브릭에 등록한다(`resources/sample/fabric.cypher`, Bolt 로 전송).
 종료(⌘Q·창 닫기)하면 backend·MCP → portal·bolt → PostgreSQL(SIGINT, fast shutdown + checkpoint) 순으로 내린다.

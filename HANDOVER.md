@@ -80,8 +80,12 @@
   가상 관계의 양 끝은 포털 `/api/schema` 에 없어서(roles 빈 배열) 패브릭 `SHOW VIRTUAL RELATIONSHIPS` 로 채운다 — 이것이 없으면 에이전트가 끝을 지어내 실패했다.
 - **macOS 설치 프로그램** `dist/Ontological Studio-0.1.0-arm64.dmg` (Applications 로 끌어 놓기, 배경 `build/dmg-background*.png`). 서명·공증 없음(인증서 없음) —
   첫 실행은 「그래도 열기」. 앱 안 실행 파일은 격리 표시가 있어도 막히지 않음을 실측했다.
-- **Windows**: GitHub Actions(Windows 러너)로 하기로 정함(사용자 선택). 이식할 것 — Studio 로컬 샌드박스가 `bash` 를 요구(없으면 백엔드가 안 뜸),
-  PostgreSQL 종료(SIGINT 없음 → pg_ctl), 실행 파일 경로(`python.exe`·`.exe`), 고아 회수(`ps` 대신), 창 제목줄(titleBarOverlay), CLI 탐지(PATHEXT).
+- **Windows**: GitHub Actions(Windows 러너)로 하기로 정함(사용자 선택). 저장소 **`uengine-oss/ontological-studio`(비공개)** 를 만들고
+  이 폴더를 그대로 올렸다(이제 git 저장소다, main). 워크플로 `.github/workflows/windows.yml` → `scripts/win/build-windows.sh` → 패키지 E2E → 아티팩트.
+  CI 가 다른 비공개 저장소에 접근하지 않도록 빌드 원천을 `sources/` 에 스냅숏으로 담는다(`scripts/snapshot-sources.sh`, `sources/SOURCES.md` —
+  ontological 은 이미 patches/ontological 이 적용된 상태라 CI 에서 다시 적용하지 않는다). 원천이 바뀌면 스냅숏을 다시 만들어 커밋.
+  Windows 이식(코드): PostgreSQL 은 `pg_ctl` 로 시작·종료(관리자 권한이면 postgres.exe 가 거부, SIGINT 없음), `python.exe`·`.exe` 경로,
+  고아 회수는 PowerShell 명령줄, CLI 탐지 PATHEXT, 창은 titleBarOverlay, Studio 로컬 샌드박스용 `bash.exe`(busybox-w32), 연결 폼은 설치된 커넥터만.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 

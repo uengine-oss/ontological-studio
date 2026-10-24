@@ -21,7 +21,8 @@ CACHE="$ROOT/.cache"; DL="$CACHE/dl"; SRC="$ROOT/sources"; RT="$ROOT/runtime"
 PG_VERSION="${PG_VERSION:-16.15}"; PGVECTOR_VERSION="${PGVECTOR_VERSION:-0.8.7}"; PGRX_VERSION="${PGRX_VERSION:-0.19.2}"
 mkdir -p "$DL" "$RT/bin"
 step() { echo; echo "── $* ──"; }
-get() { [ -s "$DL/$2" ] || curl -sSfL -o "$DL/$2" "$1"; }
+# curl may be Windows' own curl.exe, which needs a Windows path
+get() { [ -s "$DL/$2" ] || curl -sSfL --retry 3 -o "$(W "$DL/$2")" "$1"; }
 
 step "PostgreSQL $PG_VERSION (EDB binaries)"
 if [ ! -x "$RT/pg/bin/postgres.exe" ]; then
@@ -66,7 +67,7 @@ for p in "$ROOT"/patches/portal/*.patch; do ( cd "$RT/portal" && patch -p1 --for
 
 step "Python 3.12 + Studio"
 uv python install 3.12
-PYHOME="$(dirname "$(uv python find --managed-python 3.12)")"
+PYHOME="$(dirname "$(cygpath -u "$(uv python find --managed-python 3.12)")")"
 rm -rf "$RT/studio"; mkdir -p "$RT/studio/app"
 cp -R "$PYHOME" "$RT/studio/python"
 PY="$(W "$RT/studio/python/python.exe")"
