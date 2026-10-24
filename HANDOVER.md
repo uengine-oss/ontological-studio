@@ -86,6 +86,19 @@
   ontological 은 이미 patches/ontological 이 적용된 상태라 CI 에서 다시 적용하지 않는다). 원천이 바뀌면 스냅숏을 다시 만들어 커밋.
   Windows 이식(코드): PostgreSQL 은 `pg_ctl` 로 시작·종료(관리자 권한이면 postgres.exe 가 거부, SIGINT 없음), `python.exe`·`.exe` 경로,
   고아 회수는 PowerShell 명령줄, CLI 탐지 PATHEXT, 창은 titleBarOverlay, Studio 로컬 샌드박스용 `bash.exe`(busybox-w32), 연결 폼은 설치된 커넥터만.
+  **러너에서 패키지 E2E 통과**(run 40096093621: 첫 화면 31.5초, Bolt·패브릭 가상 노드 9행·예제 시스템 3·kinetic 계획 생성). 아티팩트 `ontological-studio-windows`(200 MB, NSIS 설치 파일).
+  Windows 에서 `bash` 는 python.exe 옆에 둔다 — CreateProcess 가 PATH 보다 먼저 System32(WSL 의 bash.exe)를 본다.
+
+### 5차 — 온톨로지 앱(「대시보드」) (2026-10-24)
+- 사용자 지적: "대시보드 생성 기능이 아예 동작을 안 한다", "낮밤 모드가 여기만 안 먹는다", "ainaru-portal 의 드래그-앤-드롭·멘션 UI 를 완전히 참고".
+- 원인과 수정: MCP `ontology_graph_cypher` 가 없었다 → `MCP_ALLOW_DATASOURCE_EXPANSION=true`(services.js). 「0속성」·`created_at` 시간축 → backend `0001`.
+  구성안이 비어 있던 것 → backend `0002`(에이전트 CLI 를 스레드에서 읽음 — 같은 프로세스의 agent-bridge MCP 가 막혀 Claude Code 가 30초 연결 시간 초과).
+- 화면: 갤러리 맨 위 「말로 만드는 온톨로지 앱」(자원 트리 + `@` 멘션 입력 + 골든 퀘스천 예시 + 앱 만들기), 편집 화면의 AI 입력창도 멘션 입력, 팔레트에 속성 펼치기,
+  위젯 머리 `@`. ainaru 의 `PromptComposer`·`ResourceTree` 를 옮겨 테마 토큰으로 칠하고 `@` 자동완성을 더했다(README 「온톨로지 앱」).
+- 테마: 보드의 다크 고정 색 → `--bd-*` 토큰(`lite-theme.css`), 차트는 `tc()` + 테마 변경 시 다시 그림. 라이트·다크 모두 스크린샷으로 확인.
+- 검증(개발 실행, Playwright): `@Purch` → 후보 → Enter 칩, 트리에서 끌어 놓기, 앱 만들기 → 위젯 2개 1초 → 구성안 50~62초 → 적용 → 막대 차트.
+  팔레트 클래스·속성 → AI 입력창 칩, 속성 → 캔버스 위젯, 백스페이스로 칩 통째 삭제, 테마 전환 시 차트 재렌더.
+- 손대지 않은 것: 구성안의 "적용"은 여전히 사람 몫(원래 설계). 위젯의 규칙 배지(O1 등)·추천 사유는 축을 바꿔도 처음 추천 그대로 남는다.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 
@@ -144,11 +157,11 @@ open "dist/mac-arm64/Ontology Studio Lite.app"
 5. **탭 구조 이후 실측을 다시 해야 한다**(`npm run measure`). Studio 탭마다 렌더러 하나가 는다. 최소 사양 문구가 바뀔 수 있다.
 6. **포털은 다크 전용**이라 라이트 테마에서도 포털 탭/화면은 어둡다. 맞추려면 포털 CSS 에 라이트 판을 패치로 넣어야 한다.
 7. **운영 DB 가 없다.** 개발→운영 배포 기능은 꺼져 있다.
-8. **배포 준비**: 서명·공증(Apple Developer ID) 없음, DMG 없음(아이콘은 이제 있음). Windows·Linux 판은 같은 구조로 가능하나 PG·확장·Bolt 재빌드 필요.
+8. **배포 준비**: 서명·공증(Apple Developer ID · Windows 코드 서명) 없음. DMG(맥)·NSIS(Windows, CI 아티팩트)는 있다. Windows 판에는 MySQL·Oracle·SQL Server 커넥터가 아직 없다. Linux 판 없음.
 9. **크기 줄이기**: 대부분이 Electron 233 MB · Python 201 MB · kinetic 의존성 101 MB 다(앱 619 MB, zip 199 MB).
-10. **디자인 잔여**: 「품질 검수」 등 일부 화면 안쪽의 안내용 이모지, 보드 차트의 고정 팔레트는 그대로다. 로고는 무채색(검정 박스 + 파낸 마크)이고 강조색은 포털의 청록이다. 트레이에 남겨 창 없이 백그라운드로 돌릴지(지금은 창을 닫으면 종료)도 정하지 않았다.
+10. **디자인 잔여**: 「품질 검수」 등 일부 화면 안쪽의 안내용 이모지는 그대로다(보드는 5차에서 테마를 따른다). 로고는 무채색(검정 박스 + 파낸 마크)이고 강조색은 포털의 청록이다. 트레이에 남겨 창 없이 백그라운드로 돌릴지(지금은 창을 닫으면 종료)도 정하지 않았다.
 11. **이 PC 정리(선택)**: `.cache` 2.3 GB, `node_modules` 564 MB, `dist` 650 MB, `runtime` 280 MB.
-12. **버전 관리**: 프로젝트가 git 저장소가 아니다. 저장소를 만들지, 기존 `ontology-studio` 저장소의 `desktop-lite/` 로 넣을지 정해야 한다. `patches/`·`overlay/` 구조는 어느 쪽이든 그대로 쓸 수 있다.
+12. **버전 관리**: `uengine-oss/ontological-studio`(비공개, main). `sources/` 스냅숏은 원천이 바뀔 때 `scripts/snapshot-sources.sh` 로 다시 만든다.
 
 ## 6. 하지 말 것
 - 원본 저장소(`ontological-fabric`, `ontologic/ontology-studio`, `ontological-db`)를 직접 고치거나 커밋하지 않는다. 바꿀 것은 `patches/`·`overlay/` 나 이 프로젝트에서 한다.

@@ -79,6 +79,7 @@ grep -v '^-e ' "$CACHE/studio-req.txt" > "$CACHE/studio-req2.txt"
 uv pip install --python "$PY" -r "$(W "$CACHE/studio-req2.txt")" --break-system-packages --link-mode copy
 cp -R "$SRC/ontology-studio/backend" "$SRC/ontology-studio/skills" "$RT/studio/app/"
 cp -R "$SRC/ontology-studio/cliagents/src/cliagents" "$RT/studio/app/"
+for p in "$ROOT"/patches/studio-backend/*.patch; do ( cd "$RT/studio/app" && patch -p1 --forward --quiet < "$p" ); done
 ( cd "$RT/studio/app" && PYTHONPATH="$(W "$RT/studio/app")" "$PY" -c 'import backend.src.host.app, backend.src.modules.ontology_mcp.__main__' )
 # Studio's sandbox runs subprocess(["bash", …]): Windows looks in python.exe's own folder before
 # System32 (where WSL's bash.exe launcher sits) and before PATH — so bash goes next to python.exe too

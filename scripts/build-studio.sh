@@ -27,6 +27,8 @@ rm -rf "$PY"/lib/python3.*/site-packages/pip "$PY"/lib/python3.*/site-packages/p
 
 rsync -a --exclude __pycache__ --exclude '*.pyc' --exclude logs --exclude data --exclude tests "$SRC/backend" "$APP/"
 rsync -a --exclude __pycache__ "$SRC/skills" "$APP/"
+# this package's changes to Studio's backend (Ontological compatibility etc.), like patches/studio-frontend
+for p in "$ROOT"/patches/studio-backend/*.patch; do ( cd "$APP" && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }; done
 rsync -a --exclude __pycache__ --exclude '*.pyc' "$SRC/cliagents/src/cliagents" "$APP/"
 # Bytecode that stays valid after the bundle is copied (mtimes change, the app runs
 # with PYTHONDONTWRITEBYTECODE=1): unchecked-hash pycs are used without a stat check.

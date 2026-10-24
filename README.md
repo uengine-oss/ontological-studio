@@ -130,6 +130,25 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
   그 밖에는 키워드·Ontological 이 아는 함수·질의 안의 변수. ↑↓ · Tab/Enter · Esc · Ctrl+Space. 색은 textarea 아래에 같은 상자의
   `<pre>` 를 깔아 칠하므로 포털의 기존 키(히스토리 ↑↓, ⌘Enter)는 그대로다.
 
+### 온톨로지 앱 (「대시보드」) — 멘션으로 만들기 · 낮/밤 테마
+Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ainaru-portal 퀵 앱 화면처럼 바꿨다
+(`overlay/studio-frontend/src/lite/board/`, `patches/studio-frontend/0004`·`0005`, `patches/studio-backend/0001`·`0002`).
+
+- **말로 만들기** (갤러리 맨 위 `AppMaker.vue`): 왼쪽 자원 트리(모델 › 클래스 › 속성, `MentionTree.vue`)에서 문장 안으로 끌어다 놓거나
+  `+`, 또는 입력창에서 `@` 를 치면 후보가 뜬다(↑↓ · Enter/Tab · Esc). 고른 자원은 `@이름` 칩으로 문장 안에 남는다
+  (`PromptComposer.vue` — ainaru 의 비제어 contenteditable 그대로, 한글 조합 중 Enter 는 확정으로만 읽음). 모델의 골든 퀘스천이 예시 칩으로 붙는다.
+  「앱 만들기」 → 멘션한 클래스(와 멘션한 속성의 클래스)마다 엔진이 위젯을 바로 정하고(결정적, 1초 안팎), 남은 말이 있으면 에이전트(cliagents)가
+  구성안(패치)을 낸다. 구성안은 오른쪽 「AI 로 고치기」에 diff 로 뜨고 **사람이 「적용」을 눌러야** 반영된다.
+  실측: 「@PurchaseOrder 를 공급사별 금액 합계로 보고, @Shipment 는 상태별 건수로 보여 줘」 → 위젯 2개 즉시, 구성안 50~62초
+  (축 supplier_id·합계 / ship_status·건수, 종류 선 → 막대).
+- **편집 화면**: 「AI 로 고치기」 입력창도 같은 멘션 입력창이다 — 클래스·속성·위젯을 `@` 로, 왼쪽 팔레트의 클래스나 펼친 속성(▸)을 끌어다 놓아도 된다.
+  위젯 머리의 `@` 는 그 위젯을 멘션한다. 속성을 캔버스에 놓으면 그 클래스의 위젯이 생긴다. 보낼 때 「[사람이 고른 자원]」 블록과 대시보드 id 를 붙인다.
+- **낮/밤 테마**: 보드는 원래 다크 고정 색 155곳이었다 → `--bd-*` 토큰(`lite-theme.css`)으로 바꿔 앱 테마를 따른다. 차트(ECharts, 캔버스라 CSS 변수를 못 읽음)는
+  옵션을 만들 때 테마 색을 고르고(`charts/palette.js` `tc()`), 테마가 바뀌면 다시 그린다(`WidgetChart.vue`).
+- **백엔드 수정** (`patches/studio-backend/`): `0001` 발행 스키마의 관리용 속성(`created_at` 등) 제외·속성 조회 대체 경로(보드에 「0속성」·적재 시각 축이 나오던 것),
+  `0002` 보드의 에이전트 호출을 이벤트 루프 밖(스레드)에서 — 안 그러면 같은 서버의 agent-bridge MCP 가 답하지 못해 Claude Code 가 도구 연결 30초 시간 초과로
+  끝났다(구성안이 비어 있던 원인). 같은 패치에서 축을 범주로 바꾼 시계열 위젯은 종류를 막대로 바꾸는 단계를 패치에 보탠다(diff 에 보임).
+
 ### 「데이터소스」 탭
 Studio 의 데이터소스 메뉴는 원래 robo-data-frontend(MindsDB·robo-analyzer 필요)를 iframe 으로 끼웠다.
 Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패키지가 만든 Vue 화면
@@ -399,9 +418,12 @@ src/main/tray.js          메뉴 막대 아이콘과 메뉴
 resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
-overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js}
+overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js},
+                          src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js} (온톨로지 앱 — 멘션 입력)
 patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
-                          0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김)
+                          0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김, 0004 보드 낮/밤 테마,
+                          0005 보드 멘션 입력·앱 만들기·팔레트 속성)
+patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py

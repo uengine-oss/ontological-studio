@@ -1,0 +1,90 @@
+diff -ruN a/backend/src/modules/board/profile.py b/backend/src/modules/board/profile.py
+--- a/backend/src/modules/board/profile.py	2026-10-24 22:01:47
++++ b/backend/src/modules/board/profile.py	2026-10-24 22:02:05
+@@ -484,6 +484,10 @@
+             if k not in names:
+                 names.append(k)
+ 
++    # 적재가 붙이는 관리용 속성(created_at 등)은 축·측정값 후보가 아니다 — 남겨 두면 시계열이 모두
++    # 적재 시각 하나에 몰린다 (Ontological Studio 패치)
++    from ..ontology_runtime.graph_schema import SYSTEM_PROPERTY_NAMES
++    names = [n for n in names if n not in SYSTEM_PROPERTY_NAMES and not str(n).startswith("_")]
+     for name in names:
+         values = [row.get(name) for row in rows]
+         ptype, shape = infer_type(values)
+diff -ruN a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+--- a/backend/src/modules/ontology_runtime/graph_schema.py	2026-10-24 22:01:47
++++ b/backend/src/modules/ontology_runtime/graph_schema.py	2026-10-24 22:02:05
+@@ -218,7 +218,7 @@
+             "RETURN nodeLabels, propertyName"
+         )
+     except Exception:  # noqa: BLE001 - 백엔드가 이 프로시저를 막아도 조회는 계속돼야 한다
+-        return props
++        return _apoc_meta_properties()
+     for row in rows:
+         for label in row.get("nodeLabels") or []:
+             name = row.get("propertyName")
+@@ -227,6 +227,54 @@
+     return props
+ 
+ 
++#: 적재가 붙이는 관리용 속성 — 온톨로지의 속성이 아니다 (Ontological Studio 패치).
++SYSTEM_PROPERTY_NAMES = frozenset({"_id", "_type", "_source_id", "_parent_source_id",
++                                   "created_at", "updated_at", "embedding"})
++
++
++def _apoc_meta() -> dict:
++    try:
++        rows = _read("CALL apoc.meta.schema() YIELD value RETURN value")
++    except Exception:  # noqa: BLE001
++        return {}
++    return (rows[0].get("value") if rows else None) or {}
++
++
++def _apoc_meta_properties() -> dict[str, list[str]]:
++    """Ontological DB 에는 `db.schema.nodeTypeProperties()` 가 없다 — `apoc.meta.schema()` 로 같은 답을 얻는다.
++
++    이것이 없으면 모든 클래스의 속성 목록이 비고(대시보드 「0속성」, 답변 에이전트의 스키마 지도에 속성 없음)
++    위젯 추천이 관리용 속성(created_at 등)을 축으로 고른다 (Ontological Studio 패치).
++    """
++    props: dict[str, list[str]] = {}
++    for label, meta in _apoc_meta().items():
++        if not isinstance(meta, dict) or meta.get("type") == "relationship" or str(label).startswith("_"):
++            continue
++        names = [k for k in (meta.get("properties") or {}) if k not in SYSTEM_PROPERTY_NAMES]
++        if names:
++            props[str(label)] = sorted(names)
++    return props
++
++
++def _sampled_relationships() -> list[tuple[str, str, str]]:
++    """`db.schema.visualization()` 이 없을 때(Ontological DB): 관계 타입마다 엣지 하나로 양 끝 라벨을 본다."""
++    edges: list[tuple[str, str, str]] = []
++    pick = lambda ls: next((x for x in (ls or []) if not str(x).startswith("_")), None)  # noqa: E731
++    for name, meta in _apoc_meta().items():
++        if not isinstance(meta, dict) or meta.get("type") != "relationship":
++            continue
++        rel = str(name).replace("`", "")
++        try:
++            rows = _read(f"MATCH (a)-[r:`{rel}`]->(b) RETURN labels(a) AS a, labels(b) AS b LIMIT 1")
++        except Exception:  # noqa: BLE001
++            continue
++        for row in rows:
++            a, b = pick(row.get("a")), pick(row.get("b"))
++            if a and b:
++                edges.append((str(a), str(name), str(b)))
++    return edges
++
++
+ def schema_api_relationships() -> list[tuple[str, str, str]]:
+     """스키마 API 로 (출발 라벨, 관계 타입, 도착 라벨) 을 얻는다.
+ 
+@@ -242,7 +290,7 @@
+             "  [head(labels(startNode(r))), type(r), head(labels(endNode(r)))]] AS edges"
+         )
+     except Exception:  # noqa: BLE001
+-        return edges
++        return _sampled_relationships()
+     for row in rows:
+         for edge in row.get("edges") or []:
+             if isinstance(edge, list) and len(edge) == 3 and all(edge):

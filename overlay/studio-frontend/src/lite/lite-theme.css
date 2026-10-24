@@ -81,6 +81,55 @@
   --color-danger: var(--og-err);
 }
 
+/* The app board (features/board) was written dark-only with literal colours;
+   patches/studio-frontend/0004 turns those into these tokens. */
+:root,
+:root[data-theme='dark'] {
+  --bd-bg: var(--og-bg);
+  --bd-panel: var(--og-bg-2);
+  --bd-surface: #1c2129;
+  --bd-surface-2: var(--og-bg-3);
+  --bd-raised: #262c36;
+  --bd-raised-2: #2c3440;
+  --bd-line-strong: var(--og-line);
+  --bd-line-faint: rgba(255, 255, 255, 0.06);
+  --bd-line: rgba(255, 255, 255, 0.09);
+  --bd-line-2: rgba(255, 255, 255, 0.12);
+  --bd-line-3: rgba(255, 255, 255, 0.18);
+  --bd-fg: var(--og-fg);
+  --bd-fg-2: #c3cad4;
+  --bd-fg-dim: var(--og-fg-dim);
+  --bd-fg-mute: #6f7b8b;
+  --bd-fg-faint: #4d5866;
+  --bd-danger: #ff8a80;
+  --bd-ok: #5ad8a6;
+  --bd-warn: #f6bd16;
+  --bd-accent: #5b8ff9;
+}
+
+:root[data-theme='light'] {
+  --bd-bg: var(--og-canvas);
+  --bd-panel: #ffffff;
+  --bd-surface: #ffffff;
+  --bd-surface-2: var(--og-bg-2);
+  --bd-raised: var(--og-bg-3);
+  --bd-raised-2: #dfe5ec;
+  --bd-line-strong: var(--og-line);
+  --bd-line-faint: rgba(15, 23, 42, 0.06);
+  --bd-line: rgba(15, 23, 42, 0.09);
+  --bd-line-2: rgba(15, 23, 42, 0.13);
+  --bd-line-3: rgba(15, 23, 42, 0.2);
+  --bd-fg: var(--og-fg);
+  --bd-fg-2: #3b4652;
+  --bd-fg-dim: var(--og-fg-dim);
+  --bd-fg-mute: #7a8594;
+  --bd-fg-faint: #a3acb8;
+  --bd-danger: var(--og-err);
+  --bd-ok: var(--og-green);
+  --bd-warn: var(--og-warn);
+  --bd-accent: var(--og-accent-2);
+}
+
 body {
   font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;

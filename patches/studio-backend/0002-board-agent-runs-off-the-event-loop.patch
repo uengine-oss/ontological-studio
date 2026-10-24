@@ -1,0 +1,148 @@
+diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
+--- a/backend/src/modules/board/ask.py	2026-10-24 22:22:54
++++ b/backend/src/modules/board/ask.py	2026-10-24 22:22:54
+@@ -11,6 +11,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import json
+ import re
+ from typing import Any
+@@ -318,6 +319,23 @@
+     yield "final", {"text": "\n".join(collected)}
+ 
+ 
++async def stream_cli_async(system: str, user: str):
++    """`stream_cli` 를 작업 스레드에서 한 이벤트씩 당긴다 (Ontological Studio 패치).
++
++    `stream_cli` 는 CLI 의 출력을 블로킹으로 읽는다. 이벤트 루프 위에서 그대로 돌리면 그동안
++    **같은 서버**의 agent-bridge MCP(`_bridge_url`)가 답하지 못하고, CLI 는 도구 서버 연결이
++    30초 만에 끊겨 "MCP server … connection timed out" 으로 끝난다 — 단일 프로세스로 띄우는
++    데스크톱 앱에서 실제로 그렇게 났다.
++    """
++
++    it = stream_cli(system, user)
++    while True:
++        item = await asyncio.to_thread(next, it, None)
++        if item is None:
++            return
++        yield item
++
++
+ def _call_openai(system: str, user: str) -> str:
+     """`AGENT_BACKEND=deepagents` 일 때의 경로. API 키를 쓴다."""
+ 
+@@ -390,7 +408,8 @@
+     user = f"[사용자 요청]\n{question}\n\n" + _context_block(
+         spec, graph_map, profiles, widget_id)
+ 
+-    raw = _call_model(system, user)
++    # 블로킹 호출이다 — 스레드에서 (위 `stream_cli_async` 와 같은 이유)
++    raw = await asyncio.to_thread(_call_model, system, user)
+     parsed = _extract_json(raw)
+     if parsed is None:
+         # 에이전트가 패치 대신 말로 답했다 — 대개 요청을 거절한 것이다. 그대로 전한다.
+@@ -406,6 +425,7 @@
+                 "note": parsed.get("note", ""), "question": question}
+ 
+     patch = await _engine_owns_widget_kind(patch)
++    patch = _kind_follows_axes(patch, spec, profiles)
+ 
+     result = spec_store.apply_patch(spec, patch, graph_map)
+     result.pop("draft", None)
+@@ -447,17 +467,17 @@
+     raw = ""
+     if backend == "deepagents":
+         yield "tool_start", {"name": "openai.chat", "args": {"model": "major"}}
+-        raw = _call_openai(system, user)
++        raw = await asyncio.to_thread(_call_openai, system, user)
+     else:
+         try:
+-            for kind, payload in stream_cli(system, user):
++            async for kind, payload in stream_cli_async(system, user):
+                 if kind == "final":
+                     raw = payload["text"]
+                 else:
+                     yield kind, payload
+         except AskUnavailable as cli_error:
+             yield "token", {"text": f"CLI 경로 실패 — API 키 경로로 넘어갑니다. ({cli_error})"}
+-            raw = _call_openai(system, user)
++            raw = await asyncio.to_thread(_call_openai, system, user)
+ 
+     parsed = _extract_json(raw)
+     if parsed is None:
+@@ -475,6 +495,7 @@
+         return
+ 
+     patch = await _engine_owns_widget_kind(patch)
++    patch = _kind_follows_axes(patch, spec, profiles)
+ 
+     result = spec_store.apply_patch(spec, patch, graph_map)
+     result.pop("draft", None)
+@@ -483,6 +504,41 @@
+     result["note"] = parsed.get("note", "")
+     result["question"] = question
+     yield "result", result
++
++
++def _kind_follows_axes(patch: list, spec: DashboardSpec, profiles: dict) -> list:
++    """축을 바꾸는 패치는 위젯 종류도 따라가게 한다 (Ontological Studio 패치).
++
++    종류는 엔진이 정하는데, 엔진은 위젯을 **더할 때만** 묻는다. 에이전트가 시계열 선 그래프의
++    축을 범주(`supplier_id`, `ship_status`)로 바꾸면 종류는 `timeseries_line` 으로 남아 범주를
++    선으로 잇는다 — 실제로 그렇게 나왔다. 첫 축이 더는 시간이 아니면 막대로 바꾸는 단계를
++    패치에 **보탠다** — diff 에 보이므로 사람이 승인할 때 함께 본다.
++    """
++
++    axes: dict[str, dict] = {}
++    explicit = set()
++    for op in patch:
++        if (op.get("op") or "set").lower() != "set":
++            continue
++        if op.get("field") == "widget_kind":
++            explicit.add(op.get("widget_id"))
++        elif op.get("field") in ("dimensions", "time_grain"):
++            axes.setdefault(op.get("widget_id"), {})[op["field"]] = op.get("value")
++
++    out = list(patch)
++    for w in spec.widgets:
++        if w.id not in axes or w.id in explicit or w.widget_kind != "timeseries_line":
++            continue
++        prof = profiles.get(w.class_name)
++        roles = {p.name: p.role for p in (prof.properties if prof else [])}
++        dims = axes[w.id].get("dimensions", w.dimensions) or []
++        first = dims[0] if isinstance(dims, list) and dims else None
++        if not isinstance(first, str) or first not in roles or roles[first] == "temporal":
++            continue
++        out.append({"op": "set", "widget_id": w.id, "field": "widget_kind", "value": "bar"})
++        if axes[w.id].get("time_grain", w.time_grain):
++            out.append({"op": "set", "widget_id": w.id, "field": "time_grain", "value": None})
++    return out
+ 
+ 
+ async def _engine_owns_widget_kind(patch: list) -> list:
+diff -ruN a/backend/src/modules/board/compose.py b/backend/src/modules/board/compose.py
+--- a/backend/src/modules/board/compose.py	2026-10-24 22:22:54
++++ b/backend/src/modules/board/compose.py	2026-10-24 22:22:54
+@@ -18,6 +18,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import json
+ from typing import Any
+ 
+@@ -128,9 +129,10 @@
+     try:
+         backend = (ask_module.get_settings().agent_backend or "").strip().lower()
+         if backend == "deepagents":
+-            raw = ask_module._call_openai(system, user)
++            raw = await asyncio.to_thread(ask_module._call_openai, system, user)
+         else:
+-            for kind, payload in ask_module.stream_cli(system, user):
++            # 스레드에서 당긴다 — 같은 서버의 agent-bridge MCP 가 답할 수 있어야 한다 (ask.stream_cli_async)
++            async for kind, payload in ask_module.stream_cli_async(system, user):
+                 if kind == "final":
+                     raw = payload["text"]
+                 else:
