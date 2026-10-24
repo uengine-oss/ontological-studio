@@ -210,15 +210,15 @@
       }
     ]
   },
-  "uiReadyMs": 3654,
+  "uiReadyMs": 4097,
   "status": {
     "phase": "ready",
     "timings": {
-      "postgres": 963,
-      "ontological": 1161,
-      "kinetic": 2279,
-      "studio": 2769,
-      "uiLoaded": 2828
+      "postgres": 810,
+      "ontological": 1019,
+      "kinetic": 2615,
+      "studio": 3115,
+      "uiLoaded": 3194
     },
     "ports": {
       "pg": 60611,
@@ -237,42 +237,42 @@
     "pids": [
       {
         "name": "postgres",
-        "pid": 36850
+        "pid": 64211
       },
       {
         "name": "bolt",
-        "pid": 36866
+        "pid": 64221
       },
       {
         "name": "portal",
-        "pid": 36867
+        "pid": 64222
       },
       {
         "name": "erp",
-        "pid": 36876
+        "pid": 64232
       },
       {
         "name": "wms",
-        "pid": 36877
+        "pid": 64233
       },
       {
         "name": "crm",
-        "pid": 36878
+        "pid": 64234
       },
       {
         "name": "kinetic",
-        "pid": 36879
+        "pid": 64235
       },
       {
         "name": "mcp",
-        "pid": 36880
+        "pid": 64236
       },
       {
         "name": "backend",
-        "pid": 36881
+        "pid": 64237
       }
     ]
   },
-  "ok": false,
-  "quitMs": 3955
+  "ok": true,
+  "quitMs": 3841
 }

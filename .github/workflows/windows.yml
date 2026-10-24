@@ -19,21 +19,35 @@ jobs:
         with: { node-version: 20 }
       - uses: astral-sh/setup-uv@v6
       - uses: ilammy/msvc-dev-cmd@v1          # cl · nmake for pgvector and pgrx
-      - uses: actions/cache@v4
+      # restore here, save right after the build even when a later part of it failed — cargo-pgrx and
+      # the extension take most of the time and do not change between fixes elsewhere
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/cargo-pgrx.exe
-            ~/.pgrx/config.toml
             sources/ontological/engine/target
             sources/ontological/bolt/target
             .cache/dl
-          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}
-          restore-keys: win-
+          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}-
       - name: Build runtime and installer
+        id: build
         shell: bash
         run: bash scripts/win/build-windows.sh
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-pgrx.exe
+            sources/ontological/engine/target
+            sources/ontological/bolt/target
+            .cache/dl
+          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}-${{ github.run_id }}
       - name: E2E (packaged app)
         shell: bash
         run: node scripts/e2e.js

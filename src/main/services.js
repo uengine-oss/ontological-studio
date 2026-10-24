@@ -103,11 +103,22 @@ function resolveAgent(user, searchPath = augmentedPath()) {
     : `\`${cli}\` 를 찾지 못했고 LLM 키도 없습니다. ${AGENT_LABEL[agentId]} 를 설치하거나 studio.env 에 OPENAI_API_KEY 를 넣으세요.`)
 }
 
+/**
+ * process.env without its PATH (Windows spells it `Path`, and a child given both `Path` and `PATH`
+ * may pick either), plus UTF-8 for Python's own I/O — on Windows it would print through the
+ * console code page (cp1252) and fail on Korean text.
+ */
+function baseEnv() {
+  const env = { ...process.env }
+  for (const k of Object.keys(env)) if (/^path$/i.test(k)) delete env[k]
+  return { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
+}
+
 function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
   const user = readUserEnv(dirs.userEnv)
   const bridge = `http://127.0.0.1:${ports.web}/fabric-bridge`
   return {
-    ...process.env,
+    ...baseEnv(),
     ...user,
     // Windows: Studio's local sandbox runs `bash -lc`; the package carries a bash (busybox-w32) in runtime/bin
     PATH: process.platform === 'win32' ? `${rt.bin}${path.delimiter}${augmentedPath()}` : augmentedPath(),
@@ -285,4 +296,4 @@ async function resetSampleFabric(driver, log, dirs, why) {
   fs.rmSync(path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph'), { force: true })
 }
 
-module.exports = { python, startBolt, startPortal, startStudio, runStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }
+module.exports = { python, baseEnv, augmentedPath, startBolt, startPortal, startStudio, runStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }

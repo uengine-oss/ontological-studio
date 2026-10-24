@@ -57,9 +57,10 @@ const SERVICES = ['erp', 'wms', 'crm']
 
 function pyEnv(rt, extra) {
   const site = path.join(rt.root, 'kinetic', 'site')
-  return { ...process.env, PYTHONPATH: extra ? `${site}${path.delimiter}${extra}` : site, PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1', PYTHON_DOTENV_DISABLED: '1' }
+  return { ...baseEnv(), PATH: process.env.PATH || process.env.Path || '', PYTHONPATH: extra ? `${site}${path.delimiter}${extra}` : site,
+    PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1', PYTHON_DOTENV_DISABLED: '1' }
 }
-const { python } = require('./services')
+const { python, baseEnv } = require('./services')
 const secretsEnv = (sec) => ({ ERP_API_KEY: sec.erpApiKey, WMS_BASIC: sec.wmsBasic, CRM_TOKEN: sec.crmToken })
 
 /** Starts the three sample services and kinetic-action; resolves when all answer. */
