@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ontological DB for macOS arm64: the pgrx extension (installed into runtime/pg)
+# Ontological DB for macOS (arm64 or x86_64, the build machine's): the pgrx extension (installed into runtime/pg)
 # and the Bolt gateway (runtime/bin/ontological-bolt). Portal (management API)
 # is copied as-is with its production node_modules.
 set -euo pipefail

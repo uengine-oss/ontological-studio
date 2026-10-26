@@ -22,12 +22,33 @@ OSSL=openssl-3.5.9; MDB=mariadb-connector-c-3.4.11
 JOBS=$(sysctl -n hw.ncpu)
 mkdir -p "$P" "$S"
 cmake() { uv tool run --from cmake cmake "$@"; }
+# Instant Client for Intel Macs stops at 19c (no 21c/23ai build for macOS x86_64)
+if [ "$HOST_ARCH" = arm64 ]; then
+  OSSL_TARGET=darwin64-arm64-cc
+  IC_URL=https://download.oracle.com/otn_software/mac/instantclient; IC_SUFFIX=macos-arm64
+else
+  OSSL_TARGET=darwin64-x86_64-cc
+  IC_URL=https://download.oracle.com/otn_software/mac/instantclient/1916000; IC_SUFFIX=macos.x64-19.16.0.0.0dbru
+fi
+get() { [ -s "$DL/$2" ] || curl -sSfL --retry 3 -o "$DL/$2" "$1"; }
+
+fetch() {
+  mkdir -p "$DL"
+  get https://github.com/openssl/openssl/releases/download/$OSSL/$OSSL.tar.gz $OSSL.tar.gz
+  get https://github.com/mariadb-corporation/mariadb-connector-c/archive/refs/tags/v${MDB##*-}.tar.gz $MDB.tar.gz
+  get https://www.freetds.org/files/stable/freetds-patched.tar.gz freetds-patched.tar.gz
+  get https://github.com/EnterpriseDB/mysql_fdw/archive/refs/tags/REL-2_9_3.tar.gz mysql_fdw-2.9.3.tar.gz
+  get https://github.com/laurenz/oracle_fdw/archive/refs/tags/ORACLE_FDW_2_9_0.tar.gz oracle_fdw-2.9.0.tar.gz
+  get https://github.com/tds-fdw/tds_fdw/archive/refs/tags/v2.0.5.tar.gz tds_fdw-2.0.5.tar.gz
+  for dmg in basiclite sdk; do get "$IC_URL/instantclient-$dmg-$IC_SUFFIX.dmg" "instantclient-$dmg-$IC_SUFFIX.dmg"; done
+}
 
 stage() {
+  fetch
   # OpenSSL
   if [ ! -f "$P/openssl/lib/libssl.3.dylib" ]; then
     rm -rf "$S/$OSSL"; tar xzf "$DL/$OSSL.tar.gz" -C "$S"
-    ( cd "$S/$OSSL" && ./Configure darwin64-arm64-cc shared no-tests no-docs --prefix="$P/openssl" --libdir=lib \
+    ( cd "$S/$OSSL" && ./Configure "$OSSL_TARGET" shared no-tests no-docs --prefix="$P/openssl" --libdir=lib \
         -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" >/dev/null && make -j"$JOBS" >/dev/null && make install_sw >/dev/null )
   fi
   # MariaDB Connector/C — the client plugins MySQL 8 servers ask for are compiled in, so nothing is
@@ -51,7 +72,7 @@ stage() {
   if [ ! -f "$P/instantclient/sdk/include/oci.h" ]; then
     rm -rf "$P/instantclient"; mkdir -p "$P/instantclient"
     for dmg in basiclite sdk; do
-      mnt=$(mktemp -d); hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$DL/instantclient-$dmg-macos-arm64.dmg"
+      mnt=$(mktemp -d); hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$DL/instantclient-$dmg-$IC_SUFFIX.dmg"
       src=$(find "$mnt" -maxdepth 1 -type d -name 'instantclient*' | head -1); [ -n "$src" ] || src="$mnt"
       rsync -a --exclude '*.sh' "$src/" "$P/instantclient/"
       hdiutil detach -quiet "$mnt"

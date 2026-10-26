@@ -3,10 +3,10 @@ idle CPU, disk. Run with the app's own Python (it has the neo4j driver):
 
   runtime/studio/python/bin/python3 -I scripts/measure.py [--user-data DIR] [--runs 2]
 """
-import argparse, json, os, signal, subprocess, sys, time, urllib.request
+import argparse, json, os, platform, signal, subprocess, sys, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP = os.path.join(ROOT, "dist/mac-arm64/Ontological Studio.app")
+APP = os.path.join(ROOT, "dist/mac-arm64" if platform.machine() == "arm64" else "dist/mac", "Ontological Studio.app")
 EXE = os.path.join(APP, "Contents/MacOS/Ontological Studio")
 
 

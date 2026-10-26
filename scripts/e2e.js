@@ -1,5 +1,5 @@
 // End-to-end check against the real Electron window (Playwright _electron).
-//   node scripts/e2e.js            -> packaged app in dist/mac-arm64
+//   node scripts/e2e.js            -> packaged app in dist/mac-arm64 (Intel: dist/mac)
 //   node scripts/e2e.js --dev      -> electron . (sources)
 // Saves screenshots + e2e-result.json in docs/.
 //
@@ -17,7 +17,7 @@ const DOCS = path.join(ROOT, 'docs')
 const dev = process.argv.includes('--dev')
 const APP = process.platform === 'win32'
   ? path.join(ROOT, 'dist', 'win-unpacked', 'Ontological Studio.exe')
-  : path.join(ROOT, 'dist', 'mac-arm64', 'Ontological Studio.app', 'Contents', 'MacOS', 'Ontological Studio')
+  : path.join(ROOT, 'dist', process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Ontological Studio.app', 'Contents', 'MacOS', 'Ontological Studio')
 
 const QUERY = `MATCH (sh:Shipment)-[:SHIPS]->(po:PurchaseOrder)-[:ORDERED_FROM]->(s:Supplier)
 WHERE sh.delay_days > 0

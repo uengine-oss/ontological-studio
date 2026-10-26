@@ -44,7 +44,7 @@ async function main() {
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
   // --packaged: the built app in dist/ (its relocated runtime/pg — the connectors' library paths)
   const app = process.argv.includes('--packaged')
-    ? await electron.launch({ executablePath: path.join(ROOT, 'dist', 'mac-arm64', 'Ontological Studio.app', 'Contents', 'MacOS', 'Ontological Studio'), env })
+    ? await electron.launch({ executablePath: path.join(ROOT, 'dist', process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Ontological Studio.app', 'Contents', 'MacOS', 'Ontological Studio'), env })
     : await electron.launch({ args: [ROOT], cwd: ROOT, env })
   const result = { sources: {}, queries: {} }
   let ok = true

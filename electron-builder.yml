@@ -65,12 +65,11 @@ extraResources:
       - "!lib/oracle/uidrvci"
 mac:
   target:
+    # no arch: electron-builder builds for the host (arm64 on Apple Silicon, x64 on Intel),
+    # the same architecture scripts/build-all.sh built runtime/ for
     - target: dir
-      arch: arm64
     - target: dmg
-      arch: arm64
     - target: zip
-      arch: arm64
   category: public.app-category.developer-tools
   icon: build/icon.png   # npm run icon (rendered from src/renderer/brand-mark.svg)
   identity: null
