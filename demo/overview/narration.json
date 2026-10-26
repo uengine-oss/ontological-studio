@@ -1,0 +1,23 @@
+[
+  {"scene": 1, "images": ["@title"], "text": "온톨로지를 만들고, 묻고, 실행하고, 앱으로 쓰는 데스크톱 스튜디오. 온톨로지컬 스튜디오의 모든 기능을 오 분 안에 둘러보겠습니다."},
+  {"scene": 2, "images": ["tut:01-home.png"], "text": "회사의 데이터는 구매 이알피와 물류 더블유엠에스, 고객 씨알엠에 흩어져 있습니다. 설치 파일 하나에 그래프 데이터베이스와 에이전트, 예제 업무 시스템이 모두 들어 있어서, 내려받자마자 이 문제를 풀어 볼 수 있습니다."},
+  {"scene": 3, "images": ["tut:10-ds-list-tab.png"], "text": "먼저 데이터소스입니다. 원천 데이터베이스를 연결하면 테이블과 컬럼이 보이고, 미리보기의 행들은 복사본이 아니라 원천을 그 자리에서 읽은 값입니다."},
+  {"scene": 4, "images": ["tut:12-ds-poline-tab.png", "tut:13-vn-form-tab.png"], "text": "테이블 하나를 가상 노드로 노출합니다. 행 하나가 노드 하나가 되고, 데이터는 한 행도 옮기지 않습니다."},
+  {"scene": 5, "images": ["tut:15-vrel-form-tab.png", "tut:16-vgraph-after-tab.png"], "text": "두 테이블의 키를 이어 관계를 만들면, 서로 다른 데이터베이스가 하나의 그래프로 이어집니다."},
+  {"scene": 6, "images": ["tut:20-portal-query-tab.png", "tut:21-portal-graph-tab.png"], "text": "포털에서 사이퍼로 묻습니다. 조인 조건 대신 관계 이름을 따라가면, 늦은 선적 두 건이 같은 협력사로 모인다는 사실이 그래프로 드러납니다."},
+  {"scene": 7, "images": ["tut:22-portal-explain-tab.png", "tut:25-portal-nl-tab.png"], "text": "익스플레인 패브릭으로 어느 원천에서 무엇이 실행됐는지 확인하고, 사이퍼를 몰라도 말로 물으면 에이전트가 질의를 만들어 시험까지 해 줍니다."},
+  {"scene": 8, "images": ["tut:24-portal-time-tab.png", "img:ontological-db/odb-concept-bitemporal.webp"], "text": "온톨로지컬 디비는 사실이 유효한 시간과 기록한 시간을 함께 남깁니다. 같은 질의를 시점만 바꿔 다시 물으면, 그때의 사실과 그때 우리가 알던 값을 구별해 볼 수 있습니다."},
+  {"scene": 9, "images": ["tut:32-build-intent-tab.png"], "text": "이제 온톨로지를 구축합니다. 기준은 두 가지입니다. 무엇에 답해야 하는지 적은 골든 퀘스천, 그리고 무엇을 해야 하는지 적은 골든 커맨드입니다."},
+  {"scene": 10, "images": ["demo:doc-build-ask:3", "demo:doc-build-ask:7"], "text": "문서 한 장을 올리면 에이전트가 개념과 관계를 설계하고, 문장 속 사실을 인스턴스로 옮겨 지도를 그립니다."},
+  {"scene": 11, "images": ["demo:doc-build-ask:8", "demo:doc-build-ask:9"], "text": "끝으로 골든 퀘스천을 직접 던져 정말 답이 나오는지 검증합니다. 만든 온톨로지를 발행할지는 사람이 정합니다."},
+  {"scene": 12, "images": ["tut:51-qa-answer-tab.png"], "text": "질의 화면에서 물으면, 관계를 따라 찾은 답과 함께 어떤 사실을 근거로 삼았는지 보여 줍니다. 그래서 믿어도 되는 답인지 바로 검산할 수 있습니다."},
+  {"scene": 13, "images": ["tut:40-systems-tab.png", "tut:41-system-erp-tab.png"], "text": "일을 시키려면 업무 시스템을 등록합니다. 오픈 에이피아이 스펙에서 기능 목록을 읽어 오고, 비밀 값은 등록 정보에 남기지 않습니다."},
+  {"scene": 14, "images": ["demo:golden-command-action:7", "demo:golden-command-action:8"], "text": "골든 커맨드를 적으면 에이전트가 시스템의 에이피아이를 살펴, 일을 하는 호출과 되돌리는 호출을 짝지은 액션을 만들고, 드라이런으로 검증합니다."},
+  {"scene": 15, "images": ["tut:52-qa-plan-tab.png", "tut:53-qa-approved-tab.png"], "text": "늦은 선적을 긴급 처리해 달라고 지시하면 계획이 먼저 올라옵니다. 대상마다 정책이 허용과 거부를 판정하고, 승인은 언제나 사람이 합니다."},
+  {"scene": 16, "images": ["tut:54-qa-executed-tab.png", "tut:55-portal-urgent-tab.png"], "text": "실행하자 물류와 구매 시스템이 차례로 호출되고, 원천을 다시 읽으면 두 선적의 우선순위가 긴급으로 바뀌어 있습니다."},
+  {"scene": 17, "images": ["tut:56-qa-cancelled-tab.png"], "text": "취소해 달라고 하면 성공한 단계를 거꾸로 되돌립니다. 지우는 것이 아니라, 실행 직전의 상태로 돌려놓는 것입니다."},
+  {"scene": 18, "images": ["tut:62-app-prompt-tab.png", "tut:65-dash-applied-tab.png"], "text": "같은 온톨로지 위에서 앱을 만듭니다. 골뱅이로 클래스를 멘션하면 위젯이 바로 놓이고, 에이전트가 낸 구성안을 사람이 적용합니다."},
+  {"scene": 19, "images": ["tut:72-code-preview-tab.png", "tut:73-code-files-tab.png"], "text": "코드 앱을 고르면 코딩 에이전트가 질의를 직접 시험하며 앱 코드를 씁니다. 말로 이어서 고치고, 앱 탭으로 열어 업무 화면처럼 씁니다."},
+  {"scene": 20, "images": ["demo:app-actions:6", "demo:app-actions:14"], "text": "온톨로지에 행위가 있으면 앱에도 행위 버튼이 생깁니다. 대시보드든 코드 앱이든, 버튼도 계획과 승인, 실행과 취소를 똑같이 거칩니다."},
+  {"scene": 21, "images": ["@end"], "text": "골든 퀘스천은 무엇을 보여 줄지를, 골든 커맨드는 무엇을 할 수 있을지를 정합니다. 유엔진 홈페이지에서 내려받고, 튜토리얼로 하나씩 따라 해 보세요."}
+]
