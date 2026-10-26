@@ -153,6 +153,19 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
   - 화면: 왼쪽 대화(질의 시험·파일 작성이 흐름, 멘션 입력으로 이어서 고치기), 오른쪽 미리보기(파일이 바뀔 때마다 다시 뜸)·파일, 「앱 탭으로 열기」
     (셸 API 가 없는 탭, `tabs.js` kind `app`). 홈의 최근 항목에도 뜬다.
   - 실측: 「협력사 리스크 보드」 2분 22초(질의 3개 시험 → 파일 3개 17 KB), 「3일 넘는 지연은 빨간 배지·맨 위에 미결 합계」 고치기 68초.
+- **액션 버튼** (온톨로지에 행위가 있으면 — `overlay/…/lite/board/WidgetActions.vue`, `patches/studio-frontend/0007`, `codeapps.js` `/codeapps/api/act/*`,
+  `resources/codeapp/runtime/og.js` `actions()`·`act()`): 골든 커맨드로 만든 액션이 대시보드와 코드 앱의 버튼이 된다. 둘 다 채팅의 계획 카드와 같은 길
+  (Studio `/api/act/*` → kinetic-action: 계획(dry-run, 대상마다 정책) → **사람 승인** → 실행 → 취소·보상)로만 업무 시스템에 닿는다.
+  - 대시보드: 발행된 액션이 있는 클래스의 위젯 머리에 「액션 N」. 누르면 오른쪽 서랍 — 액션과 그것을 만든 **골든 커맨드**, 대상 조건(차트 막대·표 행을 누른
+    대시보드 선택이 미리 채워짐, 구조화 where 만), 입력(필수 *) → 계획 카드(`KineticPlanCard` 그대로: 승인 · 실행 · 취소). 실행·취소가 끝날 때마다 위젯을
+    다시 읽어 서랍 옆 차트가 바로 바뀐다. 표 위젯의 행도 누르면 선택이 된다(같은 패치).
+  - 코드 앱: 에이전트 프롬프트에 「이 온톨로지의 액션」(대상 키 · 입력 · 골든 커맨드)이 들어가고, 규칙(`AGENTS.md` 「액션」)이 행·카드에 버튼을 달아
+    `act({ class, action, ids, params })` 로 잇게 한다. `act()` 는 SDK 가 그리는 창(계획 표 · 승인 · 실행 결과의 단계 · 취소)을 띄우고, 닫히면
+    `{ executed, cancelled }` 를 돌려줘 앱이 다시 읽는다. `/codeapps/api/act/*` 는 액션 경로 몇 개만 통과시키고, 승인·실행·취소는 브라우저 fetch
+    (`Sec-Fetch-Mode`)만 받는다 — 에이전트의 curl 은 목록·계획(dry-run)만 볼 수 있다(규칙에도 실행 경로를 시험하지 말라고 적음).
+  - 행위자: 데스크톱의 한 사람이 운영자이자 승인자다 — Studio 토큰(`lite-user`)에 예제 정책 역할(`scm_operator`)을 더했다(`kinetic.js`). 계획·승인·실행 모두 이 신원.
+  - 실측(`demo/app-actions`): S-KR-01 막대 → 허용 PO-008 · 거부 PO-003(미결 발주만) → 승인 · 실행 → ERP ON_HOLD, 차트 다시 그림 → 취소 → OPEN.
+    코드 앱 「지연 선적 조치」 102초, 행마다 「긴급 처리」 → SHP-03 WMS URGENT · ERP 독촉 → 앱이 다시 읽어 「긴급」.
 - **낮/밤 테마**: 보드는 원래 다크 고정 색 155곳이었다 → `--bd-*` 토큰(`lite-theme.css`)으로 바꿔 앱 테마를 따른다. 차트(ECharts, 캔버스라 CSS 변수를 못 읽음)는
   옵션을 만들 때 테마 색을 고르고(`charts/palette.js` `tc()`), 테마가 바뀌면 다시 그린다(`WidgetChart.vue`).
 - **백엔드 수정** (`patches/studio-backend/`): `0001` 발행 스키마의 관리용 속성(`created_at` 등) 제외·속성 조회 대체 경로(보드에 「0속성」·적재 시각 축이 나오던 것),
@@ -429,10 +442,10 @@ resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
 overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js},
-                          src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js} (온톨로지 앱)
+                          src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js, WidgetActions.vue} (온톨로지 앱)
 patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
                           0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김, 0004 보드 낮/밤 테마,
-                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱)
+                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱, 0007 위젯 액션 버튼·표 행 선택)
 patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
@@ -441,6 +454,7 @@ scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh 
 demo/doc-build-ask/       시연 영상: 문서 한 장 → 구축 → 발행 → 질의 (record.js · ElevenLabs 나레이션 · build_video.py)
 demo/golden-command-action/ 시연 영상: 골든 커맨드 → 구축 에이전트가 액션 생성·검증 → 질의 → 승인·실행 → 패브릭에서 확인 → 취소
 demo/ontology-app/        시연 영상: @멘션 → 대시보드(위젯·구성안·적용·테마) → 코드 앱(에이전트가 코드 작성·미리보기·고치기·파일·앱 탭)
+demo/app-actions/        시연 영상: 골든 퀘스천·골든 커맨드 → 위젯 「액션」 버튼(고르기·정책·승인·실행·차트 갱신·취소) → 코드 앱의 act() 버튼
 src/main/codeapps.js      코드 앱: 저장소·에이전트 턴(SSE)·읽기 전용 질의·/apps 정적 제공
 resources/codeapp/        코드 앱 규칙(AGENTS.md)·시작 틀·런타임(og.js · og.css · vue.js · echarts.min.js)
 build/icon.png            앱 아이콘 (npm run icon 으로 생성)

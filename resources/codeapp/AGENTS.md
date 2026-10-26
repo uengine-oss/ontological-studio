@@ -15,7 +15,7 @@
 - 라이브러리는 이 앱이 싣고 있는 것만 쓴다(외부 네트워크·CDN·웹폰트 금지 — 오프라인에서도 떠야 한다):
   - Vue 3 (템플릿 컴파일러 포함): `import { createApp, ref, computed, onMounted, watch } from '/apps/_runtime/vue.js'`
   - ECharts 6: `index.html` 이 `/apps/_runtime/echarts.min.js` 를 불러 전역 `echarts` 가 있다.
-  - SDK: `import { query, schema, theme, onTheme, color } from '/apps/_runtime/og.js'`
+  - SDK: `import { query, schema, theme, onTheme, color, actions, act } from '/apps/_runtime/og.js'`
   - 기본 스타일: `/apps/_runtime/og.css` — 색은 `--og-bg` `--og-panel` `--og-raised` `--og-line` `--og-fg` `--og-dim`
     `--og-mute` `--og-accent` `--og-on-accent` `--og-blue` `--og-warn` `--og-danger` `--og-ok` `--og-purple` `--og-soft`.
 
@@ -30,6 +30,25 @@
   ```
 - 이 엔진(Ontological)의 Cypher 에서 지킬 것: 노드 패턴마다 라벨을 붙인다, `head()` 와 `WHERE NOT a:Label` 은 없다,
   집계는 `count()`·`sum()`·`avg()`·`collect()`, 매개변수는 `$name`. 오류가 나면 메시지를 읽고 고친다.
+
+## 액션 — 값을 바꾸는 일은 액션 버튼으로만
+
+프롬프트의 「이 온톨로지의 액션」에 클래스의 액션이 있으면, 그 클래스의 행·카드에 **액션 버튼**을 단다
+(예: 지연 선적 표의 각 행에 「긴급 처리」, 미결 발주 목록에 「보류」). 버튼은 SDK 로만 연결한다:
+
+```js
+import { actions, act } from '/apps/_runtime/og.js'
+const out = await act({ class: 'Shipment', action: 'expediteShipment', ids: [row.shipment_no], params: { reason: '생산 차질 우려' } })
+if (out.executed) await load()   // 창이 닫히면 돌아온다 — 실행·취소했으면 데이터를 다시 읽는다
+```
+
+- `act()` 가 계획(대상마다 정책의 허용·거부와 사유) → **사람의 승인** → 실행 → 결과 → 취소(되돌리기) 창을 띄운다.
+  승인·실행·취소는 그 창에서 사람이 누른다. 앱이 대신 누르거나 창을 흉내 내지 않는다.
+- `ids` 는 그 액션의 「대상 키」 값이다(프롬프트에 적혀 있다). 여러 행을 골라 한 번에 넘겨도 된다.
+  필수 입력(`*`)을 앱이 모르면 `params` 에서 빼 둔다 — 창이 입력란을 보여 준다.
+- `await actions('Shipment')` 로 버튼을 그릴지 정할 수 있다(액션 실행기가 꺼져 있으면 빈 배열 → 버튼을 숨긴다).
+- 업무 시스템 API·`/codeapps/api/act/*` 를 앱 코드에서 직접 부르지 않는다. 너(에이전트)도 계획·승인·실행을 curl 로
+  시험하지 않는다 — 실제 업무 시스템이 바뀐다. 시험은 `curl -s {{ACTIONS_URL}}` 로 목록만 본다.
 
 ## 화면
 

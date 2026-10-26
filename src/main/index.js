@@ -151,7 +151,7 @@ async function boot() {
   const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
   // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
   codeapps = createCodeApps({
-    dir: path.join(userData, 'codeapps'), driver: () => driver, graph: pg.GRAPH, webPort: ports.web, log,
+    dir: path.join(userData, 'codeapps'), driver: () => driver, graph: pg.GRAPH, webPort: ports.web, backendPort: ports.backend, log,
     runtimeDir: path.join(rt.resources, 'codeapp', 'runtime'), templateDir: path.join(rt.resources, 'codeapp', 'template'),
     rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
     spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, kineticEnv, path.join(rt.resources, 'code_app_turn.py')),

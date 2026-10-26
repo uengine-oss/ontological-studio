@@ -1,0 +1,116 @@
+diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+--- a/src/features/board/BoardPanel.vue	2026-10-26 09:41:36
++++ b/src/features/board/BoardPanel.vue	2026-10-26 09:52:56
+@@ -80,6 +80,9 @@
+               <span class="widget-kind">{{ w.widget_kind }}</span>
+               <button class="widget-at" title="AI 입력창에 이 위젯을 멘션" :data-testid="'mention-' + w.class_name"
+                       @click.stop="mentionWidget(w)">@</button>
++              <button v-if="actionsOf(w.class_name).length" class="widget-act" :data-testid="'actions-' + w.class_name"
++                      :title="actionsOf(w.class_name).length + '개 액션 — 계획 · 승인 · 실행 · 취소'"
++                      @click.stop="openActions(w)">액션 {{ actionsOf(w.class_name).length }}</button>
+               <!-- 잘렸으면 반드시 말한다 (FR-034). 숨기고 그리지 않는다. -->
+               <span v-if="badgeOf(w.id)" class="widget-badge" :data-testid="'badge-' + w.class_name">
+                 {{ badgeOf(w.id) }}
+@@ -128,6 +131,17 @@
+       />
+     </aside>
+ 
++    <WidgetActions
++      v-if="actionDialog"
++      :class-name="actionDialog.class_name"
++      :actions="actionsOf(actionDialog.class_name)"
++      :properties="(profiles[actionDialog.class_name] && profiles[actionDialog.class_name].properties) || []"
++      :selection="selection"
++      :api-base="apiBase"
++      @changed="onActionsChanged"
++      @close="onActionsClosed"
++    />
++
+     <div v-if="exportResult" class="diff-modal" data-testid="export-modal">
+       <div class="diff-card">
+         <h4>Superset 내보내기</h4>
+@@ -163,6 +177,7 @@
+ import { displayName } from './label.js'
+ import { useBoard } from './useBoard.js'
+ import CodeAppView from '../../lite/board/CodeAppView.vue'
++import WidgetActions from '../../lite/board/WidgetActions.vue'
+ import { createApp as createCodeApp, startTurn as startCodeTurn } from '../../lite/board/codeapps.js'
+ import { candidatesFor, classesToAdd, nodeFromDrop, parseRef, resourceBlock, widgetNode, withoutMentions } from '../../lite/board/mentions.js'
+ 
+@@ -201,7 +216,37 @@
+ const codeAppId = ref('')
+ const codeRefresh = ref(0)
+ let grid = null
++//: 클래스별 발행된 액션 (kinetic-action 이 이 화면의 신원에게 보여 주는 것). 액션 버튼이 여기서 나온다.
++const classActions = ref({})
++const actionDialog = ref(null)
++const actionsOf = (cls) => classActions.value[cls] || []
+ 
++async function loadActions() {
++  try {
++    const res = await fetch(`${props.apiBase || ''}/api/act/actions`)
++    if (!res.ok) return
++    const by = {}
++    for (const a of await res.json()) (by[a.class] = by[a.class] || []).push(a)
++    classActions.value = by
++  } catch { /* 액션 실행기가 없으면 버튼도 없다 */ }
++}
++
++function openActions(w) {
++  selectedId.value = w.id
++  actionDialog.value = { class_name: w.class_name }
++}
++
++// 실행·취소가 끝났다 — 원천이 바뀌었으니 위젯을 다시 읽는다(서랍은 열어 둔 채).
++async function onActionsChanged({ status } = {}) {
++  await runAll()
++  say(status === 'compensated' ? '취소(보상)를 반영해 위젯을 다시 읽었습니다.' : '액션 결과를 반영해 위젯을 다시 읽었습니다.')
++}
++
++async function onActionsClosed({ planned } = {}) {
++  actionDialog.value = null
++  if (planned) await runAll()
++}
++
+ /** 필터로 쓸 만한 속성 — 기간(temporal)과 범주. 고유값이 너무 많으면 뺀다. */
+ const filterCandidates = computed(() => {
+   const out = []
+@@ -305,6 +350,7 @@
+ async function reload() {
+   await board.loadHealth()
+   await board.loadClasses()
++  await loadActions()
+ }
+ 
+ onMounted(async () => {
+@@ -906,6 +952,9 @@
+ .widget-at { font-size: 11px; line-height: 1; padding: 1px 5px; border-radius: 4px; cursor: pointer;
+   border: 1px solid var(--bd-line-2); background: transparent; color: var(--bd-fg-mute); }
+ .widget-at:hover { color: var(--og-accent); border-color: var(--accent-line); }
++.widget-act { font-size: 11px; line-height: 1; padding: 2px 7px; border-radius: 10px; cursor: pointer; white-space: nowrap;
++  border: 1px solid var(--bd-accent); background: transparent; color: var(--bd-accent); font-weight: 600; }
++.widget-act:hover { background: var(--bd-accent); color: var(--bd-bg); }
+ .widget-badge { margin-left: auto; font-size: 9px; padding: 1px 6px; border-radius: 3px;
+   background: rgba(246,189,22,0.18); color: var(--bd-warn); }
+ .widget-badge.ctx { margin-left: 4px; background: rgba(90,216,166,0.16); color: var(--bd-ok); }
+diff -ruN a/src/features/board/WidgetChart.vue b/src/features/board/WidgetChart.vue
+--- a/src/features/board/WidgetChart.vue	2026-10-26 09:48:38
++++ b/src/features/board/WidgetChart.vue	2026-10-26 09:48:38
+@@ -20,7 +20,9 @@
+           <tr><th v-for="c in outcome.columns" :key="c">{{ c }}</th></tr>
+         </thead>
+         <tbody>
+-          <tr v-for="(row, i) in outcome.rows" :key="i">
++          <!-- 행을 누르면 그 행이 대시보드의 선택이 된다(차트 요소 클릭과 같은 길) — 액션의 대상으로도 쓰인다 -->
++          <tr v-for="(row, i) in outcome.rows" :key="i" class="wt-row" :data-testid="'row-' + i"
++              @click="emit('element-click', { widgetId: widget.id, target: 'series', name: String(Object.values(row)[0] ?? ''), dataIndex: i })">
+             <td v-for="c in outcome.columns" :key="c">{{ cell(row[c]) }}</td>
+           </tr>
+         </tbody>
+@@ -128,4 +130,6 @@
+   text-align: left; padding: 6px 8px; font-weight: 500; }
+ .widget-table td { padding: 5px 8px; color: var(--bd-fg-2);
+   border-top: 1px solid var(--bd-line-faint); white-space: nowrap; }
++.wt-row { cursor: pointer; }
++.wt-row:hover td { background: var(--bd-raised); }
+ </style>

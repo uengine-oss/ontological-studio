@@ -109,6 +109,18 @@
   (`gh repo edit uengine-oss/ontological-studio --visibility public --accept-visibility-change-consequences`). 바꾸면 릴리스 저장소는 없애도 된다.
 - 웹사이트(uengine-new.github.io): `contents/ontologystudio.html` 제품 내용을 이 앱 기준으로 교체, Ontological DB 소개 페이지 추가.
 
+### 7차 — 앱의 액션 버튼 (2026-10-26)
+- 사용자: "바이브로 생성되는 앱과 온톨로지 앱은 온톨로지에 행위가 있다면 행위 버튼도 연결될 수 있다. 영상 찍고 추가한다." + 골든 퀘스천·골든 커맨드 두 개념을 영상 제목·설명에 함께.
+- 대시보드: 위젯 머리 「액션 N」 → 오른쪽 서랍(`WidgetActions.vue`, 패치 `0007`): 액션 + 그것을 만든 골든 커맨드, 대상(대시보드 선택이 미리 채워짐), 입력 →
+  `KineticPlanCard` 로 승인·실행·취소. 실행·취소가 끝나면 위젯을 다시 읽는다. 표 위젯의 행 클릭도 선택이 된다.
+- 코드 앱: `og.js` `actions()`·`act()`(SDK 가 그리는 확인 창), `codeapps.js` `/codeapps/api/act/*`(허용 경로만, 승인·실행·취소는 브라우저 fetch 만),
+  에이전트 프롬프트에 액션·골든 커맨드, `AGENTS.md` 「액션」 규칙(버튼은 act() 로, 실행 경로는 시험 금지).
+- **행위자 결정**: Studio 토큰(`lite-user`)에 `scm_operator` 를 더했다 — 이 화면의 사람이 계획·승인·실행을 모두 한다(데스크톱 단일 사용자). 이전에는 화면에서
+  액션 목록이 비어 있었다(정책 역할 없음). 여러 사람·SSO 가 생기면 요청자 토큰으로 바꿔야 한다(Studio api.py 의 TODO(SSO) 와 같은 자리).
+- 영상 `demo/app-actions/out/ontological-studio-앱-액션-버튼.mp4`(3:41, 안치윤) + `youtube.txt`(제목·설명·챕터). **YouTube 업로드는 사용자가 한다.**
+- 개발 실행으로 검증(새 데이터 폴더, Playwright Electron). 패키지(`npm run dist`)·Windows CI 는 이번에 다시 만들지 않았다 — 다음 릴리스 때 반영된다.
+- 남은 것: 승인 화면이 실행자와 같은 사람(분리 없음). `act()` 의 브라우저 판정은 헤더 하나라 의도적 우회까지 막지는 못한다(에이전트 규칙 + 사람 승인이 실제 방어선).
+
 ## 3. 소스 출처 (재빌드 시 기준)
 
 | 구성 | 경로 | 브랜치 / 커밋 (작성 시점) |

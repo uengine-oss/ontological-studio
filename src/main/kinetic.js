@@ -95,7 +95,9 @@ function studioEnv(ports, sec) {
   return {
     KINETIC_URL: `http://127.0.0.1:${ports.kinetic}`,
     KINETIC_MCP_URL: `http://127.0.0.1:${ports.kinetic}/mcp/`,
-    KINETIC_STUDIO_TOKEN: token(sec, 'lite-user', ['kinetic_admin', 'kinetic_approver']),
+    // The desktop's one person is also the operator: the dashboard's and the code apps' action
+    // buttons plan with this token, so it carries the role the sample policies ask for.
+    KINETIC_STUDIO_TOKEN: token(sec, 'lite-user', ['kinetic_admin', 'kinetic_approver', ...ROLE_CATALOG.map((r) => r.role)]),
     KINETIC_AGENT_TOKEN: token(sec, 'lite-agent', ['scm_operator']),
     KINETIC_ROLE_CATALOG: JSON.stringify(ROLE_CATALOG),
   }

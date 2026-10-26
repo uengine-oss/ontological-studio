@@ -14,6 +14,9 @@
 //   /codeapps/api/apps/<id>/file?path=      source of one file
 //   /codeapps/api/query           POST {cypher, params} → {columns, rows}
 //   /codeapps/api/schema          GET classes · properties · relationships
+//   /codeapps/api/act/*           the ontology's actions, through Studio's action proxy (/api/act/*):
+//                                 actions · plans · plans/by-ids · plan · approve · execute · run · compensate.
+//                                 og.js act() renders the plan → approval → result → 취소 dialog.
 //   /apps/_runtime/*              og.js · og.css · vue.js · echarts.min.js
 //   /apps/<id>/*                  the app itself (preview iframe and app tabs)
 const fs = require('fs')
@@ -60,7 +63,7 @@ function plain(v) {
   return v
 }
 
-function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, log }) {
+function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, log }) {
   fs.mkdirSync(dir, { recursive: true })
   const running = new Map() // id → { events: [], done, listeners: Set, child }
 
@@ -146,12 +149,86 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return m ? m[2] : null
   }).filter(Boolean))
 
+  // ── actions (kinetic) ────────────────────────────────────────────────
+  // An app never reaches a business system itself. It asks Studio's action proxy — the same path as
+  // the chat's plan card: plan (dry-run, policy per target) → a person's approval → execute →
+  // compensate. Only the routes below pass; approve · execute · compensate also need a browser's
+  // fetch (Sec-Fetch-Mode), so the coding agent's curl can look at actions and plans but not run them.
+  const ACT = [
+    ['GET', /^\/act\/health$/, () => '/api/act/health', false],
+    ['GET', /^\/act\/actions$/, (u) => `/api/act/actions${u.searchParams.get('class') ? `?class_name=${encodeURIComponent(u.searchParams.get('class'))}` : ''}`, false],
+    ['POST', /^\/act\/plans$/, () => '/api/act/plans', false],
+    ['POST', /^\/act\/plans\/by-ids$/, () => '/api/act/plans/by-ids', false],
+    ['GET', /^\/act\/plans\/([\w-]+)$/, (u, m) => `/api/act/plans/${m[1]}`, false],
+    ['POST', /^\/act\/plans\/([\w-]+)\/approve$/, (u, m) => `/api/act/plans/${m[1]}/approve`, true],
+    ['POST', /^\/act\/plans\/([\w-]+)\/execute$/, (u, m) => `/api/act/plans/${m[1]}/execute`, true],
+    ['GET', /^\/act\/runs\/([\w-]+)$/, (u, m) => `/api/act/runs/${m[1]}`, false],
+    ['POST', /^\/act\/runs\/([\w-]+)\/compensate$/, (u, m) => `/api/act/runs/${m[1]}/compensate`, true],
+  ]
+
+  /** Adds each action's golden command (the build brief's sentence it realizes) from Studio's definitions. */
+  async function withGolden(list) {
+    const golden = {}
+    for (const cls of [...new Set(list.map((a) => a.class))]) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${backendPort}/api/schema/classes/${encodeURIComponent(cls)}/actions`)
+        for (const d of ((r.ok && (await r.json()).actions) || [])) if (d.golden_command) golden[`${d.class}.${d.name}`] = d.golden_command
+      } catch { /* 정의를 못 읽어도 액션은 쓴다 */ }
+    }
+    return list.map((a) => ({ ...a, golden_command: golden[`${a.class}.${a.action}`] || '' }))
+  }
+
+  async function act(req, res, url) {
+    if (url.pathname === '/act/actions' && req.method === 'GET') {
+      const cls = url.searchParams.get('class') || ''
+      return json(res, 200, (await actionList()).filter((a) => !cls || a.class === cls))
+    }
+    for (const [method, re, to, person] of ACT) {
+      const m = re.exec(url.pathname)
+      if (!m || req.method !== method) continue
+      if (person && !req.headers['sec-fetch-mode']) return json(res, 403, { error: '승인·실행·취소는 앱 화면에서 사람이 눌러야 합니다.' })
+      if (!backendPort) return json(res, 503, { error: '액션 실행기에 연결되지 않았습니다.' })
+      const init = { method, headers: { 'content-type': 'application/json' } }
+      if (method === 'POST') init.body = JSON.stringify(await body(req))
+      try {
+        const r = await fetch(`http://127.0.0.1:${backendPort}${to(url, m)}`, init)
+        res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8' })
+        return res.end(await r.text())
+      } catch (e) {
+        return json(res, 502, { error: `액션 실행기에 닿지 못했습니다: ${e.message}` })
+      }
+    }
+    return json(res, 404, { error: '없는 액션 경로입니다.' })
+  }
+
+  /** Published actions, for the agent's prompt (empty when the action layer is off). */
+  async function actionList() {
+    if (!backendPort) return []
+    try {
+      const r = await fetch(`http://127.0.0.1:${backendPort}/api/act/actions`)
+      return r.ok ? await withGolden(await r.json()) : []
+    } catch { return [] }
+  }
+
+  function actionBlock(list) {
+    if (!list.length) return ''
+    const lines = ['', '## 이 온톨로지의 액션 — 앱에 버튼으로 연결할 수 있다 (CLAUDE.md 「액션」)']
+    for (const a of list) {
+      const ps = Object.entries((a.parameters && a.parameters.properties) || {})
+        .map(([k, v]) => `${k}${((a.parameters.required || []).includes(k)) ? '*' : ''}(${v.description || v.type || ''})`)
+      lines.push(`- ${a.class}.${a.action} — ${a.description}\n    대상 키: ${a.key_property} · 입력: ${ps.join(', ') || '없음'}`
+        + (a.golden_command ? `\n    골든 커맨드: “${a.golden_command}”` : ''))
+    }
+    return lines.join('\n') + '\n'
+  }
+
   async function create({ name, text, resources }) {
     const id = `app-${crypto.randomBytes(4).toString('hex')}`
     const root = appDir(id)
     fs.mkdirSync(root, { recursive: true })
     for (const f of fs.readdirSync(templateDir)) fs.copyFileSync(path.join(templateDir, f), path.join(root, f))
     const rules = fs.readFileSync(rulesFile, 'utf8').replace(/\{\{QUERY_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/query`)
+      .replace(/\{\{ACTIONS_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/act/actions`)
     fs.writeFileSync(path.join(root, 'CLAUDE.md'), rules)   // Claude Code reads it from the working folder
     fs.writeFileSync(path.join(root, 'AGENTS.md'), rules)   // Codex too
     const now = new Date().toISOString()
@@ -165,10 +242,10 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     if (running.get(id) && !running.get(id).done) throw Object.assign(new Error('에이전트가 아직 일하는 중입니다.'), { status: 409 })
     const meta = readMeta(id)
     const first = meta.turns.length === 0
-    return schema().catch((e) => ({ classes: [], relationships: [], error: e.message })).then((s) => {
+    return Promise.all([schema().catch((e) => ({ classes: [], relationships: [], error: e.message })), actionList()]).then(([s, actions]) => {
       const prompt = first
         ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources),
-           '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), '',
+           '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), '',
            '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 curl 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. 진행 설명과 보고는 한국어로 씁니다.'].join('\n')
         : [text, resourceBlock(resources), '', '(같은 앱을 고칩니다. 바뀐 질의는 curl 로 다시 시험하세요. 말과 보고는 한국어로.)'].join('\n')
       const turn = { text, resources: resources || [], started_at: new Date().toISOString(), events: [], done: false, listeners: new Set() }
@@ -252,6 +329,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         try { return json(res, 200, await read(cypher, params || {})) } catch (e) { return json(res, 400, { error: String(e.message || e).replace(/^.*?ERROR:\s*/s, '').slice(0, 600) }) }
       }
       if (url.pathname === '/schema') return json(res, 200, await schema())
+      if (url.pathname.startsWith('/act/')) return act(req, res, url)
       if (parts[0] !== 'apps') return json(res, 404, { error: 'not found' })
       if (parts.length === 1) {
         if (req.method === 'POST') {

@@ -50,3 +50,42 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 code, pre, .og-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* og.js act() — 액션 창(계획 → 승인 → 실행 → 취소). 앱 스타일과 섞이지 않게 og-act- 접두사만 쓴다. */
+.og-act { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.5); font: 14px/1.55 -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', Roboto, sans-serif; }
+.og-act-card { width: min(720px, 92vw); max-height: 86vh; overflow: auto; padding: 18px 20px; border-radius: 12px;
+  background: var(--og-panel); color: var(--og-fg); border: 1px solid var(--og-line-2); box-shadow: var(--og-shadow); }
+.og-act-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.og-act-head b { font-size: 16px; }
+.og-act-head code { font-size: 12px; color: var(--og-accent); }
+.og-act-x { margin-left: auto; border: 0; background: none; color: var(--og-mute); font-size: 22px; cursor: pointer; }
+.og-act-dim { color: var(--og-dim); font-size: 13px; margin: 4px 0 10px; }
+.og-act-sec { margin: 10px 0; font-size: 13px; }
+.og-act-sec code, .og-act-table code { font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--og-raised); }
+.og-act-label { font-size: 12px; font-weight: 600; color: var(--og-dim); margin-bottom: 6px; }
+.og-act-param { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.og-act-param span { width: 130px; color: var(--og-dim); font-size: 13px; }
+.og-act-param b { color: var(--og-danger); }
+.og-act input { flex: 1; font: inherit; font-size: 13px; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--og-line-2);
+  background: var(--og-bg); color: var(--og-fg); }
+.og-act-meta { margin: 12px 0 6px; font-size: 13px; color: var(--og-dim); }
+.og-act-meta b { color: var(--og-fg); }
+.og-act-meta b.warn { color: var(--og-warn); }
+.og-act-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.og-act-table th, .og-act-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--og-line); }
+.og-act-table th { color: var(--og-mute); font-weight: 600; font-size: 12px; }
+.og-act-table tr.denied td { color: var(--og-mute); }
+.og-act-step { display: inline-block; font-size: 12px; padding: 1px 6px; border-radius: 10px; background: var(--og-raised); }
+.og-act-step.s-succeeded { color: var(--og-ok); }
+.og-act-step.s-failed { color: var(--og-danger); }
+.og-act-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.og-act-foot .og-act-note { flex: 1; }
+.og-act-foot button { font: inherit; font-size: 13px; padding: 7px 14px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--og-line-2); background: var(--og-raised); color: var(--og-fg); }
+.og-act-foot button.primary { background: var(--og-accent); border-color: var(--og-accent); color: var(--og-on-accent); font-weight: 600; }
+.og-act-foot button.danger { border-color: var(--og-danger); color: var(--og-danger); }
+.og-act-foot button:disabled { opacity: 0.5; cursor: default; }
+.og-act-err { color: var(--og-danger); font-size: 13px; margin: 10px 0 0; white-space: pre-wrap; }
+.og-act-gc { font-size: 13px; color: var(--og-dim); margin: 0 0 8px; padding: 6px 10px; border-left: 3px solid var(--og-accent); background: var(--og-soft); border-radius: 0 6px 6px 0; }
+.og-act-gc em { font-style: normal; font-weight: 600; color: var(--og-accent); margin-right: 4px; }
