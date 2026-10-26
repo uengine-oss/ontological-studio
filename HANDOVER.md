@@ -119,6 +119,10 @@
   액션 목록이 비어 있었다(정책 역할 없음). 여러 사람·SSO 가 생기면 요청자 토큰으로 바꿔야 한다(Studio api.py 의 TODO(SSO) 와 같은 자리).
 - 영상 `demo/app-actions/out/ontological-studio-앱-액션-버튼.mp4`(3:41, 안치윤) + `youtube.txt`(제목·설명·챕터). **YouTube 업로드는 사용자가 한다.**
 - 개발 실행으로 검증(새 데이터 폴더, Playwright Electron). 패키지(`npm run dist`)·Windows CI 는 이번에 다시 만들지 않았다 — 다음 릴리스 때 반영된다.
+- **0.1.1 릴리스 (2026-10-26)**: `package.json` 0.1.1 → `scripts/build-frontend.sh` + `npm run dist`(macOS), main 푸시로 Windows CI(run 40256184729, 패키지 E2E 통과).
+  macOS 패키지는 새 데이터 폴더로 `scripts/e2e.js` 통과 + 위젯 「액션 1」·`/codeapps/api/act/actions` 200 확인. `uengine-oss/ontological-studio-releases` v0.1.1(Latest)에
+  `Ontological-Studio-mac-arm64.dmg`·`Ontological-Studio-Setup-win-x64.exe` — 웹사이트의 `releases/latest/download/…` 링크가 그대로 새 판을 가리킨다.
+- **한눈에 보기 영상** `demo/overview/`(3:26, 21장면, 실제 캡처 재사용 — README). 튜토리얼 사이트 https://www.uengine.org/docs/ontological-studio/ (원본 uengine-new.github.io `tools/os-docs/`).
 - 남은 것: 승인 화면이 실행자와 같은 사람(분리 없음). `act()` 의 브라우저 판정은 헤더 하나라 의도적 우회까지 막지는 못한다(에이전트 규칙 + 사람 승인이 실제 방어선).
 
 ## 3. 소스 출처 (재빌드 시 기준)
