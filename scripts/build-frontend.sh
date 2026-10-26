@@ -17,6 +17,8 @@ for p in "$ROOT"/patches/studio-frontend/*.patch; do
   ( cd "$FB" && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }
 done
 # Same-origin (/api proxied by the shell), graph console = Ontological portal.
-( cd "$FB" && { [ -d node_modules/vite ] || npm ci --no-audit --no-fund >/dev/null; } \
+# npm 10 rejects the lock file (written by npm 11, which leaves out the optional peers of
+# @napi-rs/wasm-runtime) — then resolve it in the build copy; the next rsync restores the original.
+( cd "$FB" && { [ -d node_modules/vite ] || npm ci --no-audit --no-fund >/dev/null 2>&1 || npm install --no-audit --no-fund >/dev/null; } \
    && VITE_API_BASE= VITE_GRAPH_CONSOLE=ontological VITE_PORTAL_GRAPH=ontology npx vite build --outDir "$ROOT/runtime/frontend" --emptyOutDir >/dev/null )
 du -sh "$ROOT/runtime/frontend"

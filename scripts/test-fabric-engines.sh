@@ -40,9 +40,10 @@ docker exec -i lite-test-mysql mysql -uroot -p"$MYSQL_PW" --default-character-se
 for i in $(seq 1 120); do docker logs lite-test-oracle 2>&1 | grep -q "DATABASE IS READY TO USE" && break; sleep 3; done
 docker exec -i -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 lite-test-oracle sqlplus -s "qms/$ORA_PW@//localhost/FREEPDB1" < "$F/oracle.sql" >/dev/null
 # no sqlcmd in Azure SQL Edge: Microsoft's tools image runs it against the published port
-for i in $(seq 1 40); do
-  docker run --rm -v "$F:/w" mcr.microsoft.com/mssql-tools /opt/mssql-tools/bin/sqlcmd -S host.docker.internal,14330 -U sa \
-    -P "$MSSQL_PW" -v PW="$MSSQL_PW" -i /w/sqlserver.sql >/dev/null 2>&1 && break
+# PW goes in through the environment: sqlcmd -v rejects values with '!' (the generated passwords end in one)
+for i in $(seq 1 120); do   # SQL Server takes minutes to come up on Intel Macs
+  docker run --rm -e PW="$MSSQL_PW" -v "$F:/w" mcr.microsoft.com/mssql-tools /opt/mssql-tools/bin/sqlcmd -S host.docker.internal,14330 -U sa \
+    -P "$MSSQL_PW" -i /w/sqlserver.sql >/dev/null 2>&1 && break
   sleep 3
 done
 echo "servers ready"

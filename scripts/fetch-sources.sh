@@ -7,6 +7,11 @@ source "$(dirname "$0")/env.sh"
 FABRIC="${ONTOLOGICAL_FABRIC_SRC:-/Users/uengine/ontological-fabric}"
 STUDIO_OG="${ONTOLOGICAL_COMPAT_SRC:-/Users/uengine/ontologic/ontology-studio/ontological-db}"
 rm -rf "$ROOT/vendor/ontological"; mkdir -p "$ROOT/vendor/ontological"
+if [ ! -d "$FABRIC" ] && [ -d "$ROOT/sources/ontological/engine" ]; then
+  # no access to the original checkouts: sources/ is the same tree, compat fix and patches included
+  cp -R "$ROOT/sources/ontological/." "$ROOT/vendor/ontological/"
+  echo "vendor/ontological <- sources/ontological (snapshot)"; exit 0
+fi
 ( cd "$FABRIC" && git archive HEAD ) | tar -x -C "$ROOT/vendor/ontological"
 ( cd "$STUDIO_OG" && git format-patch -1 9b88b3a --stdout ) > "$ROOT/vendor/neo4j-compat-fixes.patch"
 ( cd "$ROOT/vendor/ontological" && git apply --whitespace=nowarn ../neo4j-compat-fixes.patch )

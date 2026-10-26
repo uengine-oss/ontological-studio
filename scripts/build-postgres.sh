@@ -23,7 +23,7 @@ fi
 if [ ! -f "$PG_PREFIX/share/postgresql/extension/vector.control" ]; then
   rm -rf "$SRC/pgvector-$PGVECTOR_VERSION"; tar -xzf "$CACHE/dl/pgvector-$PGVECTOR_VERSION.tar.gz" -C "$SRC"
   cd "$SRC/pgvector-$PGVECTOR_VERSION"
-  # OPTFLAGS="" : no -march=native, so the binary runs on any Apple Silicon.
+  # OPTFLAGS="" : no -march=native, so the binary runs on any Mac of that architecture.
   make -s PG_CONFIG="$PG_PREFIX/bin/pg_config" OPTFLAGS=""
   make -s PG_CONFIG="$PG_PREFIX/bin/pg_config" install
 fi
