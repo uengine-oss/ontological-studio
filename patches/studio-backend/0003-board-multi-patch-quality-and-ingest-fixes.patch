@@ -1,0 +1,514 @@
+diff --git a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+index baefedc..bf3ba87 100644
+--- a/backend/src/modules/agent_session/session_store.py
++++ b/backend/src/modules/agent_session/session_store.py
+@@ -746,8 +746,11 @@ def get_schema(schema_id: str) -> dict[str, Any] | None:
+     }
+ 
+ 
+-def get_schema_by_name(name: str) -> dict[str, Any] | None:
+-    """Return a schema by name (exact match first, then partial/LIKE fallback)."""
++def get_schema_by_name(name: str, exact: bool = False) -> dict[str, Any] | None:
++    """Return a schema by name (exact match first, then partial/LIKE fallback).
++
++    ``exact=True`` skips the fallback — for writes, where a near miss would
++    change a different schema."""
+ 
+     _ensure_schema_tables()
+     conn = _get_conn()
+@@ -755,7 +758,7 @@ def get_schema_by_name(name: str) -> dict[str, Any] | None:
+     row = conn.execute(
+         "SELECT id FROM ontology_schemas WHERE name = ?", (name,),
+     ).fetchone()
+-    if not row:
++    if not row and not exact:
+         # Partial match: schema name contains the query or query contains schema name
+         row = conn.execute(
+             "SELECT id FROM ontology_schemas WHERE name LIKE ? ORDER BY updated_at DESC LIMIT 1",
+@@ -778,7 +781,11 @@ def add_class_to_schema(
+     schema_id: str, class_name: str,
+     description: str = "", properties_json: str = "[]",
+ ) -> None:
+-    """Add or update a class in a schema."""
++    """Add or update a class in a schema.
++
++    An empty description or property list keeps what the class already has —
++    callers that only register a class name (batch_ingest) must not blank its
++    definition."""
+ 
+     _ensure_schema_tables()
+     conn = _get_conn()
+@@ -787,7 +794,10 @@ def add_class_to_schema(
+         "INSERT INTO schema_classes (schema_id, class_name, description, properties, created_at) "
+         "VALUES (?, ?, ?, ?, ?) "
+         "ON CONFLICT(schema_id, class_name) DO UPDATE SET "
+-        "description = excluded.description, properties = excluded.properties",
++        "description = CASE WHEN excluded.description <> '' THEN excluded.description "
++        "ELSE schema_classes.description END, "
++        "properties = CASE WHEN excluded.properties NOT IN ('', '[]') THEN excluded.properties "
++        "ELSE schema_classes.properties END",
+         (schema_id, class_name, description, properties_json, now),
+     )
+     conn.execute(
+@@ -855,7 +865,10 @@ def add_relationship_to_schema(
+         "(schema_id, name, from_class, to_class, description, properties, created_at) "
+         "VALUES (?, ?, ?, ?, ?, ?, ?) "
+         "ON CONFLICT(schema_id, name, from_class, to_class) DO UPDATE SET "
+-        "description = excluded.description, properties = excluded.properties",
++        "description = CASE WHEN excluded.description <> '' THEN excluded.description "
++        "ELSE schema_relationships.description END, "
++        "properties = CASE WHEN excluded.properties NOT IN ('', '[]') THEN excluded.properties "
++        "ELSE schema_relationships.properties END",
+         (schema_id, name, from_class, to_class, description, properties_json, now),
+     )
+     conn.execute(
+diff --git a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
+index 899de76..c329eca 100644
+--- a/backend/src/modules/board/ask.py
++++ b/backend/src/modules/board/ask.py
+@@ -116,8 +116,8 @@ def _context_block(spec: DashboardSpec, graph_map: dict, profiles: dict,
+     )
+ 
+ 
+-def _extract_json(text: str) -> dict | None:
+-    """모델이 코드 펜스나 설명을 섞어도 JSON 을 건진다. 없으면 None.
++def _extract_all_json(text: str) -> list[dict]:
++    r"""모델이 코드 펜스나 설명을 섞어도 JSON 객체를 **모두** 건진다. 없으면 빈 목록.
+ 
+     **정규식으로 자르지 않는다.** `\{.*?\}` 는 비탐욕적이라 중첩 객체의 **첫** `}` 에서
+     끊긴다 — `{"patch":[{"op":"set","value":[{"property":"x"}]}]}` 에서
+@@ -131,12 +131,16 @@ def _extract_json(text: str) -> dict | None:
+     행동이고, 그때는 산문으로 답한다.
+     """
+ 
++    found: list[dict] = []
+     if not text:
+-        return None
++        return found
+ 
+-    for start in range(len(text)):
++    start = 0
++    while start < len(text):
+         if text[start] != "{":
++            start += 1
+             continue
++        end = None
+         depth = 0
+         in_string = False
+         escaped = False
+@@ -162,10 +166,39 @@ def _extract_json(text: str) -> dict | None:
+                     except ValueError:
+                         break          # 이 시작점은 아니다. 다음 `{` 부터 다시
+                     if isinstance(parsed, dict):
+-                        return parsed
++                        found.append(parsed)
++                        end = i
+                     break
+-        # 균형이 안 맞으면 다음 여는 괄호를 시도한다
+-    return None
++        # 찾았으면 그 객체 뒤에서, 균형이 안 맞으면 다음 여는 괄호에서 다시
++        start = end + 1 if end is not None else start + 1
++    return found
++
++
++def _extract_json(text: str) -> dict | None:
++    """첫 JSON 객체. 없으면 None."""
++
++    found = _extract_all_json(text)
++    return found[0] if found else None
++
++
++def _patch_blocks(text: str) -> list[dict]:
++    """응답 속 `{"patch": [...]}` 블록들 (Ontological Studio 패치).
++
++    에이전트는 요청마다 패치를 따로 냅니다 (스킬: "여러 요청을 한 패치에 몰아넣지 마세요").
++    첫 블록만 집으면 두 번째 요청이 소리 없이 사라진다. 스트림은 같은 답을 중간 텍스트와
++    마지막 result 로 두 번 담으므로 같은 블록은 한 번만 센다.
++    """
++
++    blocks, seen = [], set()
++    for obj in _extract_all_json(text):
++        if "patch" not in obj:
++            continue
++        key = json.dumps(obj, sort_keys=True, ensure_ascii=False)
++        if key in seen:
++            continue
++        seen.add(key)
++        blocks.append(obj)
++    return blocks
+ 
+ 
+ def _call_cli(system: str, user: str) -> str:
+@@ -273,6 +306,7 @@ def stream_cli(system: str, user: str):
+     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, bufsize=1)
+     collected: list[str] = []
++    final_result = ""
+     try:
+         for line in proc.stdout:
+             line = line.rstrip("\n")
+@@ -307,7 +341,8 @@ def stream_cli(system: str, user: str):
+                 if event.get("is_error"):
+                     yield "error", {"message": str(event.get("result"))[:400]}
+                 elif event.get("result"):
+-                    collected.append(str(event["result"]))
++                    final_result = str(event["result"])
++                    collected.append(final_result)
+     finally:
+         proc.stdout.close()
+         code = proc.wait()
+@@ -316,7 +351,7 @@ def stream_cli(system: str, user: str):
+ 
+     if code != 0:
+         raise AskUnavailable(f"CLI 에이전트가 실패했습니다 (exit {code}): {err[:300]}")
+-    yield "final", {"text": "\n".join(collected)}
++    yield "final", {"text": "\n".join(collected), "result": final_result}
+ 
+ 
+ async def stream_cli_async(system: str, user: str):
+@@ -465,6 +500,7 @@ async def ask_stream(dashboard_id: str, question: str, widget_id: str = ""):
+ 
+     backend = (get_settings().agent_backend or "").strip().lower()
+     raw = ""
++    final_text = ""
+     if backend == "deepagents":
+         yield "tool_start", {"name": "openai.chat", "args": {"model": "major"}}
+         raw = await asyncio.to_thread(_call_openai, system, user)
+@@ -473,37 +509,43 @@ async def ask_stream(dashboard_id: str, question: str, widget_id: str = ""):
+             async for kind, payload in stream_cli_async(system, user):
+                 if kind == "final":
+                     raw = payload["text"]
++                    final_text = payload.get("result") or ""
+                 else:
+                     yield kind, payload
+         except AskUnavailable as cli_error:
+             yield "token", {"text": f"CLI 경로 실패 — API 키 경로로 넘어갑니다. ({cli_error})"}
+             raw = await asyncio.to_thread(_call_openai, system, user)
+ 
+-    parsed = _extract_json(raw)
+-    if parsed is None:
++    # 마지막 답에 있는 패치가 결론이다 — 중간 텍스트의 초안은 그것이 없을 때만 본다
++    blocks = _patch_blocks(final_text) or _patch_blocks(raw)
++    if not blocks:
+         yield "result", {"valid": False, "applied": False, "diff": [], "errors": [],
+                          "patch": [], "no_patch": True,
+                          "note": raw.strip()[:600] or "에이전트가 답하지 않았습니다.",
+                          "question": question}
+         return
+ 
+-    patch = parsed.get("patch") or []
+-    if not isinstance(patch, list):
+-        yield "result", {"valid": False, "applied": False, "diff": [], "patch": [],
+-                         "errors": [{"path": "$.patch", "reason": "patch 가 목록이 아닙니다."}],
+-                         "note": parsed.get("note", ""), "question": question}
+-        return
+-
+-    patch = await _engine_owns_widget_kind(patch)
+-    patch = _kind_follows_axes(patch, spec, profiles)
++    for index, parsed in enumerate(blocks):
++        patch = parsed.get("patch") or []
++        if not isinstance(patch, list):
++            yield "result", {"valid": False, "applied": False, "diff": [], "patch": [],
++                             "errors": [{"path": "$.patch", "reason": "patch 가 목록이 아닙니다."}],
++                             "note": parsed.get("note", ""), "question": question,
++                             "index": index, "count": len(blocks)}
++            continue
+ 
+-    result = spec_store.apply_patch(spec, patch, graph_map)
+-    result.pop("draft", None)
+-    result["applied"] = False
+-    result["patch"] = patch
+-    result["note"] = parsed.get("note", "")
+-    result["question"] = question
+-    yield "result", result
++        patch = await _engine_owns_widget_kind(patch)
++        patch = _kind_follows_axes(patch, spec, profiles)
++
++        result = spec_store.apply_patch(spec, patch, graph_map)
++        result.pop("draft", None)
++        result["applied"] = False        # 언제나. 승인해야 적용된다 (FR-052)
++        result["patch"] = patch
++        result["note"] = parsed.get("note", "")
++        result["question"] = question
++        result["index"] = index
++        result["count"] = len(blocks)
++        yield "result", result
+ 
+ 
+ def _kind_follows_axes(patch: list, spec: DashboardSpec, profiles: dict) -> list:
+diff --git a/backend/src/modules/board/query_gen.py b/backend/src/modules/board/query_gen.py
+index 6d33896..0a6d3c5 100644
+--- a/backend/src/modules/board/query_gen.py
++++ b/backend/src/modules/board/query_gen.py
+@@ -37,6 +37,10 @@ RAW_KINDS = frozenset({"table", "scatter", "geo_point", "geo_path", "geo_polygon
+ 
+ 
+ def is_raw(widget: "WidgetSpec") -> bool:
++    # 표는 측정값(집계)을 고르면 집계표다 — "협력사별 합계" 를 표로 달라는 요청이 원본 행을
++    # 늘어놓던 것을 고친다 (Ontological Studio 패치). 측정값이 없는 표만 원본을 본다.
++    if widget.widget_kind == "table":
++        return not widget.measures
+     return widget.widget_kind in RAW_KINDS
+ 
+ 
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 59855f0..4f041b2 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -756,8 +756,11 @@ def batch_ingest(nodes_json: str, schema_name: str = "") -> str:
+                 add_class_to_schema,
+                 get_schema_by_name,
+             )
+-            schema = get_schema_by_name(schema_name)
+-            if schema:
++            # 정확한 이름만 — 비슷한 이름의 다른 스키마에 클래스를 붙이지 않는다
++            schema = get_schema_by_name(schema_name, exact=True)
++            if not schema:
++                errors.append(f"스키마 '{schema_name}' 를 찾지 못해 클래스를 등록하지 않았습니다.")
++            else:
+                 used_classes = {n.get("class", "") for n in nodes if n.get("class")}
+                 for cls_name in used_classes:
+                     add_class_to_schema(schema["id"], cls_name)
+diff --git a/backend/src/modules/quality/checkup.py b/backend/src/modules/quality/checkup.py
+index c36da82..250c16f 100644
+--- a/backend/src/modules/quality/checkup.py
++++ b/backend/src/modules/quality/checkup.py
+@@ -6,16 +6,33 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ from typing import Any
+ 
+ from . import identity, imputation, lint, shapes, store
+ 
++logger = logging.getLogger(__name__)
++
++
++def _step(name: str, fn, schema_id: str, empty: dict[str, Any],
++          errors: dict[str, str]) -> dict[str, Any]:
++    """한 단계가 실패해도 나머지 점검은 돌린다 — 실패는 errors 에 남긴다."""
++
++    try:
++        return fn(schema_id)
++    except Exception as exc:  # noqa: BLE001
++        logger.warning("checkup step %s failed for %s: %s", name, schema_id, exc)
++        errors[name] = str(exc)[:300]
++        return empty
++
+ 
+ def run(schema_id: str) -> dict[str, Any]:
++    errors: dict[str, str] = {}
+     shape = shapes.run(schema_id)
+-    orphan = lint.run(schema_id)
+-    ident = identity.run(schema_id)
+-    impute = imputation.run(schema_id)
++    orphan = _step("lint", lint.run, schema_id, {"orphans": 0, "resolved": 0}, errors)
++    ident = _step("identity", identity.run, schema_id,
++                  {"auto_linked": 0, "proposals": 0, "conflicts": 0}, errors)
++    impute = _step("impute", imputation.run, schema_id, {"pending": 0}, errors)
+     by_kind: dict[str, int] = {}
+     for result in shape["results"]:
+         kind = result["shape"]["kind"]
+@@ -32,6 +49,8 @@ def run(schema_id: str) -> dict[str, Any]:
+         "value_conflicts": ident["conflicts"],
+         "suggestions": impute["pending"],
+     }
++    if errors:
++        report["errors"] = errors
+     store.save_report(schema_id, "checkup", "", report)
+     return {**report, "details": {"shapes": shape, "lint": orphan, "identity": ident,
+                                   "impute": impute}}
+diff --git a/backend/src/modules/quality/codes.py b/backend/src/modules/quality/codes.py
+index b78c08e..1a5973a 100644
+--- a/backend/src/modules/quality/codes.py
++++ b/backend/src/modules/quality/codes.py
+@@ -14,6 +14,7 @@ SRC_FK = "SRC_FK"
+ 
+ # 추출
+ PARSE_JSON = "PARSE_JSON"
++LLM_CALL = "LLM_CALL"
+ ID_MISSING = "ID_MISSING"
+ REL_ENDPOINT_MISSING = "REL_ENDPOINT_MISSING"
+ 
+@@ -60,6 +61,7 @@ DESCRIPTIONS: dict[str, str] = {
+     SRC_UNIQUE: "원천 고유성 제약 위반",
+     SRC_FK: "원천 외래 키 정합성 위반",
+     PARSE_JSON: "추출 결과를 JSON 으로 해석하지 못함",
++    LLM_CALL: "추출 모델 호출 실패 — CLI 에이전트·API 키 설정 확인",
+     ID_MISSING: "필수 식별자 결측 — 노드로 승격하지 않음",
+     REL_ENDPOINT_MISSING: "관계의 양 끝 노드를 찾지 못함",
+     ONTO_CLASS_UNKNOWN: "스키마에 없는 클래스",
+@@ -93,7 +95,7 @@ DESCRIPTIONS: dict[str, str] = {
+ HARD = {
+     ID_MISSING, REL_ENDPOINT_MISSING, ONTO_CLASS_UNKNOWN, ONTO_DOMAIN, ONTO_RANGE,
+     ONTO_PREDICATE_UNKNOWN, ONTO_PROPERTY_UNKNOWN, ONTO_CARDINALITY, ONTO_INVALID_NAME,
+-    PARSE_JSON,
++    PARSE_JSON, LLM_CALL,
+ }
+ 
+ # 자동 적재를 막고 검수로 보내는 코드
+diff --git a/backend/src/modules/quality/extraction.py b/backend/src/modules/quality/extraction.py
+index 4e8d5fb..24c17d3 100644
+--- a/backend/src/modules/quality/extraction.py
++++ b/backend/src/modules/quality/extraction.py
+@@ -19,7 +19,7 @@ from dataclasses import dataclass
+ from typing import Any
+ 
+ from ...shared.kernel.settings import get_settings
+-from . import confidence, pipeline, store
++from . import codes, confidence, pipeline, store
+ from .policy import QualityPolicy
+ 
+ logger = logging.getLogger(__name__)
+@@ -53,7 +53,9 @@ LLM = Callable[[str, str, bool], Completion]
+ def chunk_text(text: str, doc: str, max_chars: int = MAX_CHUNK_CHARS) -> list[Chunk]:
+     """빈 줄 단위 블록을 max_chars 까지 묶는다. 근거 하이라이트를 위해 원문 오프셋을 지킨다."""
+ 
+-    blocks = [(m.start(), m.end()) for m in re.finditer(r"\S(?:.*?\S)?(?=\n\s*\n|\Z)", text,
++    # 블록 끝 뒤의 공백(파일 끝 개행 포함)은 허용한다. 이게 없으면 "\n" 으로 끝나는
++    # 문서의 마지막 블록이 통째로 빠진다.
++    blocks = [(m.start(), m.end()) for m in re.finditer(r"\S(?:.*?\S)?(?=\s*\n\s*\n|\s*\Z)", text,
+                                                          re.DOTALL)]
+     chunks: list[Chunk] = []
+     cur_start: int | None = None
+@@ -184,6 +186,26 @@ def openai_llm(system: str, user: str, want_logprobs: bool) -> Completion:
+     return Completion(choice.message.content or "", tokens)
+ 
+ 
++def cli_llm(system: str, user: str, want_logprobs: bool) -> Completion:
++    """설치된 CLI 에이전트(claude-code · codex)로 한 턴 — API 키가 없어도 된다.
++
++    보드 질문과 같은 경로(`board.ask._call_cli`)다. 로그확률은 없다(S_freq 만 쓴다)."""
++
++    from ..board.ask import _call_cli
++
++    return Completion(_call_cli(system, user))
++
++
++def default_llm() -> LLM:
++    """`AGENT_BACKEND=deepagents` 이고 API 키가 있을 때만 OpenAI, 그 밖에는 CLI."""
++
++    settings = get_settings()
++    backend = (settings.agent_backend or "").strip().lower()
++    if backend == "deepagents" and settings.openai_api_key:
++        return openai_llm
++    return cli_llm
++
++
+ # ── 파싱 ────────────────────────────────────────────────────────────────────
+ 
+ def _item_spans(content: str) -> dict[str, list[tuple[int, int]]]:
+@@ -227,9 +249,22 @@ def parse_completion(completion: Completion) -> dict[str, list[tuple[dict, float
+     """{섹션: [(항목, 항목 로그확률 또는 None)]}. 해석 실패면 ValueError·TypeError."""
+ 
+     text = completion.content.strip()
+-    if text.startswith("```"):
+-        text = re.sub(r"^```\w*\n?|```$", "", text).strip()
+-    data = json.loads(text)
++    fenced = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL)
++    if fenced:
++        text = fenced.group(1).strip()
++    try:
++        data = json.loads(text)
++    except ValueError:
++        # CLI 에이전트는 설명 문장을 섞기도 한다 — 섹션 키가 있는 첫 균형 객체를 건진다.
++        from ..board.ask import _extract_all_json
++
++        objs = _extract_all_json(text)
++        data = next((o for o in objs if any(k in o for k in SECTIONS)), None)
++        if data is None:
++            raise
++        text = json.dumps(data, ensure_ascii=False)
++    if isinstance(data, list):  # 섹션 없이 항목 배열만 왔으면 엔티티로 본다
++        data = {"entities": data}
+     if not isinstance(data, dict):
+         raise TypeError("JSON 객체가 아닙니다")
+     spans = _item_spans(text) if completion.tokens else {}
+@@ -305,8 +340,13 @@ def extract_chunk(chunk: Chunk, *, schema: dict, feedback: list[dict], skill_bod
+     errors: list[str] = []
+     for _ in range(max(1, samples)):
+         try:
+-            parsed = parse_completion(llm(skill_body, user, want_lp))
++            completion = llm(skill_body, user, want_lp)
+         except Exception as exc:  # noqa: BLE001 — 한 샘플 실패는 빈도를 낮출 뿐이다
++            errors.append(f"LLM 호출 실패: {str(exc)[:200]}")
++            continue
++        try:
++            parsed = parse_completion(completion)
++        except Exception as exc:  # noqa: BLE001
+             errors.append(str(exc)[:200])
+             continue
+         seen_this_sample: set[str] = set()
+@@ -415,7 +455,7 @@ def run_extraction(schema_id: str, text: str, *, doc: str = "document", actor: s
+         raise ValueError(f"스키마를 찾을 수 없습니다: {schema_id}")
+     policy: QualityPolicy = store.get_policy(schema_id)
+     m = samples or policy.samples
+-    llm = llm or openai_llm
++    llm = llm or default_llm()
+     embed = embed or embed_texts
+     feedback = store.recent_feedback(schema_id, limit=8)
+     skill_body = _skill_body()
+@@ -431,7 +471,9 @@ def run_extraction(schema_id: str, text: str, *, doc: str = "document", actor: s
+                                            skill_body=skill_body, samples=m, llm=llm, doc=doc,
+                                            header=header)
+         if errors and not candidates and len(errors) >= m:
+-            store.add_dlq(schema_id, stage="extract", reason_code="PARSE_JSON",
++            call_failed = all(e.startswith("LLM 호출 실패") for e in errors)
++            store.add_dlq(schema_id, stage="extract",
++                          reason_code=codes.LLM_CALL if call_failed else codes.PARSE_JSON,
+                           payload={"chunk_id": chunk.chunk_id, "doc": doc, "text": chunk.text},
+                           detail=" | ".join(errors[:3]), source_ref=f"{doc}#{chunk.chunk_id}")
+             totals["parse_errors"] += 1
+diff --git a/backend/src/modules/quality/ingest_gate.py b/backend/src/modules/quality/ingest_gate.py
+index 30b655d..18ddbf2 100644
+--- a/backend/src/modules/quality/ingest_gate.py
++++ b/backend/src/modules/quality/ingest_gate.py
+@@ -86,9 +86,28 @@ SET {v}.updated_at = datetime()
+ """
+ 
+ 
++def _existing_key(label: str, entity: dict) -> str | None:
++    """같은 클래스·같은 이름의 노드가 이미 있으면 그 `_source_id`.
++
++    구축 에이전트(batch_ingest)는 `supplier_daesung` 같은 자기 id 로 노드를 만든다. 추출이 `클래스:이름`
++    키로 MERGE 하면 그 노드를 못 찾고 새로 만들려다 발행 스키마의 이름 유일 제약에 걸린다."""
++
++    if (entity.get("id") or "").strip():
++        return None
++    name = (entity.get("name") or "").strip()
++    if not name:
++        return None
++    try:
++        rows = _read(f"MATCH (n:_Entity:{label} {{name: $name}}) RETURN n._source_id AS k LIMIT 1",
++                     {"name": name})
++    except Exception:  # noqa: BLE001 — 못 찾으면 원래 키로 MERGE 한다
++        return None
++    return (rows[0].get("k") or None) if rows else None
++
++
+ def _merge_entity_clause(var: str, prefix: str, entity: dict, params: dict) -> str:
+     label = _label(entity.get("class") or "")
+-    params[f"{prefix}_key"] = entity_key(entity)
++    params[f"{prefix}_key"] = _existing_key(label, entity) or entity_key(entity)
+     params[f"{prefix}_name"] = (entity.get("name") or "").strip() or entity_key(entity)
+     params[f"{prefix}_conf"] = params["confidence"]
+     # 다중 정체성 보존: 원천 시스템과 그 시스템의 키를 노드에 남긴다(덮어쓰지 않는다).
+diff --git a/backend/src/modules/quality/lint.py b/backend/src/modules/quality/lint.py
+index 43e95b8..dbecf0a 100644
+--- a/backend/src/modules/quality/lint.py
++++ b/backend/src/modules/quality/lint.py
+@@ -21,9 +21,10 @@ def find_orphans(schema: dict, read: Callable[[str, dict], list[dict]]) -> list[
+         if cls.get("binding_kind") == "virtual" or not ingest_gate.valid_name(name):
+             continue
+         rows = read(
+-            f"MATCH (n:_Entity:`{name}`) OPTIONAL MATCH (n)-[r]-() "
+-            "WITH n, [x IN collect(type(r)) WHERE x IS NOT NULL AND NOT x IN $skip] AS rels "
+-            "WHERE size(rels) = 0 "
++            # count(r) 로 센다 — collect 를 목록 식 안에 넣은 형태는 엔진이 집계로 보지 못해
++            # GROUP BY 오류가 났다 (Ontological Studio 패치)
++            f"MATCH (n:_Entity:`{name}`) OPTIONAL MATCH (n)-[r]-() WHERE NOT type(r) IN $skip "
++            "WITH n, count(r) AS c WHERE c = 0 "
+             "RETURN n._source_id AS key, n.name AS name, n._source_system AS source_system "
+             "LIMIT 500", {"skip": sorted(_SKIP)})
+         out.extend({**row, "class": name} for row in rows)

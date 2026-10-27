@@ -39,11 +39,10 @@ function stored() {
   try { return localStorage.getItem('os-theme') } catch { return null }
 }
 
-/** 'light' | 'dark' — Studio 의 설정, 없으면 시스템 설정. */
+/** 'light' | 'dark' — Studio 의 설정, 없으면 Studio 의 기본값(dark). */
 export function theme() {
   const t = stored()
-  if (t === 'light' || t === 'dark') return t
-  return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  return t === 'light' ? 'light' : 'dark'
 }
 
 const listeners = new Set()
@@ -68,7 +67,6 @@ export function color(name) {
 
 apply()
 window.addEventListener('storage', (e) => { if (e.key === 'os-theme') apply() })
-if (window.matchMedia) window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', apply)
 
 
 // ── 액션 ─────────────────────────────────────────────────────────────

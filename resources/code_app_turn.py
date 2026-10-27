@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,7 +21,24 @@ import threading
 from cliagents import Surface, registry
 
 TIMEOUT_SECONDS = 20 * 60
-CLAUDE_TOOLS = "Read,Write,Edit,MultiEdit,Glob,Grep,Bash(curl:*),Bash(node --check:*)"
+# 질의 시험용 JSON 은 `./.tmp/` 에 Write 로 쓰고 `curl -d @./.tmp/q.json` 으로 보낸다(AGENTS.md).
+# 목록에 없는 명령은 비대화형이라 승인을 받을 수 없어 "needs approval" 로 막힌다.
+CLAUDE_TOOLS = ("Read,Write,Edit,MultiEdit,Glob,Grep,Bash(curl:*),Bash(node --check:*),"
+                "Bash(ls:*),Bash(cat:*),Bash(mkdir -p ./.tmp:*)")
+TMP_DIR = ".tmp"
+
+
+def agent_env(cwd: str) -> dict[str, str]:
+    """앱 폴더 안의 임시 폴더를 TMPDIR 로 — 에이전트가 폴더 밖에 파일을 남기지 않게 한다.
+
+    Studio 를 Claude Code 안에서 띄웠을 때 물려받는 세션 변수는 지운다(중첩 세션으로 오인한다)."""
+
+    env = {k: v for k, v in os.environ.items()
+           if k != "CLAUDECODE" and not k.startswith("CLAUDE_CODE_")}
+    tmp = os.path.join(cwd, TMP_DIR)
+    os.makedirs(tmp, exist_ok=True)
+    env.update(TMPDIR=tmp, TMP=tmp, TEMP=tmp)
+    return env
 
 
 def emit(kind: str, **payload) -> None:
@@ -52,7 +70,7 @@ def main() -> int:
 
     emit("token", text="", agent=agent_id)
     proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, text=True, bufsize=1)
+                            stdin=subprocess.DEVNULL, text=True, bufsize=1, env=agent_env(cwd))
     timer = threading.Timer(TIMEOUT_SECONDS, proc.kill)
     timer.start()
     final, tools = "", {}
@@ -101,6 +119,7 @@ def main() -> int:
         timer.cancel()
         err = (proc.stderr.read() or "").strip()
         proc.stderr.close()
+        shutil.rmtree(os.path.join(cwd, TMP_DIR), ignore_errors=True)
     if code != 0:
         emit("error", message=f"CLI 에이전트가 끝나지 못했습니다 (exit {code}): {err[-400:]}")
     emit("final", text=final.strip(), exit_code=code)

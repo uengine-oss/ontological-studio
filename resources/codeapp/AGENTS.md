@@ -8,6 +8,13 @@
 - 이 폴더 하나가 앱 하나다. 폴더 밖을 읽거나 고치지 않는다.
 - 진입점은 `index.html` · `app.js`(ES 모듈) · `style.css` 다. 커지면 모듈을 나눠도 된다(`./components/*.js`).
 - `index.html` 의 `/apps/_runtime/*` 줄은 지우지 않는다. 제목(`<title>`)은 앱 이름으로 바꾼다.
+- 임시 파일(질의 JSON 등)은 **`./.tmp/` 에만** 쓴다. 턴이 끝나면 지워진다. 상위 폴더에 `q.sh`·`q.json` 같은 파일을 남기지 않는다.
+
+## 셸 명령 — 허용된 것만, 하나씩
+
+- 쓸 수 있는 명령은 `curl` · `node --check` · `ls` · `cat` · `mkdir -p ./.tmp` 뿐이다. 그 밖의 명령은 승인을 받을 수 없어 막힌다.
+- Bash 호출 하나에 **단순 명령 하나**. `&&`·`;`·`|` 연결, 셸 함수, 반복문, heredoc(`<<EOF`), `sed -i`, 스크립트 파일 실행은 쓰지 않는다.
+  파일은 Write·Edit 도구로 만들고 고친다.
 
 ## 이미 있는 것 — 다시 만들지 않는다
 
@@ -28,6 +35,8 @@
   ```bash
   curl -s {{QUERY_URL}} -H 'content-type: application/json' -d '{"cypher":"MATCH (s:Supplier) RETURN s LIMIT 3"}'
   ```
+  따옴표가 복잡한 질의는 Write 로 `./.tmp/q.json` 에 `{"cypher": "...", "params": {...}}` 를 쓰고
+  `curl -s {{QUERY_URL}} -H 'content-type: application/json' -d @./.tmp/q.json` 으로 보낸다.
 - 이 엔진(Ontological)의 Cypher 에서 지킬 것: 노드 패턴마다 라벨을 붙인다, `head()` 와 `WHERE NOT a:Label` 은 없다,
   집계는 `count()`·`sum()`·`avg()`·`collect()`, 매개변수는 `$name`. 오류가 나면 메시지를 읽고 고친다.
 

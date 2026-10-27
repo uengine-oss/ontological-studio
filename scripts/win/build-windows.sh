@@ -92,6 +92,10 @@ uv export --locked --no-dev --no-emit-project --project "$(W "$SRC/kinetic-actio
 grep -v '^-e ' "$CACHE/kinetic-req.txt" > "$CACHE/kinetic-req2.txt"
 uv pip install --python "$PY" --target "$(W "$RT/kinetic/site")" -r "$(W "$CACHE/kinetic-req2.txt")" --link-mode copy
 cp -R "$SRC/kinetic-action/app" "$RT/kinetic/app/"
+for p in "$ROOT"/patches/kinetic-action/*.patch; do
+  [ -e "$p" ] || continue
+  ( cd "$RT/kinetic/app" && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }
+done
 ( cd "$RT/kinetic/app" && PYTHONPATH="$(W "$RT/kinetic/site");$(W "$RT/kinetic/app")" "$PY" -c 'import app.main, fastapi, uvicorn, psycopg' )
 
 step "Studio SPA"

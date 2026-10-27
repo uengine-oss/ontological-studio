@@ -87,10 +87,18 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return out.sort((a, b) => a.path.localeCompare(b.path))
   }
 
+  /** JSON numbers reach Bolt as Float (3 → 3.0), which an integer property or LIMIT rejects — whole numbers go as Integer. */
+  function boltParams(v) {
+    if (typeof v === 'number') return Number.isSafeInteger(v) ? neo4j.int(v) : v
+    if (Array.isArray(v)) return v.map(boltParams)
+    if (v && typeof v === 'object' && v.constructor === Object) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, boltParams(x)]))
+    return v
+  }
+
   async function read(cypher, params = {}) {
     const s = driver().session({ database: graph, defaultAccessMode: neo4j.session.READ })
     try {
-      const r = await s.run(cypher, params)
+      const r = await s.run(cypher, boltParams(params))
       return { columns: r.records.length ? r.records[0].keys : [], rows: r.records.slice(0, MAX_ROWS).map((rec) => plain(rec.toObject())) }
     } finally { await s.close().catch(() => {}) }
   }

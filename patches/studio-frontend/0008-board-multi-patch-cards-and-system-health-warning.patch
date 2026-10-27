@@ -1,0 +1,201 @@
+diff --git a/src/features/board/AskPanel.vue b/src/features/board/AskPanel.vue
+index a1b62ac..5c7d01a 100644
+--- a/src/features/board/AskPanel.vue
++++ b/src/features/board/AskPanel.vue
+@@ -31,33 +31,34 @@
+ 
+           <div v-if="t.note" class="ap-note">{{ t.note }}</div>
+ 
+-          <div v-if="t.result" class="ap-result" :class="{ bad: !t.result.valid }">
++          <div v-for="(r, k) in resultsOf(t)" :key="k" class="ap-result" :class="{ bad: !r.valid }">
++            <span v-if="r.count > 1" class="ap-count">패치 {{ (r.index ?? k) + 1 }} / {{ r.count }}</span>
+             <!-- 빈 패치도 "바꿀 것 없음" 이다 — 빈 diff 에 승인 버튼을 띄우지 않는다 -->
+-            <template v-if="t.result.no_patch || (t.result.valid && !(t.result.diff || []).length)">
++            <template v-if="r.no_patch || (r.valid && !(r.diff || []).length)">
+               <span class="ap-badge warn">바꿀 것 없음</span>
+             </template>
+-            <template v-else-if="t.result.valid">
++            <template v-else-if="r.valid">
+               <span class="ap-badge ok" data-testid="ask-valid">
+-                {{ t.result.applied ? '적용됨' : '승인 대기' }}
++                {{ r.applied ? '적용됨' : '승인 대기' }}
+               </span>
+               <ul class="ap-diff">
+-                <li v-for="(d, k) in t.result.diff" :key="k">
++                <li v-for="(d, di) in r.diff" :key="di">
+                   <code>{{ d.op }}</code> {{ d.field || d.widget_kind || '' }}
+                   <template v-if="d.before !== undefined">
+                     : <s>{{ short(d.before) }}</s> → <b>{{ short(d.after) }}</b>
+                   </template>
+                 </li>
+               </ul>
+-              <div v-if="!t.result.applied" class="ap-actions">
+-                <button class="ap-btn" @click="$emit('discard', i)">취소</button>
++              <div v-if="!r.applied" class="ap-actions">
++                <button class="ap-btn" @click="$emit('discard', i, k)">취소</button>
+                 <button class="ap-btn primary" data-testid="ask-apply"
+-                        @click="$emit('apply', t.result)">적용</button>
++                        @click="$emit('apply', r)">적용</button>
+               </div>
+             </template>
+             <template v-else>
+               <span class="ap-badge bad">거부됨</span>
+               <ul class="ap-errors">
+-                <li v-for="(e, k) in t.result.errors" :key="k">{{ e.path }} — {{ e.reason }}</li>
++                <li v-for="(e, ei) in r.errors" :key="ei">{{ e.path }} — {{ e.reason }}</li>
+               </ul>
+             </template>
+           </div>
+@@ -125,10 +126,16 @@ function send() {
+   composer.value && composer.value.clear()
+ }
+ 
++// 한 턴에 패치가 여럿일 수 있다 (요청마다 하나). 예전 턴은 result 하나만 있다.
++function resultsOf(t) {
++  if (t.results && t.results.length) return t.results
++  return t.result ? [t.result] : []
++}
++
+ defineExpose({ insert: (node, parent) => composer.value && composer.value.insert(node, parent) })
+ 
+ // 새 이벤트가 오면 아래로 따라간다.
+-watch(() => props.turns.map((t) => (t.events || []).length + (t.result ? 1 : 0)).join(','),
++watch(() => props.turns.map((t) => (t.events || []).length + resultsOf(t).length).join(','),
+   async () => {
+     await nextTick()
+     if (logEl.value) logEl.value.scrollTop = logEl.value.scrollHeight
+@@ -161,6 +168,7 @@ watch(() => props.turns.map((t) => (t.events || []).length + (t.result ? 1 : 0))
+ .ap-busy { color: var(--bd-accent); font-size: 10px; }
+ .ap-result { margin-top: 6px; padding: 7px 8px; border-radius: 5px;
+   background: var(--bd-surface); border: 1px solid var(--bd-line); }
++.ap-count { display: block; margin-bottom: 4px; font-size: 11px; opacity: 0.7; }
+ .ap-result.bad { border-color: rgba(255,138,128,0.35); }
+ .ap-badge { font-size: 9px; padding: 1px 6px; border-radius: 3px; }
+ .ap-badge.ok { background: rgba(90,216,166,0.16); color: var(--bd-ok); }
+diff --git a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+index fdca4d0..6f52c83 100644
+--- a/src/features/board/BoardPanel.vue
++++ b/src/features/board/BoardPanel.vue
+@@ -819,7 +819,7 @@ async function onAsk(question, resources = []) {
+     + `\n\n[대시보드 id]\n${slug()}`
+   const mentioned = resources.map((r) => parseRef(r.ref)).find((p) => p && p.kind === 'widget')
+   const target = selectedId.value || (mentioned ? mentioned.widget_id : '')
+-  const turn = reactive({ role: 'agent', events: [], result: null, note: '', busy: true })
++  const turn = reactive({ role: 'agent', events: [], result: null, results: [], note: '', busy: true })
+   askTurns.value.push(turn)
+ 
+   try {
+@@ -827,8 +827,10 @@ async function onAsk(question, resources = []) {
+     await board.saveDashboard(slug(), currentSpec())
+     await board.askDashboardStream(slug(), sent, target, (event) => {
+       if (event.kind === 'result') {
+-        turn.result = event
+-        turn.note = event.note || ''
++        // 요청마다 패치가 따로 온다 — 카드도 하나씩. result 는 첫 카드 (구성 안내가 본다)
++        turn.results.push(event)
++        turn.result = turn.results[0]
++        turn.note = turn.results.map((r) => r.note).filter(Boolean).join(' / ')
+         return
+       }
+       if (event.kind === 'token') {
+@@ -867,9 +869,11 @@ async function applyFromTurn(result) {
+   }
+ }
+ 
+-function discardTurn(index) {
++function discardTurn(index, k = 0) {
+   const turn = askTurns.value[index]
+-  if (turn) turn.result = null
++  if (!turn) return
++  if (turn.results && turn.results.length) turn.results.splice(k, 1)
++  turn.result = (turn.results || [])[0] || null
+ }
+ 
+ function currentSpec() {
+diff --git a/src/features/kinetic/SystemRegistryPanel.vue b/src/features/kinetic/SystemRegistryPanel.vue
+index 1dc7eea..f481b42 100644
+--- a/src/features/kinetic/SystemRegistryPanel.vue
++++ b/src/features/kinetic/SystemRegistryPanel.vue
+@@ -348,7 +348,7 @@
+               </div>
+               <div class="ds-field">
+                 <label>헬스 체크 경로</label>
+-                <input v-model="form.health_path" type="text" placeholder="/health" />
++                <input v-model="form.health_path" type="text" placeholder="비우면 기본 주소 응답만 확인 (예: /health)" />
+               </div>
+             </div>
+             <p class="ds-hint">재시도는 5xx·연결 오류에만, 멱등 키가 있는 호출에만 합니다. 서비스는 Idempotency-Key 로 중복을 걸러야 합니다.</p>
+@@ -362,7 +362,7 @@
+               <dt>스펙</dt><dd>{{ specSummary }}</dd>
+               <dt>활성 환경</dt><dd>{{ form.active_environment }} · <code>{{ activeBaseUrl }}</code></dd>
+               <dt>인증</dt><dd>{{ authSummary }}</dd>
+-              <dt>정책</dt><dd>{{ form.timeout_ms }}ms · 재시도 {{ form.retries }} · 헬스 {{ form.health_path || '—' }}</dd>
++              <dt>정책</dt><dd>{{ form.timeout_ms }}ms · 재시도 {{ form.retries }} · 헬스 {{ form.health_path || '기본 주소' }}</dd>
+             </dl>
+             <div class="ds-actions">
+               <button type="button" class="ds-btn" :disabled="busy || !formValid" data-testid="system-test" @click="runTest">연결 테스트</button>
+@@ -372,7 +372,7 @@
+                 <b>스펙</b>
+                 <span>{{ testSpec.text }}</span>
+               </div>
+-              <div class="sr-test-row" :class="testHealth.ok ? 'ok' : 'bad'">
++              <div class="sr-test-row" :class="testHealth.warn ? 'warn' : testHealth.ok ? 'ok' : 'bad'">
+                 <b>헬스</b>
+                 <span>{{ testHealth.text }}</span>
+               </div>
+@@ -662,7 +662,7 @@ function blankForm() {
+     token_url: '', client_id: '', client_secret_env: '', scopesText: '',
+     login_body_text: '', username_field: 'loginId', username_env: '', password_field: 'password', password_env: '',
+     token_path: 'token', scheme: 'Bearer',
+-    timeout_ms: 5000, retries: 2, health_path: '/health',
++    timeout_ms: 5000, retries: 2, health_path: '',
+   }
+ }
+ 
+@@ -691,16 +691,18 @@ function healthOf(name) {
+ function healthClass(name) {
+   const s = healthOf(name)
+   if (!s || s.loading) return 'unknown'
++  if (s.ok && s.warning) return 'warn'
+   return s.ok ? 'ok' : 'bad'
+ }
+ function healthMark(name) {
+   const c = healthClass(name)
+-  return c === 'ok' ? '✓' : c === 'bad' ? '!' : '?'
++  return c === 'ok' ? '✓' : c === 'warn' ? '~' : c === 'bad' ? '!' : '?'
+ }
+ function healthTitle(name) {
+   const s = healthOf(name)
+   if (!s) return '상태 미확인'
+   if (s.loading) return '확인 중'
++  if (s.ok && s.warning) return `연결됨 · ${s.warning}`
+   if (s.ok) return `정상 · ${s.latency_ms ?? '?'}ms`
+   return s.http_status ? `이상 · HTTP ${s.http_status}` : `응답 없음${s.error ? ` · ${s.error}` : ''}`
+ }
+@@ -815,7 +817,9 @@ const testOps = computed(() => {
+ })
+ const testHealth = computed(() => {
+   const h = (testResult.value || {}).health
+-  if (!h) return { ok: false, text: form.health_path ? '결과 없음' : '헬스 경로 없음' }
++  if (!h) return { ok: false, text: '결과 없음' }
++  // 서버는 응답하지만 헬스 엔드포인트가 없는 API (Petstore 등) — 실패가 아니라 경고
++  if (h.ok && h.warning) return { ok: true, warn: true, text: `연결됨 · ${h.warning} · ${h.latency_ms ?? '?'}ms` }
+   if (h.ok) return { ok: true, text: `정상 · HTTP ${h.http_status ?? '?'} · ${h.latency_ms ?? '?'}ms` }
+   return { ok: false, text: h.error || (h.http_status ? `HTTP ${h.http_status}` : '응답 없음') }
+ })
+@@ -1295,6 +1299,7 @@ onMounted(async () => {
+ .sr-dot.inline { position: static; width: 18px; height: 18px; border: none; }
+ .sr-dot.ok { background: #16a34a; }
+ .sr-dot.bad { background: #dc2626; }
++.sr-dot.warn { background: #d97706; }
+ .sr-dot.unknown { background: #94a3b8; }
+ .sr-card-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 4px; }
+ .sr-card-name { margin: 0; font-size: 1.02rem; font-weight: 600; }
+@@ -1451,6 +1456,7 @@ onMounted(async () => {
+ .sr-test-row b { flex: 0 0 70px; }
+ .sr-test-row.ok { border-color: var(--green); }
+ .sr-test-row.bad { border-color: #d1242f; }
++.sr-test-row.warn { border-color: #d97706; }
+ .sr-test-ops { margin: 0; padding-left: 18px; font-size: 0.76rem; line-height: 1.7; }
+ .sr-test pre { font-size: 0.7rem; max-height: 220px; overflow: auto; background: var(--bg); padding: 6px 8px; border-radius: 6px; }
+ 

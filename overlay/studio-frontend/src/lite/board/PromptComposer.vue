@@ -163,7 +163,21 @@ const popItems = computed(() => {
   if (!pop.value) return []
   const q = pop.value.q.toLowerCase()
   const hit = (c) => !q || [c.name, c.label, c.sub].some((s) => String(s || '').toLowerCase().includes(q))
-  return props.candidates.filter((c) => hit(c) && !has(c.ref)).slice(0, 8)
+  const list = props.candidates.filter((c) => hit(c) && !has(c.ref))
+  if (!q) return list.slice(0, 8)
+  // 이름이 정확히 같은 것 → 앞이 같은 것 → 들어 있는 것 순. `@supplier` 의 첫 후보가
+  // QualitySupplier 가 되던 것을 고친다 (Enter 는 첫 후보를 고른다). 같으면 클래스·위젯·속성
+  // 순, 그다음 짧은 이름, 그다음 원래 순서.
+  const KIND = { class: 0, widget: 1, property: 2 }
+  const rank = (c) => {
+    const names = [c.name, c.label].map((s) => String(s || '').toLowerCase())
+    const tier = names.includes(q) ? 0 : names.some((n) => n.startsWith(q)) ? 1
+      : names.some((n) => n.includes(q)) ? 2 : 3
+    return [tier, KIND[c.kind] ?? 3, String(c.name || c.label || '').length]
+  }
+  return list.map((c, i) => ({ c, i, r: rank(c) }))
+    .sort((a, b) => a.r[0] - b.r[0] || a.r[1] - b.r[1] || a.r[2] - b.r[2] || a.i - b.i)
+    .map((x) => x.c).slice(0, 8)
 })
 
 /** 캐럿 앞이 `@낱말` 이면 그 범위. 낱말 중간의 `@` (메일 주소 같은 것) 는 아니다. */
