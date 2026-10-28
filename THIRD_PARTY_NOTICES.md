@@ -1,6 +1,6 @@
 # Third-party notices — Ontological Studio
 
-Ontological Studio 0.1.1 for macOS (arm64) contains the components below. Each keeps its own license; the app's own license (`LICENSE`, with `LICENSE-ADDITIONAL-TERMS.md`) does not change theirs.
+Ontological Studio 0.1.2 for macOS (arm64) contains the components below. Each keeps its own license; the app's own license (`LICENSE`, with `LICENSE-ADDITIONAL-TERMS.md`) does not change theirs.
 The full license, notice and copyright texts are in `legal/third-party/<folder>/` — in the app: **Help › License and open-source notices**, folder `third-party`.
 
 This file and `legal/third-party/` are generated from the build by `scripts/third-party-notices.py`; do not edit them by hand.
@@ -445,7 +445,7 @@ Built from the unmodified upstream archives listed in the table above, with the 
 
 ### Written offer
 
-For at least three years after we last distribute this version of Ontological Studio, uEngine Solutions (유엔진솔루션즈) will give anyone who asks a complete machine-readable copy of the corresponding source code of every component listed under *Copyleft components* and *Components we build from source*, in the versions in this app, together with the scripts used to build and install them, on a medium customarily used for software interchange, for a charge no more than our cost of physically performing that distribution. Ask through <https://www.uengine.org/contents/contactus.html>, naming the app version and platform (0.1.1, macOS arm64). This offer is valid for anyone in receipt of this information.
+For at least three years after we last distribute this version of Ontological Studio, uEngine Solutions (유엔진솔루션즈) will give anyone who asks a complete machine-readable copy of the corresponding source code of every component listed under *Copyleft components* and *Components we build from source*, in the versions in this app, together with the scripts used to build and install them, on a medium customarily used for software interchange, for a charge no more than our cost of physically performing that distribution. Ask through <https://www.uengine.org/contents/contactus.html>, naming the app version and platform (0.1.2, macOS arm64). This offer is valid for anyone in receipt of this information.
 
 ## Oracle Instant Client
 

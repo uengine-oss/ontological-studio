@@ -33,7 +33,7 @@ the logos, the statement and the link — in the Appropriate Legal Notices it di
 convenient and prominently visible feature of its interactive user interface that section 0 of the
 license describes, and in its About or license screen.
 
-## 2. Modified versions (section 7(c))## 2. Modified versions (section 7(c))
+## 2. Modified versions (section 7(c))
 
 You may not misrepresent the origin of the Covered Material. A modified version must be marked as
 different from the original, both in its user interface (for example "based on Ontological Studio by
@@ -46,8 +46,8 @@ is a misrepresentation of its origin.
 
 This license does not grant rights under trademark law for "uEngine", "유엔진", "uEngine Solutions",
 "Ontological Studio", "Ontological DB", the uEngine logo or the OL mark. Displaying them as the
-Attribution Notice is licensed separately, free of charge, by `TRADEMARKS.md` section 1. You may not use these names or marks to endorse or promote a product
-or service without prior written permission. The use of the marks is governed by `TRADEMARKS.md`,
+Attribution Notice is licensed separately, free of charge, by `TRADEMARKS.md` section 1. You may not use
+these names or marks to endorse or promote a product or service without prior written permission. The use of the marks is governed by `TRADEMARKS.md`,
 including its stricter section for the Republic of Korea.
 
 ## 4. Relation to the license
@@ -60,7 +60,8 @@ covered by them. Where a court finds a term unenforceable, the others remain in 
 
 A separate commercial license is available from uEngine Solutions for uses that these terms do not
 allow — for example white-label or OEM distribution without the Attribution Notice, a persistent credit
-placed differently in an integrating product, or use without the obligations of the AGPL. Contact: https://www.uengine.org/contents/contactus.html
+placed differently in an integrating product, or use without the obligations of the AGPL.
+Contact: https://www.uengine.org/contents/contactus.html
 
 The Korean translation (`LICENSE-ADDITIONAL-TERMS.ko.md`) is provided for convenience; in the Republic
 of Korea it has equal force, and for matters of Korean law the Korean text prevails.
