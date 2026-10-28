@@ -62,6 +62,20 @@
   <div class="bar"><i id="bar"></i></div>
   <div id="detail">시작하는 중…</div>
   <div id="err"></div>
+<script>
+// English mode (tabs.js loads this page with ?lang=en): the few words of this page, here —
+// a file:// page has no dictionary of its own. The detail lines come translated from main.
+if (new URLSearchParams(location.search).get('lang') === 'en') {
+  document.documentElement.lang = 'en'
+  const EN = { '데이터 패브릭': 'data fabric', '키네틱 액션': 'kinetic actions', '첫 실행 준비 — 확장 · 예제 DB': 'First-run setup — extensions · sample DB',
+    'Ontological — Bolt 게이트웨이 · 포털': 'Ontological — Bolt gateway · portal', 'Studio — 백엔드 · MCP · 키네틱 액션': 'Studio — backend · MCP · kinetic actions',
+    '화면 열기': 'Opening the window', '시작하는 중…': 'Starting…' }
+  for (const el of document.querySelectorAll('.name, #detail, .sub')) {
+    for (const [ko, en] of Object.entries(EN).sort((a, b) => b[0].length - a[0].length)) el.textContent = el.textContent.split(ko).join(en)
+  }
+  window.BOOT_EN = true
+}
+</script>
   <div class="foot">127.0.0.1 only · no Docker · one PostgreSQL</div>
 </div>
 <script>
@@ -85,6 +99,6 @@
   window.setError = (msg, logDir) => {
     document.querySelectorAll('#steps li.active').forEach((li) => li.classList.remove('active'))
     const e = document.getElementById('err'); e.style.display = 'block'
-    e.textContent = '시작하지 못했습니다.\n' + msg + '\n\n로그: ' + logDir
+    e.textContent = (window.BOOT_EN ? 'Could not start.\n' : '시작하지 못했습니다.\n') + msg + (window.BOOT_EN ? '\n\nLogs: ' : '\n\n로그: ') + logDir
   }
 </script></body></html>

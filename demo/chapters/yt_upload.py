@@ -20,7 +20,7 @@ import build
 
 CDP = "http://127.0.0.1:9555"
 CHANNEL = "UCWXNEfACspVtCa-hyYBC76g"  # uEngine
-PLAYLIST = "Ontological Studio 튜토리얼"
+PLAYLIST = "Ontological Studio Tutorial" if build.EN else "Ontological Studio 튜토리얼"
 RESULT = os.path.join(build.OUT, "youtube.json")
 SHOTS = os.path.join(build.HERE, "capture", "yt")
 
@@ -110,7 +110,7 @@ def main():
         browser = p.chromium.connect_over_cdp(CDP)
         pg = browser.contexts[0].pages[0]
         pg.on("dialog", lambda d: d.accept())  # 「페이지를 나가시겠습니까?」
-        for slug in sys.argv[1:]:
+        for slug in [a for a in sys.argv[1:] if not a.startswith("--")]:
             upload(pg, slug)
 
 

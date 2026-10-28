@@ -6,6 +6,8 @@
 // tab can be moved to a window of its own without reloading.
 const { BrowserWindow, WebContentsView, ipcMain, shell, Menu } = require('electron')
 const path = require('path')
+const lang = require('./lang')
+const { tr } = lang
 
 const BAR = 38 // the shell's strip; the traffic lights sit inside it (macOS)
 const PRELOAD = path.join(__dirname, '..', 'preload', 'index.js')
@@ -18,7 +20,8 @@ const STUDIO_VIEWS = { build: '온톨로지 구축', act: '질의·액션', boar
 
 function shellUrl() { return `http://127.0.0.1:${ctx.ports.web}/lite-shell/` }
 function urlFor(t) {
-  if (t.kind === 'portal') return `http://127.0.0.1:${ctx.ports.portal}/`
+  // English mode: the portal (its own origin) loads the dictionary and translator from the shell's
+  if (t.kind === 'portal') return `http://127.0.0.1:${ctx.ports.portal}/${lang.lang === 'en' ? `?lang=en&ui=${ctx.ports.web}` : ''}`
   if (t.kind === 'app') return `http://127.0.0.1:${ctx.ports.web}/apps/${encodeURIComponent(t.app)}/`
   const q = new URLSearchParams()
   for (const k of ['view', 'session', 'ds']) if (t[k]) q.set(k, String(t[k]))
@@ -27,8 +30,8 @@ function urlFor(t) {
 }
 function titleFor(t) {
   if (t.kind === 'portal') return 'Ontological Portal'
-  if (t.kind === 'app') return t.title || '앱'
-  return t.title || STUDIO_VIEWS[t.view] || 'Ontological Studio'
+  if (t.kind === 'app') return t.title || tr('앱')
+  return t.title || (STUDIO_VIEWS[t.view] && tr(STUDIO_VIEWS[t.view])) || 'Ontological Studio'
 }
 const isStudio = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/`) && !url.includes('/lite-shell/') && !isApp(url)
 const isApp = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/apps/`)
@@ -58,7 +61,7 @@ class TabWindow {
     this.win.webContents.on('did-finish-load', () => this.sync())
     this.win.webContents.setWindowOpenHandler(({ url }) => this.routeOpen(url))
     if (ctx) this.win.loadURL(shellUrl())
-    else this.win.loadFile(BOOT)
+    else this.win.loadFile(BOOT, { query: { lang: lang.lang } })
   }
 
   tab(id) { return this.tabs.find((t) => t.id === id) }
@@ -185,11 +188,11 @@ class TabWindow {
     const t = this.tab(id)
     if (!t) return
     Menu.buildFromTemplate([
-      { label: '새로고침', click: () => t.view.webContents.reload() },
-      { label: '새 창으로 분리', click: () => this.detach(id) },
+      { label: tr('새로고침'), click: () => t.view.webContents.reload() },
+      { label: tr('새 창으로 분리'), click: () => this.detach(id) },
       { type: 'separator' },
-      { label: '탭 닫기', click: () => this.close(id) },
-      { label: '다른 탭 닫기', enabled: this.tabs.length > 1, click: () => this.tabs.filter((x) => x.id !== id).forEach((x) => this.close(x.id)) },
+      { label: tr('탭 닫기'), click: () => this.close(id) },
+      { label: tr('다른 탭 닫기'), enabled: this.tabs.length > 1, click: () => this.tabs.filter((x) => x.id !== id).forEach((x) => this.close(x.id)) },
     ]).popup({ window: this.win })
   }
 }
@@ -225,16 +228,16 @@ function wireIpc(actions) {
 function menuItems() {
   const on = (fn) => () => { const w = focused(); if (w) fn(w) }
   return [
-    { label: '홈', accelerator: 'CmdOrCtrl+T', click: on((w) => w.activate('home')) },
-    { label: '새 창', accelerator: 'CmdOrCtrl+N', click: () => { if (ctx) new TabWindow() } },
-    { label: '탭 닫기', accelerator: 'CmdOrCtrl+W', click: on((w) => (w.active === 'home' ? w.win.close() : w.close(w.active))) },
-    { label: '탭 새로고침', accelerator: 'CmdOrCtrl+R', click: on((w) => w.activeContents().reload()) },
+    { label: tr('홈'), accelerator: 'CmdOrCtrl+T', click: on((w) => w.activate('home')) },
+    { label: tr('새 창'), accelerator: 'CmdOrCtrl+N', click: () => { if (ctx) new TabWindow() } },
+    { label: tr('탭 닫기'), accelerator: 'CmdOrCtrl+W', click: on((w) => (w.active === 'home' ? w.win.close() : w.close(w.active))) },
+    { label: tr('탭 새로고침'), accelerator: 'CmdOrCtrl+R', click: on((w) => w.activeContents().reload()) },
     { type: 'separator' },
-    { label: '다음 탭', accelerator: 'Ctrl+Tab', click: on((w) => w.cycle(1)) },
-    { label: '이전 탭', accelerator: 'Ctrl+Shift+Tab', click: on((w) => w.cycle(-1)) },
-    ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({ label: `탭 ${n}`, accelerator: `CmdOrCtrl+${n}`, visible: false, click: on((w) => w.nth(n)) })),
+    { label: tr('다음 탭'), accelerator: 'Ctrl+Tab', click: on((w) => w.cycle(1)) },
+    { label: tr('이전 탭'), accelerator: 'Ctrl+Shift+Tab', click: on((w) => w.cycle(-1)) },
+    ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({ label: tr(`탭 ${n}`), accelerator: `CmdOrCtrl+${n}`, visible: false, click: on((w) => w.nth(n)) })),
     { type: 'separator' },
-    { label: '개발자 도구 (현재 탭)', accelerator: 'Alt+CmdOrCtrl+I', click: on((w) => w.activeContents().toggleDevTools()) },
+    { label: tr('개발자 도구 (현재 탭)'), accelerator: 'Alt+CmdOrCtrl+I', click: on((w) => w.activeContents().toggleDevTools()) },
   ]
 }
 

@@ -1,12 +1,14 @@
 // 1장(설치와 첫 실행) 영상용 화면: 새 데이터 폴더로 띄워 첫 실행 부팅 화면을 단계마다, 이어서 홈 화면.
 //   DEMO_USER_DATA=<새 폴더> node capture_install.js      → capture/extra/boot-*.png · home.png
+//   CAPTURE_LANG=en …                                      영어 모드 → capture/extra-en
 'use strict'
 const path = require('path')
 const fs = require('fs')
 const ROOT = path.resolve(__dirname, '..', '..')
 const { _electron: electron } = require(path.join(ROOT, 'node_modules', 'playwright-core'))
 
-const OUT = path.join(__dirname, 'capture', 'extra')
+const EN = process.env.CAPTURE_LANG === 'en'
+const OUT = path.join(__dirname, 'capture', EN ? 'extra-en' : 'extra')
 const UD = process.env.DEMO_USER_DATA
 if (!UD) throw new Error('DEMO_USER_DATA must point at a (new) data folder')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -14,7 +16,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 async function main() {
   fs.mkdirSync(OUT, { recursive: true })
   for (const f of fs.readdirSync(OUT)) if (/^boot-|^home/.test(f)) fs.rmSync(path.join(OUT, f))
-  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD }
+  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: EN ? 'en' : 'ko' }
   delete env.ELECTRON_RUN_AS_NODE
   const app = await electron.launch({ args: [ROOT], cwd: ROOT, env })
   try {

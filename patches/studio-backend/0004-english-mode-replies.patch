@@ -1,0 +1,84 @@
+diff -ruN a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py	2026-10-28 11:17:44
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py	2026-10-28 11:18:03
+@@ -27,6 +27,7 @@
+     run_sync,
+ )
+ from ...shared.kernel.settings import get_settings
++from .skill_registry import in_reply_language
+ 
+ #: 답변 모드의 환경변수 접두사. `ANSWER_MCP_TRANSPORT` · `ANSWER_MCP_URL` ·
+ #: `ANSWER_MCP_COMMAND` · `ANSWER_MCP_TIMEOUT`. 값이 없으면 `MCP_PORT` 에서 유도한다.
+@@ -96,7 +97,7 @@
+     """질의·액션 모드의 지시문 = 머리말 + 답변 지시문(1부) + 액션 지시문(2부)."""
+ 
+     return (
+-        f"{ACT_PREAMBLE}\n\n---\n\n# 1부 — 질문 답변\n\n{answer_body.strip()}"
++        f"{in_reply_language(ACT_PREAMBLE)}\n\n---\n\n# 1부 — 질문 답변\n\n{answer_body.strip()}"
+         f"\n\n---\n\n# 2부 — 액션 실행\n\n{act_body.strip()}\n"
+     )
+ 
+diff -ruN a/backend/src/modules/agent_session/skill_registry.py b/backend/src/modules/agent_session/skill_registry.py
+--- a/backend/src/modules/agent_session/skill_registry.py	2026-10-28 11:17:44
++++ b/backend/src/modules/agent_session/skill_registry.py	2026-10-28 11:17:44
+@@ -20,6 +20,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ import re
+ from dataclasses import dataclass, field
+ from pathlib import Path
+@@ -158,6 +159,10 @@
+         if k not in {"name", "description", "version"}
+     }
+ 
++    files = _read_runtime_files(folder)
++    if english_mode():
++        body = in_reply_language(body)
++        files = {rel: _english_file(c) if rel.endswith(".md") and isinstance(c, str) else c for rel, c in files.items()}
+     return SkillPackage(
+         name=name,
+         description=description.strip(),
+@@ -165,8 +170,40 @@
+         body=body.strip(),
+         metadata=rest,
+         path=folder,
+-        files=_read_runtime_files(folder),
++        files=files,
+     )
++
++
++#: English mode (the desktop app sets STUDIO_LANG=en): the skills are written in Korean and ask for
++#: Korean replies. The agent reads them either as the system prompt (`body`) or as the files synced
++#: into its sandbox, so both carry this note — after the frontmatter, which must stay first.
++ENGLISH_NOTE = (
++    "LANGUAGE: English. Write every reply, question, summary, report and plan explanation in English, "
++    "and every name, label and description you create (classes, properties, relationships, golden "
++    "questions, golden commands, dashboards, widgets, apps) in English, even where these instructions "
++    "are written in Korean or ask for Korean."
++)
++
++
++def english_mode() -> bool:
++    return os.environ.get("STUDIO_LANG", "").lower() == "en"
++
++
++def in_reply_language(text: str) -> str:
++    """`text` with English replies asked for, in English mode; as it is otherwise."""
++    if not english_mode():
++        return text
++    return ENGLISH_NOTE + "\n\n" + text.replace("한국어로 응답하세요.", "Respond in English.")
++
++
++def _english_file(content: str) -> str:
++    if not content.startswith("---"):
++        return in_reply_language(content)
++    end = content.find("\n---", 3)
++    if end < 0:
++        return in_reply_language(content)
++    end = content.index("\n", end + 4) + 1 if "\n" in content[end + 4:] else len(content)
++    return content[:end] + "\n" + in_reply_language(content[end:].lstrip("\n"))
+ 
+ 
+ def list_skills(root: Path | None = None) -> list[SkillPackage]:

@@ -4,15 +4,17 @@
     python3 yt_reorder.py            (yt_upload.py 와 같은 Chrome, 원격 디버깅 9555)
 """
 import re
+import sys
 
 from playwright.sync_api import sync_playwright
 
-PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLe1ESnWKzd-s"
+EN = "--en" in sys.argv
+PLAYLIST_URL = "https://www.youtube.com/playlist?list=" + ("PLAYLIST_EN" if EN else "PLe1ESnWKzd-s")
 
 
 def chapter(title):
-    m = re.search(r"튜토리얼 (\d+)장", title)
-    return int(m.group(1)) if m else 0  # 「튜토리얼 · 소개」는 0장
+    m = re.search(r"Chapter (\d+)" if EN else r"튜토리얼 (\d+)장", title)
+    return int(m.group(1)) if m else 0  # 소개(Introduction)는 0장
 
 
 def titles(pg):

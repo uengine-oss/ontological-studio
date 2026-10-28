@@ -1,6 +1,7 @@
 // Runs the tutorial's Cypher in the real Ontological Portal (a fresh data folder) and captures each
 // query twice: typed into the editor, and its result card. The chapter videos zoom into those.
 //   DEMO_USER_DATA=<new folder> node capture.js            (capture/site/ from prepare.sh)
+//   CAPTURE_LANG=en …                                       English mode, the English chapters → capture/q-en
 // Output: capture/q/<slug>-<n>-edit.png and <slug>-<n>.png (strip + tab, as the window shows them)
 //         + capture/q/index.json  { "<slug>#<n>": { edit, result, editBox, resultBox, query, graph, rows } }
 // Boxes are in CSS pixels of the composed image (tab strip on top); `scale` is the device pixel ratio.
@@ -12,8 +13,9 @@ const ROOT = path.resolve(__dirname, '..', '..')
 const { _electron: electron } = require(path.join(ROOT, 'node_modules', 'playwright-core'))
 
 const HERE = __dirname
-const SRC = path.join(HERE, 'capture', 'site', 'tools', 'os-docs', 'src')
-const OUT = path.join(HERE, 'capture', 'q')
+const EN = process.env.CAPTURE_LANG === 'en'
+const SRC = path.join(HERE, 'capture', 'site', 'tools', 'os-docs', EN ? 'src-en' : 'src')
+const OUT = path.join(HERE, 'capture', EN ? 'q-en' : 'q')
 const UD = process.env.DEMO_USER_DATA
 if (!UD) throw new Error('DEMO_USER_DATA must point at a (new) data folder')
 fs.mkdirSync(UD, { recursive: true })
@@ -38,7 +40,7 @@ const cypherBlocks = (slug) => [...fs.readFileSync(path.join(SRC, `${slug}.md`),
 async function main() {
   fs.rmSync(OUT, { recursive: true, force: true })
   fs.mkdirSync(OUT, { recursive: true })
-  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD }
+  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: EN ? 'en' : 'ko' }
   delete env.ELECTRON_RUN_AS_NODE
   const app = await electron.launch({ args: [ROOT], cwd: ROOT, env })
   const shell = await app.firstWindow()

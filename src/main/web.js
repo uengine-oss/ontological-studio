@@ -6,6 +6,7 @@
 const http = require('http')
 const fs = require('fs')
 const path = require('path')
+const lang = require('./lang')
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.webm': 'video/webm', '.map': 'application/json' }
 
@@ -29,6 +30,7 @@ function serveStatic(root, req, res, { revalidate = false } = {}) {
   if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(root, 'index.html')
   const ext = path.extname(file)
   res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': !revalidate && p.startsWith('/assets/') ? 'max-age=31536000, immutable' : 'no-cache' })
+  if (ext === '.html' && lang.lang === 'en') return res.end(lang.inject(fs.readFileSync(file, 'utf8')))
   fs.createReadStream(file).pipe(res)
 }
 
@@ -65,6 +67,13 @@ function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks, 
       return res.end(JSON.stringify(u === '/api/act/health' ? KINETIC_ABSENT : { detail: KINETIC_ABSENT.error }))
     }
     if (u === '/app/portal-info') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ url: `http://127.0.0.1:${ports.portal}`, graph })) }
+    // English mode: the translator and its dictionary for every page of this origin (and the portal's)
+    if (u.startsWith('/app/i18n/')) {
+      const a = lang.asset(u.split('?')[0])
+      if (!a) { res.writeHead(404); return res.end() }
+      res.writeHead(200, { 'content-type': a.type, 'cache-control': 'no-cache', 'access-control-allow-origin': '*' })
+      return res.end(a.body)
+    }
     if (u === '/app/status') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(status())) }
     if (u.startsWith('/fabric-bridge/')) return bridge(req, res, u.slice('/fabric-bridge'.length))
     // code apps (codeapps.js): their API and the apps themselves
@@ -80,7 +89,7 @@ function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks, 
     // letting the SPA fallback render Studio inside its own iframe.
     if (u === '/analyzer' || u.startsWith('/analyzer/')) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      return res.end(NOT_IN_LITE)
+      return res.end(lang.inject(NOT_IN_LITE.replace('<body', '<head></head><body')))
     }
     serveStatic(frontend, req, res)
   })

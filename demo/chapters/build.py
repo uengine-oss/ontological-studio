@@ -19,6 +19,9 @@ show 의 그림은 장면 나레이션 길이 동안 고르게 나눠 보여 준
   "cap:<파일>[@x0,y0,x1,y1]" capture/extra 의 화면(capture_install.js 등), @ 뒤는 잘라 볼 영역(0~1 비율)
   {"slide": {"title": "...", "md": "..."}}   튜토리얼 모양의 슬라이드 (markdown: 표·코드·목록)
 장면의 "hold": 초 — 나레이션이 끝난 뒤 그만큼 더 보여 준다(확인 문제처럼 멈춰 생각할 자리).
+
+영문판은 --en (yt_upload.py · publish_site.py · yt_reorder.py 도 같다): 대본 scripts-en/, 원문 src-en/, 화면은 영어 모드
+앱에서 찍은 capture/q-en · capture/extra-en · ../<폴더>/capture-en · 영문 튜토리얼 그림, 결과는 narration-en/ · out-en/.
 """
 import base64
 import hashlib
@@ -36,20 +39,33 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "overview"))
 import build_video as ov  # noqa: E402  자막 그리기·문장 나누기·srt 를 그대로 쓴다
 
+EN = "--en" in sys.argv
 SITE = os.path.join(HERE, "capture", "site")
-SRC = os.path.join(SITE, "tools", "os-docs", "src")
-QCAP = os.path.join(HERE, "capture", "q")
+SRC = os.path.join(SITE, "tools", "os-docs", "src-en" if EN else "src")
+QCAP = os.path.join(HERE, "capture", "q-en" if EN else "q")
+EXTRA = os.path.join(HERE, "capture", "extra-en" if EN else "extra")
+DEMO_CAPTURE = "capture-en" if EN else "capture"
+TUT_IMG = os.path.join(SITE, "en" if EN else "", "docs", "ontological-studio", "img")
 SLIDES = os.path.join(HERE, "capture", "slides")
-NAR = os.path.join(HERE, "narration")
-OUT = os.path.join(HERE, "out")
+NAR = os.path.join(HERE, "narration-en" if EN else "narration")
+OUT = os.path.join(HERE, "out-en" if EN else "out")
+SCRIPTS = os.path.join(HERE, "scripts-en" if EN else "scripts")
 OV_TUT = os.path.join(HERE, "..", "overview", "capture", "tut")
 W, H = ov.W, ov.H
 LEAD, TAIL = 0.3, 0.7
-DOCS_URL = "uengine.org/docs/ontological-studio/"
+DOCS_URL = f"uengine.org/{'en/' if EN else ''}docs/ontological-studio/"
+EN_PARTS = {"시작하기": "Getting started", "온톨로지 개념": "Ontology concepts", "데이터 연결": "Connecting data",
+            "Cypher 익히기": "Learning Cypher", "온톨로지 구축": "Building the ontology", "액션": "Actions",
+            "애플리케이션": "Applications", "마무리": "Final project", "부록": "Appendix"}
+# 카드·막대의 고정 글자
+UI = ({"brand": "Ontological Studio Tutorial", "chapter": "Chapter {n}", "next": "Next chapter", "done": "Well done",
+       "appendix": "Appendix — cheat sheet · FAQ"} if EN else
+      {"brand": "Ontological Studio 튜토리얼", "chapter": "{n}장", "next": "다음 장", "done": "수고하셨습니다",
+       "appendix": "부록 — 치트시트 · 자주 묻는 질문"})
 ENV_FILE = "/Users/uengine/uengine-platform/.env"
 
 # 튜토리얼에서 공통으로 읽는 말 → 자막 (장별 "say" 가 덧붙는다, 긴 것부터 바꾼다)
-SAY = {
+SAY = {} if EN else {
     "온톨로지컬 스튜디오": "Ontological Studio", "온톨로지컬 디비": "Ontological DB", "온톨로지컬 포털": "Ontological Portal",
     "익스플레인 패브릭": "EXPLAIN FABRIC", "오픈 에이피아이": "OpenAPI", "에스디케이": "SDK", "에이피아이": "API",
     "이알피": "ERP", "더블유엠에스": "WMS", "씨알엠": "CRM", "에스큐엘": "SQL", "포스트그레스큐엘": "PostgreSQL",
@@ -77,7 +93,8 @@ def chapter_info(slug):
         s2 = order[i + 1][0]
         t2 = re.search(r"^# (.+)$", open(os.path.join(SRC, f"{s2}.md"), encoding="utf-8").read(), re.M).group(1).strip()
         nxt = (i + 1, s2, t2)
-    return {"no": i, "slug": slug, "part": order[i][1], "title": title, "lead": lead, "next": nxt}
+    part = EN_PARTS.get(order[i][1], order[i][1]) if EN else order[i][1]
+    return {"no": i, "slug": slug, "part": part, "title": title, "lead": lead, "next": nxt}
 
 
 # ---------------------------------------------------------------- 슬라이드 (HTML → PNG)
@@ -126,28 +143,28 @@ h1 { margin:0 0 34px; font-size:60px; line-height:1.25; letter-spacing:-0.5px; }
 
 def slide_html(info, kind, data):
     mark = ol_mark()
-    no = f"{info['no']}장" if info["no"] else ""  # 0장(튜토리얼 소개)은 번호 없이
+    no = UI["chapter"].format(n=info["no"]) if info["no"] else ""  # 0장(튜토리얼 소개)은 번호 없이
     if kind == "title":
-        body = f"""<div class="card"><div class="brand"><img src="{mark}">Ontological Studio 튜토리얼</div>
+        body = f"""<div class="card"><div class="brand"><img src="{mark}">{UI["brand"]}</div>
           <div class="part">{html.escape(info['part'])}</div>
           <h1>{f'<span class="no">{no}</span>' if no else ""}{html.escape(info['title'])}</h1>
           <div class="lead">{html.escape(info['lead'])}</div></div>"""
     elif kind == "next" and not info["next"]:  # 마지막 장: 부록으로
-        body = f"""<div class="card"><div class="brand"><img src="{mark}">Ontological Studio 튜토리얼</div>
-          <div class="part">수고하셨습니다</div>
-          <h1>부록 — 치트시트 · 자주 묻는 질문</h1>
+        body = f"""<div class="card"><div class="brand"><img src="{mark}">{UI["brand"]}</div>
+          <div class="part">{UI["done"]}</div>
+          <h1>{UI["appendix"]}</h1>
           <div class="url">{DOCS_URL}cheatsheet.html</div></div>"""
     elif kind == "next":
         n, s2, t2 = info["next"]
         page = "index.html" if s2 == "index" else f"{s2}.html"
-        body = f"""<div class="card"><div class="brand"><img src="{mark}">Ontological Studio 튜토리얼</div>
-          <div class="part">다음 장</div>
-          <h1><span class="no">{n}장</span>{html.escape(t2)}</h1>
+        body = f"""<div class="card"><div class="brand"><img src="{mark}">{UI["brand"]}</div>
+          <div class="part">{UI["next"]}</div>
+          <h1><span class="no">{UI["chapter"].format(n=n)}</span>{html.escape(t2)}</h1>
           <div class="url">{DOCS_URL}{page}</div></div>"""
     else:
         md = markdown.markdown(data.get("md", ""), extensions=["tables", "fenced_code", "codehilite"],
                                extension_configs={"codehilite": {"noclasses": True, "pygments_style": "friendly"}})
-        body = f"""<div class="bar"><img src="{mark}"><b>Ontological Studio 튜토리얼</b>{html.escape(info['part'])}
+        body = f"""<div class="bar"><img src="{mark}"><b>{UI["brand"]}</b>{html.escape(info['part'])}
           <span class="ch">{no} {html.escape(info['title'])}</span></div>
           <main><h1>{html.escape(data.get('title', ''))}</h1><div class="md">{md}</div></main>"""
     return f"<!doctype html><html lang=ko><head><meta charset=utf-8><style>{CSS}</style></head><body>{body}</body></html>"
@@ -227,6 +244,8 @@ def query_picture(ref):
 
 def tutorial_picture(name):
     import glob
+    if EN:  # 영어 모드 앱에서 다시 찍은 영문 튜토리얼 그림
+        return full_width(Image.open(os.path.join(TUT_IMG, f"{name}.webp")).convert("RGB"))
     tab = glob.glob(os.path.join(OV_TUT, f"[0-9][0-9]-{name}-tab.png"))
     if tab:
         strip = Image.open(tab[0].replace("-tab.png", "-strip.png")).convert("RGB")
@@ -237,6 +256,20 @@ def tutorial_picture(name):
     full = glob.glob(os.path.join(OV_TUT, f"[0-9][0-9]-{name}.png"))
     path = full[0] if full else os.path.join(SITE, "docs", "ontological-studio", "img", f"{name}.webp")
     return full_width(Image.open(path).convert("RGB"))
+
+
+def demo_picture(folder, scene):
+    """The last frame of a scene in ../<folder>/capture-en (an English-mode recording) — ov.picture's way."""
+    cdir = os.path.join(HERE, "..", folder, DEMO_CAPTURE)
+    fr = json.load(open(os.path.join(cdir, "frames.json")))[scene]["frames"][-1]
+    if fr.get("tab"):
+        strip = Image.open(os.path.join(cdir, fr["strip"])).convert("RGB")
+        tab = Image.open(os.path.join(cdir, fr["tab"])).convert("RGB")
+        im = Image.new("RGB", (tab.width, strip.height + tab.height))
+        im.paste(strip, (0, 0)); im.paste(tab, (0, strip.height))
+    else:
+        im = Image.open(os.path.join(cdir, fr["full"])).convert("RGB")
+    return full_width(im)
 
 
 def picture(item, info, slides):
@@ -255,10 +288,10 @@ def picture(item, info, slides):
         im = Image.open(os.path.join(SITE, "images", rest)).convert("RGB")
         return fit(im, W - 200, H - 260, (255, 255, 255), top=60)
     if kind == "demo":
-        return ov.picture(item)
+        return ov.picture(item) if not EN else demo_picture(*rest.split(":"))
     if kind == "cap":  # capture/extra/<파일>[@x0,y0,x1,y1] — 비율로 잘라 크게
         name, _, box = rest.partition("@")
-        im = Image.open(os.path.join(HERE, "capture", "extra", name)).convert("RGB")
+        im = Image.open(os.path.join(EXTRA, name)).convert("RGB")
         if not box:
             return full_width(im)
         x0, y0, x1, y1 = (float(v) for v in box.split(","))
@@ -288,7 +321,7 @@ def narrate(slug, scenes):
 
 def build(slug, frames_only=False):
     info = chapter_info(slug)
-    spec = json.load(open(os.path.join(HERE, "scripts", f"{slug}.json"), encoding="utf-8"))
+    spec = json.load(open(os.path.join(SCRIPTS, f"{slug}.json"), encoding="utf-8"))
     scenes, say = spec["scenes"], spec.get("say", {})
     slides = Slides()
     try:
@@ -353,7 +386,7 @@ def build(slug, frames_only=False):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", os.path.join(seg, "list.txt"),
                     "-i", wav, "-map", "0:v", "-map", "1:a", "-vf", "fps=30,format=yuv420p", "-c:v", "libx264",
                     "-preset", "medium", "-crf", "20", "-c:a", "aac", "-b:a", "160k", av], check=True)
-    title = f"Ontological Studio 튜토리얼 {info['no']}장 · {info['title']}"
+    title = youtube_title(info)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", av, "-i", base + ".srt", "-map", "0", "-map", "1",
                     "-c", "copy", "-c:s", "mov_text", "-metadata:s:s:0", "language=kor", "-metadata", f"title={title}",
                     base + ".mp4"], check=True)
@@ -365,6 +398,9 @@ def build(slug, frames_only=False):
 
 
 def youtube_title(info):
+    if EN:
+        return (f"Ontological Studio Tutorial · Chapter {info['no']:02d} · {info['title']}" if info["no"]
+                else "Ontological Studio Tutorial · Introduction")
     return (f"Ontological Studio 튜토리얼 {info['no']:02d}장 · {info['title']}" if info["no"]
             else "Ontological Studio 튜토리얼 · 소개")
 
@@ -392,11 +428,15 @@ def upload_sheet():
             os.remove(dst)
         os.link(meta[:-5] + ".mp4", dst)
         sec = m["seconds"]
-        rows.append(f"## {title}\n\n길이 {int(sec // 60)}:{int(sec % 60):02d}\n\n```\n{info['lead']}\n\n"
-                    f"튜토리얼 본문: {m['page']}\n내려받기: https://www.uengine.org/contents/ontologystudio.html\n```\n")
+        rows.append(f"## {title}\n\n{'Length' if EN else '길이'} {int(sec // 60)}:{int(sec % 60):02d}\n\n```\n{info['lead']}\n\n"
+                    + (f"Tutorial: {m['page']}\nDownload: https://www.uengine.org/en/contents/ontologystudio.html\n```\n" if EN else
+                       f"튜토리얼 본문: {m['page']}\n내려받기: https://www.uengine.org/contents/ontologystudio.html\n```\n"))
     with open(os.path.join(OUT, "youtube.md"), "w", encoding="utf-8") as f:
-        f.write("# 유튜브 업로드 — 재생목록 「Ontological Studio 튜토리얼」\n\n"
-                "out/upload/ 의 파일을 한꺼번에 올리면 파일 이름이 제목이 된다. 설명은 아래를 붙인다.\n\n" + "\n".join(rows))
+        head = ("# YouTube upload — playlist \"Ontological Studio Tutorial\"\n\n"
+                "Files in out-en/upload/ are named after their titles. Paste the description below.\n\n") if EN else (
+                "# 유튜브 업로드 — 재생목록 「Ontological Studio 튜토리얼」\n\n"
+                "out/upload/ 의 파일을 한꺼번에 올리면 파일 이름이 제목이 된다. 설명은 아래를 붙인다.\n\n")
+        f.write(head + "\n".join(rows))
     print(f"{len(rows)}편 → {up}")
 
 
@@ -407,7 +447,7 @@ def main():
     frames_only = "--frames" in args
     slugs = [a for a in args if not a.startswith("--")]
     if slugs == ["all"]:
-        slugs = [s for s, _ in chapters() if os.path.exists(os.path.join(HERE, "scripts", f"{s}.json"))]
+        slugs = [s for s, _ in chapters() if os.path.exists(os.path.join(SCRIPTS, f"{s}.json"))]
     for slug in slugs:
         build(slug, frames_only)
 

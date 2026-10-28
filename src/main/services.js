@@ -159,6 +159,8 @@ function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
     // settings.py calls load_dotenv(), which walks up from the bundle and would pick up any
     // stray .env above the install location. Configuration comes from studio.env only.
     PYTHON_DOTENV_DISABLED: '1',
+    // English mode: Studio's agents answer in English, the sample set is the English one (lang.js)
+    STUDIO_LANG: require('./lang').lang,
   }
 }
 

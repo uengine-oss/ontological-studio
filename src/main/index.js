@@ -17,6 +17,8 @@ const tray = require('./tray')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
 const { createCodeApps } = require('./codeapps')
+const lang = require('./lang')
+const { tr } = lang
 
 const T0 = Date.now()
 const timings = {}
@@ -71,6 +73,7 @@ else migrateUserData()
 // a test run — can run next to the everyday one; it allocates its own free ports.
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0) }
 const userData = app.getPath('userData')
+lang.init(app, userData)
 const dirs = {
   userData,
   dataDir: path.join(userData, 'pgdata'),
@@ -105,7 +108,7 @@ function progress(step, detail) {
   tray.update()
   log(`[${step}] ${detail || ''}`)
   if (win && !win.isDestroyed() && win.webContents.getURL().startsWith('file:')) {
-    win.webContents.executeJavaScript(`window.setStep && setStep(${JSON.stringify(step)}, ${JSON.stringify(detail || '')})`).catch(() => {})
+    win.webContents.executeJavaScript(`window.setStep && setStep(${JSON.stringify(step)}, ${JSON.stringify(tr(detail || ''))})`).catch(() => {})
   }
 }
 
@@ -261,9 +264,9 @@ function agentMenu() {
     click: () => switchAgent(key),
   })
   return [
-    item('claude-code', `Claude Code${found['claude-code'] ? '' : ' (설치 안 됨)'}`, !!found['claude-code']),
-    item('codex', `Codex${found.codex ? '' : ' (설치 안 됨)'}`, !!found.codex),
-    item('deepagents', '내장 에이전트 (OpenAI 호환 키)', true),
+    item('claude-code', `Claude Code${found['claude-code'] ? '' : tr(' (설치 안 됨)')}`, !!found['claude-code']),
+    item('codex', `Codex${found.codex ? '' : tr(' (설치 안 됨)')}`, !!found.codex),
+    item('deepagents', tr('내장 에이전트 (OpenAI 호환 키)'), true),
   ]
 }
 
@@ -320,21 +323,31 @@ function buildMenu() {
   const tpl = [
     { role: 'appMenu' },
     { role: 'editMenu' },
-    { label: '탭', submenu: tabs.menuItems() },
-    { label: '보기', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' }] },
-    { label: '런타임', submenu: [
-      { label: 'Ontological 포털 탭 열기', click: () => { const w = BrowserWindow.getFocusedWindow(); const tw = tabs.windows().find((x) => x.win === w) || tabs.windows()[0]; if (ports && tw) tw.open({ kind: 'portal' }) } },
-      { label: 'Ontological 포털을 브라우저에서 열기', click: () => ports && shell.openExternal(`http://127.0.0.1:${ports.portal}/`) },
+    { label: tr('탭'), submenu: tabs.menuItems() },
+    { label: tr('보기'), submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
+      { type: 'separator' }, { label: tr('언어'), submenu: [['ko', '한국어'], ['en', 'English']].map(([code, label]) => (
+        { label, type: 'radio', checked: lang.lang === code, click: () => switchLanguage(code) })) }] },
+    { label: tr('런타임'), submenu: [
+      { label: tr('Ontological 포털 탭 열기'), click: () => { const w = BrowserWindow.getFocusedWindow(); const tw = tabs.windows().find((x) => x.win === w) || tabs.windows()[0]; if (ports && tw) tw.open({ kind: 'portal' }) } },
+      { label: tr('Ontological 포털을 브라우저에서 열기'), click: () => ports && shell.openExternal(`http://127.0.0.1:${ports.portal}/`) },
       { type: 'separator' },
-      { label: '에이전트', submenu: agentMenu() },
+      { label: tr('에이전트'), submenu: agentMenu() },
       { type: 'separator' },
-      { label: '설정 파일 열기 (studio.env)', click: () => shell.openPath(dirs.userEnv) },
-      { label: '로그 폴더 열기', click: () => shell.openPath(dirs.logDir) },
-      { label: '데이터 폴더 열기', click: () => shell.openPath(userData) },
+      { label: tr('설정 파일 열기 (studio.env)'), click: () => shell.openPath(dirs.userEnv) },
+      { label: tr('로그 폴더 열기'), click: () => shell.openPath(dirs.logDir) },
+      { label: tr('데이터 폴더 열기'), click: () => shell.openPath(userData) },
     ] },
     { role: 'windowMenu' },
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(tpl))
+}
+
+/** Menu 보기 › 언어: saved in the data folder, the app restarts in that language. */
+function switchLanguage(code) {
+  if (code === lang.lang) return
+  lang.save(code)
+  app.relaunch()
+  app.quit()
 }
 
 let stopping = null

@@ -1,0 +1,4 @@
+# 0 extracted string(s) not translated by src/renderer/i18n/ko-en.json
+# (2192 extracted: 1509 exact, 683 patterns; 182 skipped by rules; 27 dictionary entries not extracted — runtime data, fragments or stale)
+# kind<TAB>text<TAB>first source   ([new] = not in the previous strings.json)
+

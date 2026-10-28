@@ -10,3 +10,4 @@ demo/*/out/
 demo/*/narration/
 .DS_Store
 *.log
+docs/i18n/

@@ -4,6 +4,7 @@
 // Icons come from `npm run icon` (resources/tray/).
 const { Tray, Menu, nativeImage } = require('electron')
 const path = require('path')
+const { tr } = require('./lang')
 
 const PHASES = { starting: '시작하는 중', postgres: 'PostgreSQL 시작 중', bootstrap: '첫 실행 준비 중', ontological: 'Ontological 시작 중', studio: 'Studio 시작 중', ready: '실행 중', error: '시작하지 못함' }
 
@@ -27,18 +28,18 @@ function update() {
   const ready = phase === 'ready'
   const agent = ctx.agent()
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: `Ontological Studio — ${PHASES[phase] || phase}`, enabled: false },
-    ...(agent ? [{ label: `에이전트: ${agent.label}`, enabled: false }] : []),
+    { label: `Ontological Studio — ${tr(PHASES[phase]) || phase}`, enabled: false },
+    ...(agent ? [{ label: tr(`에이전트: ${agent.label}`), enabled: false }] : []),
     { type: 'separator' },
-    { label: '홈 열기', enabled: ready, click: () => ctx.home() },
-    { label: 'Ontological Portal 탭', enabled: ready, click: () => ctx.open({ kind: 'portal' }) },
-    { label: '데이터소스 탭', enabled: ready, click: () => ctx.open({ kind: 'studio', view: 'datasources' }) },
-    { label: '새 창', enabled: ready, click: () => ctx.newWindow() },
+    { label: tr('홈 열기'), enabled: ready, click: () => ctx.home() },
+    { label: tr('Ontological Portal 탭'), enabled: ready, click: () => ctx.open({ kind: 'portal' }) },
+    { label: tr('데이터소스 탭'), enabled: ready, click: () => ctx.open({ kind: 'studio', view: 'datasources' }) },
+    { label: tr('새 창'), enabled: ready, click: () => ctx.newWindow() },
     { type: 'separator' },
-    { label: '설정 파일 열기 (studio.env)', click: () => ctx.shellOpen('settings') },
-    { label: '로그 폴더 열기', click: () => ctx.shellOpen('logs') },
+    { label: tr('설정 파일 열기 (studio.env)'), click: () => ctx.shellOpen('settings') },
+    { label: tr('로그 폴더 열기'), click: () => ctx.shellOpen('logs') },
     { type: 'separator' },
-    { label: '종료', click: () => ctx.quit() },
+    { label: tr('종료'), click: () => ctx.quit() },
   ]))
 }
 
