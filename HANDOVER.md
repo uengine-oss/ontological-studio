@@ -125,6 +125,23 @@
 - **한눈에 보기 영상** `demo/overview/`(3:26, 21장면, 실제 캡처 재사용 — README). 튜토리얼 사이트 https://www.uengine.org/docs/ontological-studio/ (원본 uengine-new.github.io `tools/os-docs/`).
 - 남은 것: 승인 화면이 실행자와 같은 사람(분리 없음). `act()` 의 브라우저 판정은 헤더 하나라 의도적 우회까지 막지는 못한다(에이전트 규칙 + 사람 승인이 실제 방어선).
 
+### 8차 — 영어 모드 · 라이선스 · 0.1.2 (2026-10-26 ~ 10-28)
+- **macOS 「손상되었기 때문에 열 수 없습니다」**: `identity: null` 이라 실행 파일에 링커 서명만 있었다. `scripts/adhoc-sign.js`(afterPack)가 번들 전체를 ad hoc 서명 →
+  「그래도 열기」가 뜬다. 대시보드·발행본은 번들 밖 userData 로(`BOARD_STORAGE_DIR`·`ONTOLOGY_RELEASE_DIR`).
+- **튜토리얼 장별 영상**(0~21장, 한·영): `demo/chapters/`(README). 재생목록 KR `PLe1ESnWKzd-s` / EN `PLGO5TfttbwsI`.
+- **영어 모드**: `ONTOLOGICAL_STUDIO_LANG` > settings.json `language`(보기 › 언어) > OS 언어. 화면은 런타임 번역기 `src/renderer/i18n/translate.js` + `ko-en.json`
+  (`scripts/i18n-add.py` 로 추가, `scripts/i18n-check.js` 로 남은 한글 검사), 에이전트는 백엔드 패치 0004 의 `STUDIO_LANG=en`, 영문 예제는 새 데이터 폴더를
+  영어로 처음 띄울 때 `resources/sample/sample-en.sql` + `seed_ontology.py` `_l()`.
+- **라이선스**: GNU AGPL v3 + 제7조 추가 조건(`LICENSE-ADDITIONAL-TERMS(.ko).md` — 개발사 표시 유지, 출처 거짓 표시 금지, 상표), 상표 정책 `TRADEMARKS(.ko).md`
+  (대한민국 조항은 표장에만). 개발사 표시 「유엔진솔루션즈 개발」+ www.uengine.org 링크: 탭 줄·Studio/포털 레일·시작 화면·정보 창. 도움말 › 라이선스와 오픈소스 고지.
+  제3자 고지는 `scripts/third-party-notices.py` → `legal/third-party/` + `THIRD_PARTY_NOTICES.md`(`npm run dist` 가 먼저 돌린다).
+- **0.1.2 릴리스 (2026-10-28)**: `npm run build:runtime` 전체 재빌드 → `npm run dist`. 패키지로 `scripts/e2e.js`(한국어, 새 데이터 폴더) 통과,
+  `scripts/i18n-check.js`(영어) 8개 화면 남은 한글 0. v0.1.1 릴리스 설명·릴리스 저장소 README 는 영어로 바꿨다.
+  웹사이트 링크가 `releases/latest/download/<파일>` 이라 **세 파일(arm64·x64·Windows)이 모두 붙기 전에는 초안으로 둔다** — 하나라도 빠진 채 Latest 가 되면 그 버튼이 404.
+- 남은 것: **Windows 빌드는 제3자 고지를 만들지 않는다**(`scripts/win/build-windows.sh` 가 electron-builder 를 바로 부름 → 저장소의 macOS 용 `THIRD_PARTY_NOTICES.md` 만
+  들어가고 `legal/third-party/` 원문은 없다). `third-party-notices.py` 는 macOS 배치(`bin/python3`, `lib/python3.*`, `*-apple-darwin`)를 가정한다.
+  Intel x64 DMG 는 Intel Mac 에서 빌드해야 한다.
+
 ## 3. 소스 출처 (재빌드 시 기준)
 
 | 구성 | 경로 | 브랜치 / 커밋 (작성 시점) |

@@ -1,7 +1,7 @@
 {
   "mode": "packaged",
   "checks": {
-    "homeRows": 8,
+    "homeRows": 4,
     "neo4jStatus": {
       "status": "connected"
     },
@@ -116,7 +116,8 @@
         "sub": "lite-user",
         "roles": [
           "kinetic_admin",
-          "kinetic_approver"
+          "kinetic_approver",
+          "scm_operator"
         ]
       },
       "reachable": true
@@ -127,6 +128,11 @@
       "sample-wms"
     ],
     "sampleSchema": true,
+    "codeapps": {
+      "suppliers": 5,
+      "writeStatus": 403,
+      "sdk": 200
+    },
     "plan": {
       "status": "awaiting_approval",
       "allowed": [
@@ -191,18 +197,18 @@
       }
     ]
   },
-  "uiReadyMs": 10013,
+  "uiReadyMs": 8274,
   "status": {
     "phase": "ready",
     "timings": {
-      "postgres": 1275,
-      "bootstrap": 1637,
-      "ontological": 1835,
-      "fabricSeed": 1982,
-      "kinetic": 4255,
-      "studio": 4883,
-      "sampleOntology": 6595,
-      "uiLoaded": 6652
+      "postgres": 833,
+      "bootstrap": 1115,
+      "ontological": 1307,
+      "fabricSeed": 1441,
+      "kinetic": 3245,
+      "studio": 3717,
+      "sampleOntology": 5186,
+      "uiLoaded": 5244
     },
     "ports": {
       "pg": 27432,
@@ -216,47 +222,47 @@
       "wms": 27842,
       "crm": 27843
     },
-    "userData": "/private/tmp/claude-501/-Users-uengine-uengine-platform/e85af2c6-cf77-4ac2-b4bd-2682442fb43d/scratchpad/pkg-e2e-ud",
+    "userData": "/private/tmp/claude-501/-Users-uengine-uengine-platform/c6f0b4e2-80d6-4b19-981c-fa374d3de7c9/scratchpad/e2e-0.1.2",
     "error": null,
     "pids": [
       {
         "name": "postgres",
-        "pid": 10785
+        "pid": 18805
       },
       {
         "name": "bolt",
-        "pid": 10836
+        "pid": 18840
       },
       {
         "name": "portal",
-        "pid": 10837
+        "pid": 18841
       },
       {
         "name": "erp",
-        "pid": 10861
+        "pid": 18847
       },
       {
         "name": "wms",
-        "pid": 10862
+        "pid": 18848
       },
       {
         "name": "crm",
-        "pid": 10863
+        "pid": 18849
       },
       {
         "name": "kinetic",
-        "pid": 10864
+        "pid": 18850
       },
       {
         "name": "mcp",
-        "pid": 10865
+        "pid": 18851
       },
       {
         "name": "backend",
-        "pid": 10866
+        "pid": 18852
       }
     ]
   },
   "ok": true,
-  "quitMs": 4067
+  "quitMs": 4107
 }
