@@ -8,6 +8,10 @@ files:
   - src/**
   - package.json
 extraResources:
+  # license, additional terms (developer credit), trademark policy, third-party notices — Help menu
+  - from: .
+    to: legal
+    filter: ["LICENSE", "LICENSE-ADDITIONAL-TERMS*.md", "TRADEMARKS*.md", "NOTICE", "THIRD_PARTY_NOTICES.md"]
   - from: resources
     to: resources
     filter: ["**/*", "!**/__pycache__/**"]

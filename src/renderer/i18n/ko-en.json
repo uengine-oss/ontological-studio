@@ -1019,7 +1019,7 @@
   "Company 클래스 엔티티를 찾아줘": "Find the Company class entities",
   "Person과 Company 사이에 어떤 관계가 있는지 설명해줘": "Explain what relationships exist between Person and Company",
   "구축된 온톨로지에 질문하고, 지시하면 정의된 액션을 계획해 승인·확인을 거쳐 외부 시스템에 실행합니다. 실행한 것은 \"취소해\"로 되돌릴 수 있습니다.": "Ask the built ontology questions; when you give an instruction, it plans a defined action, takes it through approval and confirmation, and executes it on the external system. Anything executed can be undone with \"cancel it\".",
-  "질문하거나 지시하세요. 예: 3일 넘게 늦어진 입고 선적은? / 그 선적들 긴급 처리해 줘 (사유: 생산 차질 우려)": "Ask or instruct — e.g. Which shipments are more than 3 days late?",
+  "질문하거나 지시하세요. 예: 3일 넘게 늦어진 입고 선적은? / 그 선적들 긴급 처리해 줘 (사유: 생산 차질 우려)": "Ask a question or give an instruction",
   "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사 건이야?": "Which inbound shipments are more than 3 days late, and which supplier are they for?",
   "3일 넘게 늦어진 입고 선적을 긴급 처리해 줘. 사유는 생산 차질 우려.": "Expedite the inbound shipments that are more than 3 days late. Reason: risk of production disruption.",
   "방금 한 긴급 처리를 취소해 줘.": "Cancel the expedite you just did.",
@@ -1519,7 +1519,11 @@
   "1개 도구 사용됨": "1 tool used",
   "에이전트가 앱을 만들고 있습니다…": "The agent is building the app…",
   "에이전트가 코드를 쓰는 중 ·": "Agent is writing code ·",
-  "업로드된 문서를 바탕으로 Golden Question에...": "Build an ontology from the uploaded documents..."
+  "업로드된 문서를 바탕으로 Golden Question에...": "Build an ontology from the uploaded documents...",
+  "유엔진솔루션즈 개발": "Developed by uEngine Solutions",
+  "유엔진솔루션즈 개발 — www.uengine.org": "Developed by uEngine Solutions — www.uengine.org",
+  "라이선스와 오픈소스 고지": "License and open-source notices",
+  "유엔진솔루션즈 웹사이트 (www.uengine.org)": "uEngine Solutions website (www.uengine.org)"
  },
  "patterns": [
   [

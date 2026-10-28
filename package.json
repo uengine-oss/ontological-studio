@@ -1,8 +1,9 @@
 {
   "name": "ontology-studio-lite",
   "version": "0.1.1",
+  "license": "AGPL-3.0-only",
+  "author": "uEngine Solutions (https://www.uengine.org)",
   "private": true,
-  "author": "uEngine",
   "productName": "Ontological Studio",
   "description": "Ontological Studio — 온톨로지 구축·질의·액션 + Ontological DB(데이터 패브릭) + PostgreSQL, Docker 없는 데스크톱 앱",
   "main": "src/main/index.js",

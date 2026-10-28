@@ -27,6 +27,8 @@ const mark = (k) => { timings[k] = Date.now() - T0 }
 
 // ── where things live ──
 const ROOT = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
+// License, additional terms (developer credit), trademark policy, third-party notices — electron-builder.yml
+const LEGAL = app.isPackaged ? path.join(process.resourcesPath, 'legal') : ROOT
 const rt = {
   root: path.join(ROOT, 'runtime'),
   pg: path.join(ROOT, 'runtime', 'pg'),
@@ -338,6 +340,10 @@ function buildMenu() {
       { label: tr('데이터 폴더 열기'), click: () => shell.openPath(userData) },
     ] },
     { role: 'windowMenu' },
+    { role: 'help', submenu: [
+      { label: tr('라이선스와 오픈소스 고지'), click: () => shell.openPath(LEGAL) },
+      { label: tr('유엔진솔루션즈 웹사이트 (www.uengine.org)'), click: () => shell.openExternal('https://www.uengine.org') },
+    ] },
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(tpl))
 }
@@ -383,6 +389,12 @@ app.on('before-quit', (e) => {
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => app.quit())
 
 app.whenReady().then(() => {
+  // the About panel carries the developer credit too (LICENSE-ADDITIONAL-TERMS.md §1)
+  app.setAboutPanelOptions({
+    applicationName: 'Ontological Studio', applicationVersion: app.getVersion(),
+    copyright: 'Copyright © 2026 uEngine Solutions (유엔진솔루션즈)\nGNU AGPL v3 with additional terms — see Help › ' + tr('라이선스와 오픈소스 고지'),
+    credits: tr('유엔진솔루션즈 개발') + ' — https://www.uengine.org', website: 'https://www.uengine.org',
+  })
   // the packaged app gets its icon from the bundle; `npm start` would show Electron's
   if (!app.isPackaged && process.platform === 'darwin') app.dock.setIcon(path.join(ROOT, 'build', 'icon.png'))
   buildMenu()
