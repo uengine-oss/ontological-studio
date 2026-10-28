@@ -10,7 +10,10 @@
 #   OpenSSL 3.5 (Apache-2.0)               TLS and MySQL 8's caching_sha2_password key exchange
 #   MariaDB Connector/C 3.4 (LGPL-2.1)     speaks the MySQL protocol; auth plugins built in (no plugin dir)
 #   FreeTDS (LGPL-2.0)                     TDS for SQL Server (DB-Library, libsybdb)
-#   Oracle Instant Client Basic Light 23   proprietary, redistributable under Oracle's Instant Client terms;
+#   Oracle Instant Client Basic Light 23   proprietary, redistributable unmodified under Oracle's terms, which
+#                                          ship with it (BASIC_LITE_LICENSE: arm64 23.x "Oracle Free Distribution,
+#                                          Hosting, and Use Terms and Conditions"; Intel 19.16 "Oracle Free Use
+#                                          Terms and Conditions") — the copy in lib/oracle is a condition of them;
 #                                          Basic Light = English messages, UTF-8/Latin character sets only
 # Everything is downloaded into .cache/dl and built in .cache/fdw — nothing goes to Homebrew or ~.
 set -euo pipefail
@@ -106,9 +109,12 @@ install() {
   cp -f "$P"/openssl/lib/libssl.3.dylib "$P"/openssl/lib/libcrypto.3.dylib "$L/"
   cp -f "$P"/mariadb/lib/mariadb/libmariadb.3.dylib "$L/"
   cp -f "$P"/freetds/lib/libsybdb.5.dylib "$L/"
-  # Instant Client keeps its own directory and its own (Oracle-signed) install names
+  # Instant Client keeps its own directory and its own (Oracle-signed) install names. Oracle's license and
+  # package readme go with the libraries: its terms allow redistribution only with a copy of the license.
+  # (scripts/third-party-notices.py copies them into legal/third-party/ as well.)
   rm -rf "$L/oracle"; mkdir -p "$L/oracle"
-  rsync -a --exclude sdk --exclude '*.jar' --exclude '*.txt' --exclude 'BASIC_*' --exclude 'SDK_*' "$P/instantclient/" "$L/oracle/"
+  rsync -a --exclude sdk --exclude '*.jar' --exclude 'SDK_*' --include 'BASIC_*LICENSE*' --include 'BASIC_*README*' \
+      --exclude 'BASIC_*' --exclude '*.txt' "$P/instantclient/" "$L/oracle/"
   chmod u+w "$L"/libssl.3.dylib "$L"/libcrypto.3.dylib "$L"/libmariadb.3.dylib "$L"/libsybdb.5.dylib
   bash "$ROOT/scripts/fix-dylibs.sh" >/dev/null
   for f in mysql_fdw oracle_fdw tds_fdw; do echo "== $f"; otool -L "$L/postgresql/$f.dylib" | tail -n +2 | awk '{print "  " $1}'; done

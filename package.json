@@ -11,8 +11,9 @@
     "start": "electron .",
     "build:sources": "bash scripts/fetch-sources.sh",
     "build:runtime": "bash scripts/build-all.sh",
-    "pack": "electron-builder --dir --config electron-builder.yml",
-    "dist": "electron-builder --config electron-builder.yml",
+    "notices": "python3 scripts/third-party-notices.py",
+    "pack": "python3 scripts/third-party-notices.py && electron-builder --dir --config electron-builder.yml",
+    "dist": "python3 scripts/third-party-notices.py && electron-builder --config electron-builder.yml",
     "e2e": "node scripts/e2e.js",
     "measure": "bash scripts/measure.sh",
     "icon": "env -u ELECTRON_RUN_AS_NODE electron scripts/make-icon.js"

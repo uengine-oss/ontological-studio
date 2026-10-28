@@ -10,3 +10,4 @@ bash "$D/fix-dylibs.sh"
 bash "$D/build-fdw.sh"       # mysql_fdw · oracle_fdw · tds_fdw + client libraries (runs fix-dylibs again)
 bash "$D/build-studio.sh"
 bash "$D/build-kinetic.sh"
+python3 "$D/third-party-notices.py"   # legal/third-party/ + THIRD_PARTY_NOTICES.md from what was just built

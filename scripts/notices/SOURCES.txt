@@ -1,0 +1,36 @@
+License texts that the build does not produce, used by scripts/third-party-notices.py.
+Fetched 2026-10-28; copied unchanged.
+
+GPL-3.0.txt       https://www.gnu.org/licenses/gpl-3.0.txt
+                  (sha256 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986)
+                  LGPL-3.0 (psycopg) is a set of additional permissions on top of it, so the two ship together.
+Apache-2.0.txt    https://www.apache.org/licenses/LICENSE-2.0.txt
+                  (sha256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30)
+                  For Ontological DB, whose repository declares Apache-2.0 without a LICENSE file.
+
+python-build-standalone/
+                  python/licenses/ of cpython-3.12.12+20251209-aarch64-apple-darwin-debug-full.tar.zst
+                  (https://github.com/astral-sh/python-build-standalone/releases/tag/20251209). uv installs the
+                  install_only build, which leaves these out. Only the libraries compiled into the macOS
+                  runtime's libpython / extension modules are kept (see python/PYTHON.json of that archive);
+                  ncurses, libedit and zlib come from macOS itself there. Refresh when PYTHON_VERSION or the
+                  python-build-standalone release changes (runtime/studio/python/BUILD names the release).
+
+electron-macos/   Frameworks that Electron's macOS build carries and LICENSES.chromium.html does not list:
+                  Squirrel.Mac-LICENSE      https://raw.githubusercontent.com/Squirrel/Squirrel.Mac/master/LICENSE
+                  Mantle-LICENSE.md         https://raw.githubusercontent.com/Mantle/Mantle/master/LICENSE.md
+                  ReactiveObjC-LICENSE.md   https://raw.githubusercontent.com/ReactiveCocoa/ReactiveObjC/master/LICENSE.md
+
+upstream/<project>/
+                  License files of packages that publish none inside the package, taken from the project's
+                  repository (scripts/third-party-notices.py uses them only when the package itself has none):
+                  pgrx        https://raw.githubusercontent.com/pgcentralfoundation/pgrx/v0.19.2/LICENSE
+                              (crates pgrx, pgrx-pg-sys, pgrx-sql-entity-graph)
+                  seahash     https://gitlab.redox-os.org/redox-os/seahash/-/raw/master/LICENSE
+                  objc2       https://github.com/madsmtm/objc2 (main): LICENSE-{MIT,ZLIB,APACHE}.txt
+                              (crates objc2-core-foundation, objc2-system-configuration)
+                  deepagents  https://raw.githubusercontent.com/langchain-ai/deepagents/main/LICENSE
+                  langchain   https://raw.githubusercontent.com/langchain-ai/langchain/master/LICENSE (langchain-core)
+                  langsmith   https://raw.githubusercontent.com/langchain-ai/langsmith-sdk/main/LICENSE
+                  sqlite-vec  https://github.com/asg017/sqlite-vec (main): LICENSE-MIT, LICENSE-APACHE
+                  npm pg-types and pgpass carry their MIT text in README.md, which is copied instead.

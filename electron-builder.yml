@@ -12,6 +12,9 @@ extraResources:
   - from: .
     to: legal
     filter: ["LICENSE", "LICENSE-ADDITIONAL-TERMS*.md", "TRADEMARKS*.md", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+  # the third-party license, notice and copyright texts (scripts/third-party-notices.py, run by build-all.sh)
+  - from: legal/third-party
+    to: legal/third-party
   - from: resources
     to: resources
     filter: ["**/*", "!**/__pycache__/**"]
@@ -64,6 +67,7 @@ extraResources:
       - "!lib/*.lib"
       # Oracle Instant Client: only what OCI (oracle_fdw) loads — no C++/JDBC libraries, no tools
       - "!lib/oracle/libocci*"
+      - "!lib/oracle/liboramysql*"   # Intel 19.16 package: not used by oracle_fdw
       - "!lib/oracle/libocijdbc*"
       - "!lib/oracle/adrci"
       - "!lib/oracle/genezi"
