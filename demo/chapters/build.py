@@ -331,7 +331,12 @@ def build(slug, frames_only=False):
             for i, sc in enumerate(scenes, 1):
                 for k, item in enumerate(sc["show"]):
                     cap = written(ov.sentences(sc["text"])[0], say) if sc["text"] else ""
-                    ov.compose(picture(item, info, slides), cap).save(os.path.join(pdir, f"s{i:02d}-{k}.png"))
+                    try:
+                        pic = picture(item, info, slides)
+                    except (FileNotFoundError, KeyError) as e:  # a capture not taken yet: say so, keep going
+                        print(f"  ! s{i:02d} {item}: {e}")
+                        pic = slides.png(slide_html(info, "slide", {"title": "(missing picture)", "md": f"`{item}`"}))
+                    ov.compose(pic, cap).save(os.path.join(pdir, f"s{i:02d}-{k}.png"))
             print(f"{slug}: {pdir}")
             return
         durs = narrate(slug, scenes)

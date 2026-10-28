@@ -1515,9 +1515,29 @@
   "한 번 고침": "fixed once",
   "그래프에서 확인됨": "verified on the graph",
   "/svc/<이름>": "/svc/<name>",
-  "자원 열기": "Open resources"
+  "자원 열기": "Open resources",
+  "1개 도구 사용됨": "1 tool used",
+  "에이전트가 앱을 만들고 있습니다…": "The agent is building the app…",
+  "에이전트가 코드를 쓰는 중 ·": "Agent is writing code ·",
+  "업로드된 문서를 바탕으로 Golden Question에...": "Build an ontology from the uploaded documents..."
  },
  "patterns": [
+  [
+   "대상 {0}건:",
+   "Targets ({0}):"
+  ],
+  [
+   "{0} (범주)",
+   "{0} (category)"
+  ],
+  [
+   "{0} (기간)",
+   "{0} (period)"
+  ],
+  [
+   "{0} (⌘{1})",
+   "{0} (⌘{1})"
+  ],
   [
    "오늘 {0}",
    "Today {0}"

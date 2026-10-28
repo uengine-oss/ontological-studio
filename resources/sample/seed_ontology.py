@@ -165,7 +165,7 @@ EN = {
     "늦어진 입고 선적을 긴급 처리한다 — WMS 에서 선적 우선순위를 URGENT 로 올리고, ERP 에서 그 발주의 "
     "협력사에 납기 독촉을 보낸다. 중간에 실패하면 앞 단계를 되돌린다. 사유를 반드시 적는다. "
     "이미 입고된 선적은 대상이 아니다.":
-        "Expedite a late inbound shipment: raise its priority to URGENT in the WMS and send an expedite request to the "
+        "Expedite a late inbound shipment — raise its priority to URGENT in the WMS and send an expedite request to the "
         "order's supplier in the ERP. If a step fails, the earlier ones are undone. A reason is required. "
         "Shipments already delivered are not targets.",
     "긴급 처리 사유": "Reason for expediting", "WMS 선적 우선순위 URGENT": "WMS shipment priority URGENT",
@@ -173,12 +173,12 @@ EN = {
     "생산 차질 우려": "Risk of production disruption",
     "구매 발주를 보류(ON_HOLD)한다 — ERP 가 보류 전 상태를 기록하고, 취소하면 그 상태로 되돌린다. "
     "사유를 반드시 적는다. 미결(OPEN) 발주만 대상이다.":
-        "Put a purchase order on hold (ON_HOLD): the ERP records its status before the hold and restores it on cancel. "
+        "Put a purchase order on hold (ON_HOLD) — the ERP records its status before the hold and restores it on cancel. "
         "A reason is required. Only open (OPEN) orders are targets.",
     "보류 사유": "Reason for the hold", "ERP 발주 보류": "ERP purchase order hold", "미결 발주만": "Open orders only",
     "PCB 납땜 불량 조사": "Investigating the PCB soldering defect",
     "고객에게 안내를 보낸다(CRM) — 지연·품질 조치 등. 취소하면 안내를 철회한다. 제목과 본문을 적는다.":
-        "Send a notice to a customer (CRM), e.g. about a delay or a quality fix. Cancelling withdraws the notice. "
+        "Send a notice to a customer (CRM) — e.g. about a delay or a quality fix. Cancelling withdraws the notice. "
         "A subject and a message are required.",
     "안내 제목": "Notice subject", "안내 본문": "Notice message", "CRM 고객 안내 발송": "CRM customer notice",
     "PCB 납땜 불량 조치 안내": "Remediation notice: PCB soldering defect",

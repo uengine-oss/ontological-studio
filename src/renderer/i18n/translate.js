@@ -26,8 +26,13 @@
     const cache = new Map()
     const missing = new Set()
 
+    // Korean number units (chart axes: "10.0만", "1.2억") → English compact numbers ("100K", "120M")
+    const UNIT = { '만': 1e4, '억': 1e8 }
+    const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
     function core(s) {
       if (Object.prototype.hasOwnProperty.call(exact, s)) return exact[s]
+      const u = s.match(/^(-?\d+(?:\.\d+)?)\s?(만|억)$/)
+      if (u) return compact.format(Number(u[1]) * UNIT[u[2]])
       for (const p of pats) {
         const m = s.match(p.re)
         if (!m) continue
@@ -73,7 +78,7 @@
 
   function install(win, t) {
     const doc = win.document
-    const ATTRS = ['placeholder', 'title', 'aria-label', 'alt', 'label', 'data-tooltip']
+    const ATTRS = ['placeholder', 'data-placeholder', 'title', 'aria-label', 'alt', 'label', 'data-tooltip']
     const SKIP = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'PRE', 'NOSCRIPT'])
     const userText = (el) => el && (SKIP.has(el.tagName) || el.isContentEditable || !!el.closest('pre'))
     function text(node) {

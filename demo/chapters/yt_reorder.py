@@ -9,7 +9,7 @@ import sys
 from playwright.sync_api import sync_playwright
 
 EN = "--en" in sys.argv
-PLAYLIST_URL = "https://www.youtube.com/playlist?list=" + ("PLAYLIST_EN" if EN else "PLe1ESnWKzd-s")
+PLAYLIST_URL = "https://www.youtube.com/playlist?list=" + ("PLGO5TfttbwsI" if EN else "PLe1ESnWKzd-s")
 
 
 def chapter(title):
