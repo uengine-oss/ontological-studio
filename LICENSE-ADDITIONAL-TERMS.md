@@ -19,8 +19,9 @@ The **Attribution Notice** consists of:
    hyperlink to **https://www.uengine.org**.
 
 **(a) Preservation in the material.** The Covered Material displays the Attribution Notice as author
-attributions in its user interface: in the window's tab strip on every screen, at the bottom of the
-navigation rails of Studio and of the Ontological Portal, on the start-up screen and in the About panel.
+attributions in its user interface: the uEngine logo, linked to https://www.uengine.org and labelled with
+the statement, in the window's tab strip on every screen and at the bottom of the navigation rails of
+Studio and of the Ontological Portal; and the whole notice on the start-up screen and in the About panel.
 Any copy or modified version of the Covered Material must preserve these attributions where the
 Covered Material displays them — kept, displayed, legible, and unaltered: the logos are not modified,
 recoloured (other than to follow a light or dark theme, as this work does), cropped, combined with other
