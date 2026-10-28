@@ -14,7 +14,9 @@ if [ ! -d "$FABRIC" ] && [ -d "$ROOT/sources/ontological/engine" ]; then
 fi
 ( cd "$FABRIC" && git archive HEAD ) | tar -x -C "$ROOT/vendor/ontological"
 ( cd "$STUDIO_OG" && git format-patch -1 9b88b3a --stdout ) > "$ROOT/vendor/neo4j-compat-fixes.patch"
-( cd "$ROOT/vendor/ontological" && git apply --whitespace=nowarn ../neo4j-compat-fixes.patch )
+# patch, not git apply: vendor/ is inside this repository, where git apply takes the paths as
+# relative to the repository root and silently skips them (no compat fix, later patches fail)
+( cd "$ROOT/vendor/ontological" && patch -p1 --forward --quiet < ../neo4j-compat-fixes.patch )
 # This package's own additions to Ontological (e.g. SHOW COLUMNS for the datasource tab).
 for p in "$ROOT"/patches/ontological/*.patch; do
   ( cd "$ROOT/vendor/ontological" && patch -p1 --forward --quiet < "$p" )
