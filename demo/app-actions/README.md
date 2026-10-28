@@ -28,3 +28,6 @@ DEMO_USER_DATA=<새 빈 폴더> node record.js     # 실제 실행 (약 3분 30�
 python3 gen_narration_elevenlabs.py --script narration.json --out-dir narration   # 안치윤 (ElevenLabs, 키는 ../../../.env)
 python3 build_video.py                         # capture/ + narration/ → out/
 ```
+
+영어판: `DEMO_LANG=en DEMO_USER_DATA=<새 빈 폴더> node record.js` — 앱을 영어 모드(`ONTOLOGICAL_STUDIO_LANG=en`, 영어 예제 세트)로 띄우고
+영어 프롬프트·골든 커맨드·확인 문구로 같은 장면을 `capture-en/` 에 남긴다. `capture-en/facts.json` 의 `korean`·`missing` 에 화면에 남은 한국어가 장면별로 적힌다.

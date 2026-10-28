@@ -5,6 +5,7 @@
         --remote-debugging-port=9555 https://studio.youtube.com          # 따로 둔 프로필, 한 번 로그인
     python3 build.py --upload                     # out/upload/<제목>.mp4 · 썸네일(제목 카드)
     python3 yt_upload.py cypher-basics [...]      # 공개 · 구독자 알림 끔 · 재생목록에 추가
+    python3 yt_upload.py --unlisted …             # 일부 공개로 — 다 올린 뒤 yt_visibility.py 로 한꺼번에 공개
 
 결과는 out/youtube.json {slug: {"id", "len", "title"}} — 홈페이지 tools/os-docs/videos.json 이 이것을 쓴다.
 9333 은 이 PC 의 다른 Chrome 이 쓰므로 쓰지 않는다.
@@ -22,6 +23,7 @@ CDP = "http://127.0.0.1:9555"
 CHANNEL = "UCWXNEfACspVtCa-hyYBC76g"  # uEngine
 PLAYLIST = "Ontological Studio Tutorial" if build.EN else "Ontological Studio 튜토리얼"
 RESULT = os.path.join(build.OUT, "youtube.json")
+VISIBILITY = "UNLISTED" if "--unlisted" in sys.argv else "PUBLIC"
 SHOTS = os.path.join(build.HERE, "capture", "yt")
 
 
@@ -77,7 +79,7 @@ def upload(pg, slug):
     for _ in range(3):
         pg.locator("#next-button").click()
         pg.wait_for_timeout(1500)
-    pg.locator('tp-yt-paper-radio-button[name="PUBLIC"]').click()
+    pg.locator(f'tp-yt-paper-radio-button[name="{VISIBILITY}"]').click()
     pg.wait_for_timeout(800)
     url = pg.locator("ytcp-video-info a, .video-url-fadeable a").first.get_attribute("href")
     vid = re.search(r"(?:youtu\.be/|v=)([\w-]{11})", url).group(1)
@@ -100,7 +102,7 @@ def upload(pg, slug):
             break
         pg.wait_for_timeout(1000)
     res = json.load(open(RESULT, encoding="utf-8")) if os.path.exists(RESULT) else {}
-    res[slug] = {"id": vid, "len": f"{int(sec // 60)}:{int(sec % 60):02d}", "title": title}
+    res[slug] = {"id": vid, "len": f"{int(sec // 60)}:{int(sec % 60):02d}", "title": title, "visibility": VISIBILITY}
     json.dump(res, open(RESULT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"{slug}: https://youtu.be/{vid}")
 

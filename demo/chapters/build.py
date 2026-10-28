@@ -6,6 +6,7 @@
     python3 build.py cypher-basics [ask ...]     # 나레이션(안치윤, ElevenLabs) + 영상.  all = 전부
     python3 build.py --frames cypher-basics      # 장면 그림만(capture/preview/) — 나레이션 없이 확인
     python3 build.py --upload                    # out/upload/<유튜브 제목>.mp4 + youtube.md (설명·재생목록)
+    python3 build.py --narrate all               # 나레이션만 미리 만든다(영상을 만들 때 그대로 다시 쓴다)
 
 scripts/<slug>.json = {"say": {읽는 말: 자막에 쓰는 말}, "scenes": [{"show": [...], "text": "..."}]}
 show 의 그림은 장면 나레이션 길이 동안 고르게 나눠 보여 준다:
@@ -454,6 +455,9 @@ def main():
     if slugs == ["all"]:
         slugs = [s for s, _ in chapters() if os.path.exists(os.path.join(SCRIPTS, f"{s}.json"))]
     for slug in slugs:
+        if "--narrate" in args:  # 나레이션만 (그림이 아직 없어도) — 영상은 나중에
+            narrate(slug, json.load(open(os.path.join(SCRIPTS, f"{slug}.json"), encoding="utf-8"))["scenes"])
+            continue
         build(slug, frames_only)
 
 

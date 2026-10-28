@@ -4,6 +4,9 @@ several recordings at once (file lock). Existing entries are never changed; a co
 
     python3 scripts/i18n-add.py '<Korean>' '<English>'              exact entry
     python3 scripts/i18n-add.py --pattern '<Korean {0}>' '<English {0}>'
+    python3 scripts/i18n-add.py --replace '<Korean>' '<English>'    change an existing exact entry
+    python3 scripts/i18n-add.py --context '<css selector>' '<Korean>' '<English>'
+                                                where that Korean means something else
 """
 import fcntl
 import json
@@ -15,16 +18,27 @@ DICT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "re
 
 def main():
     args = sys.argv[1:]
-    pattern = args[:1] == ["--pattern"]
-    if pattern:
+    mode = args[0] if args and args[0].startswith("--") else ""
+    if mode:
         args = args[1:]
-    if len(args) != 2:
+    if len(args) != (3 if mode == "--context" else 2):
         raise SystemExit(__doc__)
-    ko, en = args
+    pattern = mode == "--pattern"
+    ko, en = args[-2:]
     with open(DICT + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         d = json.load(open(DICT, encoding="utf-8"))
-        if pattern:
+        if mode == "--context":
+            entry = [args[0], ko, en]
+            ctx = d.setdefault("context", [])
+            if entry in ctx:
+                print(f"exists: {entry}")
+                return
+            ctx.append(entry)
+        elif mode == "--replace":
+            print(f"replaced: {ko!r}: {d['exact'].get(ko)!r} → {en!r}")
+            d["exact"][ko] = en
+        elif pattern:
             have = {p[0]: p[1] for p in d["patterns"]}
             if ko in have:
                 print(f"exists: {ko!r} → {have[ko]!r}")

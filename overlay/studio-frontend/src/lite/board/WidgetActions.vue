@@ -119,10 +119,11 @@ const canPlan = computed(() => Boolean(action.value)
   && [...required.value].every((p) => String(params[p] ?? '').trim())
   && conditions.value.every((c) => c.prop && c.op))
 
-/** 설명의 첫 마디(— 앞)를 버튼 제목으로: 「구매 발주를 보류(ON_HOLD)한다 — …」 → 「구매 발주를 보류(ON_HOLD)」. */
+/** 설명의 첫 마디(— 앞)를 버튼 제목으로: 「구매 발주를 보류(ON_HOLD)한다 — …」 → 「구매 발주를 보류(ON_HOLD)」.
+ *  영문 설명은 첫 마디가 더 길다(「Put a purchase order on hold (ON_HOLD)」) — 48자까지. */
 function titleOf(a) {
   const head = String(a.description || '').split(' — ')[0].trim()
-  return head && head.length <= 28 ? head.replace(/(한다|하다)$/, '').trim() : a.action
+  return head && head.length <= 48 ? head.replace(/(한다|하다)$/, '').trim() : a.action
 }
 
 function choose(name) { chosen.value = name; error.value = '' }

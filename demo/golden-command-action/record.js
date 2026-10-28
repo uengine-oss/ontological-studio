@@ -2,6 +2,8 @@
 // makes the action from a registered system's API and verifies it → ask, plan, approve, execute →
 // the change seen in the source through the fabric → cancel (compensation).
 //   DEMO_USER_DATA=<empty folder> node record.js        (DEMO_CAPTURE_DIR to capture elsewhere)
+//   DEMO_LANG=en …   the app in English mode (ONTOLOGICAL_STUDIO_LANG=en, English sample set), English
+//                    prompts and checks → capture-en/ (same scenes as the Korean recording)
 // The agent is the app's default (Claude Code via cliagents). The sample ontology comes with all
 // three actions; before recording, 「발주 보류」(PurchaseOrder.holdPurchaseOrder) is removed through
 // Studio's API so that the build makes it again from its golden command — that is what is shown.
@@ -15,15 +17,29 @@ const { _electron: electron } = require(path.join(ROOT, 'node_modules', 'playwri
 const neo4j = require(path.join(ROOT, 'node_modules', 'neo4j-driver'))
 
 const HERE = __dirname
-const CAP = process.env.DEMO_CAPTURE_DIR || path.join(HERE, 'capture')
+const EN = process.env.DEMO_LANG === 'en'
+const CAP = process.env.DEMO_CAPTURE_DIR || path.join(HERE, EN ? 'capture-en' : 'capture')
 const UD = process.env.DEMO_USER_DATA
 if (!UD) throw new Error('DEMO_USER_DATA must point at a (new) data folder')
 fs.mkdirSync(UD, { recursive: true })
-const SCHEMA = '공급망 운영 (예제)'
-const COMMAND = 'Shenzhen Goldline PCB 의 미결 발주를 모두 보류해 줘 (사유: PCB 납땜 불량 조사)'
-const QUESTION = 'Shenzhen Goldline PCB 의 미결 발주는 무엇이야?'
-const EXECUTE = '승인했어. 실행해 줘.'
-const CANCEL = '방금 한 발주 보류를 취소해 줘 (사유: 조사 완료)'
+// English: the English sample set's names and golden commands (i18n/GLOSSARY.md)
+const SCHEMA = EN ? 'Supply Chain Operations (Sample)' : '공급망 운영 (예제)'
+const COMMAND = EN
+  ? "Put all of Shenzhen Goldline PCB's open purchase orders on hold (reason: investigating the PCB soldering defect)"
+  : 'Shenzhen Goldline PCB 의 미결 발주를 모두 보류해 줘 (사유: PCB 납땜 불량 조사)'
+const QUESTION = EN ? "What are Shenzhen Goldline PCB's open purchase orders?" : 'Shenzhen Goldline PCB 의 미결 발주는 무엇이야?'
+const EXECUTE = EN ? 'Approved. Please execute it.' : '승인했어. 실행해 줘.'
+const CANCEL = EN ? 'Cancel the purchase order hold you just placed (reason: investigation complete)' : '방금 한 발주 보류를 취소해 줘 (사유: 조사 완료)'
+// on-screen text the script clicks or checks (English: ko-en.json's words)
+const L = EN
+  ? { systems: 'Systems', build: 'Build Ontology', act: 'Ask & Act', ds: 'Data Sources',
+      erp: 'Purchasing ERP', sysNames: ['Purchasing ERP', 'Logistics WMS', 'Customer CRM'],
+      ops6: /APIs \(operations\): 6/, oneSystem: /Systems: 1|sample-erp/, start: 'Start building with this brief',
+      allowed2: /Allowed\s*2\b/, awaiting: /Awaiting approval/, approved: /Approved/, succeeded: 'Succeeded' }
+  : { systems: '시스템 등록', build: '온톨로지 구축', act: '질의·액션', ds: '데이터소스',
+      erp: '구매 ERP', sysNames: ['구매 ERP', '물류 WMS', '고객 CRM'],
+      ops6: /API \(operation\) 6개/, oneSystem: /시스템 1개|sample-erp/, start: '이 브리프로 구축 시작',
+      allowed2: /허용 2건/, awaiting: /승인 대기/, approved: /승인됨/, succeeded: '성공' }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms)) // Node timer, not the page's
 const t0 = Date.now()
@@ -35,7 +51,7 @@ const frames = {}
 let seq = 0
 
 async function main() {
-  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD }
+  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: EN ? 'en' : 'ko' }
   delete env.ELECTRON_RUN_AS_NODE
   const app = await electron.launch({ args: [ROOT], cwd: ROOT, env })
   const shell = await app.firstWindow()
@@ -138,23 +154,23 @@ async function main() {
     await snap(1)
 
     // 2 — the registered systems, then 구매 ERP's operations and auth
-    tab = await openCard('시스템 등록', 'view=systems')
+    tab = await openCard(L.systems, 'view=systems')
     const sysText = await tab.locator('body').innerText()
-    await check(2, 'three sample systems listed', ['구매 ERP', '물류 WMS', '고객 CRM'].every((t) => sysText.includes(t)))
+    await check(2, 'three sample systems listed', L.sysNames.every((t) => sysText.includes(t)))
     await snap(2)
-    await tab.getByText('구매 ERP', { exact: false }).first().click()
+    await tab.getByText(L.erp, { exact: false }).first().click()
     await sleep(1500)
     const erpText = await tab.locator('body').innerText()
     await check(2, 'ERP detail: 6 operations, hold/release, API key auth',
-      /API \(operation\) 6개/.test(erpText) && erpText.includes('holdPurchaseOrder') && erpText.includes('releasePurchaseOrder') && erpText.includes('X-API-Key'))
+      L.ops6.test(erpText) && erpText.includes('holdPurchaseOrder') && erpText.includes('releasePurchaseOrder') && erpText.includes('X-API-Key'))
     await snap(2)
 
     // 3 — build: the system as the source
-    tab = await openCard('온톨로지 구축', 'view=build')
+    tab = await openCard(L.build, 'view=build')
     const build = tab
     await build.locator('.datasource-chip', { hasText: 'sample-erp' }).first().click()
     await sleep(700)
-    await check(3, 'sample-erp selected', /시스템 1개|sample-erp/.test(await build.locator('body').innerText()))
+    await check(3, 'sample-erp selected', L.oneSystem.test(await build.locator('body').innerText()))
     await snap(3)
 
     // 4 — the existing ontology as the target
@@ -182,7 +198,7 @@ async function main() {
     await build.evaluate((c) => { const el = [...document.querySelectorAll('input')].find((x) => x.value === c); el.style.outline = '' }, COMMAND)
 
     // 6–7 — the build, for real: frames every 6 s, split in two halves afterwards
-    await build.getByRole('button', { name: '이 브리프로 구축 시작' }).click()
+    await build.getByRole('button', { name: L.start }).click()
     log('build started')
     const buildSec = await waitIdle(build, 'build', 6000, 25 * 60 * 1000)
     log(`build finished in ${buildSec.toFixed(0)} s`)
@@ -215,7 +231,7 @@ async function main() {
     await snap(8)
 
     // 9 — ask in a new tab
-    tab = await openCard('질의·액션', 'view=act')
+    tab = await openCard(L.act, 'view=act')
     const actTab = tab
     await actTab.locator('textarea').last().fill(QUESTION)
     await sleep(700)
@@ -239,7 +255,7 @@ async function main() {
     await check(10, 'plan card shown', (await card.count()) > 0)
     const cardText = await card.innerText()
     await check(10, 'plan: holdPurchaseOrder, 2 allowed, awaiting approval',
-      cardText.includes('holdPurchaseOrder') && /허용 2건/.test(cardText) && /승인 대기/.test(cardText))
+      cardText.includes('holdPurchaseOrder') && L.allowed2.test(cardText) && L.awaiting.test(cardText))
     await card.scrollIntoViewIfNeeded()
     await sleep(600)
     await snap(10)
@@ -249,14 +265,14 @@ async function main() {
     // 11 — approve (a person), then ask to run it
     await actTab.locator('[data-testid=kinetic-approve]').last().click()
     await sleep(2000)
-    await check(11, 'plan approved', /승인됨/.test(await card.innerText()))
+    await check(11, 'plan approved', L.approved.test(await card.innerText()))
     await snap(11)
     await send(actTab, EXECUTE)
     const runSec = await waitIdle(actTab, null, 0, 8 * 60 * 1000)
     log(`executed in ${runSec.toFixed(0)} s`)
     await sleep(2000)
     const runStatus = await actTab.locator('[data-testid=kinetic-run-status]').last().innerText().catch(() => '')
-    await check(11, `run status 성공 (${runStatus})`, runStatus.includes('성공'))
+    await check(11, `run status ${L.succeeded} (${runStatus})`, runStatus.includes(L.succeeded))
     await actTab.locator('[data-testid=kinetic-run]').last().scrollIntoViewIfNeeded()
     await sleep(600)
     await snap(11)
@@ -264,7 +280,7 @@ async function main() {
     // 12 — the ERP's table through the fabric
     const after = await poStatus()
     await check(12, `ERP: PO-001/002 ON_HOLD (${JSON.stringify(after)})`, after['PO-001'] === 'ON_HOLD' && after['PO-002'] === 'ON_HOLD')
-    tab = await openCard('데이터소스', 'view=datasources')
+    tab = await openCard(L.ds, 'view=datasources')
     const ds = tab
     await ds.locator('.fds-ds', { hasText: 'erp' }).first().click(); await sleep(800)
     await ds.locator('.fds-table', { hasText: 'purchase_order' }).first().click()
@@ -274,7 +290,7 @@ async function main() {
     await snap(12)
 
     // 13 — cancel: compensation
-    await switchTo('질의·액션')
+    await switchTo(L.act)
     await send(actTab, CANCEL)
     const cancelSec = await waitIdle(actTab, null, 0, 8 * 60 * 1000)
     log(`cancelled in ${cancelSec.toFixed(0)} s`)
@@ -285,7 +301,7 @@ async function main() {
     await snap(13)
 
     // 14 — the same table, read again
-    await switchTo('데이터소스')
+    await switchTo(L.ds)
     await ds.locator('.fds-table', { hasText: 'supplier' }).first().click(); await sleep(1200) // read the table again
     await ds.locator('.fds-table', { hasText: 'purchase_order' }).first().click()
     await ds.locator('.fds-rows').waitFor({ timeout: 15000 }); await sleep(2000)
@@ -297,6 +313,15 @@ async function main() {
     log('done', Object.entries(frames).map(([k, v]) => `${k}:${v.frames.length}`).join(' '))
   } finally {
     if (driver) await driver.close().catch(() => {})
+    // English mode: the Korean each screen could not translate (translate.js) → capture-en/missing.json
+    if (EN) {
+      const missing = {}
+      for (const w of app.windows()) {
+        const m = await w.evaluate(() => (window.osI18n ? window.osI18n.missing() : [])).catch(() => [])
+        if (m.length) missing[w.url().replace(/^https?:\/\/[^/]+/, '')] = m
+      }
+      fs.writeFileSync(path.join(CAP, 'missing.json'), JSON.stringify(missing, null, 1))
+    }
     await app.close()
   }
 }

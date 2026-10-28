@@ -608,7 +608,7 @@
   "확인하고 넣었어요": "Confirmed and loaded",
   "버렸어요. 다시 넣지 않아요": "Discarded. It won't be loaded again.",
   "지식 지도에 확인된 사실이": "The knowledge map holds",
-  "개 들어 있어요.": "confirmed facts.",
+  "개 들어 있어요.": " confirmed facts.",
   "확인이 필요한 내용": "Needs your check",
   "확인하기 →": "Check now →",
   "문제가 있어 보류된 항목": "On hold because of a problem",
@@ -1019,7 +1019,7 @@
   "Company 클래스 엔티티를 찾아줘": "Find the Company class entities",
   "Person과 Company 사이에 어떤 관계가 있는지 설명해줘": "Explain what relationships exist between Person and Company",
   "구축된 온톨로지에 질문하고, 지시하면 정의된 액션을 계획해 승인·확인을 거쳐 외부 시스템에 실행합니다. 실행한 것은 \"취소해\"로 되돌릴 수 있습니다.": "Ask the built ontology questions; when you give an instruction, it plans a defined action, takes it through approval and confirmation, and executes it on the external system. Anything executed can be undone with \"cancel it\".",
-  "질문하거나 지시하세요. 예: 3일 넘게 늦어진 입고 선적은? / 그 선적들 긴급 처리해 줘 (사유: 생산 차질 우려)": "Ask a question or give an instruction. e.g. Which inbound shipments are more than 3 days late? / Expedite those shipments (reason: risk of production disruption)",
+  "질문하거나 지시하세요. 예: 3일 넘게 늦어진 입고 선적은? / 그 선적들 긴급 처리해 줘 (사유: 생산 차질 우려)": "Ask or instruct — e.g. Which shipments are more than 3 days late?",
   "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사 건이야?": "Which inbound shipments are more than 3 days late, and which supplier are they for?",
   "3일 넘게 늦어진 입고 선적을 긴급 처리해 줘. 사유는 생산 차질 우려.": "Expedite the inbound shipments that are more than 3 days late. Reason: risk of production disruption.",
   "방금 한 긴급 처리를 취소해 줘.": "Cancel the expedite you just did.",
@@ -4376,6 +4376,21 @@
    ".sr-card-add",
    "시스템 등록",
    "Register system"
+  ],
+  [
+   "th",
+   "저장",
+   "Storage"
+  ],
+  [
+   "dt",
+   "수정",
+   "Modified"
+  ],
+  [
+   ".brief-optional",
+   "선택",
+   "Optional"
   ]
  ]
 }
