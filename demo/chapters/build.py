@@ -405,8 +405,10 @@ def build(slug, frames_only=False):
 
 def youtube_title(info):
     if EN:
-        return (f"Ontological Studio Tutorial · Chapter {info['no']:02d} · {info['title']}" if info["no"]
-                else "Ontological Studio Tutorial · Introduction")
+        t = (f"Ontological Studio Tutorial · Chapter {info['no']:02d} · {info['title']}" if info["no"]
+             else "Ontological Studio Tutorial · Introduction")
+        # YouTube titles are at most 100 characters: keep the chapter title's head (before " — ")
+        return t if len(t) <= 100 else f"Ontological Studio Tutorial · Chapter {info['no']:02d} · {info['title'].split(' — ')[0]}"
     return (f"Ontological Studio 튜토리얼 {info['no']:02d}장 · {info['title']}" if info["no"]
             else "Ontological Studio 튜토리얼 · 소개")
 
