@@ -18,7 +18,7 @@
 | OS | Installer |
 |---|---|
 | macOS (Apple Silicon) | [Ontological-Studio-mac-arm64.dmg](https://github.com/uengine-oss/ontological-studio-releases/releases/latest/download/Ontological-Studio-mac-arm64.dmg) |
-| macOS (Intel) | [Ontological-Studio-mac-x64.dmg](https://github.com/uengine-oss/ontological-studio-releases/releases/latest/download/Ontological-Studio-mac-x64.dmg) |
+| macOS (Intel) | [Ontological-Studio-mac-x64.dmg](https://github.com/uengine-oss/ontological-studio-releases/releases/download/v0.1.1/Ontological-Studio-mac-x64.dmg) (0.1.1 — the 0.1.2 Intel build is on its way) |
 | Windows 10/11 (x64) | [Ontological-Studio-Setup-win-x64.exe](https://github.com/uengine-oss/ontological-studio-releases/releases/latest/download/Ontological-Studio-Setup-win-x64.exe) |
 
 All versions and release notes: [releases](https://github.com/uengine-oss/ontological-studio-releases/releases).
