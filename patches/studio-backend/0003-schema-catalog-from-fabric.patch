@@ -1,0 +1,51 @@
+--- a/backend/src/modules/ontology/schema_ontology.py	2026-10-27 08:13:45.601312470 +0000
++++ b/backend/src/modules/ontology/schema_ontology.py	2026-10-27 08:13:55.429508831 +0000
+@@ -157,11 +157,48 @@
+         return [record.data() for record in session.run(cypher, params)]
+ 
+ 
++def _fabric_catalog_rows(datasource: str, schema: str, tables: list[str] | None) -> list[dict]:
++    """The rows `_TABLE_QUERY` returns, read from the data fabric instead of Neo4j."""
++
++    from . import datafabric_client
++
++    try:
++        listed = datafabric_client.list_tables(datasource, schema)
++    except Exception as exc:  # no fabric / unknown datasource: an empty catalog
++        logger.info("fabric catalog read skipped: %s", exc)
++        return []
++    wanted = set(tables or [])
++    rows = []
++    for table in sorted(listed, key=lambda t: t["name"]):
++        if not table["name"] or (wanted and table["name"] not in wanted):
++            continue
++        columns = datafabric_client.list_columns(datasource, table["name"], schema)
++        rows.append({
++            "table_name": table["name"],
++            "table_description": table.get("description") or "",
++            "columns": [
++                {
++                    "name": column["name"],
++                    "sql_type": column.get("type") or "",
++                    "nullable": column.get("nullable", True),
++                    "primary_key": column.get("primary_key", False),
++                    "description": column.get("description") or "",
++                }
++                for column in columns
++            ],
++        })
++    return rows
++
++
+ def read_catalog(datasource: str, schema: str, tables: list[str] | None = None) -> dict:
+     """Read the catalog structure for one datasource/schema out of Neo4j."""
+ 
+     params = {"datasource": datasource, "schema": schema, "tables": list(tables or [])}
+     rows = _query(_TABLE_QUERY, params)
++    if not rows:
++        # Ontological Studio 패치: 내장 데이터 패브릭은 카탈로그를 :Table 노드로 남기지 않는다.
++        # 같은 구조를 패브릭(SHOW TABLES / SHOW COLUMNS)에서 읽는다.
++        rows = _fabric_catalog_rows(datasource, schema, tables)
+ 
+     catalog_tables = []
+     for row in rows:

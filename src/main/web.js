@@ -50,8 +50,8 @@ const KINETIC_ABSENT = {
 // Studio, so it reads the same theme setting and the same /api.
 const SHELL_DIR = path.join(__dirname, '..', 'renderer', 'shell')
 
-function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks, codeapps }) {
-  const server = http.createServer((req, res) => {
+function createHandler({ frontend, ports, graph, bridge, status, kineticOn, jwks, codeapps }) {
+  return (req, res) => {
     const u = req.url
     if (u === '/lite-shell' || u.startsWith('/lite-shell/')) {
       req.url = u.slice('/lite-shell'.length) || '/'
@@ -83,9 +83,15 @@ function start({ port, frontend, ports, graph, bridge, status, kineticOn, jwks, 
       return res.end(NOT_IN_LITE)
     }
     serveStatic(frontend, req, res)
-  })
-  server.keepAliveTimeout = 5000
-  return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve(server)) })
+  }
 }
 
-module.exports = { start }
+/** The local origin on 127.0.0.1. Server mode puts its public, signed-in listener in front of the same handler. */
+function start({ port, ...opts }) {
+  const handler = createHandler(opts)
+  const server = http.createServer(handler)
+  server.keepAliveTimeout = 5000
+  return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve({ server, handler })) })
+}
+
+module.exports = { start, createHandler, proxy }

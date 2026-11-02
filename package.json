@@ -8,6 +8,7 @@
   "main": "src/main/index.js",
   "scripts": {
     "start": "electron .",
+    "server": "node src/server/index.js",
     "build:sources": "bash scripts/fetch-sources.sh",
     "build:runtime": "bash scripts/build-all.sh",
     "pack": "electron-builder --dir --config electron-builder.yml",

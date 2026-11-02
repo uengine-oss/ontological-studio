@@ -60,7 +60,7 @@ function augmentedPath() {
   const extra = process.platform === 'win32'
     // npm global (claude.cmd · codex.cmd), Claude Code's native installer, scoop
     ? [path.join(process.env.APPDATA || '', 'npm'), path.join(home, '.local', 'bin'), path.join(home, 'scoop', 'shims')]
-    : ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local', 'bin'), path.join(home, '.bun', 'bin'),
+    : ['/opt/homebrew/bin', '/home/linuxbrew/.linuxbrew/bin', '/usr/local/bin', path.join(home, '.local', 'bin'), path.join(home, '.bun', 'bin'),
         path.join(home, '.deno', 'bin'), path.join(home, '.volta', 'bin'), path.join(home, '.npm-global', 'bin'), path.join(home, '.claude', 'local')]
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
   for (const d of extra) if (!dirs.includes(d)) dirs.push(d)

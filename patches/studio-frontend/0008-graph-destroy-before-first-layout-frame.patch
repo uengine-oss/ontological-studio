@@ -1,0 +1,57 @@
+diff -ruN a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
+--- a/src/features/ontology/OntologyGraphPanel.vue	2026-11-02 08:07:22.056823924 +0000
++++ b/src/features/ontology/OntologyGraphPanel.vue	2026-11-02 08:22:39.779959947 +0000
+@@ -1151,7 +1151,11 @@
+   const base = { animate: true, animationDuration: 300, padding: 30 }
+   switch (name) {
+     case 'cose':
+-      return { ...base, name: 'cose', nodeRepulsion: 8000, idealEdgeLength: 120, randomize: true }
++      // animate: true 면 cose 가 자기 requestAnimationFrame 으로 프레임마다 좌표를 쓴다 — 그래프를
++      // 다시 그려 옛 인스턴스를 부순 뒤에도 돌다가(stop() 해도 마지막 프레임은 쓴다) 렌더러가
++      // 없어 `reading 'notify'` 로 터진다. 'end' 는 계산을 끝내고 결과로만 움직이며, 그 움직임은
++      // cy 의 애니메이션 루프가 돌려 destroy() 가 함께 멈춘다.
++      return { ...base, name: 'cose', animate: 'end', nodeRepulsion: 8000, idealEdgeLength: 120, randomize: true }
+     case 'circle':
+       return { ...base, name: 'circle', padding: 40 }
+     case 'concentric':
+@@ -1367,13 +1371,24 @@
+   ]
+ }
+ 
++/**
++ * cytoscape 는 첫 레이아웃이 `layoutready` 를 낼 때까지 알림을 꺼 둔다. 애니메이션 레이아웃
++ * (cose 등)은 그 이벤트를 첫 애니메이션 프레임에서야 내므로, 그 전에 다시 그리면(질의·액션이
++ * 궤적을 보내 스키마→엔티티 뷰로 바뀔 때처럼 연달아 초기화될 때) `destroy()` 의 렌더러 정리
++ * 알림이 버려진다 — window 의 mousemove 리스너가 남아 죽은 그래프를 짚다가
++ * `Cannot read properties of null (reading 'isHeadless')` 로 터진다. 알림을 켜고 부순다.
++ */
++function destroyCy() {
++  if (!cy) return
++  cy.notifications(true)
++  cy.destroy()
++  cy = null
++}
++
+ function initCytoscape() {
+   if (!cyContainer.value) return
+ 
+-  if (cy) {
+-    cy.destroy()
+-    cy = null
+-  }
++  destroyCy()
+ 
+   const elements = viewMode.value === 'schema'
+     ? buildSchemaElements()
+@@ -1762,10 +1777,5 @@
+   nextTick(() => initCytoscape())
+ })
+ 
+-onUnmounted(() => {
+-  if (cy) {
+-    cy.destroy()
+-    cy = null
+-  }
+-})
++onUnmounted(() => destroyCy())
+ </script>

@@ -15,7 +15,7 @@ if [ ! -x "$PG_PREFIX/bin/postgres" ]; then
   # Local-only server: no TLS, no ICU, no readline -> no third-party dylibs.
   ./configure --prefix="$PG_PREFIX" --without-icu --without-readline \
       --without-openssl --without-zstd --without-lz4 --with-zlib >/dev/null
-  make -j"$(sysctl -n hw.ncpu)" -s
+  make -j"$NPROC" -s
   make -s install
   make -s -C contrib/postgres_fdw install
 fi

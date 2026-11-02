@@ -1,0 +1,18 @@
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -1625,8 +1625,13 @@ impl Compiler {
+             });
+         }
+ 
+-        let lhint = self.type_of(r);
+-        let rhint = self.type_of(l);
++        // A parameter against a list or map literal (`$tables = []`) is a JSON
++        // value on both sides; read as text it would be `text = jsonb`.
++        let as_json = |p: &Expr, other: &Expr| {
++            matches!(p, Expr::Param(_)) && matches!(other, Expr::List(_) | Expr::Map(_))
++        };
++        let lhint = if as_json(l, r) { Some("jsonb".into()) } else { self.type_of(r) };
++        let rhint = if as_json(r, l) { Some("jsonb".into()) } else { self.type_of(l) };
+         let mut ls = self.expr(l, lhint.as_deref())?;
+         let mut rs = self.expr(r, rhint.as_deref())?;
+ 

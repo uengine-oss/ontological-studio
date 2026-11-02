@@ -309,6 +309,43 @@ npm run icon              # brand-box*.svg → build/icon.png (앱 아이콘) + 
 빌드는 `~/.cargo`, `~/.rustup`, `~/.pgrx`, Homebrew 를 건드리지 않는다(`scripts/env.sh`).
 쉘에 `ELECTRON_RUN_AS_NODE=1` 이 있으면 `env -u ELECTRON_RUN_AS_NODE npm start` 로 실행한다.
 
+### 서버 모드 (Linux, 브라우저로 접속)
+
+창 없이 같은 서비스를 띄우고 브라우저로 쓴다. 부팅·종료·에이전트 전환은 데스크톱 앱과 같은 코드(`src/main/runtime.js`)다.
+
+```bash
+sudo apt-get install -y bison flex pkg-config clang libclang-dev libssl-dev rsync file   # 빌드 도구 (Ubuntu)
+npm install --omit=dev
+npm run build:runtime     # Linux: fix-dylibs·build-fdw 는 건너뛴다 (아래)
+npm run server            # = node src/server/index.js
+```
+
+- **바깥에 열리는 포트는 둘** — Studio `STUDIO_PORT`(기본 27080), 포털 `STUDIO_PORTAL_PORT`(27074). 나머지(PG·Bolt·backend·MCP·kinetic·예제 시스템·
+  로컬 origin)는 데스크톱처럼 `127.0.0.1` 이다. 바깥 리스너는 로컬 origin 의 같은 핸들러 앞에 로그인 관문을 둔 것이다.
+- **로그인 = Process GPT 계정 (Supabase Auth), SSO** (`src/main/auth.js`). Process GPT(process-gpt-vue3)는 로그인 세션을
+  `access_token`·`refresh_token` 쿠키에도 쓴다. 쿠키는 포트를 가리지 않으므로 같은 호스트의 Studio 가 받는다 →
+  Process GPT 에 로그인돼 있으면 Studio 는 로그인 화면 없이 들어간다. 검증: Supabase JWKS(ES256) 서명 · `aud=authenticated` · 만료,
+  그리고 Process GPT 라우터와 같은 가입 승인 관문(`rpc my_membership()` = `approved`), 선택적으로 테넌트(`STUDIO_AUTH_TENANTS`).
+  통과하면 Studio 자체 세션 쿠키(HMAC, HttpOnly, 기본 12시간)를 준다.
+  - Studio 는 Supabase 세션을 **갱신하지 않는다**(refresh token 회전 — 두 곳이 같은 토큰을 쓰면 Supabase 가 Process GPT 세션을 끊는다).
+    대신 자기 세션이 1시간짜리 access token 보다 길고, `access_token` 쿠키가 사라지면(Process GPT 로그아웃) 또는 다른 세션의 것이 되면 즉시 끝난다.
+  - 로그인이 안 돼 있으면 `/auth/login` 이 Process GPT 로그인 화면을 새 탭으로 열게 하고, 로그인되면 저절로 원래 화면으로 간다.
+  - Process GPT 의 Keycloak 로그인(`signInWithOAuth`)도 결국 같은 Supabase 세션이라 그대로 통한다.
+- 설정: 데이터 폴더의 `server.env`(로그인·포트, `resources/server.env.example` 에서 만든다) — 최소한 `SUPABASE_PUBLISHABLE_KEY`
+  (Process GPT 의 `VITE_SUPABASE_KEY` 와 같은 공개 키). 에이전트·LLM 은 `studio.env`(데스크톱과 같음). 같은 이름의 환경변수가 우선한다.
+- 데이터 폴더: `$ONTOLOGICAL_STUDIO_USER_DATA`, 기본 `~/.local/share/ontological-studio`. 로그는 `<data>/logs/`(server.log 포함).
+- 브라우저에서 달라지는 것: 탭 줄·홈(`/lite-shell/`)은 창이 필요해 `/` 로 보낸다. 포털 자연어 질의는 preload 대신 포털 리스너의
+  `POST /lite/nl2cypher` 로 간다. `/app/portal-info` 는 요청 호스트의 포털 포트를 알려 준다. Studio MCP(`/mcp`)는 바깥에 열지 않는다
+  (`STUDIO_PUBLIC_MCP=1` 로만).
+- 에이전트(cliagents)는 **서버 계정의** Claude Code/Codex 로그인과 로컬 샌드박스로 돈다 — 모든 사용자가 그 하나를 같이 쓴다.
+- systemd: `resources/systemd/ontological-studio.service`(사용자·경로를 고쳐서 설치). `KillMode=mixed` 라 node 가 순서대로 내린다.
+- 기존 Ontology Studio(Neo4j) 서버에서 옮겨 오기 — 한 번만, 앱을 띄운 채 그래프부터:
+  `runtime/studio/python/bin/python3 resources/migrate/neo4j_to_ontological.py --source-password …` (온톨로지 모델·엔티티·관계,
+  카탈로그 노드는 빼고), 이어서 앱을 멈추고 `resources/migrate/sessions_db.py <옛 sessions.db>`(스키마 목록·세션 — Studio 는
+  스키마 목록을 그래프가 아니라 여기서 읽는다). 둘 다 `--dry-run` 이 있고, 두 번 돌려도 겹쳐 쓰지 않는다.
+- Linux 판에 아직 없는 것: MySQL·Oracle·SQL Server 커넥터(`build-fdw.sh` 가 macOS 전용, postgres 원천만 된다).
+  사용자별 데이터 분리 없음 — 한 서버의 온톨로지·세션을 로그인한 모두가 같이 본다.
+
 ## 3. 실측 (2026-10-24, Apple M4 Max · 128 GB · macOS 26.0.1, 패키지 앱)
 
 `scripts/measure.py` — 앱 프로세스 트리 전체(Electron 4개 + 자식 전부)의 RSS, 60초 구간 CPU 시간 차분, du.
@@ -424,7 +461,10 @@ Podman VM 기본 6 GB, 문서상 권장 RAM 16 GB / 최소 8 GB 이다.
 ## 6. 파일
 
 ```
-src/main/index.js         부팅 순서·메뉴·종료, 셸 동작(설정·로그 열기, 상태 정보)
+src/main/index.js         데스크톱: 창·메뉴·트레이·IPC, 셸 동작(설정·로그 열기, 상태 정보)
+src/main/runtime.js       부팅 순서·종료·에이전트 전환·자연어 질의 — 데스크톱과 서버 모드가 같이 쓴다
+src/server/index.js       서버 모드: 창 없이 runtime 을 띄우고 로그인 관문 뒤 바깥 리스너 둘(Studio · 포털)
+src/main/auth.js          서버 모드 로그인: Process GPT(Supabase) access_token 쿠키 → JWKS 검증·가입 승인 → Studio 세션
 src/main/tabs.js          탭형 창: 셸 페이지 + 탭별 WebContentsView, 새 창 분리, 단축키, IPC
 src/preload/index.js      window.liteShell (탭 조작·셸 동작 — main 이 보낸 쪽을 확인)
 src/main/postgres.js      initdb·기동·설치 단계(확장·그래프·예제 DB)

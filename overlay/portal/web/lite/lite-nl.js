@@ -3,11 +3,25 @@
 // When the box holds words rather than Cypher (or ✨ is pressed), the question goes to the app
 // (preload: liteShell.nl2cypher → main → the CLI agent through cliagents). The Cypher that comes
 // back — already tried on the selected graph — replaces the question and runs the portal's own way.
-// A query that would change data is put in the box but not run. Outside the app (no liteShell)
-// nothing here is active and the portal is unchanged.
-(() => {
-  const shell = window.liteShell
-  if (!shell || typeof shell.nl2cypher !== 'function') return
+// A query that would change data is put in the box but not run. In server mode (src/server)
+// the same question goes to POST /lite/nl2cypher on the portal's listener. Elsewhere (the portal
+// opened on its own) nothing here is active and the portal is unchanged.
+(async () => {
+  let shell = window.liteShell
+  if (!shell || typeof shell.nl2cypher !== 'function') {
+    try {
+      const r = await fetch('/lite/nl2cypher', { cache: 'no-store' })
+      if (!r.ok || !(await r.json()).nl2cypher) return
+    } catch { return }
+    shell = {
+      async nl2cypher(question, graph) {
+        const r = await fetch('/lite/nl2cypher', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question, graph }) })
+        const j = await r.json().catch(() => ({}))
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`)
+        return j
+      },
+    }
+  }
   const $ = (s) => document.querySelector(s)
   const editor = $('#editor'), runBtn = $('#run-btn'), wrap = $('#editor-wrap')
   if (!editor || !runBtn || !wrap) return

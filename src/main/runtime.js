@@ -1,0 +1,268 @@
+'use strict'
+// The services behind Ontological Studio, without a window: the desktop app (index.js) and
+// server mode (src/server/index.js) both boot, switch agents and shut down through this.
+// Boot order: PostgreSQL → (first run: bootstrap) → Bolt gateway → portal →
+// (first run: fabric seed over Bolt) → Studio backend + MCP → local origin.
+const fs = require('fs')
+const path = require('path')
+const neo4j = require('neo4j-driver')
+const procs = require('./procs')
+const ports_ = require('./ports')
+const pg = require('./postgres')
+const services = require('./services')
+const web = require('./web')
+const { createBridge } = require('./fabric-bridge')
+const kinetic = require('./kinetic')
+const nl2cypher = require('./nl2cypher')
+const { createCodeApps } = require('./codeapps')
+
+/** Where the runtime lives: ROOT/runtime/* (built by scripts/build-all.sh) and the resources folder. */
+function runtimePaths(ROOT, resources = path.join(ROOT, 'resources')) {
+  return {
+    root: path.join(ROOT, 'runtime'),
+    pg: path.join(ROOT, 'runtime', 'pg'),
+    bin: path.join(ROOT, 'runtime', 'bin'),
+    portal: path.join(ROOT, 'runtime', 'portal'),
+    studioPython: path.join(ROOT, 'runtime', 'studio', 'python'),
+    studioApp: path.join(ROOT, 'runtime', 'studio', 'app'),
+    frontend: path.join(ROOT, 'runtime', 'frontend'),
+    resources,
+  }
+}
+
+function dataDirs(userData) {
+  return {
+    userData,
+    dataDir: path.join(userData, 'pgdata'),
+    logDir: path.join(userData, 'logs'),
+    runDir: path.join(userData, 'run'),
+    sandbox: path.join(userData, 'sandbox'),
+    userEnv: path.join(userData, 'studio.env'),
+  }
+}
+
+/**
+ * hooks:
+ *   onProgress(step, detail)  a boot step started (the desktop shows it on the boot page)
+ *   afterReady()              services are up; the desktop waits here for its first page load
+ */
+function createRuntime({ rt, dirs, log, hooks = {} }) {
+  const T0 = Date.now()
+  const timings = {}
+  const mark = (k) => { timings[k] = Date.now() - T0 }
+
+  const s = {
+    phase: 'starting', lastError: null,
+    ports: null, driver: null, server: null, handler: null, sec: null,
+    agent: null, // who runs Studio's agent turns — services.resolveAgent
+    kineticEnv: null, // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
+    kineticUp: false,
+    codeapps: null, // code apps (codeapps.js) — their agent runs are stopped at quit
+  }
+
+  procs.init(dirs)
+
+  function progress(step, detail) {
+    s.phase = step
+    log(`[${step}] ${detail || ''}`)
+    if (hooks.onProgress) hooks.onProgress(step, detail)
+  }
+
+  function ensureUserEnv() {
+    if (fs.existsSync(dirs.userEnv)) return
+    fs.copyFileSync(path.join(rt.resources, 'studio.env.example'), dirs.userEnv)
+    fs.chmodSync(dirs.userEnv, 0o600)
+  }
+
+  async function boot() {
+    fs.mkdirSync(dirs.userData, { recursive: true })
+    ensureUserEnv()
+    await procs.reapOrphans(rt.root, log)
+    const portsFile = path.join(dirs.userData, 'ports.json')
+    const saved = fs.existsSync(portsFile) ? JSON.parse(fs.readFileSync(portsFile, 'utf8')) : {}
+    const ports = s.ports = await ports_.allocate(saved)
+    fs.writeFileSync(portsFile, JSON.stringify(ports, null, 2))
+    log(`ports ${JSON.stringify(ports)}`)
+    const sec = s.sec = pg.secrets(dirs.userData)
+    if (kinetic.ensureSecrets(sec)) pg.saveSecrets(dirs.userData, sec)
+
+    progress('postgres', 'PostgreSQL 시작')
+    const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)
+    pg.start(rt, dirs.dataDir, ports.pg)
+    await pg.waitReady(rt, ports.pg); mark('postgres')
+    if (fresh || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-bootstrap'))) {
+      progress('bootstrap', '첫 실행 — Ontological 확장과 예제 DB 준비')
+      await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log); mark('bootstrap')
+    }
+    const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
+
+    progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
+    await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
+    s.driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
+    const driver = s.driver
+    await services.repointFabric(ports, sec, driver, log, dirs)
+    // the services added columns (wms.shipment.priority) the existing foreign tables do not have
+    if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
+    if (await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
+
+    progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
+    const bridge = createBridge(() => s.driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines() })
+    const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
+    // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
+    s.codeapps = createCodeApps({
+      dir: path.join(dirs.userData, 'codeapps'), driver: () => s.driver, graph: pg.GRAPH, webPort: ports.web, backendPort: ports.backend, log,
+      runtimeDir: path.join(rt.resources, 'codeapp', 'runtime'), templateDir: path.join(rt.resources, 'codeapp', 'template'),
+      rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
+      spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, s.kineticEnv, path.join(rt.resources, 'code_app_turn.py')),
+    })
+    const started = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge, codeapps: s.codeapps,
+      kineticOn: () => externalKinetic || s.kineticUp, jwks: () => kinetic.jwks(sec),
+      status: () => ({ phase: s.phase, timings, ports, userData: dirs.userData, error: s.lastError, pids: procs.running() }) })
+    s.server = started.server; s.handler = started.handler
+    // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
+    // and tokens to start, not kinetic-action itself.
+    s.kineticEnv = externalKinetic ? null : kinetic.studioEnv(ports, sec)
+    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH })
+      .then(async () => {
+        await kinetic.repointSystems(ports, sec, log)
+        await kinetic.registerSystems(ports, sec, log)
+        s.kineticUp = true; mark('kinetic')
+        return true
+      })
+      .catch((e) => { log(`kinetic-action 을 시작하지 못했습니다 — 액션 없이 계속합니다: ${e.message}`); return false })
+    s.agent = await services.startStudio(rt, dirs, ports, sec, s.kineticEnv); mark('studio')
+    logAgent()
+    if (await kineticStart) await seedSampleOntology()
+
+    s.phase = 'ready'
+    progress('ready', '준비 완료')
+    if (hooks.afterReady) { await hooks.afterReady(); mark('uiLoaded') }
+    fs.writeFileSync(path.join(dirs.logDir, 'boot-timings.json'), JSON.stringify({ at: new Date().toISOString(), fresh, timings }, null, 2))
+    log(`timings ${JSON.stringify(timings)}`)
+  }
+
+  /**
+   * First run: the sample ontology 「공급망 운영 (예제)」 with its actions and golden commands,
+   * made by Studio's own code (resources/sample/seed_ontology.py) once kinetic-action and the
+   * sample systems are up. A failure is logged and retried at the next start; the app still opens.
+   */
+  async function seedSampleOntology() {
+    const marker = path.join(dirs.dataDir, '.ontology-lite-sample-ontology')
+    if (fs.existsSync(marker)) return
+    progress('studio', '예제 온톨로지 · 액션 준비 (첫 실행)')
+    try {
+      const out = await services.runStudioScript(rt, dirs, s.ports, s.sec, s.kineticEnv, path.join(rt.resources, 'sample', 'seed_ontology.py'), log)
+      log(`예제 온톨로지: ${out.trim().split('\n').pop()}`)
+      fs.writeFileSync(marker, new Date().toISOString())
+      mark('sampleOntology')
+    } catch (e) {
+      log(`예제 온톨로지를 만들지 못했습니다(다음 시작에 다시 시도): ${e.message}`)
+    }
+  }
+
+  /** Data fabric engines this installation can connect to: those whose FDW extension is installed. */
+  function fabricEngines() {
+    const dirs_ = [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
+    const has = (ext) => dirs_.some((d) => fs.existsSync(path.join(d, `${ext}.control`)))
+    return Object.entries({ postgres: 'postgres_fdw', mysql: 'mysql_fdw', oracle: 'oracle_fdw', sqlserver: 'tds_fdw' })
+      .filter(([, ext]) => has(ext)).map(([e]) => e)
+  }
+
+  function logAgent() {
+    const a = s.agent
+    log(`에이전트: ${a.label} (AGENT_BACKEND=${a.backend}${a.backend === 'cliagents' ? `, ${a.agentId}` : ''})${a.note ? ' — ' + a.note : ''}`)
+  }
+
+  /**
+   * Write the agent choice to studio.env and restart only Studio's two processes — the agent
+   * backend is read once at start-up (the backend keeps one agent per mode). PostgreSQL, Bolt
+   * and the portal keep running. Returns false when a switch could not start now.
+   */
+  let switching = false
+  async function switchAgent(choice) {
+    if (switching || s.phase !== 'ready') return false
+    switching = true
+    try {
+      services.updateUserEnv(dirs.userEnv, choice === 'deepagents'
+        ? { AGENT_BACKEND: 'deepagents' }
+        : { AGENT_BACKEND: 'cliagents', EXTERNAL_AGENT_ID: choice })
+      progress('studio', '에이전트를 바꾸어 Studio 를 다시 시작합니다')
+      await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000)])
+      s.agent = await services.startStudio(rt, dirs, s.ports, s.sec, s.kineticEnv)
+      logAgent()
+      s.phase = 'ready'
+      progress('ready', '준비 완료')
+      return true
+    } catch (e) {
+      s.lastError = String(e && e.message || e)
+      log(`agent switch failed: ${s.lastError}`)
+      return false
+    } finally {
+      switching = false
+    }
+  }
+
+  /** Ontological portal: natural language → Cypher, through the CLI agent (nl2cypher.js). */
+  async function translate(req) {
+    if (s.phase !== 'ready') throw new Error('아직 시작하는 중입니다.')
+    const t0 = Date.now()
+    try {
+      const out = await nl2cypher.translate(req, {
+        ports: s.ports, driver: () => s.driver, agent: () => s.agent,
+        runAgent: (system, user) => services.runStudioScript(rt, dirs, s.ports, s.sec, s.kineticEnv, path.join(rt.resources, 'agent_turn.py'), log, JSON.stringify({ system, user })),
+      })
+      log(`nl2cypher ${req.graph}: ${Date.now() - t0} ms${out.repaired ? ' (고침 1회)' : ''}${out.error ? ' — 실패: ' + out.error.slice(0, 120) : ''}`)
+      return out
+    } catch (e) {
+      log(`nl2cypher 실패: ${e.message}`)
+      throw new Error(e.message)
+    }
+  }
+
+  function info(version) {
+    const env = services.readUserEnv(dirs.userEnv)
+    const a = s.agent || services.resolveAgent(env)
+    return {
+      graph: pg.GRAPH, ports: s.ports, phase: s.phase,
+      agent: { backend: a.backend, agentId: a.agentId, label: a.label, ready: a.ready, note: a.note },
+      llmConfigured: a.ready,
+      kineticConfigured: s.kineticUp || !!env.KINETIC_URL,
+      version,
+    }
+  }
+
+  let stopping = null
+  async function shutdown() {
+    if (stopping) return stopping
+    stopping = (async () => {
+      log('shutdown')
+      try { if (s.codeapps) s.codeapps.stopAll() } catch {}
+      try { if (s.server) s.server.close() } catch {}
+      try { if (s.driver) await s.driver.close() } catch {}
+      // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
+      await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
+        ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])
+      await Promise.all([procs.stop('portal', 5000), procs.stop('bolt', 5000)])
+      await pg.stopFast(rt, dirs.dataDir) // Windows: pg_ctl (no SIGINT there); a no-op elsewhere
+      await procs.stop('postgres', 20000)
+      log('all stopped')
+    })()
+    return stopping
+  }
+
+  function fail(err) {
+    s.lastError = String(err && err.stack || err)
+    s.phase = 'error'
+    log(`BOOT FAILED: ${s.lastError}`)
+  }
+
+  return {
+    state: s, graph: pg.GRAPH,
+    boot, shutdown, fail, switchAgent, translate, info,
+    isSwitching: () => switching,
+    detectAgentClis: () => services.detectAgentClis(),
+    readUserEnv: () => services.readUserEnv(dirs.userEnv),
+  }
+}
+
+module.exports = { createRuntime, runtimePaths, dataDirs }

@@ -1,0 +1,29 @@
+# Ontological Studio — 서버 모드 (src/server/index.js). 사용자·경로를 이 서버에 맞게 고쳐서
+#   sudo cp resources/systemd/ontological-studio.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ontological-studio
+# 설정은 데이터 폴더의 server.env(로그인)·studio.env(에이전트).
+[Unit]
+Description=Ontological Studio server (Studio :27080 · portal :27074, Process GPT sign-in)
+Wants=process-gpt-supabase.service
+After=network-online.target process-gpt-supabase.service
+
+[Service]
+Type=simple
+User=kimsanghoon
+Group=kimsanghoon
+WorkingDirectory=/home/kimsanghoon/ontological-studio
+Environment=HOME=/home/kimsanghoon
+# node, and the coding CLI the agent runs (claude / codex) must be on PATH
+Environment=PATH=/home/kimsanghoon/.nvm/versions/node/v22.23.2/bin:/home/kimsanghoon/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+Environment=ONTOLOGICAL_STUDIO_USER_DATA=/home/kimsanghoon/.local/share/ontological-studio
+ExecStart=/home/kimsanghoon/.nvm/versions/node/v22.23.2/bin/node src/server/index.js
+# SIGTERM to node only: it stops the services in order (Studio → portal·Bolt → PostgreSQL checkpoint)
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/home/kimsanghoon/logs/systemd/ontological-studio.log
+StandardError=append:/home/kimsanghoon/logs/systemd/ontological-studio.log
+
+[Install]
+WantedBy=multi-user.target

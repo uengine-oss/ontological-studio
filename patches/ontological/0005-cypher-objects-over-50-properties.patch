@@ -1,0 +1,77 @@
+--- a/engine/src/cypher/compile.rs	2026-10-27 08:11:47.748833750 +0000
++++ b/engine/src/cypher/compile.rs	2026-10-27 08:20:19.594192424 +0000
+@@ -151,6 +151,23 @@
+ 
+ type CResult<T> = Result<T, String>;
+ 
++/// `jsonb_build_object` over `'key', value` pairs. PostgreSQL caps a call at 100
++/// arguments — 50 pairs — and a node type with more properties than that is
++/// ordinary (a wide source table materialized as-is), so longer lists are built
++/// in pieces and concatenated.
++fn build_object(pairs: &[String]) -> String {
++    if pairs.is_empty() {
++        return "jsonb_build_object()".into();
++    }
++    let parts: Vec<String> =
++        pairs.chunks(50).map(|c| format!("jsonb_build_object({})", c.join(", "))).collect();
++    if parts.len() == 1 {
++        parts.into_iter().next().unwrap()
++    } else {
++        format!("({})", parts.join(" || "))
++    }
++}
++
+ impl Compiler {
+     pub fn new(graph: &str) -> Self {
+         Compiler {
+@@ -652,8 +669,8 @@
+             .collect();
+         Ok(Compiled {
+             sql: format!(
+-                "{with}SELECT jsonb_build_object({}) AS row FROM (\n{inner}\n) t{tail}",
+-                json_pairs.join(", ")
++                "{with}SELECT {} AS row FROM (\n{inner}\n) t{tail}",
++                build_object(&json_pairs)
+             ),
+             columns: names,
+         })
+@@ -1344,8 +1361,8 @@
+                 // `count(n)` would count and a client would take for a node.
+                 format!(
+                     "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE \
+-                     jsonb_strip_nulls(jsonb_build_object({})) || COALESCE({alias}.__ext,'{{}}'::jsonb) END)",
+-                    pairs.join(", ")
++                     jsonb_strip_nulls({}) || COALESCE({alias}.__ext,'{{}}'::jsonb) END)",
++                    build_object(&pairs)
+                 )
+             }
+             None => format!("og_node_json({alias}.id)"),
+@@ -1365,8 +1382,8 @@
+         }
+         format!(
+             "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE \
+-             jsonb_strip_nulls(jsonb_build_object({})) || COALESCE({alias}.__ext,'{{}}'::jsonb) END)",
+-            pairs.join(", ")
++             jsonb_strip_nulls({}) || COALESCE({alias}.__ext,'{{}}'::jsonb) END)",
++            build_object(&pairs)
+         )
+     }
+ 
+@@ -1462,7 +1479,7 @@
+                 for (k, v) in kv {
+                     pairs.push(format!("{}, {}", sql_str(k), self.jsonb_arg(v)?));
+                 }
+-                format!("jsonb_build_object({})", pairs.join(", "))
++                build_object(&pairs)
+             }
+             // `[x IN xs WHERE p | e]` — a scalar subquery over the unnested
+             // list. The binder is an ordinary scalar binding while the body
+@@ -1542,7 +1559,7 @@
+                 let built = if pairs.is_empty() {
+                     "'{}'::jsonb".to_string()
+                 } else {
+-                    format!("jsonb_build_object({})", pairs.join(", "))
++                    build_object(&pairs)
+                 };
+                 match base {
+                     // Explicit entries win over `.*`, as in Cypher.
