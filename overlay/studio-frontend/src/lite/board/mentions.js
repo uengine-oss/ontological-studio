@@ -101,7 +101,9 @@ export function resourceBlock(resources, classes, widgets = []) {
     const p = parseRef(r.ref)
     if (!p) continue
     if (p.kind === 'class') {
-      const c = (classes || []).find((x) => x.class_name === p.class_name) || {}
+      // 같은 이름의 클래스가 여러 모델에 있다 (예: 예제 Supplier 와 직접 만든 Supplier) — 모델까지 맞춘다
+      const c = (classes || []).find((x) => x.class_name === p.class_name
+        && (!p.schema_name || (x.schema_name || '') === p.schema_name)) || {}
       const props = (c.property_names || []).filter((n) => !n.startsWith('_')).slice(0, 20)
       lines.push(`- 클래스 ${p.class_name}${p.schema_name ? ` (모델 ${p.schema_name})` : ''}`
         + (props.length ? ` — 속성: ${props.join(', ')}` : ''))

@@ -1,0 +1,112 @@
+diff --git a/app/dispatch.py b/app/dispatch.py
+index eeecad3..df7b520 100644
+--- a/app/dispatch.py
++++ b/app/dispatch.py
+@@ -15,6 +15,7 @@ from typing import Any
+ import httpx
+ 
+ from .config import Settings
++from .registry import classify_health
+ from .store import now_iso
+ from .sysauth import AuthUnavailable, SystemAuth
+ from .telemetry import span
+@@ -85,15 +86,20 @@ class Dispatcher:
+     async def health(self, system: dict) -> dict:
+         """`health_path` GET (게이트웨이 경유 또는 직접), 3초 제한."""
+         t0 = time.perf_counter()
++        hp = system.get("health_path") or ""
++        warning = None
+         try:
+-            r = await self._exchange(system, "GET", {"path": system.get("health_path") or "/health"}, {}, None, 3)
+-            status, error = r.status_code, None if r.status_code < 300 else f"HTTP {r.status_code}"
++            r = await self._exchange(system, "GET", {"path": hp}, {}, None, 3)
++            status = r.status_code
++            ok, error, warning = classify_health(status, hp)
+         except httpx.HTTPError as exc:
+-            status, error = None, f"{type(exc).__name__}: {exc}"
++            status, ok, error = None, False, f"{type(exc).__name__}: {exc}"
+         except AuthUnavailable as exc:
+-            status, error = None, f"auth_unavailable: {exc}"
+-        out = {"ok": error is None, "http_status": status, "latency_ms": round((time.perf_counter() - t0) * 1000),
++            status, ok, error = None, False, f"auth_unavailable: {exc}"
++        out = {"ok": ok, "http_status": status, "latency_ms": round((time.perf_counter() - t0) * 1000),
+                "checked_at": now_iso()}
++        if warning:
++            out["warning"] = warning
+         return out if error is None else {**out, "error": error}
+ 
+     async def send(self, system: dict, call: dict, idem_key: str, run_id: str) -> dict:
+diff --git a/app/registry.py b/app/registry.py
+index 9be063c..b097816 100644
+--- a/app/registry.py
++++ b/app/registry.py
+@@ -252,7 +252,7 @@ def _public(row: dict) -> dict:
+         "auth_kind": row["auth_kind"], "auth_header": row["auth_header"],
+         "auth_secret_env": row["auth_secret_env"], "timeout_ms": row["timeout_ms"],
+         "retries": row["retries"] if row.get("retries") is not None else DEFAULT_RETRIES,
+-        "health_path": row.get("health_path") or "/health", "operations_count": len(merged_operations(row)),
++        "health_path": row.get("health_path") or "", "operations_count": len(merged_operations(row)),
+         "route": f"/svc/{row['name']}", "created_at": row["created_at"],
+         "updated_at": row.get("updated_at") or row["created_at"],
+     }
+@@ -332,12 +332,30 @@ def _auth(auth: Any) -> dict:
+ 
+ 
+ def _health_path(value: Any) -> str:
+-    path = str(value or "/health")
+-    if not path.startswith("/"):
++    """비우면 기본 주소(base URL)가 응답하는지만 본다 — 헬스 엔드포인트가 없는 API 가 흔하다."""
++    path = str(value or "").strip()
++    if path and not path.startswith("/"):
+         raise KineticError("invalid_params", "health_path 는 '/' 로 시작해야 합니다.")
+     return path
+ 
+ 
++def classify_health(status: int | None, path: str) -> tuple[bool, str | None, str | None]:
++    """HTTP 상태 → (ok, error, warning).
++
++    2xx 는 정상. 경로를 비웠으면 5xx 가 아닌 응답은 '주소가 살아 있다' 로 본다. 경로를 줬는데
++    404/405 면 서버는 응답하지만 그 엔드포인트가 없는 것 — 실패가 아니라 경고다 (Petstore 처럼
++    /health 가 없는 공개 API 를 등록하다 막히던 것)."""
++    if status is None:
++        return False, None, None
++    if status < 300:
++        return True, None, None
++    if not path and status < 500:
++        return True, None, f"주소 응답 확인 (HTTP {status}) — 헬스 경로 미지정"
++    if path and status in (404, 405):
++        return True, None, f"서버는 응답하지만 {path} 가 없습니다 (HTTP {status})"
++    return False, f"HTTP {status}", None
++
++
+ def _protocol(value: Any) -> str:
+     protocol = str(value or "rest")
+     if protocol not in PROTOCOLS:
+@@ -564,7 +582,8 @@ class Registry:
+             if not has_spec:
+                 out["spec"]["note"] = "스펙 없음 — 수동 등록 API 만 쓰는 시스템"
+         if envs is not None:
+-            url = envs["base_url"] + _health_path(body.get("health_path"))
++            hp = _health_path(body.get("health_path"))
++            url = envs["base_url"] + hp
+             if not url.startswith(("http://", "https://")):
+                 out["health"] = {"ok": False, "http_status": None, "latency_ms": None, "url": url,
+                                  "error": "http(s) 주소가 아니라 health 를 부를 수 없습니다 (어댑터 필요)."}
+@@ -572,11 +591,13 @@ class Registry:
+                 t0 = time.perf_counter()
+                 try:
+                     r = await self.http.get(url, timeout=3)
+-                    status, error = r.status_code, None if r.status_code < 300 else f"HTTP {r.status_code}"
++                    status = r.status_code
++                    ok, error, warning = classify_health(status, hp)
+                 except httpx.HTTPError as exc:
+-                    status, error = None, f"{type(exc).__name__}: {exc}"
+-                out["health"] = {"ok": error is None, "http_status": status, "url": url,
+-                                 "latency_ms": round((time.perf_counter() - t0) * 1000), **({"error": error} if error else {})}
++                    status, ok, error, warning = None, False, f"{type(exc).__name__}: {exc}", None
++                out["health"] = {"ok": ok, "http_status": status, "url": url,
++                                 "latency_ms": round((time.perf_counter() - t0) * 1000),
++                                 **({"error": error} if error else {}), **({"warning": warning} if warning else {})}
+         need = required_envs(auth_row)
+         missing = [e for e in need if not os.environ.get(e)]
+         out["auth"] = {"ok": not missing, "kind": auth_row["auth_kind"], "required_env": need, "missing_env": missing,

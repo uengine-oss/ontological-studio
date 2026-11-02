@@ -43,3 +43,10 @@
 #cy-pop li.on { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 #cy-pop li.k-label span { color: #18b6a0; } #cy-pop li.k-rel span { color: #4c8bf5; } #cy-pop li.k-kw span { color: #c792ea; }
 #cy-pop li.k-fn span { color: #82aaff; }
+
+/* Developer credit at the bottom of the rail (LICENSE-ADDITIONAL-TERMS.md §1) — the uEngine mark, rotated
+   to fit the narrow rail; a one-colour logo drawn as a mask so it follows the theme */
+.lite-credit { display: grid; place-items: center; width: 100%; height: 64px; margin-top: 6px; color: var(--muted, #8b949e); }
+.lite-credit:hover { color: var(--fg, #e6edf3); }
+.lite-credit-mark { width: 52px; height: 13px; transform: rotate(-90deg); background: currentColor;
+  -webkit-mask: url(uengine-logo.svg) center / contain no-repeat; mask: url(uengine-logo.svg) center / contain no-repeat; }

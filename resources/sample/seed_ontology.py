@@ -134,6 +134,80 @@ ACTIONS = [
     ),
 ]
 
+# English mode (the app sets STUDIO_LANG=en; i18n/GLOSSARY.md): the same ontology in English.
+EN = {
+    "공급망 운영 (예제)": "Supply Chain Operations (Sample)",
+    "공급망 운영 담당": "Supply chain operator",
+    "협력사 (ERP)": "Supplier (ERP)", "협력사 코드": "Supplier code", "협력사 이름": "Supplier name",
+    "국가": "Country", "협력사 차수": "Supplier tier",
+    "품목 (ERP)": "Item (ERP)", "품목 코드": "Item code", "품목 이름": "Item name", "안전재고": "Safety stock",
+    "구매 발주 (ERP)": "Purchase order (ERP)", "발주 번호": "Purchase order number", "발주일": "Order date",
+    "발주 금액(USD)": "Order amount (USD)", "상태 OPEN/CLOSED/ON_HOLD": "Status OPEN/CLOSED/ON_HOLD",
+    "입고 선적 (WMS)": "Inbound shipment (WMS)", "선적 번호": "Shipment number", "선적 상태": "Shipment status",
+    "지연 일수": "Days late", "도착 예정일": "Estimated arrival", "처리 우선순위 NORMAL/HIGH/URGENT": "Handling priority NORMAL/HIGH/URGENT",
+    "고객 (CRM)": "Customer (CRM)", "고객 번호": "Customer number", "고객 이름": "Customer name",
+    "판매 주문 (CRM)": "Sales order (CRM)", "주문 번호": "Order number", "수량": "Quantity", "상태": "Status",
+    "고객 클레임 (CRM)": "Customer claim (CRM)", "클레임 번호": "Claim number", "심각도": "Severity",
+    "접수일": "Opened on", "내용": "Subject",
+    "발주한 협력사": "The supplier the order was placed with", "선적이 싣고 오는 발주": "The purchase order the shipment carries",
+    "선적을 보낸 협력사": "The supplier that sent the shipment", "주문한 고객": "The customer who placed the order",
+    "주문 품목": "The ordered item", "클레임이 걸린 주문": "The order the claim is about",
+    "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?":
+        "Which inbound shipments are more than 3 days late, and which supplier and purchase order are they for?",
+    "Shenzhen Goldline PCB 의 미결 발주는 무엇인가?": "What are Shenzhen Goldline PCB's open purchase orders?",
+    "PCB 납땜 불량 클레임은 어느 고객의 어떤 주문에서 나왔나?": "Which customer's order did the PCB soldering defect claim come from?",
+    "3일 넘게 늦어진 입고 선적을 긴급 처리해 줘 (사유: 생산 차질 우려)":
+        "Expedite the inbound shipments that are more than 3 days late (reason: risk of production disruption)",
+    "Shenzhen Goldline PCB 의 미결 발주를 모두 보류해 줘 (사유: PCB 납땜 불량 조사)":
+        "Put all of Shenzhen Goldline PCB's open purchase orders on hold (reason: investigating the PCB soldering defect)",
+    "PCB 납땜 불량 클레임을 낸 고객에게 조치 안내를 보내 줘": "Send a remediation notice to the customer who filed the PCB soldering defect claim",
+    "방금 한 처리를 취소해 줘": "Cancel what you just did",
+    "늦어진 입고 선적을 긴급 처리한다 — WMS 에서 선적 우선순위를 URGENT 로 올리고, ERP 에서 그 발주의 "
+    "협력사에 납기 독촉을 보낸다. 중간에 실패하면 앞 단계를 되돌린다. 사유를 반드시 적는다. "
+    "이미 입고된 선적은 대상이 아니다.":
+        "Expedite a late inbound shipment — raise its priority to URGENT in the WMS and send an expedite request to the "
+        "order's supplier in the ERP. If a step fails, the earlier ones are undone. A reason is required. "
+        "Shipments already delivered are not targets.",
+    "긴급 처리 사유": "Reason for expediting", "WMS 선적 우선순위 URGENT": "WMS shipment priority URGENT",
+    "ERP 협력사 납기 독촉": "ERP expedite request to the supplier", "입고가 끝난 선적은 제외": "Delivered shipments are excluded",
+    "생산 차질 우려": "Risk of production disruption",
+    "구매 발주를 보류(ON_HOLD)한다 — ERP 가 보류 전 상태를 기록하고, 취소하면 그 상태로 되돌린다. "
+    "사유를 반드시 적는다. 미결(OPEN) 발주만 대상이다.":
+        "Put a purchase order on hold (ON_HOLD) — the ERP records its status before the hold and restores it on cancel. "
+        "A reason is required. Only open (OPEN) orders are targets.",
+    "보류 사유": "Reason for the hold", "ERP 발주 보류": "ERP purchase order hold", "미결 발주만": "Open orders only",
+    "PCB 납땜 불량 조사": "Investigating the PCB soldering defect",
+    "고객에게 안내를 보낸다(CRM) — 지연·품질 조치 등. 취소하면 안내를 철회한다. 제목과 본문을 적는다.":
+        "Send a notice to a customer (CRM) — e.g. about a delay or a quality fix. Cancelling withdraws the notice. "
+        "A subject and a message are required.",
+    "안내 제목": "Notice subject", "안내 본문": "Notice message", "CRM 고객 안내 발송": "CRM customer notice",
+    "PCB 납땜 불량 조치 안내": "Remediation notice: PCB soldering defect",
+    "납땜 불량 로트를 격리하고 재검사 중입니다.": "We have quarantined the defective lot and are re-inspecting it.",
+    "예제 업무 DB(ERP·WMS·CRM)의 협력사·발주·입고 선적·고객 주문·클레임. 예제 마이크로서비스로 액션을 실행한다.":
+        "Suppliers, purchase orders, inbound shipments, sales orders and claims from the sample business databases "
+        "(ERP, WMS, CRM). Actions run on the sample microservices.",
+    "공급망 운영 담당자가 늦어진 입고·품질 문제를 묻고, 긴급 처리·발주 보류·고객 안내를 시스템에 요청한다":
+        "A supply chain operator asks about late shipments and quality issues, and asks the systems to expedite "
+        "shipments, hold purchase orders and notify customers",
+}
+
+
+def _l(v):
+    """`v` with its English text in English mode — strings and the lists, tuples and dicts holding them."""
+    if os.environ.get("STUDIO_LANG", "").lower() != "en":
+        return v
+    if isinstance(v, str):
+        return EN.get(v, v)
+    if isinstance(v, (list, tuple)):
+        return type(v)(_l(x) for x in v)
+    if isinstance(v, dict):
+        return {k: _l(x) for k, x in v.items()}
+    return v
+
+
+SCHEMA, OPERATOR, CLASSES, RELATIONSHIPS, GOLDEN_QUESTIONS, GOLDEN_COMMANDS, ACTIONS = (
+    _l(x) for x in (SCHEMA, OPERATOR, CLASSES, RELATIONSHIPS, GOLDEN_QUESTIONS, GOLDEN_COMMANDS, ACTIONS))
+
 
 def plain(v):
     if v is None or isinstance(v, (str, int, float, bool)):
@@ -160,8 +234,8 @@ def sid_of(cls: str, key) -> str:
 
 def main() -> None:
     sch = ss.create_schema(
-        SCHEMA, "예제 업무 DB(ERP·WMS·CRM)의 협력사·발주·입고 선적·고객 주문·클레임. 예제 마이크로서비스로 액션을 실행한다.",
-        intent="공급망 운영 담당자가 늦어진 입고·품질 문제를 묻고, 긴급 처리·발주 보류·고객 안내를 시스템에 요청한다",
+        SCHEMA, _l("예제 업무 DB(ERP·WMS·CRM)의 협력사·발주·입고 선적·고객 주문·클레임. 예제 마이크로서비스로 액션을 실행한다."),
+        intent=_l("공급망 운영 담당자가 늦어진 입고·품질 문제를 묻고, 긴급 처리·발주 보류·고객 안내를 시스템에 요청한다"),
         golden_questions=json.dumps(GOLDEN_QUESTIONS, ensure_ascii=False),
     )
     sid = sch["id"]

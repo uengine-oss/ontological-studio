@@ -28,4 +28,6 @@ python3 build_video.py
 | 14 | 홈 최근 항목 | 목록에 스키마 |
 
 검증이 실패하면 녹화가 멈추고 `capture/FAIL-<장면>.png` 가 남는다.
+
+영어판: `DEMO_LANG=en DEMO_USER_DATA=<새 폴더> node record.js` — 앱을 영어 모드(`ONTOLOGICAL_STUDIO_LANG=en`)로 띄우고 `supplier-quality-2026-09.md`·영어 질문·스키마 이름 「Supplier Quality Ontology」로 같은 장면을 찍어 `capture-en/` 에 둔다(번역 못 한 화면 글자는 `capture-en/missing.json`). 녹화 전에 새 데이터 폴더의 영어 예제 온톨로지(인스턴스 이름이 이 문서와 겹친다)를 발행 철회·인스턴스·스키마 순으로 지운다 — 한국어 녹화 때 앱에는 예제 온톨로지가 없었다.
 발행 장면이 있는 이유: 이 Studio 판에는 발행 버튼이 없고, 문서만으로 구축하면 에이전트가 발행하지 않는다(HANDOVER 5장 3번).

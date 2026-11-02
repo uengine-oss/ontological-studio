@@ -40,6 +40,7 @@ async function snap(shell, tab, name) {
 
 async function main() {
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  env.ONTOLOGICAL_STUDIO_LANG = env.ONTOLOGICAL_STUDIO_LANG || 'ko' // the checks below read Korean labels
   if (process.env.ONTOLOGY_LITE_USER_DATA) env.ONTOLOGY_LITE_USER_DATA = process.env.ONTOLOGY_LITE_USER_DATA
   const t0 = Date.now()
   const app = dev

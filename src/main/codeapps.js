@@ -21,6 +21,12 @@
 //   /apps/<id>/*                  the app itself (preview iframe and app tabs)
 const fs = require('fs')
 const path = require('path')
+const lang = require('./lang')
+// What the agent writes in: its progress notes and report, and every text in the app. English mode
+// overrides the rules' Korean (resources/codeapp/AGENTS.md).
+const REPLY_LANG = () => (lang.lang === 'en'
+  ? 'Language: English — write your progress notes and report in English, and every text in the app (titles, labels, buttons, messages, number units) in English, whatever the rules file says about Korean.'
+  : '진행 설명과 보고는 한국어로 씁니다.')
 const crypto = require('crypto')
 const neo4j = require('neo4j-driver')
 
@@ -87,10 +93,18 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return out.sort((a, b) => a.path.localeCompare(b.path))
   }
 
+  /** JSON numbers reach Bolt as Float (3 → 3.0), which an integer property or LIMIT rejects — whole numbers go as Integer. */
+  function boltParams(v) {
+    if (typeof v === 'number') return Number.isSafeInteger(v) ? neo4j.int(v) : v
+    if (Array.isArray(v)) return v.map(boltParams)
+    if (v && typeof v === 'object' && v.constructor === Object) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, boltParams(x)]))
+    return v
+  }
+
   async function read(cypher, params = {}) {
     const s = driver().session({ database: graph, defaultAccessMode: neo4j.session.READ })
     try {
-      const r = await s.run(cypher, params)
+      const r = await s.run(cypher, boltParams(params))
       return { columns: r.records.length ? r.records[0].keys : [], rows: r.records.slice(0, MAX_ROWS).map((rec) => plain(rec.toObject())) }
     } finally { await s.close().catch(() => {}) }
   }
@@ -232,7 +246,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     fs.writeFileSync(path.join(root, 'CLAUDE.md'), rules)   // Claude Code reads it from the working folder
     fs.writeFileSync(path.join(root, 'AGENTS.md'), rules)   // Codex too
     const now = new Date().toISOString()
-    const title = (name || '').trim() || (text || '').replace(/@/g, '').trim().slice(0, 28) || '새 앱'
+    const title = (name || '').trim() || (text || '').replace(/@/g, '').trim().slice(0, 28) || lang.tr('새 앱')
     writeMeta(id, { id, name: title, prompt: text, resources: resources || [], created_at: now, updated_at: now,
                     session_id: crypto.randomUUID(), turns: [] })
     return { id, name: title }
@@ -246,8 +260,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       const prompt = first
         ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources),
            '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), '',
-           '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 curl 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. 진행 설명과 보고는 한국어로 씁니다.'].join('\n')
-        : [text, resourceBlock(resources), '', '(같은 앱을 고칩니다. 바뀐 질의는 curl 로 다시 시험하세요. 말과 보고는 한국어로.)'].join('\n')
+           '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 curl 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
+        : [text, resourceBlock(resources), '', '(같은 앱을 고칩니다. 바뀐 질의는 curl 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
       const turn = { text, resources: resources || [], started_at: new Date().toISOString(), events: [], done: false, listeners: new Set() }
       running.set(id, turn)
       const push = (ev) => {
@@ -391,6 +405,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('없는 파일입니다.')
     }
     res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': m[1] === '_runtime' ? 'max-age=3600' : 'no-store' })
+    // English mode: the SDK's dialogs and any Korean the app shows go through the translator
+    if (path.extname(file) === '.html' && lang.lang === 'en') return res.end(lang.inject(fs.readFileSync(file, 'utf8')))
     fs.createReadStream(file).pipe(res)
   }
 

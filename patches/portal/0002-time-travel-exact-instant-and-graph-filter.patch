@@ -1,0 +1,44 @@
+diff -ru a/server/index.js b/server/index.js
+--- a/server/index.js	2026-10-27 15:19:58
++++ b/server/index.js	2026-10-27 15:19:58
+@@ -440,10 +440,18 @@
+     const graph = url.searchParams.get('graph') || 'default';
+     try {
+       const types = (await pool.query('SELECT og_temporal_types($1) AS t', [graph])).rows[0].t || [];
++      // at_exact keeps the microseconds: a JS Date would round the instant to the
++      // millisecond and land just before the write it names. The audit text is
++      // "[graph] query", so the prefix scopes the list to this graph.
+       const writes = (await pool.query(
+-        `SELECT at, actor, source, query FROM og_data.og_audit
+-          WHERE error_code IS NULL AND query ~* '\\m(CREATE|SET|DELETE|MERGE|REMOVE)\\M'
+-          ORDER BY at DESC LIMIT 30`
++        `SELECT at,
++                to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at_exact,
++                actor, source, substr(query, length($1::text) + 4) AS query
++           FROM og_data.og_audit
++          WHERE error_code IS NULL
++            AND starts_with(query, '[' || $1::text || '] ')
++            AND query ~* '\\m(CREATE|SET|DELETE|MERGE|REMOVE)\\M'
++          ORDER BY at DESC LIMIT 30`, [graph]
+       )).rows;
+       json(res, 200, { types, writes });
+     } catch (e) {
+diff -ru a/web/app.js b/web/app.js
+--- a/web/app.js	2026-10-27 15:19:58
++++ b/web/app.js	2026-10-27 15:19:58
+@@ -927,11 +927,13 @@
+   const fmt = (t) => new Date(t).toLocaleTimeString('en-GB', { hour12: false }) +
+     '.' + String(new Date(t).getMilliseconds()).padStart(3, '0');
+   sel.innerHTML = '<option value="">now</option>' + data.writes.map((w) => {
+-    const what = (w.query || '').replace(/\s+/g, ' ').slice(0, 54);
+-    return `<option value="${escapeHtml(w.at)}" data-label="${escapeHtml(fmt(w.at) + (w.actor ? ' · ' + w.actor : ''))}">` +
++    const q = (w.query || '').replace(/^\[[^\]]*\]\s*/, '').replace(/\s+/g, ' ').trim();
++    const what = q.length <= 120 ? q : q.slice(0, 50) + ' … ' + q.slice(-65);
++    return `<option value="${escapeHtml(w.at_exact || w.at)}" title="${escapeHtml(q)}" data-label="${escapeHtml(fmt(w.at) + (w.actor ? ' · ' + w.actor : ''))}">` +
+       `after ${escapeHtml(fmt(w.at))}${w.actor ? ' · ' + escapeHtml(w.actor) : ''} — ${escapeHtml(what)}</option>`;
+   }).join('');
+   sel.value = keep;
++  if (sel.value !== keep) { state.at.system_at = ''; state.at.system_label = ''; syncTimeUi(); }
+   $('#tb-note').textContent = data.types.length
+     ? `temporal types: ${data.types.join(', ')} — the query text does not change; the instant is a session setting`
+     : 'no temporal types in this graph — enable with og_enable_temporal(graph, type)';

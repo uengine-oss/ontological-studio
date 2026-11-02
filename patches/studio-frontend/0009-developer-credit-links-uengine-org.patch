@@ -1,0 +1,19 @@
+diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
+--- a/src/host/AppShell.vue	2026-10-28 13:05:14
++++ b/src/host/AppShell.vue	2026-10-28 13:05:14
+@@ -94,12 +94,13 @@
+            겹쳐 읽히던 것을 푼 것이다) 회사는 레일 맨 아래에 로고로 남는다.
+            원본이 검정 단색 벡터라 다크 테마에서 사라진다 — `<img>` 대신 마스크로 깔고
+            색은 `currentColor` 가 정하게 한다. -->
++      <!-- 개발사 표시(LICENSE-ADDITIONAL-TERMS.md §1) — 늘 보이는 레일 아래, www.uengine.org 로 링크. -->
+       <a
+         class="nav-rail-credit"
+-        href="https://uengine.io"
++        href="https://www.uengine.org"
+         target="_blank"
+         rel="noreferrer"
+-        title="uEngine"
++        title="유엔진솔루션즈 개발 — www.uengine.org"
+       >
+         <span class="nav-rail-credit-mark" aria-label="uEngine" role="img"></span>
+       </a>

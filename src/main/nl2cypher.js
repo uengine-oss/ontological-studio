@@ -17,7 +17,7 @@ const INTERNAL_PROP = new Set(['_source_id', '_parent_source_id', 'created_at', 
 function system(graph) {
   return [
     'You turn a question about a graph into ONE Cypher query for Ontological DB (a PostgreSQL-based graph database).',
-    'Answer with the query in a single ```cypher code block, then one short line in Korean saying what it returns. Nothing else.',
+    `Answer with the query in a single \`\`\`cypher code block, then one short line in ${require('./lang').lang === 'en' ? 'English' : 'Korean'} saying what it returns. Nothing else.`,
     '',
     `Graph: ${graph}. Use only the node labels, relationship types, directions and property names in the schema below.`,
     'Ontological speaks a subset of Cypher. Stay inside it:',

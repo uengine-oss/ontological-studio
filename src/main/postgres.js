@@ -121,6 +121,8 @@ async function bootstrap(rt, dataDir, port, sec, log) {
   if (!dbs.includes(SAMPLE_DB)) {
     await psql(rt, port, pw, 'postgres', `CREATE DATABASE ${SAMPLE_DB}`)
     await psql(rt, port, pw, SAMPLE_DB, path.join(rt.resources, 'sample', 'sample.sql'), { file: true })
+    // English mode on the first start: the same rows with the English sample set's names
+    if (require('./lang').lang === 'en') await psql(rt, port, pw, SAMPLE_DB, path.join(rt.resources, 'sample', 'sample-en.sql'), { file: true })
   }
   await psql(rt, port, pw, SAMPLE_DB, `ALTER ROLE fabric_ro PASSWORD '${sec.fabricPassword.replace(/'/g, "''")}'`)
   fs.writeFileSync(marker, new Date().toISOString())

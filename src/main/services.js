@@ -151,10 +151,16 @@ function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
     MAIN_LOG_PATH: path.join(dirs.logDir, 'backend', 'app_flow.jsonl'),
     DETAIL_LOG_DIR: path.join(dirs.logDir, 'backend', 'details'),
     SESSION_DB_PATH: path.join(dirs.userData, 'sessions.db'),
+    // Dashboards and ontology releases default to backend/data inside the app bundle: lost on
+    // reinstall, and writing there breaks the bundle's signature seal.
+    BOARD_STORAGE_DIR: path.join(dirs.userData, 'boards'),
+    ONTOLOGY_RELEASE_DIR: path.join(dirs.userData, 'releases'),
     PYTHONPATH: rt.studioApp, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1',
     // settings.py calls load_dotenv(), which walks up from the bundle and would pick up any
     // stray .env above the install location. Configuration comes from studio.env only.
     PYTHON_DOTENV_DISABLED: '1',
+    // English mode: Studio's agents answer in English, the sample set is the English one (lang.js)
+    STUDIO_LANG: require('./lang').lang,
   }
 }
 

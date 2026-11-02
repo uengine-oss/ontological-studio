@@ -31,4 +31,6 @@ python3 build_video.py                         # capture/ + narration/ → out/
 - `record.js` 는 새 데이터 폴더로 앱(소스 체크아웃, `electron .`)을 띄운다. 첫 시작이 예제 온톨로지·시스템을 만든 뒤,
   **녹화 전에** Studio API 로 `PurchaseOrder.holdPurchaseOrder` 를 지우고 다시 발행한다 — 구축이 그 액션을 골든 커맨드에서 다시 만드는 장면을 위해서다.
 - 에이전트는 앱 기본값(Claude Code, cliagents)이다. LLM 이라 액션 모양이 달라질 수 있어 단계·보상·정책·dry-run 결과를 확인하고, 다르면 멈춘다.
+- 영어판: `DEMO_LANG=en DEMO_USER_DATA=<새 빈 폴더> node record.js` — 영어 모드(`ONTOLOGICAL_STUDIO_LANG=en`)로 띄워 첫 시작이 영어 예제(Supply Chain Operations (Sample))를 만들고,
+  GLOSSARY 의 골든 퀘스천·커맨드로 같은 장면을 찍어 `capture-en/` 에 둔다(번역 못 한 화면 글자는 `capture-en/missing.json`).
 - 구축 보고서에 `quality_checkup` 백엔드 오류(GROUP BY)가 같이 보인다 — Ontological 호환 결함으로 실제로 난 것이다(HANDOVER 5절).

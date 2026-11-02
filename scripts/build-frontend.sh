@@ -9,6 +9,8 @@ source "$(dirname "$0")/env.sh"
 SRC="${ONTOLOGY_STUDIO_SRC:-/Users/uengine/ontologic/ontology-studio}"
 FB="$CACHE/build/frontend"; mkdir -p "$FB"
 rsync -a --delete --exclude node_modules --exclude 'dist*' "$SRC/frontend/" "$FB/"
+# public/icons.svg is the Vite template's sprite (Bluesky, Discord, GitHub, X logos — others' marks), unused
+rm -f "$FB/public/icons.svg"
 rsync -a "$ROOT/overlay/studio-frontend/" "$FB/"
 # brand artwork (scripts/make-brand.py): boxed mark for the rail and favicon, lockup for the home
 for f in brand-box.svg brand-box-small.svg brand-lockup.svg; do cp "$ROOT/src/renderer/$f" "$FB/public/$f"; done

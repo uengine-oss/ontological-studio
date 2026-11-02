@@ -11,7 +11,32 @@ const { createRuntime, runtimePaths, dataDirs } = require('./runtime')
 
 // ── where things live ──
 const ROOT = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
-const rt = runtimePaths(ROOT, app.isPackaged ? path.join(process.resourcesPath, 'resources') : path.join(ROOT, 'resources'))
+// const rt = runtimePaths(ROOT, app.isPackaged ? path.join(process.resourcesPath, 'resources') : path.join(ROOT, 'resources'))
+const kinetic = require('./kinetic')
+const nl2cypher = require('./nl2cypher')
+const { createCodeApps } = require('./codeapps')
+const lang = require('./lang')
+const { tr } = lang
+
+const T0 = Date.now()
+const timings = {}
+const mark = (k) => { timings[k] = Date.now() - T0 }
+
+
+// ── where things live ──
+const ROOT = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
+// License, additional terms (developer credit), trademark policy, third-party notices — electron-builder.yml
+const LEGAL = app.isPackaged ? path.join(process.resourcesPath, 'legal') : ROOT
+const rt = {
+  root: path.join(ROOT, 'runtime'),
+  pg: path.join(ROOT, 'runtime', 'pg'),
+  bin: path.join(ROOT, 'runtime', 'bin'),
+  portal: path.join(ROOT, 'runtime', 'portal'),
+  studioPython: path.join(ROOT, 'runtime', 'studio', 'python'),
+  studioApp: path.join(ROOT, 'runtime', 'studio', 'app'),
+  frontend: path.join(ROOT, 'runtime', 'frontend'),
+  resources: app.isPackaged ? path.join(process.resourcesPath, 'resources') : path.join(ROOT, 'resources'),
+}
 // The app was called "Ontology Studio Lite"; its data folder follows the name once. Not while
 // that app still runs from it (its PostgreSQL holds the folder) — then this run uses it in place.
 let migrated = ''
@@ -48,7 +73,15 @@ else migrateUserData()
 // a test run — can run next to the everyday one; it allocates its own free ports.
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0) }
 const userData = app.getPath('userData')
-const dirs = dataDirs(userData)
+lang.init(app, userData)
+const dirs = {
+  userData,
+  dataDir: path.join(userData, 'pgdata'),
+  logDir: path.join(userData, 'logs'),
+  runDir: path.join(userData, 'run'),
+  sandbox: path.join(userData, 'sandbox'),
+  userEnv: path.join(userData, 'studio.env'),
+}
 
 let win = null
 
@@ -60,22 +93,115 @@ function log(msg) {
   if (!app.isPackaged) process.stdout.write(line)
 }
 
-const runtime = createRuntime({
-  rt, dirs, log,
-  hooks: {
-    onProgress(step, detail) {
-      tray.update()
-      if (win && !win.isDestroyed() && win.webContents.getURL().startsWith('file:')) {
-        win.webContents.executeJavaScript(`window.setStep && setStep(${JSON.stringify(step)}, ${JSON.stringify(detail || '')})`).catch(() => {})
-      }
-    },
-    async afterReady() {
-      tabs.ready({ ports: runtime.state.ports, graph: runtime.graph })
-      await new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
-    },
-  },
-})
-const st = runtime.state
+function progress(step, detail) {
+  phase = step
+  tray.update()
+  log(`[${step}] ${detail || ''}`)
+  if (win && !win.isDestroyed() && win.webContents.getURL().startsWith('file:')) {
+    win.webContents.executeJavaScript(`window.setStep && setStep(${JSON.stringify(step)}, ${JSON.stringify(tr(detail || ''))})`).catch(() => {})
+  }
+}
+
+function ensureUserEnv() {
+  if (fs.existsSync(dirs.userEnv)) return
+  fs.copyFileSync(path.join(rt.resources, 'studio.env.example'), dirs.userEnv)
+  fs.chmodSync(dirs.userEnv, 0o600)
+}
+
+async function boot() {
+  fs.mkdirSync(userData, { recursive: true })
+  if (migrated) log(migrated)
+  ensureUserEnv()
+  await procs.reapOrphans(rt.root, log)
+  const portsFile = path.join(userData, 'ports.json')
+  const saved = fs.existsSync(portsFile) ? JSON.parse(fs.readFileSync(portsFile, 'utf8')) : {}
+  ports = await ports_.allocate(saved)
+  fs.writeFileSync(portsFile, JSON.stringify(ports, null, 2))
+  log(`ports ${JSON.stringify(ports)}`)
+  sec = pg.secrets(userData)
+  if (kinetic.ensureSecrets(sec)) pg.saveSecrets(userData, sec)
+
+  progress('postgres', 'PostgreSQL 시작')
+  const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)
+  pg.start(rt, dirs.dataDir, ports.pg)
+  await pg.waitReady(rt, ports.pg); mark('postgres')
+  if (fresh || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-bootstrap'))) {
+    progress('bootstrap', '첫 실행 — Ontological 확장과 예제 DB 준비')
+    await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log); mark('bootstrap')
+  }
+  const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
+
+  progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
+  await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
+  driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
+  await services.repointFabric(ports, sec, driver, log, dirs)
+  // the services added columns (wms.shipment.priority) the existing foreign tables do not have
+  if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
+  if (await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
+
+  progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
+  const bridge = createBridge(() => driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines() })
+  const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
+  // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
+  codeapps = createCodeApps({
+    dir: path.join(userData, 'codeapps'), driver: () => driver, graph: pg.GRAPH, webPort: ports.web, backendPort: ports.backend, log,
+    runtimeDir: path.join(rt.resources, 'codeapp', 'runtime'), templateDir: path.join(rt.resources, 'codeapp', 'template'),
+    rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
+    spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, kineticEnv, path.join(rt.resources, 'code_app_turn.py')),
+  })
+  server = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge, codeapps,
+    kineticOn: () => externalKinetic || kineticUp, jwks: () => kinetic.jwks(sec),
+    status: () => ({ phase, timings, ports, userData, error: lastError, pids: procs.running() }) })
+  // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
+  // and tokens to start, not kinetic-action itself.
+  kineticEnv = externalKinetic ? null : kinetic.studioEnv(ports, sec)
+  const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH })
+    .then(async () => {
+      await kinetic.repointSystems(ports, sec, log)
+      await kinetic.registerSystems(ports, sec, log)
+      kineticUp = true; mark('kinetic')
+      return true
+    })
+    .catch((e) => { log(`kinetic-action 을 시작하지 못했습니다 — 액션 없이 계속합니다: ${e.message}`); return false })
+  agent = await services.startStudio(rt, dirs, ports, sec, kineticEnv); mark('studio')
+  logAgent()
+  if (await kineticStart) await seedSampleOntology()
+
+  phase = 'ready'
+  progress('ready', '준비 완료')
+  tabs.ready({ ports, graph: pg.GRAPH })
+  await new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
+  mark('uiLoaded')
+  fs.writeFileSync(path.join(dirs.logDir, 'boot-timings.json'), JSON.stringify({ at: new Date().toISOString(), fresh, timings }, null, 2))
+  log(`timings ${JSON.stringify(timings)}`)
+}
+
+/**
+ * First run: the sample ontology 「공급망 운영 (예제)」 with its actions and golden commands,
+ * made by Studio's own code (resources/sample/seed_ontology.py) once kinetic-action and the
+ * sample systems are up. A failure is logged and retried at the next start; the app still opens.
+ */
+async function seedSampleOntology() {
+  const marker = path.join(dirs.dataDir, '.ontology-lite-sample-ontology')
+  if (fs.existsSync(marker)) return
+  progress('studio', '예제 온톨로지 · 액션 준비 (첫 실행)')
+  try {
+    const out = await services.runStudioScript(rt, dirs, ports, sec, kineticEnv, path.join(rt.resources, 'sample', 'seed_ontology.py'), log)
+    log(`예제 온톨로지: ${out.trim().split('\n').pop()}`)
+    fs.writeFileSync(marker, new Date().toISOString())
+    mark('sampleOntology')
+  } catch (e) {
+    log(`예제 온톨로지를 만들지 못했습니다(다음 시작에 다시 시도): ${e.message}`)
+  }
+}
+
+/** Data fabric engines this installation can connect to: those whose FDW extension is installed. */
+function fabricEngines() {
+  const dirs_ = [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
+  const has = (ext) => dirs_.some((d) => fs.existsSync(path.join(d, `${ext}.control`)))
+  return Object.entries({ postgres: 'postgres_fdw', mysql: 'mysql_fdw', oracle: 'oracle_fdw', sqlserver: 'tds_fdw' })
+    .filter(([, ext]) => has(ext)).map(([e]) => e)
+}
 
 function createWindow() {
   win = new tabs.TabWindow().win
@@ -106,9 +232,9 @@ function agentMenu() {
     click: () => switchAgent(key),
   })
   return [
-    item('claude-code', `Claude Code${found['claude-code'] ? '' : ' (설치 안 됨)'}`, !!found['claude-code']),
-    item('codex', `Codex${found.codex ? '' : ' (설치 안 됨)'}`, !!found.codex),
-    item('deepagents', '내장 에이전트 (OpenAI 호환 키)', true),
+    item('claude-code', `Claude Code${found['claude-code'] ? '' : tr(' (설치 안 됨)')}`, !!found['claude-code']),
+    item('codex', `Codex${found.codex ? '' : tr(' (설치 안 됨)')}`, !!found.codex),
+    item('deepagents', tr('내장 에이전트 (OpenAI 호환 키)'), true),
   ]
 }
 
@@ -141,21 +267,35 @@ function buildMenu() {
   const tpl = [
     { role: 'appMenu' },
     { role: 'editMenu' },
-    { label: '탭', submenu: tabs.menuItems() },
-    { label: '보기', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' }] },
-    { label: '런타임', submenu: [
-      { label: 'Ontological 포털 탭 열기', click: () => { const w = BrowserWindow.getFocusedWindow(); const tw = tabs.windows().find((x) => x.win === w) || tabs.windows()[0]; if (st.ports && tw) tw.open({ kind: 'portal' }) } },
-      { label: 'Ontological 포털을 브라우저에서 열기', click: () => st.ports && shell.openExternal(`http://127.0.0.1:${st.ports.portal}/`) },
+    { label: tr('탭'), submenu: tabs.menuItems() },
+    { label: tr('보기'), submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
+      { type: 'separator' }, { label: tr('언어'), submenu: [['ko', '한국어'], ['en', 'English']].map(([code, label]) => (
+        { label, type: 'radio', checked: lang.lang === code, click: () => switchLanguage(code) })) }] },
+    { label: tr('런타임'), submenu: [
+      { label: tr('Ontological 포털 탭 열기'), click: () => { const w = BrowserWindow.getFocusedWindow(); const tw = tabs.windows().find((x) => x.win === w) || tabs.windows()[0]; if (ports && tw) tw.open({ kind: 'portal' }) } },
+      { label: tr('Ontological 포털을 브라우저에서 열기'), click: () => ports && shell.openExternal(`http://127.0.0.1:${ports.portal}/`) },
       { type: 'separator' },
-      { label: '에이전트', submenu: agentMenu() },
+      { label: tr('에이전트'), submenu: agentMenu() },
       { type: 'separator' },
-      { label: '설정 파일 열기 (studio.env)', click: () => shell.openPath(dirs.userEnv) },
-      { label: '로그 폴더 열기', click: () => shell.openPath(dirs.logDir) },
-      { label: '데이터 폴더 열기', click: () => shell.openPath(userData) },
+      { label: tr('설정 파일 열기 (studio.env)'), click: () => shell.openPath(dirs.userEnv) },
+      { label: tr('로그 폴더 열기'), click: () => shell.openPath(dirs.logDir) },
+      { label: tr('데이터 폴더 열기'), click: () => shell.openPath(userData) },
     ] },
     { role: 'windowMenu' },
+    { role: 'help', submenu: [
+      { label: tr('라이선스와 오픈소스 고지'), click: () => shell.openPath(LEGAL) },
+      { label: tr('유엔진솔루션즈 웹사이트 (www.uengine.org)'), click: () => shell.openExternal('https://www.uengine.org') },
+    ] },
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(tpl))
+}
+
+/** Menu 보기 › 언어: saved in the data folder, the app restarts in that language. */
+function switchLanguage(code) {
+  if (code === lang.lang) return
+  lang.save(code)
+  app.relaunch()
+  app.quit()
 }
 
 let stopping = null
@@ -177,6 +317,12 @@ app.on('before-quit', (e) => {
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => app.quit())
 
 app.whenReady().then(() => {
+  // the About panel carries the developer credit too (LICENSE-ADDITIONAL-TERMS.md §1)
+  app.setAboutPanelOptions({
+    applicationName: 'Ontological Studio', applicationVersion: app.getVersion(),
+    copyright: 'Copyright © 2026 uEngine Solutions (유엔진솔루션즈)\nGNU AGPL v3 with additional terms — see Help › ' + tr('라이선스와 오픈소스 고지'),
+    credits: tr('유엔진솔루션즈 개발') + ' — https://www.uengine.org', website: 'https://www.uengine.org',
+  })
   // the packaged app gets its icon from the bundle; `npm start` would show Electron's
   if (!app.isPackaged && process.platform === 'darwin') app.dock.setIcon(path.join(ROOT, 'build', 'icon.png'))
   buildMenu()

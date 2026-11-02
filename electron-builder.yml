@@ -8,6 +8,13 @@ files:
   - src/**
   - package.json
 extraResources:
+  # license, additional terms (developer credit), trademark policy, third-party notices — Help menu
+  - from: .
+    to: legal
+    filter: ["LICENSE", "LICENSE-ADDITIONAL-TERMS*.md", "TRADEMARKS*.md", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+  # the third-party license, notice and copyright texts (scripts/third-party-notices.py, run by build-all.sh)
+  - from: legal/third-party
+    to: legal/third-party
   - from: resources
     to: resources
     filter: ["**/*", "!**/__pycache__/**"]
@@ -19,7 +26,8 @@ extraResources:
     to: runtime/portal
   - from: runtime/studio
     to: runtime/studio
-    filter: ["**/*", "!requirements.txt"]
+    # backend/data: boards/releases a dev run (electron .) saved into runtime/ — the app keeps them in userData
+    filter: ["**/*", "!requirements.txt", "!app/backend/data/**"]
   - from: runtime/frontend
     to: runtime/frontend
     # robo-data-frontend (code analysis UI) needs services this package does not ship
@@ -59,6 +67,7 @@ extraResources:
       - "!lib/*.lib"
       # Oracle Instant Client: only what OCI (oracle_fdw) loads — no C++/JDBC libraries, no tools
       - "!lib/oracle/libocci*"
+      - "!lib/oracle/liboramysql*"   # Intel 19.16 package: not used by oracle_fdw
       - "!lib/oracle/libocijdbc*"
       - "!lib/oracle/adrci"
       - "!lib/oracle/genezi"
@@ -75,6 +84,8 @@ mac:
   identity: null
   hardenedRuntime: false
   gatekeeperAssess: false
+# No Developer ID: sign the app ad hoc, or a downloaded arm64 copy is reported as damaged
+afterPack: scripts/adhoc-sign.js
 # Installer window: the app and an Applications link, over build/dmg-background{,@2x}.png
 # (npm run icon). Icon centres match the arrow drawn in scripts/make-icon.js (DMG).
 dmg:

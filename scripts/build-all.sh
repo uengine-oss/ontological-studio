@@ -15,3 +15,4 @@ fi
 # connectors are not built here yet (the datasource form greys out engines it does not have).
 bash "$D/build-studio.sh"
 bash "$D/build-kinetic.sh"
+python3 "$D/third-party-notices.py"   # legal/third-party/ + THIRD_PARTY_NOTICES.md from what was just built

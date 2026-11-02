@@ -266,3 +266,8 @@ input, select, textarea { accent-color: var(--accent); }
 .portal-conninfo strong { color: var(--text-muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; font-size: 10.5px; margin-right: 4px; }
 .portal-conninfo a { color: var(--accent) !important; }
 .analyzer-frame { background: var(--og-bg) !important; }
+
+/* English mode: the plan card's head (title · action · status · Refresh) is longer than in
+   Korean — let it wrap inside the card instead of pushing Refresh past the edge */
+.kplan-head { flex-wrap: wrap; row-gap: 6px; }
+.kplan-title, .kplan-badge { white-space: nowrap; }

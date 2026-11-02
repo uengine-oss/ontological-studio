@@ -20,7 +20,9 @@ rm -rf "$OUT"; mkdir -p "$OUT/ontological" "$OUT/ontology-studio" "$OUT/kinetic-
 ( cd "$ROOT/vendor/ontological" && tar --exclude target -cf - engine bolt portal README.md ) | tar -xf - -C "$OUT/ontological"
 ( cd "$STUDIO" && git archive HEAD backend skills frontend pyproject.toml uv.lock ) | tar -xf - -C "$OUT/ontology-studio"
 ( cd "$STUDIO/cliagents" && git archive --prefix=cliagents/ HEAD ) | tar -xf - -C "$OUT/ontology-studio"
-rm -rf "$OUT/ontology-studio/frontend/public/analyzer" "$OUT/ontology-studio/backend/tests" "$OUT/ontology-studio/frontend/tests"
+# public/icons.svg: the Vite template's unused sprite of other companies' logos (also dropped by build-frontend.sh)
+rm -rf "$OUT/ontology-studio/frontend/public/analyzer" "$OUT/ontology-studio/frontend/public/icons.svg" \
+       "$OUT/ontology-studio/backend/tests" "$OUT/ontology-studio/frontend/tests"
 ( cd "$ONTOLOGIC" && git archive HEAD:kinetic-action app pyproject.toml uv.lock .python-version ) | tar -xf - -C "$OUT/kinetic-action"
 
 rev() { git -C "$1" rev-parse --short HEAD; }

@@ -1,7 +1,7 @@
 # 인수인계 — Ontological Studio (데스크톱, 이전 이름 Ontology Studio Lite)
 
 > 작성 2026-10-24, 같은 날 2차 작업 반영. 이 문서는 다른 채팅에서 이 작업을 이어 하기 위한 요약이다.
-> 구조·실행·실측·제한 사항의 상세는 [README.md](README.md) 에 있다. 이 문서는 "무엇을 왜 했고, 지금 어디까지 왔고, 다음에 무엇을 정해야 하는가"만 다룬다.
+> 구조·실행·실측·제한 사항의 상세는 [docs/DEVELOPMENT.ko.md](docs/DEVELOPMENT.ko.md) 에 있다. 이 문서는 "무엇을 왜 했고, 지금 어디까지 왔고, 다음에 무엇을 정해야 하는가"만 다룬다.
 
 ## 1. 요청과 결정
 
@@ -94,14 +94,14 @@
 - 원인과 수정: MCP `ontology_graph_cypher` 가 없었다 → `MCP_ALLOW_DATASOURCE_EXPANSION=true`(services.js). 「0속성」·`created_at` 시간축 → backend `0001`.
   구성안이 비어 있던 것 → backend `0002`(에이전트 CLI 를 스레드에서 읽음 — 같은 프로세스의 agent-bridge MCP 가 막혀 Claude Code 가 30초 연결 시간 초과).
 - 화면: 갤러리 맨 위 「말로 만드는 온톨로지 앱」(자원 트리 + `@` 멘션 입력 + 골든 퀘스천 예시 + 앱 만들기), 편집 화면의 AI 입력창도 멘션 입력, 팔레트에 속성 펼치기,
-  위젯 머리 `@`. ainaru 의 `PromptComposer`·`ResourceTree` 를 옮겨 테마 토큰으로 칠하고 `@` 자동완성을 더했다(README 「온톨로지 앱」).
+  위젯 머리 `@`. ainaru 의 `PromptComposer`·`ResourceTree` 를 옮겨 테마 토큰으로 칠하고 `@` 자동완성을 더했다(docs/DEVELOPMENT.ko.md 「온톨로지 앱」).
 - 테마: 보드의 다크 고정 색 → `--bd-*` 토큰(`lite-theme.css`), 차트는 `tc()` + 테마 변경 시 다시 그림. 라이트·다크 모두 스크린샷으로 확인.
 - 검증(개발 실행, Playwright): `@Purch` → 후보 → Enter 칩, 트리에서 끌어 놓기, 앱 만들기 → 위젯 2개 1초 → 구성안 50~62초 → 적용 → 막대 차트.
   팔레트 클래스·속성 → AI 입력창 칩, 속성 → 캔버스 위젯, 백스페이스로 칩 통째 삭제, 테마 전환 시 차트 재렌더.
 - 손대지 않은 것: 구성안의 "적용"은 여전히 사람 몫(원래 설계). 위젯의 규칙 배지(O1 등)·추천 사유는 축을 바꿔도 처음 추천 그대로 남는다.
 
 ### 6차 — 코드 앱 · 영상 · 웹사이트 (2026-10-24)
-- 사용자: "아이나루같이 앱의 코드를 생성하는 기능도 있나? 없다면 추가하고 영상". → **코드 앱**(README 「온톨로지 앱」). 홈 카드 이름은 「온톨로지 앱」.
+- 사용자: "아이나루같이 앱의 코드를 생성하는 기능도 있나? 없다면 추가하고 영상". → **코드 앱**(docs/DEVELOPMENT.ko.md 「온톨로지 앱」). 홈 카드 이름은 「온톨로지 앱」.
 - 영상(모두 YouTube 일부 공개, 안치윤 목소리): ① 문서로 구축·질의 https://youtu.be/qRZ8bE8Ffsg ② 골든 커맨드·액션 https://youtu.be/np3Q9484lYo
   ③ 온톨로지 앱(대시보드·코드 앱) https://youtu.be/Lq4ZL_8vMtk — `demo/ontology-app/`(record.js 가 새 데이터 폴더에서 실제로 돌리고 장면마다 화면을 검사, facts.json 에 화면이 말한 값).
 - 설치 파일 배포: 공개 저장소 **`uengine-oss/ontological-studio-releases`**(README + 릴리스 자산 `Ontological-Studio-mac-arm64.dmg`, `Ontological-Studio-Setup-win-x64.exe`,
@@ -124,6 +124,23 @@
   `Ontological-Studio-mac-arm64.dmg`·`Ontological-Studio-Setup-win-x64.exe` — 웹사이트의 `releases/latest/download/…` 링크가 그대로 새 판을 가리킨다.
 - **한눈에 보기 영상** `demo/overview/`(3:26, 21장면, 실제 캡처 재사용 — README). 튜토리얼 사이트 https://www.uengine.org/docs/ontological-studio/ (원본 uengine-new.github.io `tools/os-docs/`).
 - 남은 것: 승인 화면이 실행자와 같은 사람(분리 없음). `act()` 의 브라우저 판정은 헤더 하나라 의도적 우회까지 막지는 못한다(에이전트 규칙 + 사람 승인이 실제 방어선).
+
+### 8차 — 영어 모드 · 라이선스 · 0.1.2 (2026-10-26 ~ 10-28)
+- **macOS 「손상되었기 때문에 열 수 없습니다」**: `identity: null` 이라 실행 파일에 링커 서명만 있었다. `scripts/adhoc-sign.js`(afterPack)가 번들 전체를 ad hoc 서명 →
+  「그래도 열기」가 뜬다. 대시보드·발행본은 번들 밖 userData 로(`BOARD_STORAGE_DIR`·`ONTOLOGY_RELEASE_DIR`).
+- **튜토리얼 장별 영상**(0~21장, 한·영): `demo/chapters/`(README). 재생목록 KR `PLe1ESnWKzd-s` / EN `PLGO5TfttbwsI`.
+- **영어 모드**: `ONTOLOGICAL_STUDIO_LANG` > settings.json `language`(보기 › 언어) > OS 언어. 화면은 런타임 번역기 `src/renderer/i18n/translate.js` + `ko-en.json`
+  (`scripts/i18n-add.py` 로 추가, `scripts/i18n-check.js` 로 남은 한글 검사), 에이전트는 백엔드 패치 0004 의 `STUDIO_LANG=en`, 영문 예제는 새 데이터 폴더를
+  영어로 처음 띄울 때 `resources/sample/sample-en.sql` + `seed_ontology.py` `_l()`.
+- **라이선스**: GNU AGPL v3 + 제7조 추가 조건(`LICENSE-ADDITIONAL-TERMS(.ko).md` — 개발사 표시 유지, 출처 거짓 표시 금지, 상표), 상표 정책 `TRADEMARKS(.ko).md`
+  (대한민국 조항은 표장에만). 개발사 표시 「유엔진솔루션즈 개발」+ www.uengine.org 링크: 탭 줄·Studio/포털 레일·시작 화면·정보 창. 도움말 › 라이선스와 오픈소스 고지.
+  제3자 고지는 `scripts/third-party-notices.py` → `legal/third-party/` + `THIRD_PARTY_NOTICES.md`(`npm run dist` 가 먼저 돌린다).
+- **0.1.2 릴리스 (2026-10-28)**: `npm run build:runtime` 전체 재빌드 → `npm run dist`. 패키지로 `scripts/e2e.js`(한국어, 새 데이터 폴더) 통과,
+  `scripts/i18n-check.js`(영어) 8개 화면 남은 한글 0. v0.1.1 릴리스 설명·릴리스 저장소 README 는 영어로 바꿨다.
+  웹사이트 링크가 `releases/latest/download/<파일>` 이라 **세 파일(arm64·x64·Windows)이 모두 붙기 전에는 초안으로 둔다** — 하나라도 빠진 채 Latest 가 되면 그 버튼이 404.
+- 남은 것: **Windows 빌드는 제3자 고지를 만들지 않는다**(`scripts/win/build-windows.sh` 가 electron-builder 를 바로 부름 → 저장소의 macOS 용 `THIRD_PARTY_NOTICES.md` 만
+  들어가고 `legal/third-party/` 원문은 없다). `third-party-notices.py` 는 macOS 배치(`bin/python3`, `lib/python3.*`, `*-apple-darwin`)를 가정한다.
+  Intel x64 DMG 는 Intel Mac 에서 빌드해야 한다.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 
@@ -205,6 +222,6 @@ open "dist/mac-arm64/Ontology Studio Lite.app"
 ## 7. 새 채팅 첫 메시지 예시
 
 ```
-/Users/uengine/uengine-platform/ontology-studio-desktop 의 HANDOVER.md 와 README.md 를 읽고
+/Users/uengine/uengine-platform/ontology-studio-desktop 의 HANDOVER.md 와 docs/DEVELOPMENT.ko.md 를 읽고
 Ontology Studio Lite 작업을 이어서 하자. 먼저 5장 1번(원천 SQL 경로)과 2번(카탈로그 노드 동기화)을 같이 놓고 선택지를 비교해 줘.
 ```

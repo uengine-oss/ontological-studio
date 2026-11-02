@@ -18,11 +18,14 @@ const procs = require('./procs')
 const AUDIENCE = 'kinetic-action'
 const ISSUER = 'ontology-studio-lite'
 const TOKEN_DAYS = 30
+const english = () => require('./lang').lang === 'en'
 
 // Who may run the sample actions (policy `roles`). Studio shows this list to the build
 // agent so it does not invent role names (KINETIC_ROLE_CATALOG).
-const ROLE_CATALOG = [
-  { role: 'scm_operator', description: '공급망 운영 담당 — 출하 우선순위·발주 보류·고객 안내를 요청할 수 있다', claims: [] },
+const roleCatalog = () => [
+  { role: 'scm_operator', description: english()
+    ? 'Supply chain operator — may request shipment priority changes, purchase order holds and customer notices'
+    : '공급망 운영 담당 — 출하 우선순위·발주 보류·고객 안내를 요청할 수 있다', claims: [] },
 ]
 
 /** Fills the per-install secrets this module needs into `sec` (and says whether it added any). */
@@ -58,7 +61,7 @@ const SERVICES = ['erp', 'wms', 'crm']
 function pyEnv(rt, extra) {
   const site = path.join(rt.root, 'kinetic', 'site')
   return { ...baseEnv(), PATH: process.env.PATH || process.env.Path || '', PYTHONPATH: extra ? `${site}${path.delimiter}${extra}` : site,
-    PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1', PYTHON_DOTENV_DISABLED: '1' }
+    PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1', PYTHON_DOTENV_DISABLED: '1', STUDIO_LANG: require('./lang').lang }
 }
 const { python, baseEnv } = require('./services')
 const secretsEnv = (sec) => ({ ERP_API_KEY: sec.erpApiKey, WMS_BASIC: sec.wmsBasic, CRM_TOKEN: sec.crmToken })
@@ -97,9 +100,9 @@ function studioEnv(ports, sec) {
     KINETIC_MCP_URL: `http://127.0.0.1:${ports.kinetic}/mcp/`,
     // The desktop's one person is also the operator: the dashboard's and the code apps' action
     // buttons plan with this token, so it carries the role the sample policies ask for.
-    KINETIC_STUDIO_TOKEN: token(sec, 'lite-user', ['kinetic_admin', 'kinetic_approver', ...ROLE_CATALOG.map((r) => r.role)]),
+    KINETIC_STUDIO_TOKEN: token(sec, 'lite-user', ['kinetic_admin', 'kinetic_approver', ...roleCatalog().map((r) => r.role)]),
     KINETIC_AGENT_TOKEN: token(sec, 'lite-agent', ['scm_operator']),
-    KINETIC_ROLE_CATALOG: JSON.stringify(ROLE_CATALOG),
+    KINETIC_ROLE_CATALOG: JSON.stringify(roleCatalog()),
   }
 }
 
@@ -113,6 +116,13 @@ const SYSTEMS = {
   crm: { display_name: '고객 CRM', description: '고객 안내 발송·철회', owner_team: '고객지원팀', icon: 'crm',
     tags: ['crm', 'customer', 'sample'], auth: { kind: 'bearer', secret_env: 'CRM_TOKEN' } },
 }
+// English mode registers them under the English sample set's names (i18n/GLOSSARY.md)
+const SYSTEMS_EN = {
+  erp: { display_name: 'Purchasing ERP', description: 'Hold and release purchase orders, expedite requests to suppliers', owner_team: 'Purchasing' },
+  wms: { display_name: 'Logistics WMS', description: 'Inbound shipment lookup and priority changes', owner_team: 'Logistics' },
+  crm: { display_name: 'Customer CRM', description: 'Send and withdraw customer notices', owner_team: 'Customer Support' },
+}
+const systemSpec = (n) => (english() ? { ...SYSTEMS[n], ...SYSTEMS_EN[n] } : SYSTEMS[n])
 const systemName = (n) => `sample-${n}`
 
 /** Registers the sample systems that are not registered yet (an edited registration is kept). */
@@ -127,7 +137,7 @@ async function registerSystems(ports, sec, log) {
     if (have.has(systemName(n))) continue
     const url = `http://127.0.0.1:${ports[n]}`
     const body = { name: systemName(n), base_url: url, openapi_url: `${url}/openapi.json`, health_path: '/health', protocol: 'rest',
-      timeout_ms: 5000, retries: 2, environments: [{ name: 'local', base_url: url }], active_environment: 'local', ...SYSTEMS[n] }
+      timeout_ms: 5000, retries: 2, environments: [{ name: 'local', base_url: url }], active_environment: 'local', ...systemSpec(n) }
     const res = await fetch(`${base}/systems`, { method: 'POST', headers, body: JSON.stringify(body) })
     if (!res.ok) throw new Error(`register ${systemName(n)}: ${res.status} ${await res.text()}`)
     added.push(systemName(n))
@@ -154,4 +164,4 @@ async function repointSystems(ports, sec, log) {
   }
 }
 
-module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, ROLE_CATALOG, systemName }
+module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, systemName }
