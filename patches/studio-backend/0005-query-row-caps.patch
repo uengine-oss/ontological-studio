@@ -1,0 +1,68 @@
+diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+--- a/backend/src/modules/ontology/tools.py	2026-11-03 04:14:01.407184671 +0000
++++ b/backend/src/modules/ontology/tools.py	2026-11-03 04:14:25.576412355 +0000
+@@ -2,7 +2,9 @@
+ 
+ from __future__ import annotations
+ 
++import itertools
+ import json
++import os
+ import re
+ from typing import Any
+ 
+@@ -58,6 +60,12 @@
+         return [record.data() for record in result]
+ 
+ 
++#: 한 질의에서 프로세스로 가져오는 행의 상한. 에이전트가 LIMIT 없이 쓴 질의가 큰 그래프 전체를
++#: 메모리에 올리지 않게 한다 — 나머지 행은 드라이버가 버린다(DISCARD). 도구 결과는 어차피
++#: _MAX_TOOL_RESULT_CHARS 로 잘린다.
++_MAX_QUERY_ROWS = int(os.environ.get("ONTOLOGY_QUERY_MAX_ROWS", "10000"))
++
++
+ def _run_readonly_query(query: str, params: dict | None = None) -> list[dict]:
+     """Execute a read-only Cypher query and return row dictionaries.
+ 
+@@ -73,7 +81,7 @@
+         result = session.run(query, params or {})
+         rows = []
+         has_node_obj = False
+-        for record in result:
++        for record in itertools.islice(result, _MAX_QUERY_ROWS):
+             row = record.data()
+             for _key, val in record.items():
+                 if isinstance(val, Node):
+@@ -147,7 +155,7 @@
+ 
+     try:
+         result = session.run(companion, params or {})
+-        return [record.data() for record in result]
++        return [record.data() for record in itertools.islice(result, _MAX_QUERY_ROWS)]
+     except Exception:
+         return []
+ 
+diff -ru a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-03 04:14:01.383460408 +0000
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-03 04:14:25.576717565 +0000
+@@ -17,6 +17,7 @@
+ 
+ from __future__ import annotations
+ 
++import itertools
+ import json
+ import re
+ 
+@@ -274,7 +275,11 @@
+         at = {k: v for k, v in (("validAt", (as_of or "").strip()), ("systemAt", (known_at or "").strip())) if v}
+         driver = get_driver()
+         with driver.session(**session_kwargs(default_access_mode=READ_ACCESS)) as session:
+-            records = list(session.run(Query(text, metadata=at) if at else text, parsed))
++            # 상한 + 1 행까지만 가져온다(잘렸는지 알 수 있게). 나머지는 세션이 닫힐 때 버려진다 —
++            # list(result) 는 LIMIT 없는 질의의 결과 전체를 MCP 프로세스 메모리에 올린다.
++            cap = settings.mcp_max_results
++            records = list(itertools.islice(
++                session.run(Query(text, metadata=at) if at else text, parsed), cap + 1))
+             # 노드를 통째로 RETURN 했는가. 아니면 궤적의 근거가 결과에 없다.
+             has_node = any(
+                 hasattr(value, "labels") for record in records for value in record.values()

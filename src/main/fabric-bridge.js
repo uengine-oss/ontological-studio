@@ -215,7 +215,8 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
   function readBody(req) {
     return new Promise((resolve, reject) => {
       let s = ''
-      req.on('data', (c) => { s += c; if (s.length > 1e5) reject(bad('body too large', 413)) })
+      // stop reading once over: rejecting alone would keep appending the rest of the body
+      req.on('data', (c) => { s += c; if (s.length > 1e5) { s = ''; req.destroy(); reject(bad('body too large', 413)) } })
       req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}) } catch { reject(bad('JSON body expected')) } })
       req.on('error', reject)
     })

@@ -34,6 +34,11 @@ const META = '.app.json'
 const HIDDEN = new Set([META, 'CLAUDE.md', 'AGENTS.md'])
 const SYSTEM_PROPS = new Set(['_id', '_type', '_source_id', '_parent_source_id', 'created_at', 'updated_at', 'embedding'])
 const MAX_ROWS = 5000
+// A turn's events stay in memory while it runs (SSE replay); a long run of tokens or big tool inputs
+// (Write carries the whole file) must not grow the main process without bound.
+const MAX_EVENTS = 2000
+const MAX_ARG_CHARS = 2000
+const MAX_FILE_CHARS = 400000
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' }
 
 // ── read-only Cypher ─────────────────────────────────────────────────
@@ -69,6 +74,17 @@ function plain(v) {
   return v
 }
 
+/** Long tool inputs (Write's content, Edit's strings) cut short — the screen shows the path, the command, the pattern. */
+function slim(ev) {
+  if (ev.kind !== 'tool_start' || !ev.args || typeof ev.args !== 'object') return ev
+  const args = {}
+  for (const [k, v] of Object.entries(ev.args)) {
+    const s = typeof v === 'string' ? v : JSON.stringify(v)
+    args[k] = s && s.length > MAX_ARG_CHARS ? (typeof v === 'string' ? v.slice(0, MAX_ARG_CHARS) + '…' : `(${s.length}자 생략)`) : v
+  }
+  return { ...ev, args }
+}
+
 function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, log }) {
   fs.mkdirSync(dir, { recursive: true })
   const running = new Map() // id → { events: [], done, listeners: Set, child }
@@ -101,11 +117,19 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return v
   }
 
+  // Records are streamed and the rest discarded at MAX_ROWS — awaiting run() would hold every
+  // record of an unbounded query (MATCH (n) RETURN n on a large virtual node) in the main process.
   async function read(cypher, params = {}) {
-    const s = driver().session({ database: graph, defaultAccessMode: neo4j.session.READ })
+    const s = driver().session({ database: graph, defaultAccessMode: neo4j.session.READ, fetchSize: 1000 })
     try {
-      const r = await s.run(cypher, boltParams(params))
-      return { columns: r.records.length ? r.records[0].keys : [], rows: r.records.slice(0, MAX_ROWS).map((rec) => plain(rec.toObject())) }
+      const result = s.run(cypher, boltParams(params))
+      const rows = []
+      let truncated = false
+      for await (const rec of result) {
+        if (rows.length >= MAX_ROWS) { truncated = true; break }
+        rows.push(plain(rec.toObject()))
+      }
+      return { columns: await result.keys(), rows, ...(truncated ? { truncated: true } : {}) }
     } finally { await s.close().catch(() => {}) }
   }
 
@@ -262,10 +286,13 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
            '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), '',
            '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 curl 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
         : [text, resourceBlock(resources), '', '(같은 앱을 고칩니다. 바뀐 질의는 curl 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
-      const turn = { text, resources: resources || [], started_at: new Date().toISOString(), events: [], done: false, listeners: new Set() }
+      const turn = { text, resources: resources || [], started_at: new Date().toISOString(), events: [], dropped: 0, done: false, listeners: new Set() }
       running.set(id, turn)
       const push = (ev) => {
+        ev = slim(ev)
         turn.events.push(ev)
+        // keep the request (events[0]) and the latest ones; `dropped` keeps ?from= offsets valid
+        if (turn.events.length > MAX_EVENTS) turn.dropped += turn.events.splice(1, turn.events.length - MAX_EVENTS).length
         for (const fn of turn.listeners) fn(ev)
       }
       push({ kind: 'user', text, resources: resources || [] })
@@ -275,6 +302,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk) => {
         buf += chunk
+        // a line without an end (not one of ours) is dropped rather than kept growing
+        if (buf.length > 4 << 20 && buf.indexOf('\n') < 0) buf = ''
         let i
         while ((i = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, i); buf = buf.slice(i + 1)
@@ -292,12 +321,17 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         const final = [...turn.events].reverse().find((e) => e.kind === 'final')
         if (code !== 0 && !turn.events.some((e) => e.kind === 'error')) push({ kind: 'error', message: `에이전트 실행이 끝나지 못했습니다 (exit ${code}) ${stderr.slice(-300)}` })
         const m = readMeta(id)
+        // only the last turn is replayed (events()); older turns keep their report, not their events
+        for (const t of m.turns) delete t.events
         m.turns.push({ text, resources: resources || [], started_at: turn.started_at, finished_at: new Date().toISOString(),
                        ok: code === 0, report: final ? final.text : '', events: turn.events.filter((e) => e.kind !== 'token' || e.text).slice(-400) })
         m.updated_at = new Date().toISOString()
         writeMeta(id, m)
         turn.done = true
         push({ kind: 'done', ok: code === 0 })
+        // the turn is in .app.json now: free its events (a later events() replays from there)
+        if (running.get(id) === turn) running.delete(id)
+        turn.listeners.clear(); turn.events = []; turn.child = null
         log(`code app ${id}: turn ${m.turns.length} ${code === 0 ? 'ok' : 'failed'} (${Math.round((Date.now() - Date.parse(turn.started_at)) / 1000)} s)`)
       })
       child.stdin.end(JSON.stringify({ prompt, cwd: appDir(id), session_id: meta.session_id, resume: !first }))
@@ -307,9 +341,12 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
 
   // ── HTTP ─────────────────────────────────────────────────────────────
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)) }
-  const body = (req) => new Promise((resolve) => {
+  const body = (req) => new Promise((resolve, reject) => {
     let s = ''
-    req.on('data', (d) => { s += d; if (s.length > 1 << 20) req.destroy() })
+    req.on('data', (d) => {
+      s += d
+      if (s.length > 1 << 20) { s = ''; req.destroy(); reject(Object.assign(new Error('요청 본문이 너무 큽니다.'), { status: 413 })) }
+    })
     req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}) } catch { resolve({}) } })
   })
 
@@ -320,11 +357,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     if (!turn) {
       // nothing in memory (the app was restarted): replay the last stored turn
       const last = readMeta(id).turns.slice(-1)[0]
-      if (last) { send({ kind: 'user', text: last.text, resources: last.resources }); for (const e of last.events) send(e) }
+      if (last) { send({ kind: 'user', text: last.text, resources: last.resources }); for (const e of last.events || []) send(e) }
       send({ kind: 'done', ok: last ? last.ok : true, replay: true })
       return res.end()
     }
-    for (const e of turn.events.slice(from)) send(e)
+    for (const e of turn.events.slice(Math.max(0, from - turn.dropped))) send(e)
     if (turn.done) return res.end()
     const fn = (ev) => { send(ev); if (ev.kind === 'done') res.end() }
     turn.listeners.add(fn)
@@ -381,7 +418,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         const rel = url.searchParams.get('path') || ''
         const file = path.join(appDir(id), path.normalize(rel).replace(/^(\.\.[/\\])+/, ''))
         if (!file.startsWith(appDir(id) + path.sep) || HIDDEN.has(path.basename(file)) || !fs.existsSync(file)) return json(res, 404, { error: '그 파일이 없습니다.' })
-        return json(res, 200, { path: rel, text: fs.readFileSync(file, 'utf8').slice(0, 400000) })
+        return json(res, 200, { path: rel, text: head(file, MAX_FILE_CHARS) })
       }
       return json(res, 404, { error: 'not found' })
     } catch (e) {
@@ -408,6 +445,15 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     // English mode: the SDK's dialogs and any Korean the app shows go through the translator
     if (path.extname(file) === '.html' && lang.lang === 'en') return res.end(lang.inject(fs.readFileSync(file, 'utf8')))
     fs.createReadStream(file).pipe(res)
+  }
+
+  /** The first `max` bytes of a file — an agent-written data dump is not read whole. */
+  function head(file, max) {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const b = Buffer.alloc(Math.min(max, fs.fstatSync(fd).size))
+      return b.toString('utf8', 0, fs.readSync(fd, b, 0, b.length, 0))
+    } finally { fs.closeSync(fd) }
   }
 
   function stopAll() { for (const t of running.values()) if (t.child && !t.done) t.child.kill() }

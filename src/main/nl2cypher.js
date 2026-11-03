@@ -127,16 +127,24 @@ async function addEnds(driver, graph, schema) {
   } finally { await s.close().catch(() => {}) }
 }
 
-/** Runs a read query once over Bolt (rows discarded). Returns the engine's message, or null. */
+/**
+ * Runs a read query once over Bolt. Returns the engine's message, or null. Only the first record
+ * is pulled and the rest discarded: the query has no LIMIT more often than not, and awaiting
+ * run() would hold every row in the main process (and keep pulling after the 20 s below).
+ */
 async function tryRead(driver, graph, cypher) {
-  const s = driver.session({ database: graph, defaultAccessMode: 'READ' })
+  const s = driver.session({ database: graph, defaultAccessMode: 'READ', fetchSize: 1 })
+  const message = (e) => String(e.message || e).replace(/^.*?(ERROR:\s*)/s, '').slice(0, 400)
+  let timer
   try {
-    const run = s.run(cypher).then(() => null)
+    // the error is turned into the answer here, so one that comes after the timeout is not unhandled
+    const first = s.run(cypher)[Symbol.asyncIterator]().next().then(() => null, message)
     // a query still running after 20 s did compile; the portal will show its result
-    return await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve(null), 20000))])
+    return await Promise.race([first, new Promise((resolve) => { timer = setTimeout(() => resolve(null), 20000) })])
   } catch (e) {
-    return String(e.message || e).replace(/^.*?(ERROR:\s*)/s, '').slice(0, 400)
+    return message(e)
   } finally {
+    clearTimeout(timer)
     s.close().catch(() => {})
   }
 }

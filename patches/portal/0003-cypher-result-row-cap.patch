@@ -1,0 +1,39 @@
+--- a/server/index.js	2026-11-03 04:13:55.453343293 +0000
++++ b/server/index.js	2026-11-03 04:13:55.468369713 +0000
+@@ -107,6 +107,8 @@
+   res.end(payload);
+ }
+ 
++const MAX_ROWS = Number(process.env.OG_STUDIO_MAX_ROWS || 10000);
++
+ function readBody(req, limit = Number(process.env.OG_STUDIO_MAX_BODY || 64e6)) {
+   return new Promise((resolve, reject) => {
+     // Collect bytes and decode once. Appending each chunk to a string decodes
+@@ -391,12 +393,17 @@
+       // Set on this connection only, and reset in `finally` before it returns to
+       // the pool.
+       const instant = await applyInstant(client, at);
+-      const r = await client.query('SELECT og_cypher($1,$2,$3) AS row', [
++      // At most MAX_ROWS rows come back to this process (and on to the browser's table and
++      // graph): a query without LIMIT over a large graph would otherwise exhaust the heap.
++      // og_cypher runs the whole statement before it returns, so a write is never cut short.
++      const r = await client.query('SELECT og_cypher($1,$2,$3) AS row LIMIT $4', [
+         graph,
+         query,
+         JSON.stringify(params),
++        MAX_ROWS + 1,
+       ]);
+-      const rows = r.rows.map((x) => x.row);
++      const truncated = r.rows.length > MAX_ROWS;
++      const rows = r.rows.slice(0, MAX_ROWS).map((x) => x.row);
+       // jsonb sorts its keys, so a row cannot say what order the query asked
+       // for; the parser can. `RETURN *` leaves it empty and the keys stand in.
+       let columns = [];
+@@ -417,6 +424,7 @@
+       json(res, 200, {
+         rows,
+         columns,
++        ...(truncated ? { truncated: true, max_rows: MAX_ROWS } : {}),
+         elapsed_ms: Date.now() - started,
+         compiled_sql: plan,
+         // Same text for every instant — the fingerprint makes that visible.
