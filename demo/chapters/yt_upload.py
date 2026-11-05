@@ -110,10 +110,14 @@ def upload(pg, slug):
 def main():
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(CDP)
-        pg = browser.contexts[0].pages[0]
+        # a tab of our own: the Chrome is shared with other uploads, whose tabs we leave alone
+        pg = browser.contexts[0].new_page()
         pg.on("dialog", lambda d: d.accept())  # 「페이지를 나가시겠습니까?」
-        for slug in [a for a in sys.argv[1:] if not a.startswith("--")]:
-            upload(pg, slug)
+        try:
+            for slug in [a for a in sys.argv[1:] if not a.startswith("--")]:
+                upload(pg, slug)
+        finally:
+            pg.close()
 
 
 if __name__ == "__main__":
