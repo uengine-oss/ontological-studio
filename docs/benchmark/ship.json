@@ -1,0 +1,18 @@
+{
+  "feature": "benchmark-grounding",
+  "repo": "/Users/uengine/uengine-platform/ontology-studio-desktop",
+  "branch": "feat/benchmark-grounding",
+  "plan": "docs/benchmark/plan.md",
+  "tests": {
+    "unit": [],
+    "e2e": [],
+    "run": ""
+  },
+  "regressions": [],
+  "specs": [],
+  "videos": [],
+  "tutorial": {},
+  "product_page": {},
+  "changelog": "CHANGELOG.md",
+  "memory": "/Users/uengine/.claude/projects/-Users-uengine-uengine-platform/memory/nvidia-auto-ontology-adoption.md"
+}
