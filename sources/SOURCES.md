@@ -1,6 +1,6 @@
 # Build sources (snapshot)
 
-Made by `scripts/snapshot-sources.sh` on 2026-10-24T11:44Z. Only committed state is copied.
+Made by `scripts/snapshot-sources.sh` on 2026-11-05T21:22Z. Only committed state is copied.
 
 | directory | repository | branch | commit |
 |---|---|---|---|
