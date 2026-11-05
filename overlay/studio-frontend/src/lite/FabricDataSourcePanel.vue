@@ -371,6 +371,7 @@
           <div class="fds-banner-body"><b>{{ friendly(actionError) }}</b></div>
           <button class="fds-btn fds-btn-icon fds-btn-sm" title="닫기" @click="actionError = ''"><LiteIcon name="close" /></button>
         </div>
+        <div class="fds-suggest-body">
         <div class="fds-suggest-form">
           <span class="fds-suggest-label">데이터소스</span>
           <label v-for="ds in overview.datasources" :key="ds.name" class="fds-radio"><input v-model="sug.pick" type="checkbox" :value="ds.name" /> {{ ds.name }}</label>
@@ -383,7 +384,7 @@
         </div>
         <template v-if="sug.result">
           <p class="fds-sub">테이블 {{ Object.keys(sug.result.tables || {}).length }}개를 재고 값 겹침을 {{ sug.result.checks }}번 확인했습니다 · {{ ((sug.result.elapsed_ms || 0) / 1000).toFixed(1) }}초{{ sug.result.llm_used ? ' · AI 사용' : '' }}</p>
-          <table class="fds-table fds-suggest">
+          <table class="fds-grid fds-suggest">
             <thead><tr><th></th><th>자식 열</th><th></th><th>부모 키</th><th>근거</th><th>신뢰도</th><th>관계 이름</th></tr></thead>
             <tbody>
               <tr v-for="r in sug.result.relationships" :key="keyOf(r)">
@@ -404,10 +405,10 @@
           <p v-for="j in sug.result.junctions || []" :key="j.table" class="fds-sub">접합 테이블 <b class="fds-mono">{{ j.table }}</b> — {{ j.links.map((l) => l[1]).join(' ↔ ') }} 를 잇습니다.</p>
           <details v-if="(sug.result.rejected || []).length" class="fds-rejected">
             <summary>거른 후보 {{ sug.result.rejected.length }}개 — 왜 관계가 아닌지</summary>
-            <table class="fds-table">
+            <table class="fds-grid">
               <tbody>
                 <tr v-for="(r, i) in sug.result.rejected" :key="'r' + i">
-                  <td class="fds-mono">{{ r.child_table }}.{{ r.child_column }} → {{ r.parent_table }}.{{ r.parent_column }}</td>
+                  <td class="fds-mono">{{ r.child_table }}.{{ r.child_column }}{{ r.parent_table ? ` → ${r.parent_table}.${r.parent_column}` : '' }}</td>
                   <td>{{ reasonLabel(r.reason) }}</td>
                   <td class="fds-dim">{{ r.detail }}</td>
                 </tr>
@@ -419,6 +420,7 @@
             <button class="fds-btn fds-btn-primary" :disabled="busy || !sug.chosen.length" @click="createSuggested">선택한 관계 {{ sug.chosen.length }}개를 {{ sug.graph }} 그래프에 만들기</button>
           </div>
         </template>
+        </div>
       </template>
 
       <div v-else-if="!loading" class="fds-empty fds-empty-big">왼쪽에서 데이터소스를 고르세요.</div>
@@ -500,7 +502,7 @@
       </div>
     </div>
 
-    <div v-if="cred.open" class="fds-overlay" @click.self="cred.open = false">
+    <div v-if="cred.open" class="fds-modal-back" @click.self="cred.open = false" @keydown.esc="cred.open = false">
       <div class="fds-modal" role="dialog" aria-label="암호 바꾸기">
         <header>
           <div>
@@ -1019,6 +1021,9 @@ const REASONS = {
   parent_not_unique: '부모 열이 유일하지 않음', low_ratio: '값이 충분히 겹치지 않음', low_cardinality: '값 종류가 너무 적음',
   type_mismatch: '타입이 다름', excluded_type: '키가 될 수 없는 타입', excluded_name: '상태·수량·날짜 같은 열', generic_name_only: '흔한 이름뿐(id 등)',
   weaker_than: '더 나은 부모가 있음', overlap_error: '값을 재지 못함', budget: '확인 횟수 한도', llm_rejected: 'AI 가 고르지 않음',
+  trap_name: '상태·수량·날짜 같은 열', generic_name: '흔한 이름뿐(id 등)', no_values: '자식 열에 값이 없음', low_overlap: '값이 충분히 겹치지 않음',
+  too_few_matches: '일치한 값이 너무 적음', value_only_low_distinct: '이름 근거 없이 값 종류가 적음', ambiguous: '부모 후보가 여럿', llm_declined: 'AI 가 고르지 않음',
+  reverse_of: '반대 방향이 맞음',
 }
 const reasonLabel = (c) => REASONS[c] || c
 function evidence(r) {
@@ -1342,12 +1347,15 @@ table.fds-grid, table.fds-rows { width: 100%; border-collapse: collapse; }
 .fds-store { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 13px; }
 .fds-store > span:first-child { font-weight: 600; }
 .fds-radio { display: inline-flex !important; flex-direction: row !important; align-items: center; gap: 6px; }
-.fds-radio input { width: auto !important; }
+.fds-radio input { width: auto !important; min-width: 0 !important; height: auto !important; padding: 0 !important; margin: 0; }
 
 /* relationship suggestions */
+.fds-suggest-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 24px 18px; }
 .fds-suggest-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0 14px; }
 .fds-suggest-label { font-weight: 600; }
 .fds-suggest td { vertical-align: middle; }
+table.fds-suggest th, table.fds-suggest td { padding: 6px 8px; }
+.fds-suggest .fds-input-sm { width: 110px; }
 .fds-input-sm { width: 150px; padding: 2px 6px; font-size: 12px; }
 .fds-dim { opacity: .62; }
 .fds-rejected { margin: 10px 0; }

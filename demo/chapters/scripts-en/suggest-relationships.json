@@ -1,0 +1,190 @@
+{
+ "say": {
+  "ref P O number": "ref_po_no",
+  "P O ID": "po_id",
+  "vendor code": "vendor_code",
+  "graph S C M": "graph scm",
+  "S C M": "scm",
+  "CREATE GRAPH scm": "CREATE GRAPH scm"
+ },
+ "scenes": [
+  {
+   "show": [
+    "@title"
+   ],
+   "text": "Chapter twenty-three: Getting relationship suggestions. In sources with no declared keys, you'll find the columns whose values really join, and get them suggested as virtual relationships, with evidence."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Why suggestions?",
+      "md": "- Chapter 6: **you knew** which column pointed to which, and made the relationships\n- Real sources: hundreds of tables, foreign keys often not declared\n- The same purchase order number is `po_id` in the ERP and `ref_po_no` in the WMS"
+     }
+    }
+   ],
+   "text": "In Chapter six, you knew which column pointed to which, and made the relationships yourself. Real sources have hundreds of tables, keys are often not declared, and the same purchase order number has a different name in every system."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "The engine only measures",
+      "md": "| Statement | What it measures |\n|---|---|\n| `SHOW COLUMN STATS FROM erp.purchase_order` | First 1000 rows — nulls, distinct values, unique? |\n| `SHOW VALUE OVERLAP FROM wms.shipment(ref_po_no)`<br>`IN erp.purchase_order(po_id)` | Share of up to 200 child values found in the parent, unique parent? |\n\nNothing is written to the source, and no data is copied."
+     }
+    }
+   ],
+   "text": "So relationship suggestions measures values, not just names. The engine only measures column statistics and the overlap between two columns. It never writes to the source, and copies no data."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "The rules",
+      "md": "- The **parent column is unique**, and **at least 80% of the child values** are in it\n- Status, flag, quantity and date columns never become children\n- Names count too: `same_key`, `table_key`, an abbreviation map (`po` = purchase_order)\n- Values alone, with no name evidence: confidence capped at 0.6"
+     }
+    }
+   ],
+   "text": "A pair is suggested only when the parent column is unique and at least eighty percent of the child values are in it. Status, quantity and date columns never become children, and similar names count as evidence too."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "For comparison — NVIDIA Auto Ontology",
+      "md": "| | NVIDIA Auto Ontology | Ontological Studio |\n|---|---|---|\n| Scope | Within one connection | Across datasources |\n| No embedding key | Skips inference | Rules alone decide |\n| Evidence | None kept | Shown for every suggestion |"
+     }
+    }
+   ],
+   "text": "For comparison, NVIDIA Auto Ontology looks for joins only within one connection, and keeps no evidence. This feature suggests across datasources, and shows the evidence for every suggestion."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "An empty graph",
+      "md": "Run this in the portal (whatever graph is selected).\n\n```cypher\nCREATE GRAPH scm\n```\n\nThen close the Data Sources tab and open it again, so that `scm` appears in the graph list."
+     }
+    }
+   ],
+   "text": "First, run CREATE GRAPH scm in the portal, to make a new graph with no relationships at all. Then close the Data Sources tab and open it again."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-form"
+   ],
+   "text": "Click Relationship suggestions at the bottom left. Check that the three datasources are ticked, and choose S C M as the graph."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-result"
+   ],
+   "text": "Click Suggest. In a second or two it measures thirteen tables and suggests seven relationships. Each row has the child column, the parent key, the evidence and a confidence."
+  },
+  {
+   "show": [
+    "cap:suggest-relationships-result.png@0.285,0.29,0.985,0.74"
+   ],
+   "text": "Let's read the evidence. For the order lines' item ID, all three sampled values are in the item table, the parent is unique, and the name is the table name plus a key, so the confidence is eighty-three percent."
+  },
+  {
+   "show": [
+    "cap:suggest-relationships-result.png@0.285,0.73,0.985,0.92"
+   ],
+   "text": "The last two rows are what this feature is for. The WMS shipment's ref P O number points to the ERP purchase order's P O ID, and its vendor code points to the supplier ID. Different databases, different names."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "How confidence is computed",
+      "md": "confidence = (0.5 + 0.5 × name score) × match ratio × sample support\n\n`REF_PO` = (0.5 + 0.5 × 0.75) × 6/7 × 0.87 ≈ **0.65**\n\nBelow 70% is not ticked in advance — a person reads the evidence and decides."
+     }
+    }
+   ],
+   "text": "These two match only through abbreviations, and have few samples, so their confidence is around sixty-five percent. Below seventy percent, they aren't ticked in advance."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-rejected"
+   ],
+   "text": "Open the rejected candidates to see fifty-six pairs that were measured but not suggested, each with its reason. A quantity is a value, not a reference, and columns with too few distinct values are rejected too."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "A few rejected candidates",
+      "md": "| Candidate | Reason |\n|---|---|\n| `erp.po_line.qty → crm.sales_order.qty` | A quantity — a value, not a reference |\n| `erp.supplier.country → crm.customer.country` | Overlap 1/3 = 0.33 |\n| `crm.sales_order.sku_code` | Only 3 distinct values |\n| `wms.priority_change.reason → …` | The child column has no values |"
+     }
+    }
+   ],
+   "text": "The sales order's SKU code has only three distinct values, so the rules couldn't be sure. A relationship like that is made by a person, as in Chapter six. Suggestions only narrow the candidates down, with evidence attached."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-chosen"
+   ],
+   "text": "If you read the evidence and agree, tick the two unticked rows as well. Then click Create the seven selected relationships in graph S C M."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-created"
+   ],
+   "text": "If a virtual node is missing at either end, it's made first, then the relationship. The seven relationship statements that ran are listed below, in order."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-graph"
+   ],
+   "text": "Open the virtual graph S C M: eight nodes and seven relationships, in CRM, ERP and WMS columns."
+  },
+  {
+   "show": [
+    "tut:suggest-relationships-query",
+    "cap:suggest-relationships-query.png@0.3,0.06,1.0,0.47"
+   ],
+   "text": "Now, in the portal, follow three hops: shipment, purchase order, supplier. The two shipments more than three days late lead to Shenzhen Goldline PCB's purchase orders. You got the same answer without writing a single relationship yourself."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Check yourself",
+      "md": "1. Why was `erp.supplier.country → crm.customer.country` not suggested?\n2. Why is the confidence of `wms.shipment.ref_po_no → erp.purchase_order.po_id` only 65%?\n3. Is anything written to the source databases while suggestions are made? Is any data copied?"
+     }
+    }
+   ],
+   "text": "Time to check yourself. Pause the video and think about these three questions.",
+   "hold": 4
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Answers",
+      "md": "1. Only 1/3 = 0.33 of the child values are in the parent, below the 0.8 threshold. Country names are common values, not references.\n2. The names match only through the abbreviation rule (0.75), only 6 of 7 sampled values matched, and the small sample lowers the support."
+     }
+    }
+   ],
+   "text": "Here are the answers. One: only a third of the values overlap, below the threshold. Two: the names match only through an abbreviation, only six of seven values matched, and the sample is small."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Answers",
+      "md": "**3.** No. `SHOW COLUMN STATS` and `SHOW VALUE OVERLAP` only read, and measure only a sample: the first 1000 rows and up to 200 distinct values. The virtual relationships are join rules; no data is copied."
+     }
+    }
+   ],
+   "text": "Three: no. Both statements only read, and measure only a sample. The virtual relationships made are join rules; no data is copied."
+  },
+  {
+   "show": [
+    "@next"
+   ],
+   "text": "In the next chapter, you'll see how the query agent checks whether a question can be answered before it builds an answer."
+  }
+ ]
+}

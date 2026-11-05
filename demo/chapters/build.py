@@ -57,7 +57,7 @@ LEAD, TAIL = 0.3, 0.7
 DOCS_URL = f"uengine.org/{'en/' if EN else ''}docs/ontological-studio/"
 EN_PARTS = {"시작하기": "Getting started", "온톨로지 개념": "Ontology concepts", "데이터 연결": "Connecting data",
             "Cypher 익히기": "Learning Cypher", "온톨로지 구축": "Building the ontology", "액션": "Actions",
-            "애플리케이션": "Applications", "마무리": "Final project", "부록": "Appendix"}
+            "애플리케이션": "Applications", "마무리": "Final project", "고급 기능": "Advanced features", "부록": "Appendix"}
 # 카드·막대의 고정 글자
 UI = ({"brand": "Ontological Studio Tutorial", "chapter": "Chapter {n}", "next": "Next chapter", "done": "Well done",
        "appendix": "Appendix — cheat sheet · FAQ"} if EN else

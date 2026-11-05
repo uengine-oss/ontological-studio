@@ -1563,7 +1563,15 @@
   "부모 유일": "unique parent",
   "AI 선택": "chosen by AI",
   "ALTER DATASOURCE … SET CREDENTIALS — 가상 노드는 그대로 둡니다": "ALTER DATASOURCE … SET CREDENTIALS — virtual nodes are kept",
-  "이 데이터소스의 암호는 DB 사용자 매핑에 평문으로 있습니다. 「암호 바꾸기」로 키체인에 옮기세요.": "This datasource's password is in the database user mapping, in clear. Move it to the keychain with Change password."
+  "이 데이터소스의 암호는 DB 사용자 매핑에 평문으로 있습니다. 「암호 바꾸기」로 키체인에 옮기세요.": "This datasource's password is in the database user mapping, in clear. Move it to the keychain with Change password.",
+  "자식 열에 값이 없음": "The child column has no values",
+  "일치한 값이 너무 적음": "Too few matching values",
+  "이름 근거 없이 값 종류가 적음": "Few distinct values and no name evidence",
+  "부모 후보가 여럿": "Several candidate parents",
+  "반대 방향이 맞음": "The reverse direction fits",
+  "접합 테이블": "Junction table",
+  "studio.env 에 VAULT_ADDR 를 넣으면 쓸 수 있습니다": "Available once VAULT_ADDR is set in studio.env",
+  "이름이 달라 규칙으로 고르지 못한 열은 CLI 에이전트에 한 번 묻습니다": "Columns the name rules cannot place are asked of the CLI agent once"
  },
  "patterns": [
   [
@@ -1589,6 +1597,10 @@
   [
    "선택한 관계 {0}개를 {1} 그래프에 만들기",
    "Create the {0} selected relationships in graph {1}"
+  ],
+  [
+   "— {0} 를 잇습니다.",
+   "— links {0}."
   ],
   [
    "{0} 암호 바꾸기",
