@@ -1,0 +1,27 @@
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+INSERT 0 30
+INSERT 0 60
+UPDATE 2
+psql:engine/tests/sql/16_fabric_profile.sql:21: NOTICE:  server "og_ds_prof" does not exist, skipping
+                          og_fabric                           
+--------------------------------------------------------------
+ {"result": "datasource prof (postgres): 2 tables as prof.*"}
+(1 row)
+
+DO
+ source_untouched 
+------------------
+                1
+(1 row)
+
+psql:engine/tests/sql/16_fabric_profile.sql:95: NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to user mapping for public on server og_ds_prof
+drop cascades to foreign table prof.purchase_order
+drop cascades to foreign table prof.supplier
+               og_fabric               
+---------------------------------------
+ {"result": "datasource prof dropped"}
+(1 row)
+

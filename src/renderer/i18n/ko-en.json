@@ -1523,9 +1523,85 @@
   "유엔진솔루션즈 개발": "Developed by uEngine Solutions",
   "유엔진솔루션즈 개발 — www.uengine.org": "Developed by uEngine Solutions — www.uengine.org",
   "라이선스와 오픈소스 고지": "License and open-source notices",
-  "유엔진솔루션즈 웹사이트 (www.uengine.org)": "uEngine Solutions website (www.uengine.org)"
+  "유엔진솔루션즈 웹사이트 (www.uengine.org)": "uEngine Solutions website (www.uengine.org)",
+  "키체인 보관": "In keychain",
+  "DB 평문": "In DB, plain",
+  "암호 보관": "Password storage",
+  "암호화 저장소 없음": "No encrypted store",
+  "macOS 키체인": "macOS Keychain",
+  "Windows DPAPI": "Windows DPAPI",
+  "DB 에는 암호가 없습니다 — 참조만": "No password in the database — references only",
+  "암호 바꾸기": "Change password",
+  "Vault 경로": "Vault path",
+  "<마운트>/<경로>#<필드>": "<mount>/<path>#<field>",
+  "키체인 없음": "No keychain",
+  "DB 에는 참조만 남고, 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.": "The database keeps only a reference; the source connector reads the password from a file that exists only while the app runs.",
+  "원천에서 바뀐 암호를 넣습니다. 서버와 외부 테이블은 그대로라 가상 노드·관계를 지우지 않습니다.": "Enter the password changed at the source. The server and its foreign tables stay, so virtual nodes and relationships are kept.",
+  "새 비밀번호": "New password",
+  "바꾸기": "Change",
+  "관계 제안": "Relationship suggestions",
+  "값으로 이어지는 열을 찾아 가상 관계로": "Find columns joined by their values, as virtual relationships",
+  "키가 선언되지 않은 원천에서 값이 실제로 이어지는 열을 찾습니다. 부모 열이 유일하고, 자식 값의 80% 이상이 부모에 있어야 제안합니다. 데이터소스가 달라도 됩니다.": "Finds columns whose values really join, in sources with no declared keys. A pair is suggested only when the parent column is unique and at least 80% of the child values are in it — across datasources too.",
+  "이름이 다른 열은 AI 에게도 묻기": "Ask AI too for columns with other names",
+  "제안 받기": "Suggest",
+  "자식 열": "Child column",
+  "부모 키": "Parent key",
+  "신뢰도": "Confidence",
+  "이 그래프에 이미 가상 관계로 있음": "Already a virtual relationship in this graph",
+  "제안할 관계가 없습니다.": "No relationship to suggest.",
+  "부모 열이 유일하지 않음": "Parent column not unique",
+  "값이 충분히 겹치지 않음": "Values do not overlap enough",
+  "값 종류가 너무 적음": "Too few distinct values",
+  "타입이 다름": "Different types",
+  "키가 될 수 없는 타입": "Type cannot be a key",
+  "상태·수량·날짜 같은 열": "A status, quantity or date column",
+  "흔한 이름뿐(id 등)": "Only a generic name (id …)",
+  "더 나은 부모가 있음": "A better parent exists",
+  "값을 재지 못함": "Could not measure values",
+  "확인 횟수 한도": "Check budget spent",
+  "AI 가 고르지 않음": "AI did not choose it",
+  "부모 유일": "unique parent",
+  "AI 선택": "chosen by AI",
+  "ALTER DATASOURCE … SET CREDENTIALS — 가상 노드는 그대로 둡니다": "ALTER DATASOURCE … SET CREDENTIALS — virtual nodes are kept",
+  "이 데이터소스의 암호는 DB 사용자 매핑에 평문으로 있습니다. 「암호 바꾸기」로 키체인에 옮기세요.": "This datasource's password is in the database user mapping, in clear. Move it to the keychain with Change password."
  },
  "patterns": [
+  [
+   "DB 에는 참조({0})만 있습니다. 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.",
+   "The database has only a reference ({0}). The source connector reads the password from a file that exists only while the app runs."
+  ],
+  [
+   "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초 · AI 사용",
+   "Measured {0} tables and checked value overlap {1} times · {2}s · AI used"
+  ],
+  [
+   "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초",
+   "Measured {0} tables and checked value overlap {1} times · {2}s"
+  ],
+  [
+   "DB 에 평문으로 남은 데이터소스 {0}개",
+   "Datasources with a password in the database: {0}"
+  ],
+  [
+   "거른 후보 {0}개 — 왜 관계가 아닌지",
+   "Rejected candidates: {0} — why they are not relationships"
+  ],
+  [
+   "선택한 관계 {0}개를 {1} 그래프에 만들기",
+   "Create the {0} selected relationships in graph {1}"
+  ],
+  [
+   "{0} 암호 바꾸기",
+   "Change password of {0}"
+  ],
+  [
+   "재는 중… {0}초",
+   "Measuring… {0}s"
+  ],
+  [
+   "표본 {0}/{1} 일치",
+   "{0}/{1} sampled values match"
+  ],
   [
    "대상 {0}건:",
    "Targets ({0}):"
@@ -4337,6 +4413,10 @@
   [
    "{0} — {1}",
    "{0} — {1}"
+  ],
+  [
+   "이름 {0}",
+   "name {0}"
   ],
   [
    "{0}속성",

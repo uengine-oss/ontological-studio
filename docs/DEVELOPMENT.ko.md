@@ -226,6 +226,36 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 - Oracle Instant Client 는 Oracle 의 무료 배포 조건으로 함께 싣는다(Basic Light: 영문 메시지, UTF-8·Latin 문자셋). 다른 클라이언트
   라이브러리는 LGPL(MariaDB Connector/C, FreeTDS)·Apache-2.0(OpenSSL) — 동적 라이브러리로 싣는다.
 
+### 원천 암호 보관 · 관계 제안 · 답변 가능 판정 (NVIDIA Auto Ontology 벤치마킹, 2026-11-06)
+NVIDIA Auto Ontology 와 비교해 가져온 세 가지. 계획·결정은 `docs/benchmark/plan.md`, 스펙은 `docs/specs/ontological-studio_*`.
+
+- **원천 암호 보관** (`src/main/credentials.js`, 엔진 패치 `0005`, fdw 패치 `patches/fdw/`)
+  - 데이터소스는 암호 대신 참조를 가진다: `PARAMETERS = {…, credentials: 'keychain:ds/erp'}` 또는 `'vault:<마운트>/<경로>#<필드>'`.
+    엔진은 사용자 매핑에 사용자만 넣고, 커넥터는 `ontological.fabric_credentials_dir`(PostgreSQL 시작 인자) 아래 파일에서 암호를 읽는다 —
+    PostgreSQL 은 `passfile`(서버 옵션, 매핑은 `password_required 'false'`), MySQL 은 `mysql_default_file`, SQL Server·Oracle 은
+    이 패키지가 fdw 에 더한 `password_file`(매핑 옵션). 파일 이름은 `og_ds_<이름>.<pgpass|cnf|pw>`.
+  - 보관자: 원천 암호와 앱의 비밀값(이전의 `secrets.json`)을 Electron safeStorage(macOS 키체인 · Windows DPAPI)로 암호화해
+    `<userData>/credentials.json` 에 둔다. 시작할 때 `SHOW CREDENTIALS` 대로 `<userData>/run/creds/`(0700)에 파일(0600)을 쓰고 끝날 때 지운다.
+    읽지 못한 참조는 파일을 남기지 않는다 — 그 데이터소스만 오류. Vault·OpenBao 는 studio.env 의 `VAULT_ADDR` + `VAULT_ROLE_ID`·`VAULT_SECRET_ID`
+    (또는 `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_AUTH_PATH`)로 KV v2 를 읽는다. Vault 본체는 BUSL 이라 싣지 않는다.
+  - 예전 데이터소스(암호가 사용자 매핑에 있는 것)는 시작할 때 키체인으로 옮기고 `VACUUM FULL pg_user_mapping`. 옮기기 전 값은 WAL·백업에 남을 수
+    있으니 원천 암호를 한 번 바꾸기를 권한다.
+  - 문장: `ALTER DATASOURCE erp SET CREDENTIALS = {user: …, credentials: …}` (서버·외부 테이블 그대로 — 가상 노드 유지), `SHOW CREDENTIALS`
+    (쓸 파일 목록, 비밀 없음), `SHOW DATASOURCES` 의 `credentials` 칸. 생성 문장의 매개변수는 SQL 글자가 아니라 `$1` 로 간다(실패 로그에 안 찍힘).
+  - macOS: 서명이 바뀐 새 판이 처음 키체인 항목을 읽을 때 「허용」 창이 뜬다(애드혹 서명). 시험은 `ONTOLOGY_LITE_KEYCHAIN_NAME` 으로 따로 된 항목을 쓰고 지운다.
+- **관계 제안** (엔진 패치 `0006`, `resources/relinfer/`, 데이터소스 탭 「관계 제안」)
+  - 엔진은 재기만 한다: `SHOW COLUMN STATS FROM ds.t [SAMPLE n]`, `SHOW VALUE OVERLAP FROM ds.t(c) IN ds.u(d) [SAMPLE n]`.
+  - 판단은 `relinfer.py`(표준 라이브러리만): 부모 유일 + 자식 값 80% 이상 + 이름 규칙(약어 포함), 상태·수량·날짜 열 제외, 값만의 근거는 신뢰도 0.6 상한,
+    접합 테이블, 역할이 여럿인 FK. LLM(이 앱의 CLI 에이전트 한 턴)은 선택. 같은 모듈을 레거시 모더나이저(robo-data-catalog `feat/fk-inference-v2`)도 쓴다.
+  - 예제 erp·wms·crm 에서 7개를 찾는다 — `wms.shipment.ref_po_no → erp.purchase_order.po_id` 처럼 DB 도 이름도 다른 것 포함.
+- **답변 가능 판정** (백엔드 패치 `patches/studio-backend/0005`, 시험 패치 `patches/studio-backend-tests/0005`)
+  - MCP `ontology_check_answerable(question, mentions, schema_name)` — LLM 없이 상태 5가지(answerable · partially_answerable ·
+    not_yet_answerable · needs_clarification · not_published), 골든 퀘스천 일치, 3단계 안의 관계 경로, 상수의 인스턴스 확인.
+    질의 스킬 둘이 스키마를 읽은 뒤 먼저 부른다. 설정은 `ANSWERABILITY_*` 환경변수(선택).
+  - 시험 패치는 빌드에 쓰지 않는다(빌드는 `tests/` 를 복사하지 않음) — 백엔드 단위 시험을 돌릴 사본에 얹는다.
+- 시험: 엔진 15·16번, `node --test test/credentials.test.js`, `bash scripts/test-vault.sh`(OpenBao 개발 서버),
+  `node scripts/e2e-credentials.js --dev`(21항목), `node scripts/e2e-grounding.js --dev`(9항목). 결과는 `docs/benchmark/e2e/`.
+
 ### 화면 (Ontological 포털과 같은 디자인)
 - `overlay/studio-frontend/src/lite/lite-theme.css` — 포털의 토큰(`#14171c`·`#191d24`·`#20252e`·`#2c333e`, 강조 `#18b6a0`·`#4c8bf5`)을 Studio 토큰에 매핑. 강조색 버튼은 포털처럼 어두운 글자, 그라데이션 제목 제거, 탭·배지·스크롤바 정리. 라이트 테마는 같은 체계의 밝은 판(포털 자체는 다크 전용이라 라이트에서도 포털 영역은 어둡다).
 - `LiteIcon.vue` — 레일의 이모지(🏗 💬 📊 …)를 포털과 같은 선 아이콘(24px 격자, 1.6 획)으로 교체.
