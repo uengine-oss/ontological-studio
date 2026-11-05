@@ -247,7 +247,7 @@ async function dropSampleTypes(session, graph) {
 }
 
 /** First run: wire the sample DB into the fabric, statement by statement, over Bolt. */
-async function seedFabric(rt, dirs, ports, sec, driver, log) {
+async function seedFabric(rt, dirs, ports, sec, driver, log, keeper) {
   const marker = path.join(dirs.dataDir, '.ontology-lite-fabric')
   const ownGraph = path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph')
   if (fs.existsSync(marker) && fs.existsSync(ownGraph)) return false
@@ -261,9 +261,17 @@ async function seedFabric(rt, dirs, ports, sec, driver, log) {
       log(`예제 가상 노드를 ${GRAPH} 그래프에서 ${SAMPLE_GRAPH} 그래프로 옮깁니다`)
       await dropSampleTypes(session, GRAPH)
     }
-    for (const q of stmts) {
+    const useKeeper = !!(keeper && keeper.encrypted())
+    for (let q of stmts) {
+      // the sample's read-only password goes to the keychain and the connector's file; the
+      // statement carries only its reference
+      const ds = /CREATE DATASOURCE (\w+)/i.exec(q)
+      let cred = null
+      if (ds && useKeeper) {
+        cred = await keeper.prepare(ds[1], 'postgres', { user: 'fabric_ro', host: '127.0.0.1', port: ports.pg, database: 'sample' }, sec.fabricPassword)
+      } else if (ds) q = q.replace('credentials: $cred', 'password: $pw')
       try {
-        const r = await session.run(q, { pw: sec.fabricPassword, port: require('neo4j-driver').int(ports.pg) })
+        const r = await session.run(q, { pw: sec.fabricPassword, cred, port: require('neo4j-driver').int(ports.pg) })
         log(`fabric: ${r.records[0] ? JSON.stringify(r.records[0].toObject()) : q.slice(0, 60)}`)
       } catch (e) {
         if (!/already exists/i.test(String(e.message))) throw e

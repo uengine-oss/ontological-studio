@@ -42,6 +42,8 @@ async function main() {
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
   env.ONTOLOGICAL_STUDIO_LANG = env.ONTOLOGICAL_STUDIO_LANG || 'ko' // the checks below read Korean labels
   if (process.env.ONTOLOGY_LITE_USER_DATA) env.ONTOLOGY_LITE_USER_DATA = process.env.ONTOLOGY_LITE_USER_DATA
+  // a keychain entry of the test's own, never the installed app's (src/main/credentials.js); removed at the end
+  env.ONTOLOGY_LITE_KEYCHAIN_NAME = env.ONTOLOGY_LITE_KEYCHAIN_NAME || 'Ontological Studio Test e2e'
   const t0 = Date.now()
   const app = dev
     ? await electron.launch({ args: [ROOT], cwd: ROOT, env })
@@ -172,4 +174,9 @@ async function main() {
 function defaultUserData() {
   return process.platform === 'win32' ? path.join(process.env.APPDATA, 'Ontological Studio') : path.join(process.env.HOME, 'Library', 'Application Support', 'Ontological Studio')
 }
-main().catch((e) => { console.error(e); process.exit(1) })
+// the test's keychain entry goes with the test
+const dropTestKeychain = () => {
+  if (process.platform !== 'darwin') return
+  try { require('child_process').execFileSync('security', ['delete-generic-password', '-s', `${process.env.ONTOLOGY_LITE_KEYCHAIN_NAME || 'Ontological Studio Test e2e'} Safe Storage`], { stdio: 'ignore' }) } catch {}
+}
+main().then(dropTestKeychain, (e) => { dropTestKeychain(); console.error(e); process.exit(1) })

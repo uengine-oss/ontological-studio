@@ -27,8 +27,15 @@
         <span class="fds-ds-body">
           <span class="fds-ds-name">{{ ds.name }} <span class="fds-tag">{{ ds.engine }}</span></span>
           <span class="fds-ds-meta">{{ ds.host }} · 테이블 {{ ds.table_count }} · 노드 {{ nodesOf(ds.name).length }}</span>
+          <span class="fds-cred" :class="'fds-cred-' + credKind(ds)" :title="credTitle(ds)">{{ credLabel(ds) }}</span>
         </span>
       </button>
+      <div v-if="creds.keeper" class="fds-keeper" :class="{ warn: inlineCount > 0 || !creds.keeper.encrypted }">
+        <b>암호 보관</b>
+        <span>{{ creds.keeper.encrypted ? creds.keeper.backend : '암호화 저장소 없음' }}{{ creds.keeper.vault ? ' · Vault' : '' }}</span>
+        <span v-if="inlineCount" class="fds-keeper-warn">DB 에 평문으로 남은 데이터소스 {{ inlineCount }}개</span>
+        <span v-else class="fds-keeper-ok">DB 에는 암호가 없습니다 — 참조만</span>
+      </div>
 
       <h3>가상 그래프</h3>
       <button
@@ -66,9 +73,13 @@
           <div class="fds-head-text">
             <div class="fds-kicker">Datasource</div>
             <h1>{{ currentDs.name }} <span class="fds-tag">{{ currentDs.engine }}</span></h1>
-            <div class="fds-sub">{{ currentDs.host }} · 테이블 {{ tables.length }} · 가상 노드 {{ nodesOf(currentDs.name).length }}</div>
+            <div class="fds-sub">{{ currentDs.host }} · 테이블 {{ tables.length }} · 가상 노드 {{ nodesOf(currentDs.name).length }}
+              · <span class="fds-cred" :class="'fds-cred-' + credKind(currentDs)" :title="credTitle(currentDs)">{{ credLabel(currentDs) }}</span></div>
           </div>
           <div class="fds-head-actions">
+            <button class="fds-btn" :disabled="busy" title="ALTER DATASOURCE … SET CREDENTIALS — 가상 노드는 그대로 둡니다" @click="openCred">
+              <LiteIcon name="key" class="fds-inline-icon" /> 암호 바꾸기
+            </button>
             <button class="fds-btn" :disabled="busy" title="REFRESH DATASOURCE — 원천에 새로 생긴 테이블을 가져옵니다" @click="refreshDatasource">
               <LiteIcon name="refresh" class="fds-inline-icon" /> 테이블 다시 읽기
             </button>
@@ -393,9 +404,19 @@
           <label>사용자
             <input v-model="connect.form.user" class="fds-mono" spellcheck="false" autocomplete="off" />
           </label>
-          <label>비밀번호
+          <label v-if="connect.form.store !== 'vault'">비밀번호
             <input v-model="connect.form.password" class="fds-mono" type="password" autocomplete="new-password" />
           </label>
+          <label v-else>Vault 경로 <span class="fds-hint">&lt;마운트&gt;/&lt;경로&gt;#&lt;필드&gt;</span>
+            <input v-model="connect.form.vault" class="fds-mono" placeholder="secret/ontological/sales#password" spellcheck="false" />
+          </label>
+          <div class="span2 fds-store">
+            <span>암호 보관</span>
+            <label class="fds-radio"><input v-model="connect.form.store" type="radio" value="keychain" :disabled="!creds.keeper?.encrypted" />
+              {{ creds.keeper?.encrypted ? creds.keeper.backend : '키체인 없음' }}</label>
+            <label class="fds-radio" :title="creds.keeper?.vault ? '' : 'studio.env 에 VAULT_ADDR 를 넣으면 쓸 수 있습니다'"><input v-model="connect.form.store" type="radio" value="vault" :disabled="!creds.keeper?.vault" /> Vault</label>
+            <span class="fds-hint">DB 에는 참조만 남고, 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.</span>
+          </div>
         </div>
         <StatementBox :statement="connectStatement.text" :error="connectStatement.error" />
         <footer>
@@ -403,6 +424,43 @@
           <span class="fds-grow"></span>
           <button class="fds-btn" @click="connect.open = false">취소</button>
           <button class="fds-btn fds-btn-primary" :disabled="busy || !connectStatement.text" @click="createDatasource">연결</button>
+        </footer>
+      </div>
+    </div>
+
+    <div v-if="cred.open" class="fds-overlay" @click.self="cred.open = false">
+      <div class="fds-modal" role="dialog" aria-label="암호 바꾸기">
+        <header>
+          <div>
+            <div class="fds-kicker">ALTER DATASOURCE … SET CREDENTIALS</div>
+            <h2>{{ cred.form.name }} 암호 바꾸기</h2>
+          </div>
+          <button class="fds-btn fds-btn-icon" title="닫기" @click="cred.open = false"><LiteIcon name="close" /></button>
+        </header>
+        <p class="fds-modal-desc">원천에서 바뀐 암호를 넣습니다. 서버와 외부 테이블은 그대로라 가상 노드·관계를 지우지 않습니다.</p>
+        <div class="fds-form fds-form-grid">
+          <label>사용자
+            <input v-model="cred.form.user" class="fds-mono" spellcheck="false" autocomplete="off" />
+          </label>
+          <label v-if="cred.form.store !== 'vault'">새 비밀번호
+            <input v-model="cred.form.password" class="fds-mono" type="password" autocomplete="new-password" />
+          </label>
+          <label v-else>Vault 경로
+            <input v-model="cred.form.vault" class="fds-mono" placeholder="secret/ontological/erp#password" spellcheck="false" />
+          </label>
+          <div class="span2 fds-store">
+            <span>암호 보관</span>
+            <label class="fds-radio"><input v-model="cred.form.store" type="radio" value="keychain" :disabled="!creds.keeper?.encrypted" />
+              {{ creds.keeper?.encrypted ? creds.keeper.backend : '키체인 없음' }}</label>
+            <label class="fds-radio"><input v-model="cred.form.store" type="radio" value="vault" :disabled="!creds.keeper?.vault" /> Vault</label>
+          </div>
+        </div>
+        <StatementBox :statement="credStatement.text" :error="credStatement.error" />
+        <footer>
+          <span v-if="cred.error" class="fds-err" :title="cred.error">{{ friendly(cred.error) }}</span>
+          <span class="fds-grow"></span>
+          <button class="fds-btn" @click="cred.open = false">취소</button>
+          <button class="fds-btn fds-btn-primary" :disabled="busy || !credStatement.text" @click="changeCredentials">바꾸기</button>
         </footer>
       </div>
     </div>
@@ -667,7 +725,7 @@ function useDryRun(source, path) {
     timer = setTimeout(async () => {
       const mine = ++seq
       try {
-        const r = await api('POST', path, { ...body, dry: true })
+        const r = await api('POST', typeof path === 'string' ? path : path.value, { ...body, dry: true })
         if (mine === seq) { out.text = r.statement; out.error = '' }
       } catch (e) {
         if (mine === seq) { out.text = ''; out.error = e.message }
@@ -834,7 +892,7 @@ fetch('/fabric-bridge/fabric/engines').then((r) => r.json()).then((j) => { if (A
 const engineForm = computed(() => ENGINE_FORM[connect.form.engine] || ENGINE_FORM.postgres)
 function openConnect() {
   connect.error = ''
-  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', schema: 'public', user: '', password: '' }
+  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', schema: 'public', user: '', password: '', vault: '', store: creds.keeper?.encrypted || !creds.keeper?.vault ? 'keychain' : 'vault' }
   connect.open = true
 }
 function engineChanged() {
@@ -846,8 +904,12 @@ const connectBody = computed(() => {
   const f = connect.form, e = engineForm.value
   if (!connect.open || !f.name || !f.host || !f[e.db] || !f.user) return null
   if (f.engine === 'oracle' && !f.schema) return null
+  if (f.store === 'vault' && !f.vault) return null
   const body = { ...f, name: f.name.trim() }
   if (e.schema === null) delete body.schema
+  if (f.store === 'vault') delete body.password
+  else delete body.vault
+  delete body.store
   return body
 })
 const connectStatement = useDryRun(connectBody, '/datasources')
@@ -855,17 +917,49 @@ async function createDatasource() {
   const name = connectBody.value.name
   const ok = await run('POST', '/datasources', connectBody.value, async () => {
     await reload()
+    await loadCreds()
     await selectDatasource(name)
   })
   if (ok) connect.open = false
   else connect.error = actionError.value
 }
 
+// ── credentials: where each datasource's password lives (bridge GET /fabric/credentials) ──
+const creds = reactive({ keeper: null, datasources: [] })
+async function loadCreds() {
+  try { Object.assign(creds, await api('GET', '/credentials')) } catch { /* an older bridge: no badge */ }
+}
+const credKind = (ds) => ds?.credentials_kind || (ds?.credentials && ds.credentials !== 'inline' ? String(ds.credentials).split(':')[0] : 'inline')
+const credLabel = (ds) => ({ keychain: '키체인 보관', vault: 'Vault', inline: 'DB 평문' }[credKind(ds)] || credKind(ds))
+const credTitle = (ds) => (credKind(ds) === 'inline'
+  ? '이 데이터소스의 암호는 DB 사용자 매핑에 평문으로 있습니다. 「암호 바꾸기」로 키체인에 옮기세요.'
+  : `DB 에는 참조(${ds?.credentials})만 있습니다. 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.`)
+const inlineCount = computed(() => overview.datasources.filter((d) => credKind(d) === 'inline').length)
+const cred = reactive({ open: false, error: '', form: {} })
+function openCred() {
+  const row = creds.datasources.find((d) => d.name === currentDs.value?.name)
+  cred.error = ''
+  cred.form = { name: currentDs.value?.name, user: row?.user || '', password: '', vault: '', store: credKind(currentDs.value) === 'vault' ? 'vault' : (creds.keeper?.encrypted ? 'keychain' : 'vault') }
+  cred.open = true
+}
+const credBody = computed(() => {
+  const f = cred.form
+  if (!cred.open || !f.name) return null
+  if (f.store === 'vault') return f.vault ? { user: f.user, vault: f.vault } : null
+  return { user: f.user, password: f.password }
+})
+const credStatement = useDryRun(credBody, computed(() => `/datasources/${encodeURIComponent(cred.form.name || '')}/credentials`))
+async function changeCredentials() {
+  const ok = await run('POST', `/datasources/${encodeURIComponent(cred.form.name)}/credentials`, credBody.value, async () => { await reload(); await loadCreds() })
+  if (ok) cred.open = false
+  else cred.error = actionError.value
+}
+
 async function copy(text) {
   try { await navigator.clipboard.writeText(text) } catch { /* clipboard may be unavailable */ }
 }
 
-onMounted(reload)
+onMounted(() => { reload(); loadCreds() })
 </script>
 
 <style>
@@ -1102,4 +1196,17 @@ table.fds-grid, table.fds-rows { width: 100%; border-collapse: collapse; }
 .fds-form-grid input:focus, .fds-form-grid select:focus { border-color: var(--accent); }
 .fds-modal .fds-stmt { margin: 14px 18px; }
 .fds-modal > footer { display: flex; align-items: center; gap: 8px; padding: 0 18px 16px; }
+
+/* credentials: where a datasource's password lives */
+.fds-cred { display: inline-block; margin-top: 2px; padding: 0 6px; border-radius: 4px; font-size: 11px; line-height: 17px; border: 1px solid var(--fds-line, #2c333e); }
+.fds-cred-keychain, .fds-cred-vault { color: #18b6a0; border-color: rgba(24, 182, 160, .45); }
+.fds-cred-inline { color: #e0a73c; border-color: rgba(224, 167, 60, .5); }
+.fds-keeper { margin: 10px 4px 0; padding: 8px 10px; border-radius: 6px; border: 1px solid rgba(24, 182, 160, .35); display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.fds-keeper.warn { border-color: rgba(224, 167, 60, .5); }
+.fds-keeper-ok { color: #18b6a0; }
+.fds-keeper-warn { color: #e0a73c; }
+.fds-store { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 13px; }
+.fds-store > span:first-child { font-weight: 600; }
+.fds-radio { display: inline-flex !important; flex-direction: row !important; align-items: center; gap: 6px; }
+.fds-radio input { width: auto !important; }
 </style>

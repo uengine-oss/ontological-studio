@@ -48,13 +48,15 @@ const dsName = (x) => {
   if (typeof x !== 'string' || !/^[a-z_][a-z0-9_]*$/.test(x)) throw bad(`데이터소스 이름은 영문 소문자·숫자·밑줄만 쓸 수 있고 숫자로 시작할 수 없습니다: ${JSON.stringify(x)}`)
   return x
 }
+const credentialsKind = (c) => (!c || c === 'inline' ? 'inline' : String(c).split(':')[0])
+
 // Ontological's messages arrive wrapped by the driver/Bolt; keep the sentence that matters.
 const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*)/s, '').replace(/^fabric statement:\s*/, '').trim()
 
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, keeper = null, log = () => {} } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())) } finally { await s.close() }
@@ -75,7 +77,21 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
   }
 
   async function datasources() {
-    return (await q('SHOW DATASOURCES')).map((d) => ({ name: d.name, engine: d.engine, display_name: d.name, database: d.name, host: d.host, table_count: d.tables }))
+    return (await q('SHOW DATASOURCES')).map((d) => ({
+      name: d.name, engine: d.engine, display_name: d.name, database: d.name, host: d.host, table_count: d.tables,
+      // where the source password lives: a keychain or Vault reference, or `inline` (in the database, in clear)
+      credentials: d.credentials || 'inline', credentials_kind: credentialsKind(d.credentials),
+    }))
+  }
+  async function credentialRows() {
+    try { return await q('SHOW CREDENTIALS') } catch { return [] }
+  }
+  async function credentialsOverview() {
+    const rows = await credentialRows()
+    return {
+      keeper: keeper ? keeper.status() : { encrypted: false, backend: null, vault: false },
+      datasources: rows.map((r) => ({ name: r.name, engine: r.engine, user: r.user, host: r.host, credentials: r.credentials, kind: credentialsKind(r.credentials) })),
+    }
   }
   async function tables(ds) {
     return (await q(`SHOW TABLES FROM ${ident(ds, '데이터소스 이름')}`)).map((t) => ({
@@ -125,6 +141,17 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
     sqlserver: { port: 1433, schema: 'dbo', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password'] },
   }
   const ENGINE_ALIAS = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver' }
+  // Where a new password goes: `b.vault` names a Vault entry (vault:<mount>/<path>#<field>), else the
+  // keychain. null: no keeper or no encryption on this machine — the password goes inline.
+  function credentialsPlan(name, b) {
+    if (typeof b.vault === 'string' && b.vault.trim()) {
+      const ref = b.vault.trim().startsWith('vault:') ? b.vault.trim() : `vault:${b.vault.trim()}`
+      if (!keeper || !keeper.vault.configured) throw bad('Vault 가 설정되지 않았습니다 — studio.env 에 VAULT_ADDR 와 VAULT_ROLE_ID · VAULT_SECRET_ID (또는 VAULT_TOKEN) 를 넣으세요.')
+      return { ref, secret: ref }
+    }
+    if (!keeper || !keeper.encrypted()) return null
+    return { ref: `keychain:ds/${name}`, secret: String(b.password || '') }
+  }
   const statements = {
     createDatasource(b) {
       const name = dsName(b.name)
@@ -138,16 +165,48 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad('포트는 1~65535 사이 정수여야 합니다.')
       // values go as Bolt parameters; only the keys this engine takes, in its order
       const vals = { host: b.host, port, database: b.database, service: b.service, schema: b.schema || spec.schema, user: b.user, password: String(b.password || '') }
-      const keys = spec.keys.filter((k) => vals[k] !== undefined && vals[k] !== '')
-      const params = Object.fromEntries(keys.map((k) => [k, k === 'port' ? neo4j.int(port) : vals[k]]))
+      // The password goes to the keychain (or stays in Vault) and the statement carries a reference;
+      // only where neither is possible does it go into the database, as before.
+      const cred = credentialsPlan(name, b)
+      const keys = spec.keys.filter((k) => vals[k] !== undefined && vals[k] !== '').filter((k) => !(cred && k === 'password'))
+      if (cred) keys.push('credentials')
+      const params = Object.fromEntries(keys.map((k) => [k, k === 'port' ? neo4j.int(port) : k === 'credentials' ? cred.ref : vals[k]]))
       const head = `CREATE DATASOURCE ${name} WITH ENGINE = '${engine}', PARAMETERS = `
+      const row = { host: vals.host, port, database: vals.database || vals.service, user: vals.user }
       return {
         text: head + `{${keys.map((k) => `${k}: $${k}`).join(', ')}}`,
         params,
-        shown: head + `{${keys.map((k) => `${k}: ${k === 'password' ? "'••••'" : k === 'port' ? port : `'${vals[k]}'`}`).join(', ')}}`,
+        shown: head + `{${keys.map((k) => `${k}: ${k === 'password' ? "'••••'" : k === 'port' ? port : `'${k === 'credentials' ? cred.ref : vals[k]}'`}`).join(', ')}}`,
+        // before it runs (CREATE DATASOURCE connects at once): keep the secret, write the connector's file
+        before: cred ? async (st) => { st.params.credentials = await keeper.prepare(name, engine, row, cred.secret) } : null,
+        after: null,
       }
     },
-    dropDatasource: (b) => ({ text: `DROP DATASOURCE ${ident(b.name, '데이터소스 이름')}` }),
+    async alterCredentials(b) {
+      const name = dsName(b.name)
+      const row = (await credentialRows()).find((r) => r.name === name)
+      if (!row) throw bad(`데이터소스 ${name} 가 없습니다`, 404)
+      const user = typeof b.user === 'string' && b.user ? b.user : row.user
+      const cred = credentialsPlan(name, b)
+      const head = `ALTER DATASOURCE ${name} SET CREDENTIALS = `
+      if (!cred) {
+        return { text: head + '{user: $user, password: $password}', params: { user, password: String(b.password || '') }, shown: head + `{user: '${user}', password: '••••'}` }
+      }
+      return {
+        text: head + '{user: $user, credentials: $credentials}',
+        params: { user, credentials: cred.ref },
+        shown: head + `{user: '${user}', credentials: '${cred.ref}'}`,
+        before: async (st) => { st.params.credentials = await keeper.prepare(name, row.engine, { ...row, user }, cred.secret) },
+      }
+    },
+    async dropDatasource(b) {
+      const name = ident(b.name, '데이터소스 이름')
+      const row = (await credentialRows()).find((r) => r.name === name)
+      return {
+        text: `DROP DATASOURCE ${name}`,
+        after: keeper && row ? async () => keeper.forget(name, row.engine, row.credentials) : null,
+      }
+    },
     refreshDatasource: (b) => ({ text: `REFRESH DATASOURCE ${ident(b.name, '데이터소스 이름')}` }),
     createVirtualNode(b) {
       const label = ident(b.label, '노드 타입 이름')
@@ -174,14 +233,16 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
     dropVirtualRelationship: (b) => ({ text: `DROP VIRTUAL RELATIONSHIP ${ident(b.name, '관계 이름')} IN ${graphOf(b)}` }),
   }
   async function write(kind, body) {
-    const st = statements[kind](body || {})
+    const st = await statements[kind](body || {})
     const shown = st.shown || st.text
     if (body && body.dry) return { statement: shown }
     try {
+      if (st.before) await st.before(st)
       const rows = await run(st.text, st.params || {}, 'WRITE')
+      if (st.after) await st.after().catch((e) => log(`fabric: ${e.message}`))
       return { statement: shown, result: rows[0] ? rows[0].result ?? rows[0] : null }
     } catch (e) {
-      throw Object.assign(bad(engineMessage(e), 422), { statement: shown })
+      throw Object.assign(bad(e.status ? e.message : engineMessage(e), e.status || 422), { statement: shown })
     }
   }
 
@@ -198,6 +259,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
     // datasource tab
     [/^\/fabric\/overview$/, async () => overview()],
     [/^\/fabric\/engines$/, async () => ({ engines: engines || Object.keys(ENGINES) })],
+    [/^\/fabric\/credentials$/, async () => credentialsOverview()],
     [/^\/fabric\/datasources\/([^/]+)\/tables$/, async (m) => ({ tables: await tables(m[1]) })],
     [/^\/fabric\/datasources\/([^/]+)\/tables\/([^/]+)\/columns$/, async (m) => ({ columns: await columns(m[1], m[2]) })],
     [/^\/fabric\/datasources\/([^/]+)\/tables\/([^/]+)\/preview$/, async (m, u) => sample(m[1], m[2], Number(u.searchParams.get('limit') || 20))],
@@ -206,6 +268,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
     ['POST', /^\/fabric\/datasources$/, (m, b) => write('createDatasource', b)],
     ['DELETE', /^\/fabric\/datasources\/([^/]+)$/, (m, b) => write('dropDatasource', { ...b, name: m[1] })],
     ['POST', /^\/fabric\/datasources\/([^/]+)\/refresh$/, (m, b) => write('refreshDatasource', { ...b, name: m[1] })],
+    ['POST', /^\/fabric\/datasources\/([^/]+)\/credentials$/, (m, b) => write('alterCredentials', { ...b, name: m[1] })],
     ['POST', /^\/fabric\/virtual-nodes$/, (m, b) => write('createVirtualNode', b)],
     ['DELETE', /^\/fabric\/virtual-nodes\/([^/]+)$/, (m, b) => write('dropVirtualNode', { ...b, label: m[1] })],
     ['POST', /^\/fabric\/virtual-relationships$/, (m, b) => write('createVirtualRelationship', b)],
