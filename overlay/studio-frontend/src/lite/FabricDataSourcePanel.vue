@@ -52,6 +52,14 @@
         </span>
       </button>
 
+      <button class="fds-ds fds-suggest-entry" :class="{ active: sel.kind === 'suggest' }" @click="openSuggest">
+        <LiteIcon name="link" class="fds-ds-icon" />
+        <span class="fds-ds-body">
+          <span class="fds-ds-name">관계 제안</span>
+          <span class="fds-ds-meta">값으로 이어지는 열을 찾아 가상 관계로</span>
+        </span>
+      </button>
+
       <div class="fds-side-foot">
         <p>데이터는 복사하지 않습니다. 가상 노드는 질의할 때마다 원천을 그 자리에서 읽습니다.</p>
         <button class="fds-linkbtn" @click="openPortal">
@@ -347,6 +355,70 @@
             </div>
           </div>
         </div>
+      </template>
+
+      <!-- relationship suggestions -->
+      <template v-else-if="sel.kind === 'suggest'">
+        <header class="fds-head">
+          <div class="fds-head-text">
+            <div class="fds-kicker">SHOW COLUMN STATS · SHOW VALUE OVERLAP</div>
+            <h1>관계 제안</h1>
+            <div class="fds-sub">키가 선언되지 않은 원천에서 값이 실제로 이어지는 열을 찾습니다. 부모 열이 유일하고, 자식 값의 80% 이상이 부모에 있어야 제안합니다. 데이터소스가 달라도 됩니다.</div>
+          </div>
+        </header>
+        <div v-if="actionError" class="fds-banner" role="alert">
+          <LiteIcon name="alert" class="fds-inline-icon" />
+          <div class="fds-banner-body"><b>{{ friendly(actionError) }}</b></div>
+          <button class="fds-btn fds-btn-icon fds-btn-sm" title="닫기" @click="actionError = ''"><LiteIcon name="close" /></button>
+        </div>
+        <div class="fds-suggest-form">
+          <span class="fds-suggest-label">데이터소스</span>
+          <label v-for="ds in overview.datasources" :key="ds.name" class="fds-radio"><input v-model="sug.pick" type="checkbox" :value="ds.name" /> {{ ds.name }}</label>
+          <span class="fds-suggest-label">그래프</span>
+          <select v-model="sug.graph" class="fds-mono">
+            <option v-for="g in graphList" :key="g" :value="g">{{ g }}</option>
+          </select>
+          <label class="fds-radio" title="이름이 달라 규칙으로 고르지 못한 열은 CLI 에이전트에 한 번 묻습니다"><input v-model="sug.llm" type="checkbox" /> 이름이 다른 열은 AI 에게도 묻기</label>
+          <button class="fds-btn fds-btn-primary" :disabled="sug.running || !sug.pick.length" @click="runSuggest">{{ sug.running ? `재는 중… ${sug.elapsed}초` : '제안 받기' }}</button>
+        </div>
+        <template v-if="sug.result">
+          <p class="fds-sub">테이블 {{ Object.keys(sug.result.tables || {}).length }}개를 재고 값 겹침을 {{ sug.result.checks }}번 확인했습니다 · {{ ((sug.result.elapsed_ms || 0) / 1000).toFixed(1) }}초{{ sug.result.llm_used ? ' · AI 사용' : '' }}</p>
+          <table class="fds-table fds-suggest">
+            <thead><tr><th></th><th>자식 열</th><th></th><th>부모 키</th><th>근거</th><th>신뢰도</th><th>관계 이름</th></tr></thead>
+            <tbody>
+              <tr v-for="r in sug.result.relationships" :key="keyOf(r)">
+                <td><input v-model="sug.chosen" type="checkbox" :value="keyOf(r)" /></td>
+                <td class="fds-mono">{{ r.child_table }}.{{ r.child_column }}</td>
+                <td>→</td>
+                <td class="fds-mono">{{ r.parent_table }}.{{ r.parent_column }}</td>
+                <td>{{ evidence(r) }}</td>
+                <td>{{ Math.round((r.confidence || 0) * 100) }}%</td>
+                <td><input v-model="relNames[keyOf(r)]" class="fds-mono fds-input-sm" spellcheck="false" /></td>
+              </tr>
+              <tr v-for="e in sug.result.already || []" :key="'a' + e.join('.')" class="fds-dim">
+                <td></td><td class="fds-mono">{{ e[0] }}.{{ e[1] }}</td><td>→</td><td class="fds-mono">{{ e[2] }}.{{ e[3] }}</td><td colspan="3">이 그래프에 이미 가상 관계로 있음</td>
+              </tr>
+              <tr v-if="!sug.result.relationships.length && !(sug.result.already || []).length"><td colspan="7" class="fds-empty">제안할 관계가 없습니다.</td></tr>
+            </tbody>
+          </table>
+          <p v-for="j in sug.result.junctions || []" :key="j.table" class="fds-sub">접합 테이블 <b class="fds-mono">{{ j.table }}</b> — {{ j.links.map((l) => l[1]).join(' ↔ ') }} 를 잇습니다.</p>
+          <details v-if="(sug.result.rejected || []).length" class="fds-rejected">
+            <summary>거른 후보 {{ sug.result.rejected.length }}개 — 왜 관계가 아닌지</summary>
+            <table class="fds-table">
+              <tbody>
+                <tr v-for="(r, i) in sug.result.rejected" :key="'r' + i">
+                  <td class="fds-mono">{{ r.child_table }}.{{ r.child_column }} → {{ r.parent_table }}.{{ r.parent_column }}</td>
+                  <td>{{ reasonLabel(r.reason) }}</td>
+                  <td class="fds-dim">{{ r.detail }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
+          <ol v-if="sug.plan.length" class="fds-plan"><li v-for="(st, i) in sug.plan" :key="i" class="fds-mono">{{ st }}</li></ol>
+          <div class="fds-form-actions">
+            <button class="fds-btn fds-btn-primary" :disabled="busy || !sug.chosen.length" @click="createSuggested">선택한 관계 {{ sug.chosen.length }}개를 {{ sug.graph }} 그래프에 만들기</button>
+          </div>
+        </template>
       </template>
 
       <div v-else-if="!loading" class="fds-empty fds-empty-big">왼쪽에서 데이터소스를 고르세요.</div>
@@ -924,6 +996,68 @@ async function createDatasource() {
   else connect.error = actionError.value
 }
 
+// ── relationship suggestions (bridge POST /fabric/relationships/suggest → resources/relinfer) ──
+const sug = reactive({ pick: [], graph: '', llm: false, running: false, elapsed: 0, result: null, chosen: [], plan: [] })
+const relNames = reactive({})
+const keyOf = (r) => `${r.child_table}.${r.child_column}>${r.parent_table}.${r.parent_column}`
+function openSuggest() {
+  sel.kind = 'suggest'; sel.name = ''; actionError.value = ''
+  if (!sug.pick.length) sug.pick = overview.datasources.map((d) => d.name)
+  if (!sug.graph) sug.graph = overview.sample_graph || overview.graph
+}
+async function runSuggest() {
+  sug.running = true; sug.elapsed = 0; sug.result = null; sug.chosen = []; sug.plan = []; actionError.value = ''
+  const t = setInterval(() => { sug.elapsed++ }, 1000)
+  try {
+    const r = await api('POST', '/relationships/suggest', { datasources: sug.pick, graph: sug.graph, llm: sug.llm })
+    for (const x of r.relationships) relNames[keyOf(x)] = x.suggested_name
+    sug.chosen = r.relationships.filter((x) => (x.confidence || 0) >= 0.7).map(keyOf)
+    sug.result = r
+  } catch (e) { actionError.value = e.message } finally { clearInterval(t); sug.running = false }
+}
+const REASONS = {
+  parent_not_unique: '부모 열이 유일하지 않음', low_ratio: '값이 충분히 겹치지 않음', low_cardinality: '값 종류가 너무 적음',
+  type_mismatch: '타입이 다름', excluded_type: '키가 될 수 없는 타입', excluded_name: '상태·수량·날짜 같은 열', generic_name_only: '흔한 이름뿐(id 등)',
+  weaker_than: '더 나은 부모가 있음', overlap_error: '값을 재지 못함', budget: '확인 횟수 한도', llm_rejected: 'AI 가 고르지 않음',
+}
+const reasonLabel = (c) => REASONS[c] || c
+function evidence(r) {
+  const e = r.evidence || {}
+  const parts = []
+  if (e.sampled) parts.push(`표본 ${e.matched}/${e.sampled} 일치`)
+  if (e.parent_unique) parts.push('부모 유일')
+  if (e.name_rule && e.name_rule !== 'none') parts.push(`이름 ${e.name_rule}`)
+  if (e.llm) parts.push('AI 선택')
+  if (r.cardinality === '1:1') parts.push('1:1')
+  return parts.join(' · ')
+}
+const nodeIn = (table, g) => overview.virtual_nodes.find((n) => n.source === table && n.graph === g)?.node
+async function ensureNode(table, g, key) {
+  const have = nodeIn(table, g)
+  if (have) return have
+  const k = key || (sug.result.tables[table]?.key_candidates || [])[0]
+  if (!k) throw new Error(`${table} 에 키로 쓸 열이 없어 가상 노드를 만들 수 없습니다`)
+  let label = pascal(table.split('.').pop()) // the panel's own naming rule, as for a node made by hand
+  if (overview.virtual_nodes.some((n) => n.node === label && n.graph === g)) label += 'Src'
+  const ok = await run('POST', '/virtual-nodes', { label, source: table, key: k, graph: g }, refreshAfterWrite)
+  if (!ok) throw new Error(actionError.value)
+  return label
+}
+async function createSuggested() {
+  const g = sug.graph
+  sug.plan = []
+  for (const r of sug.result.relationships.filter((x) => sug.chosen.includes(keyOf(x)))) {
+    try {
+      const child = await ensureNode(r.child_table, g)
+      const parent = await ensureNode(r.parent_table, g, r.parent_column)
+      const body = { name: relNames[keyOf(r)] || r.suggested_name, graph: g, from: { node: child, property: r.child_column }, to: { node: parent, property: r.parent_column } }
+      sug.plan.push((await api('POST', '/virtual-relationships', { ...body, dry: true })).statement)
+      if (!(await run('POST', '/virtual-relationships', body, refreshAfterWrite))) break
+      sug.chosen = sug.chosen.filter((k) => k !== keyOf(r))
+    } catch (e) { actionError.value = e.message; break }
+  }
+}
+
 // ── credentials: where each datasource's password lives (bridge GET /fabric/credentials) ──
 const creds = reactive({ keeper: null, datasources: [] })
 async function loadCreds() {
@@ -1209,4 +1343,14 @@ table.fds-grid, table.fds-rows { width: 100%; border-collapse: collapse; }
 .fds-store > span:first-child { font-weight: 600; }
 .fds-radio { display: inline-flex !important; flex-direction: row !important; align-items: center; gap: 6px; }
 .fds-radio input { width: auto !important; }
+
+/* relationship suggestions */
+.fds-suggest-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0 14px; }
+.fds-suggest-label { font-weight: 600; }
+.fds-suggest td { vertical-align: middle; }
+.fds-input-sm { width: 150px; padding: 2px 6px; font-size: 12px; }
+.fds-dim { opacity: .62; }
+.fds-rejected { margin: 10px 0; }
+.fds-rejected summary { cursor: pointer; }
+.fds-plan { margin: 8px 0; padding-left: 20px; font-size: 12px; }
 </style>

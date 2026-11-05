@@ -18,3 +18,4 @@ demo/*/out-en/
 src/renderer/i18n/*.lock
 # generated from the build by scripts/third-party-notices.py (THIRD_PARTY_NOTICES.md is kept)
 /legal/third-party/
+__pycache__/

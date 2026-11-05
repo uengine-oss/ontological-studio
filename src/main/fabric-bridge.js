@@ -56,7 +56,7 @@ const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, keeper = null, log = () => {} } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, keeper = null, log = () => {}, suggest = null } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())) } finally { await s.close() }
@@ -269,6 +269,13 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
     ['DELETE', /^\/fabric\/datasources\/([^/]+)$/, (m, b) => write('dropDatasource', { ...b, name: m[1] })],
     ['POST', /^\/fabric\/datasources\/([^/]+)\/refresh$/, (m, b) => write('refreshDatasource', { ...b, name: m[1] })],
     ['POST', /^\/fabric\/datasources\/([^/]+)\/credentials$/, (m, b) => write('alterCredentials', { ...b, name: m[1] })],
+    // relationship suggestions: measured by the engine (SHOW COLUMN STATS / SHOW VALUE OVERLAP), judged by
+    // resources/relinfer — nothing is created here; the tab creates what the user picks, statement by statement
+    ['POST', /^\/fabric\/relationships\/suggest$/, async (m, b) => {
+      if (!suggest) throw bad('이 설치에는 관계 제안이 없습니다', 501)
+      const names = Array.isArray(b.datasources) ? b.datasources.map((d) => dsName(d)) : []
+      return suggest({ datasources: names, graph: b.graph ? ident(b.graph, '그래프 이름') : null, llm: !!b.llm, sample: Number(b.sample) || 1000, overlap_sample: Number(b.overlap_sample) || 200 })
+    }],
     ['POST', /^\/fabric\/virtual-nodes$/, (m, b) => write('createVirtualNode', b)],
     ['DELETE', /^\/fabric\/virtual-nodes\/([^/]+)$/, (m, b) => write('dropVirtualNode', { ...b, label: m[1] })],
     ['POST', /^\/fabric\/virtual-relationships$/, (m, b) => write('createVirtualRelationship', b)],

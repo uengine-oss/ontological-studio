@@ -160,7 +160,11 @@ async function boot() {
   if (await services.seedFabric(rt, dirs, ports, sec, driver, log, keeper)) mark('fabricSeed')
 
   progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
-  const bridge = createBridge(() => driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), keeper, log })
+  const bridge = createBridge(() => driver, pg.GRAPH, {
+    sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), keeper, log,
+    suggest: async (body) => JSON.parse(await services.runStudioScript(rt, dirs, ports, sec, kineticEnv,
+      path.join(rt.resources, 'relinfer', 'suggest.py'), log, JSON.stringify(body))),
+  })
   const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
   // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
   codeapps = createCodeApps({

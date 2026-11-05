@@ -1,0 +1,609 @@
+{
+  "mode": "dev",
+  "checks": [
+    {
+      "name": "S2 same-name references found",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "S2 references across datasources, under other names",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "S2 no status, quantity or date column suggested",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "S2 every suggestion has a unique parent and ≥80% of child values in it",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "S2 three hops over suggested relationships, across two databases",
+      "ok": true,
+      "detail": [
+        {
+          "shipment": "SHP-02",
+          "po": "PO-001",
+          "supplier": "Shenzhen Goldline PCB"
+        },
+        {
+          "shipment": "SHP-03",
+          "po": "PO-002",
+          "supplier": "Shenzhen Goldline PCB"
+        }
+      ]
+    },
+    {
+      "name": "S3 no advertising data: not_yet_answerable, with the uncovered term",
+      "ok": true,
+      "detail": {
+        "status": "not_yet_answerable",
+        "uncovered": [
+          {
+            "text": "광고비",
+            "nearest": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "S3 the golden question: answerable, through the golden behavior or the graph path",
+      "ok": true,
+      "detail": {
+        "status": "answerable",
+        "route": "graph",
+        "golden": {
+          "question": "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?",
+          "class": null,
+          "behavior": null,
+          "score": 0.675,
+          "signal": "lexical"
+        },
+        "path": [
+          "Shipment",
+          "Supplier"
+        ]
+      }
+    },
+    {
+      "name": "S3 a constant is looked up among instances",
+      "ok": true,
+      "detail": {
+        "status": "answerable",
+        "mentions": [
+          [
+            "S-KR-01",
+            true,
+            {
+              "status": "resolved",
+              "class": "Supplier",
+              "label": "한빛정밀",
+              "key": {
+                "supplier_id": "S-KR-01"
+              },
+              "property": "supplier_id"
+            }
+          ],
+          [
+            "협력사",
+            true,
+            null
+          ],
+          [
+            "발주",
+            true,
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "name": "S3 an unpublished schema says so",
+      "ok": true,
+      "detail": {
+        "status": "not_published",
+        "reason": "'no-such-schema' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요."
+      }
+    }
+  ],
+  "suggestions": {
+    "relationships": [
+      {
+        "child_table": "crm.claim",
+        "child_column": "so_no",
+        "parent_table": "crm.sales_order",
+        "parent_column": "so_no",
+        "cardinality": "1:1",
+        "confidence": 0.788,
+        "suggested_name": "SO",
+        "primary": true,
+        "evidence": {
+          "name_rule": "same_key",
+          "name_score": 0.9,
+          "sampled": 3,
+          "matched": 3,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "crm.claim.so_no>crm.sales_order.so_no"
+      },
+      {
+        "child_table": "crm.sales_order",
+        "child_column": "cust_no",
+        "parent_table": "crm.customer",
+        "parent_column": "cust_no",
+        "cardinality": "N:1",
+        "confidence": 0.788,
+        "suggested_name": "CUST",
+        "primary": true,
+        "evidence": {
+          "name_rule": "same_key",
+          "name_score": 0.9,
+          "sampled": 3,
+          "matched": 3,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "crm.sales_order.cust_no>crm.customer.cust_no"
+      },
+      {
+        "child_table": "erp.po_line",
+        "child_column": "item_id",
+        "parent_table": "erp.item",
+        "parent_column": "item_id",
+        "cardinality": "N:1",
+        "confidence": 0.83,
+        "suggested_name": "ITEM",
+        "primary": true,
+        "evidence": {
+          "name_rule": "table_key",
+          "name_score": 1,
+          "sampled": 3,
+          "matched": 3,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "erp.po_line.item_id>erp.item.item_id"
+      },
+      {
+        "child_table": "erp.po_line",
+        "child_column": "po_id",
+        "parent_table": "erp.purchase_order",
+        "parent_column": "po_id",
+        "cardinality": "N:1",
+        "confidence": 0.836,
+        "suggested_name": "PO",
+        "primary": true,
+        "evidence": {
+          "name_rule": "same_key",
+          "name_score": 0.9,
+          "sampled": 8,
+          "matched": 8,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "erp.po_line.po_id>erp.purchase_order.po_id"
+      },
+      {
+        "child_table": "erp.purchase_order",
+        "child_column": "supplier_id",
+        "parent_table": "erp.supplier",
+        "parent_column": "supplier_id",
+        "cardinality": "N:1",
+        "confidence": 0.85,
+        "suggested_name": "SUPPLIER",
+        "primary": true,
+        "evidence": {
+          "name_rule": "table_key",
+          "name_score": 1,
+          "sampled": 5,
+          "matched": 5,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "erp.purchase_order.supplier_id>erp.supplier.supplier_id"
+      },
+      {
+        "child_table": "wms.shipment",
+        "child_column": "ref_po_no",
+        "parent_table": "erp.purchase_order",
+        "parent_column": "po_id",
+        "cardinality": "N:1",
+        "confidence": 0.652,
+        "suggested_name": "REF_PO",
+        "primary": true,
+        "evidence": {
+          "name_rule": "abbrev:table_token",
+          "name_score": 0.75,
+          "sampled": 7,
+          "matched": 6,
+          "ratio": 0.8571,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "wms.shipment.ref_po_no>erp.purchase_order.po_id"
+      },
+      {
+        "child_table": "wms.shipment",
+        "child_column": "vendor_code",
+        "parent_table": "erp.supplier",
+        "parent_column": "supplier_id",
+        "cardinality": "N:1",
+        "confidence": 0.627,
+        "suggested_name": "VENDOR",
+        "primary": true,
+        "evidence": {
+          "name_rule": "abbrev:table_suffix",
+          "name_score": 0.75,
+          "sampled": 6,
+          "matched": 5,
+          "ratio": 0.8333,
+          "parent_unique": true,
+          "llm": false
+        },
+        "key": "wms.shipment.vendor_code>erp.supplier.supplier_id"
+      }
+    ],
+    "rejected": 56,
+    "junctions": [
+      {
+        "table": "erp.po_line",
+        "links": [
+          [
+            "item_id",
+            "erp.item",
+            "item_id"
+          ],
+          [
+            "po_id",
+            "erp.purchase_order",
+            "po_id"
+          ]
+        ],
+        "suggested_name": "PO_LINE"
+      }
+    ],
+    "checks": 57,
+    "elapsed_ms": 1784,
+    "created": [
+      "CUST SalesOrder.cust_no → Customer.cust_no",
+      "ITEM PoLine.item_id → Item.item_id",
+      "PO PoLine.po_id → PurchaseOrder.po_id",
+      "REF_PO Shipment.ref_po_no → PurchaseOrder.po_id",
+      "SO Claim.so_no → SalesOrder.so_no",
+      "SUPPLIER PurchaseOrder.supplier_id → Supplier.supplier_id",
+      "VENDOR Shipment.vendor_code → Supplier.supplier_id"
+    ]
+  },
+  "answerability": {
+    "advertising": {
+      "status": "not_yet_answerable",
+      "coverage": 0,
+      "route": null,
+      "mentions": [
+        {
+          "text": "광고비",
+          "covered": false,
+          "kind": "term",
+          "matches": [],
+          "instance": {
+            "status": "not_found"
+          }
+        }
+      ],
+      "uncovered": [
+        {
+          "text": "광고비",
+          "nearest": []
+        }
+      ],
+      "golden_match": null,
+      "path": null,
+      "path_relationships": [],
+      "draft_only": [],
+      "unchecked": [],
+      "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다.",
+      "scorer": {
+        "embedding": false,
+        "thresholds": {
+          "cover": 0.6,
+          "nearest_floor": 0.2,
+          "head_factor": 0.85,
+          "embedding_cover": 0.55,
+          "embedding_golden": 0.88,
+          "probe_max": 10,
+          "probe_budget_sec": 2,
+          "max_hops": 3,
+          "golden": 0.55,
+          "golden_cross_max": 0.098
+        },
+        "golden_best": 0,
+        "probes": 7
+      },
+      "mentions_source": "caller",
+      "elapsed_ms": 629
+    },
+    "golden": {
+      "status": "answerable",
+      "coverage": 1,
+      "route": "graph",
+      "mentions": [
+        {
+          "text": "입고 선적",
+          "covered": true,
+          "kind": "term",
+          "matches": [
+            {
+              "type": "class",
+              "class": "Shipment",
+              "name": "Shipment",
+              "score": 1,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "Shipment",
+              "name": "ship_status",
+              "score": 0.867,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "Shipment",
+              "name": "shipment_no",
+              "score": 0.867,
+              "signal": "lexical"
+            }
+          ]
+        },
+        {
+          "text": "협력사",
+          "covered": true,
+          "kind": "term",
+          "matches": [
+            {
+              "type": "class",
+              "class": "Supplier",
+              "name": "Supplier",
+              "score": 1,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "Supplier",
+              "name": "country",
+              "score": 0.8,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "Supplier",
+              "name": "name",
+              "score": 0.8,
+              "signal": "lexical"
+            }
+          ]
+        }
+      ],
+      "uncovered": [],
+      "golden_match": {
+        "question": "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?",
+        "class": null,
+        "behavior": null,
+        "score": 0.675,
+        "signal": "lexical"
+      },
+      "path": [
+        "Shipment",
+        "Supplier"
+      ],
+      "path_relationships": [
+        {
+          "from": "Shipment",
+          "name": "SHIPPED_BY",
+          "to": "Supplier"
+        }
+      ],
+      "draft_only": [],
+      "unchecked": [],
+      "reason": "발행된 골든 퀘스천과 같은 질문입니다.",
+      "scorer": {
+        "embedding": false,
+        "thresholds": {
+          "cover": 0.6,
+          "nearest_floor": 0.2,
+          "head_factor": 0.85,
+          "embedding_cover": 0.55,
+          "embedding_golden": 0.88,
+          "probe_max": 10,
+          "probe_budget_sec": 2,
+          "max_hops": 3,
+          "golden": 0.55,
+          "golden_cross_max": 0.098
+        },
+        "golden_best": 0.675,
+        "probes": 0
+      },
+      "mentions_source": "caller",
+      "elapsed_ms": 12
+    },
+    "constant": {
+      "status": "answerable",
+      "coverage": 1,
+      "route": "graph",
+      "mentions": [
+        {
+          "text": "S-KR-01",
+          "covered": true,
+          "kind": "constant",
+          "matches": [],
+          "instance": {
+            "status": "resolved",
+            "class": "Supplier",
+            "label": "한빛정밀",
+            "key": {
+              "supplier_id": "S-KR-01"
+            },
+            "property": "supplier_id"
+          }
+        },
+        {
+          "text": "협력사",
+          "covered": true,
+          "kind": "term",
+          "matches": [
+            {
+              "type": "class",
+              "class": "Supplier",
+              "name": "Supplier",
+              "score": 1,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "Supplier",
+              "name": "country",
+              "score": 0.8,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "Supplier",
+              "name": "name",
+              "score": 0.8,
+              "signal": "lexical"
+            }
+          ]
+        },
+        {
+          "text": "발주",
+          "covered": true,
+          "kind": "term",
+          "matches": [
+            {
+              "type": "class",
+              "class": "PurchaseOrder",
+              "name": "PurchaseOrder",
+              "score": 0.8,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "PurchaseOrder",
+              "name": "amount_usd",
+              "score": 0.8,
+              "signal": "lexical"
+            },
+            {
+              "type": "property",
+              "class": "PurchaseOrder",
+              "name": "po_id",
+              "score": 0.8,
+              "signal": "lexical"
+            }
+          ]
+        }
+      ],
+      "uncovered": [],
+      "golden_match": null,
+      "path": [
+        "Supplier",
+        "PurchaseOrder"
+      ],
+      "path_relationships": [
+        {
+          "from": "PurchaseOrder",
+          "name": "ORDERED_FROM",
+          "to": "Supplier"
+        }
+      ],
+      "draft_only": [],
+      "unchecked": [],
+      "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다.",
+      "scorer": {
+        "embedding": false,
+        "thresholds": {
+          "cover": 0.6,
+          "nearest_floor": 0.2,
+          "head_factor": 0.85,
+          "embedding_cover": 0.55,
+          "embedding_golden": 0.88,
+          "probe_max": 10,
+          "probe_budget_sec": 2,
+          "max_hops": 3,
+          "golden": 0.55,
+          "golden_cross_max": 0.098
+        },
+        "golden_best": 0.319,
+        "probes": 7
+      },
+      "mentions_source": "caller",
+      "elapsed_ms": 114
+    },
+    "unpublished": {
+      "status": "not_published",
+      "coverage": 0,
+      "route": null,
+      "mentions": [
+        {
+          "text": "선적",
+          "covered": false,
+          "matches": []
+        }
+      ],
+      "uncovered": [
+        {
+          "text": "선적",
+          "nearest": []
+        }
+      ],
+      "golden_match": null,
+      "path": null,
+      "draft_only": [
+        {
+          "schema": "공급망 운영 (예제)",
+          "class": "Shipment",
+          "mention": "선적",
+          "type": "class",
+          "name": "Shipment",
+          "score": 0.8
+        }
+      ],
+      "unchecked": [],
+      "reason": "'no-such-schema' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요.",
+      "scorer": {
+        "embedding": false,
+        "thresholds": {
+          "cover": 0.6,
+          "nearest_floor": 0.2,
+          "head_factor": 0.85,
+          "embedding_cover": 0.55,
+          "embedding_golden": 0.88,
+          "probe_max": 10,
+          "probe_budget_sec": 2,
+          "max_hops": 3
+        }
+      },
+      "mentions_source": "caller",
+      "elapsed_ms": 12
+    },
+    "elapsed": [
+      629,
+      12,
+      114,
+      12
+    ]
+  },
+  "bootMs": 9776,
+  "totalMs": 14223,
+  "ok": true
+}
