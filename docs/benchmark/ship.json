@@ -4,15 +4,48 @@
   "branch": "feat/benchmark-grounding",
   "plan": "docs/benchmark/plan.md",
   "tests": {
-    "unit": [],
-    "e2e": [],
-    "run": ""
+    "unit": [
+      "test/credentials.test.js",
+      "resources/relinfer/test_relinfer.py"
+    ],
+    "e2e": [
+      "scripts/e2e-credentials.js",
+      "scripts/e2e-grounding.js"
+    ],
+    "run": "node --test test/credentials.test.js && runtime/studio/python/bin/python3 -I resources/relinfer/test_relinfer.py"
   },
   "regressions": [],
-  "specs": [],
+  "specs": [
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_fabric-secrets"
+    },
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_relationship-suggest"
+    },
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_answerability"
+    }
+  ],
   "videos": [],
-  "tutorial": {},
-  "product_page": {},
+  "tutorial": {
+    "site": "/Users/uengine/worktrees/site-os",
+    "docs": "os-docs",
+    "out": "ontological-studio",
+    "chapters": [
+      "credentials",
+      "suggest-relationships",
+      "answerability"
+    ]
+  },
+  "product_page": {
+    "file": "contents/ontologystudio.html",
+    "also": "contents/ontologicaldb.html",
+    "video_ids": [],
+    "english": true
+  },
   "changelog": "CHANGELOG.md",
   "memory": "/Users/uengine/.claude/projects/-Users-uengine-uengine-platform/memory/nvidia-auto-ontology-adoption.md"
 }
