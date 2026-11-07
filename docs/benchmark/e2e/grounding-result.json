@@ -55,13 +55,14 @@
       "ok": true,
       "detail": {
         "status": "answerable",
-        "route": "graph",
+        "route": "behavior",
         "golden": {
           "question": "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?",
-          "class": null,
-          "behavior": null,
+          "class": "Shipment",
+          "behavior": "late_inbound_shipments",
           "score": 0.675,
-          "signal": "lexical"
+          "signal": "lexical",
+          "certified": true
         },
         "path": [
           "Shipment",
@@ -273,7 +274,7 @@
       }
     ],
     "checks": 57,
-    "elapsed_ms": 1784,
+    "elapsed_ms": 831,
     "created": [
       "CUST SalesOrder.cust_no → Customer.cust_no",
       "ITEM PoLine.item_id → Item.item_id",
@@ -289,6 +290,8 @@
       "status": "not_yet_answerable",
       "coverage": 0,
       "route": null,
+      "behavior": null,
+      "behavior_candidates": [],
       "mentions": [
         {
           "text": "광고비",
@@ -311,6 +314,8 @@
       "path_relationships": [],
       "draft_only": [],
       "unchecked": [],
+      "uncertified": [],
+      "literals": [],
       "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다.",
       "scorer": {
         "embedding": false,
@@ -327,15 +332,25 @@
           "golden_cross_max": 0.098
         },
         "golden_best": 0,
-        "probes": 7
+        "probes": 7,
+        "literal_probes": 0
       },
       "mentions_source": "caller",
-      "elapsed_ms": 629
+      "certified_only": false,
+      "elapsed_ms": 264
     },
     "golden": {
       "status": "answerable",
       "coverage": 1,
-      "route": "graph",
+      "route": "behavior",
+      "behavior": {
+        "class": "Shipment",
+        "name": "late_inbound_shipments",
+        "behavior_type": "cypher",
+        "certified": true,
+        "tool": "ontology_run_behavior"
+      },
+      "behavior_candidates": [],
       "mentions": [
         {
           "text": "입고 선적",
@@ -347,21 +362,24 @@
               "class": "Shipment",
               "name": "Shipment",
               "score": 1,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": true
             },
             {
               "type": "property",
               "class": "Shipment",
               "name": "ship_status",
               "score": 0.867,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             },
             {
               "type": "property",
               "class": "Shipment",
               "name": "shipment_no",
               "score": 0.867,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             }
           ]
         },
@@ -375,21 +393,24 @@
               "class": "Supplier",
               "name": "Supplier",
               "score": 1,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": true
             },
             {
               "type": "property",
               "class": "Supplier",
               "name": "country",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             },
             {
               "type": "property",
               "class": "Supplier",
               "name": "name",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             }
           ]
         }
@@ -397,10 +418,11 @@
       "uncovered": [],
       "golden_match": {
         "question": "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?",
-        "class": null,
-        "behavior": null,
+        "class": "Shipment",
+        "behavior": "late_inbound_shipments",
         "score": 0.675,
-        "signal": "lexical"
+        "signal": "lexical",
+        "certified": true
       },
       "path": [
         "Shipment",
@@ -415,6 +437,8 @@
       ],
       "draft_only": [],
       "unchecked": [],
+      "uncertified": [],
+      "literals": [],
       "reason": "발행된 골든 퀘스천과 같은 질문입니다.",
       "scorer": {
         "embedding": false,
@@ -431,15 +455,19 @@
           "golden_cross_max": 0.098
         },
         "golden_best": 0.675,
-        "probes": 0
+        "probes": 0,
+        "literal_probes": 0
       },
       "mentions_source": "caller",
-      "elapsed_ms": 12
+      "certified_only": false,
+      "elapsed_ms": 7
     },
     "constant": {
       "status": "answerable",
       "coverage": 1,
       "route": "graph",
+      "behavior": null,
+      "behavior_candidates": [],
       "mentions": [
         {
           "text": "S-KR-01",
@@ -466,21 +494,24 @@
               "class": "Supplier",
               "name": "Supplier",
               "score": 1,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": true
             },
             {
               "type": "property",
               "class": "Supplier",
               "name": "country",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             },
             {
               "type": "property",
               "class": "Supplier",
               "name": "name",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             }
           ]
         },
@@ -494,21 +525,24 @@
               "class": "PurchaseOrder",
               "name": "PurchaseOrder",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": true
             },
             {
               "type": "property",
               "class": "PurchaseOrder",
               "name": "amount_usd",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             },
             {
               "type": "property",
               "class": "PurchaseOrder",
               "name": "po_id",
               "score": 0.8,
-              "signal": "lexical"
+              "signal": "lexical",
+              "certified": false
             }
           ]
         }
@@ -528,6 +562,8 @@
       ],
       "draft_only": [],
       "unchecked": [],
+      "uncertified": [],
+      "literals": [],
       "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다.",
       "scorer": {
         "embedding": false,
@@ -544,10 +580,12 @@
           "golden_cross_max": 0.098
         },
         "golden_best": 0.319,
-        "probes": 7
+        "probes": 7,
+        "literal_probes": 0
       },
       "mentions_source": "caller",
-      "elapsed_ms": 114
+      "certified_only": false,
+      "elapsed_ms": 60
     },
     "unpublished": {
       "status": "not_published",
@@ -579,6 +617,7 @@
         }
       ],
       "unchecked": [],
+      "literals": [],
       "reason": "'no-such-schema' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요.",
       "scorer": {
         "embedding": false,
@@ -594,16 +633,17 @@
         }
       },
       "mentions_source": "caller",
-      "elapsed_ms": 12
+      "certified_only": false,
+      "elapsed_ms": 22
     },
     "elapsed": [
-      629,
-      12,
-      114,
-      12
+      264,
+      7,
+      60,
+      22
     ]
   },
-  "bootMs": 9776,
-  "totalMs": 14223,
+  "bootMs": 7431,
+  "totalMs": 10788,
   "ok": true
 }

@@ -1,0 +1,1363 @@
+diff -ruN a/backend/tests/modules/ontology/test_glossary_store.py b/backend/tests/modules/ontology/test_glossary_store.py
+--- a/backend/tests/modules/ontology/test_glossary_store.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology/test_glossary_store.py	2026-11-07 13:39:24
+@@ -0,0 +1,428 @@
++"""업무 용어집(동의어·인증)과 Cypher behavior — 저장 · 빌드 도구 · 발행 · REST.
++
++SQLite 는 버려지는 파일, 그래프는 Cypher 를 기록하는 가짜 세션, Bolt 실행은 가짜 실행기다.
++
++지키는 것:
++
++1. 마이그레이션은 멱등이다 — 용어집 표, behavior 의 cypher_template 칸.
++2. 동의어·인증은 정의와 따로 저장된다: 속성 JSON 을 통째로 다시 저장해도 지워지지 않고, 용어집을
++   쓰지 않는 스키마의 응답 모양은 예전과 같다. 정의가 바뀌면 그 요소의 인증이 풀린다.
++3. Cypher behavior 는 바인딩 없이 만들어지고, 쓰기 템플릿·시험 실행 실패는 저장되지 않는다.
++4. 발행은 동의어·인증을 레지스트리에 싣고, Cypher behavior 를 클래스 아래에 매단다.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import sqlite3
++from pathlib import Path
++
++import pytest
++
++from backend.src.modules.ontology import publish, tools
++from backend.src.modules.ontology_runtime import cypher_behavior as cb
++
++PROPS = [
++    {"name": "supplier_id", "type": "string", "description": "협력사 코드", "key": True},
++    {"name": "country", "type": "string", "description": "국가", "synonyms": ["소재국", "nation"]},
++]
++TEMPLATE = "MATCH (s:Supplier) WHERE s.tier <= $max_tier RETURN s.name AS name ORDER BY name"
++PARAMS = [{"name": "max_tier", "type": "integer", "default": 2}]
++
++
++@pytest.fixture
++def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
++    from backend.src.modules.agent_session import session_store as mod
++
++    monkeypatch.setattr(mod, "_DB_PATH", tmp_path / "sessions.db")
++    monkeypatch.setattr(mod, "_local", type(mod._local)())
++    mod.init_db()
++    yield mod
++    conn = getattr(mod._local, "conn", None)
++    if conn is not None:
++        conn.close()
++
++
++@pytest.fixture
++def scm(store):
++    schema = store.create_schema("공급망", "예제")
++    store.add_class_to_schema(schema["id"], "Supplier", "협력사 (ERP)", json.dumps(PROPS, ensure_ascii=False),
++                              synonyms=["공급사", "vendor", "Vendor", " "])
++    store.add_class_to_schema(schema["id"], "PurchaseOrder", "구매 발주",
++                              '[{"name": "po_id", "type": "string", "key": true}]')
++    store.add_relationship_to_schema(schema["id"], "ORDERED_FROM", "PurchaseOrder", "Supplier", "발주한 협력사")
++    return schema
++
++
++class Runner:
++    def __init__(self, fail: Exception | None = None):
++        self.fail = fail
++        self.calls = []
++
++    def __call__(self, query, params, max_records):
++        self.calls.append((query, params, max_records))
++        if self.fail:
++            raise self.fail
++        return ["name"], [{"name": "Hanbit"}][:max_records]
++
++
++# ---------------------------------------------------------------------------
++# 1. 마이그레이션
++# ---------------------------------------------------------------------------
++
++def test_fresh_database_has_the_glossary_and_cypher_column(store) -> None:
++    store._ensure_schema_tables()
++    conn = store._get_conn()
++    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
++    assert "ontology_glossary" in tables
++    columns = {r[1] for r in conn.execute("PRAGMA table_info(class_behaviors)")}
++    assert {"behavior_type", "cypher_template"} <= columns
++
++
++def test_legacy_behaviors_gain_an_empty_cypher_template(monkeypatch, tmp_path: Path) -> None:
++    from backend.src.modules.agent_session import session_store as mod
++
++    db_path = tmp_path / "legacy.db"
++    legacy = sqlite3.connect(str(db_path))
++    legacy.executescript(
++        """
++        CREATE TABLE ontology_schemas (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
++            description TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
++        CREATE TABLE class_behaviors (schema_id TEXT NOT NULL, class_name TEXT NOT NULL,
++            behavior_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
++            parameters TEXT NOT NULL DEFAULT '[]', sql_template TEXT NOT NULL,
++            output_columns TEXT NOT NULL DEFAULT '[]', result_kind TEXT NOT NULL DEFAULT 'rows',
++            max_rows INTEGER NOT NULL DEFAULT 200, golden_question TEXT NOT NULL DEFAULT '',
++            verified_at REAL, verify_row_count INTEGER NOT NULL DEFAULT -1,
++            created_at REAL NOT NULL, updated_at REAL NOT NULL,
++            PRIMARY KEY (schema_id, class_name, behavior_name));
++        INSERT INTO ontology_schemas VALUES ('s1', '레거시', '', 0, 0);
++        INSERT INTO class_behaviors (schema_id, class_name, behavior_name, sql_template,
++            created_at, updated_at) VALUES ('s1', 'Order', 'recent', 'SELECT 1', 0, 0);
++        """
++    )
++    legacy.commit()
++    legacy.close()
++    monkeypatch.setattr(mod, "_DB_PATH", db_path)
++    monkeypatch.setattr(mod, "_local", type(mod._local)())
++    mod._ensure_schema_tables()
++    mod._ensure_schema_tables()  # 멱등
++    (behavior,) = mod.list_behaviors_for_schema("s1")
++    assert behavior["behavior_type"] == "sql" and behavior["cypher_template"] == ""
++    assert "certified" not in behavior  # 용어집 행이 없으면 키도 없다
++    mod._get_conn().close()
++
++
++# ---------------------------------------------------------------------------
++# 2. 동의어
++# ---------------------------------------------------------------------------
++
++def test_synonyms_live_in_the_glossary_not_in_the_property_json(store, scm) -> None:
++    raw = store._get_conn().execute(
++        "SELECT properties FROM schema_classes WHERE class_name = 'Supplier'").fetchone()[0]
++    assert "synonyms" not in raw
++    schema = store.get_schema(scm["id"])
++    supplier = next(c for c in schema["classes"] if c["class_name"] == "Supplier")
++    assert supplier["synonyms"] == ["공급사", "vendor"]  # 대소문자 중복·빈 값은 빠진다
++    assert supplier["certified"] is False
++    country = next(p for p in supplier["properties"] if p["name"] == "country")
++    assert country["synonyms"] == ["소재국", "nation"]
++    listed = next(c for c in store.list_schemas()[0]["classes"] if c["class_name"] == "Supplier")
++    assert listed["synonyms"] == ["공급사", "vendor"]
++    assert "synonyms" not in next(c for c in store.list_classes_for_schema(scm["id"])
++                                  if c["class_name"] == "PurchaseOrder")
++
++
++def test_schemas_without_a_glossary_keep_their_shape(store) -> None:
++    schema = store.create_schema("영업")
++    store.add_class_to_schema(schema["id"], "SalesOrder", "주문", '[{"name": "so_no", "type": "string"}]')
++    (cls,) = store.get_schema(schema["id"])["classes"]
++    assert cls == {"class_name": "SalesOrder", "description": "주문",
++                   "properties": [{"name": "so_no", "type": "string"}], "binding_kind": "materialized"}
++
++
++def test_resaving_properties_without_synonyms_keeps_them(store, scm) -> None:
++    # 화면이 속성 목록을 통째로 다시 보낸다 — 동의어 칸 없이.
++    plain = [{k: v for k, v in p.items() if k != "synonyms"} for p in PROPS]
++    store.add_class_to_schema(scm["id"], "Supplier", "협력사 (ERP)", json.dumps(plain, ensure_ascii=False))
++    supplier = next(c for c in store.get_schema(scm["id"])["classes"] if c["class_name"] == "Supplier")
++    assert supplier["synonyms"] == ["공급사", "vendor"]
++    country = next(p for p in supplier["properties"] if p["name"] == "country")
++    assert country["synonyms"] == ["소재국", "nation"]
++
++
++def test_schema_create_class_tool_takes_synonyms(store, scm) -> None:
++    result = json.loads(tools.schema_create_class("Supplier", "", "[]", "공급망", "공급업체, supplier"))
++    assert result["class"]["synonyms"] == ["공급업체", "supplier"]
++    supplier = next(c for c in store.get_schema(scm["id"])["classes"] if c["class_name"] == "Supplier")
++    assert supplier["synonyms"] == ["공급업체", "supplier"]
++    assert supplier["description"] == "협력사 (ERP)"  # 빈 설명은 그대로 둔다
++
++
++def test_glossary_set_validates_the_element(store, scm) -> None:
++    ok = json.loads(tools.glossary_set("property", "Supplier", "country", '["원산국"]', "공급망"))
++    assert ok["entries"][0]["synonyms"] == ["원산국"]
++    missing = json.loads(tools.glossary_set("property", "Supplier", "nope", "[]", "공급망"))
++    assert "nope" in missing["error"] and "country" in missing["properties"]
++    bad_kind = json.loads(tools.glossary_set("table", "Supplier", "", "[]", "공급망"))
++    assert "kind" in bad_kind["error"]
++    rel = json.loads(tools.glossary_set("relationship", "PurchaseOrder", "ORDERED_FROM", '["거래처"]', "공급망"))
++    assert rel["entries"][0]["key"] == "ORDERED_FROM:PurchaseOrder:Supplier"
++    (relationship,) = store.get_schema(scm["id"])["relationships"]
++    assert relationship["synonyms"] == ["거래처"]
++
++
++# ---------------------------------------------------------------------------
++# 3. 인증
++# ---------------------------------------------------------------------------
++
++def test_certify_and_uncertify_record_who_and_when(store, scm) -> None:
++    result = json.loads(tools.glossary_certify("class", "Supplier", "", True, "김민지", "공급망"))
++    entry = result["entries"][0]
++    assert entry["certified"] is True and entry["certified_by"] == "김민지" and entry["certified_at"]
++    result = json.loads(tools.glossary_certify("class", "Supplier", "", False, "", "공급망"))
++    assert result["entries"][0]["certified"] is False and result["entries"][0]["certified_at"] is None
++
++
++def test_definition_change_revokes_only_that_element(store, scm) -> None:
++    for kind, name in (("class", ""), ("property", "country"), ("property", "supplier_id")):
++        tools.glossary_certify(kind, "Supplier", name, True, "김", "공급망")
++    # 같은 정의로 다시 저장 — 인증은 그대로다.
++    store.add_class_to_schema(scm["id"], "Supplier", "협력사 (ERP)", json.dumps(PROPS, ensure_ascii=False))
++    supplier = next(c for c in store.get_schema(scm["id"])["classes"] if c["class_name"] == "Supplier")
++    assert supplier["certified"] is True
++    # 국가 속성의 설명만 바꾼다.
++    changed = [dict(p, description="소재 국가") if p["name"] == "country" else p for p in PROPS]
++    store.add_class_to_schema(scm["id"], "Supplier", "협력사 (ERP)", json.dumps(changed, ensure_ascii=False))
++    supplier = next(c for c in store.get_schema(scm["id"])["classes"] if c["class_name"] == "Supplier")
++    props = {p["name"]: p for p in supplier["properties"]}
++    assert supplier["certified"] is True and props["supplier_id"]["certified"] is True
++    assert props["country"]["certified"] is False and "바뀌어" in props["country"]["certification_note"]
++    # 클래스 설명을 바꾸면 클래스 인증이 풀린다.
++    store.add_class_to_schema(scm["id"], "Supplier", "협력 업체")
++    supplier = next(c for c in store.get_schema(scm["id"])["classes"] if c["class_name"] == "Supplier")
++    assert supplier["certified"] is False
++
++
++def test_certification_fields_in_property_json_are_ignored(store, scm) -> None:
++    sneaky = [dict(PROPS[0], certified=True, certified_by="agent")]
++    store.add_class_to_schema(scm["id"], "Supplier", "협력사 (ERP)", json.dumps(sneaky, ensure_ascii=False))
++    supplier = next(c for c in store.get_schema(scm["id"])["classes"] if c["class_name"] == "Supplier")
++    assert "certified" not in supplier["properties"][0]
++
++
++def test_glossary_follows_rename_and_delete(store, scm) -> None:
++    tools.glossary_certify("property", "Supplier", "country", True, "김", "공급망")
++    store.rename_class_in_all_schemas("Supplier", "Vendor")
++    keys = {(e["kind"], e["key"]) for e in store.list_glossary(scm["id"])}
++    assert ("class", "Vendor") in keys and ("property", "Vendor.country") in keys
++    assert ("relationship", "ORDERED_FROM:PurchaseOrder:Vendor") not in keys  # 행이 없던 것은 생기지 않는다
++    store.remove_class_from_all_schemas("Vendor")
++    assert not [e for e in store.list_glossary(scm["id"]) if e["key"].startswith("Vendor")]
++
++
++def test_glossary_list_reports_aggregate_certification(store, scm) -> None:
++    tools.glossary_certify("class", "Supplier", "", True, "김", "공급망")
++    payload = json.loads(tools.glossary_list("공급망"))
++    classes = {c["class"]: c["certification"] for c in payload["schemas"][0]["classes"]}
++    assert classes == {"Supplier": "partial", "PurchaseOrder": "pending"}
++    for name in ("supplier_id", "country"):
++        tools.glossary_certify("property", "Supplier", name, True, "김", "공급망")
++    payload = json.loads(tools.glossary_list("공급망"))
++    assert {c["class"]: c["certification"] for c in payload["schemas"][0]["classes"]}["Supplier"] == "certified"
++
++
++# ---------------------------------------------------------------------------
++# 4. Cypher behavior (빌드 도구)
++# ---------------------------------------------------------------------------
++
++def test_cypher_behavior_is_smoke_run_and_saved_without_a_binding(store, scm, monkeypatch) -> None:
++    runner = Runner()
++    monkeypatch.setattr(cb, "bolt_rows", runner)
++    result = json.loads(tools.behavior_create(
++        "Supplier", "low_tier_suppliers", "차수 이하 협력사", parameters=json.dumps(PARAMS),
++        schema_name="공급망", cypher_template=TEMPLATE, synonyms='["주요 협력사"]',
++        golden_question="2차 이하 협력사는?"))
++    assert result["status"] == "ok" and result["smoke_test"] == "passed"
++    assert result["behavior"]["behavior_type"] == "cypher"
++    query, params, max_records = runner.calls[0]
++    assert params == {"max_tier": 2} and max_records == 2 and query.endswith("LIMIT 2")
++    saved = store.get_behavior(scm["id"], "Supplier", "low_tier_suppliers")
++    assert saved["behavior_type"] == "cypher" and saved["cypher_template"] == TEMPLATE
++    assert saved["sql_template"] == "" and saved["verified_at"] and saved["synonyms"] == ["주요 협력사"]
++
++
++def test_write_template_is_rejected_and_not_saved(store, scm, monkeypatch) -> None:
++    runner = Runner()
++    monkeypatch.setattr(cb, "bolt_rows", runner)
++    result = json.loads(tools.behavior_create(
++        "Supplier", "evil_behavior", schema_name="공급망",
++        cypher_template="MATCH (s:Supplier) SET s.tier = 0 RETURN s"))
++    assert "읽기 전용" in result["error"] and runner.calls == []
++    assert store.get_behavior(scm["id"], "Supplier", "evil_behavior") is None
++
++
++def test_smoke_run_failure_is_not_saved(store, scm, monkeypatch) -> None:
++    monkeypatch.setattr(cb, "bolt_rows", Runner(fail=RuntimeError("Unknown function 'nope'")))
++    result = json.loads(tools.behavior_create(
++        "Supplier", "broken_metric", parameters=json.dumps(PARAMS), schema_name="공급망",
++        cypher_template=TEMPLATE))
++    assert "저장하지 않았습니다" in result["error"] and "nope" in result["detail"]
++    assert store.get_behavior(scm["id"], "Supplier", "broken_metric") is None
++
++
++def test_both_templates_at_once_is_an_error(store, scm) -> None:
++    result = json.loads(tools.behavior_create("Supplier", "both_kinds", sql_template="SELECT 1",
++                                              schema_name="공급망", cypher_template=TEMPLATE))
++    assert "하나만" in result["error"]
++
++
++def test_required_parameter_without_default_skips_the_smoke_run(store, scm, monkeypatch) -> None:
++    runner = Runner()
++    monkeypatch.setattr(cb, "bolt_rows", runner)
++    result = json.loads(tools.behavior_create(
++        "Supplier", "by_country", parameters='[{"name": "c", "type": "string"}]', schema_name="공급망",
++        cypher_template="MATCH (s:Supplier) WHERE s.country = $c RETURN s.name AS name"))
++    assert result["smoke_test"] == "skipped" and "c" in result["smoke_skipped_reason"]
++    assert runner.calls == []
++
++
++def test_behavior_invoke_runs_cypher_behaviors_over_bolt(store, scm, monkeypatch) -> None:
++    runner = Runner()
++    monkeypatch.setattr(cb, "bolt_rows", runner)
++    tools.behavior_create("Supplier", "low_tier_suppliers", parameters=json.dumps(PARAMS),
++                          schema_name="공급망", cypher_template=TEMPLATE)
++    result = json.loads(tools.behavior_invoke("Supplier", "low_tier_suppliers", '{"max_tier": 1}'))
++    assert result["status"] == "ok" and result["behavior_type"] == "cypher"
++    assert result["rows"] == [{"name": "Hanbit"}] and runner.calls[-1][1] == {"max_tier": 1}
++    bad = json.loads(tools.behavior_invoke("Supplier", "low_tier_suppliers", '{"max_tier": "x"}'))
++    assert "integer" in bad["error"]
++
++
++def test_changing_a_certified_behavior_template_revokes_it(store, scm, monkeypatch) -> None:
++    monkeypatch.setattr(cb, "bolt_rows", Runner())
++    tools.behavior_create("Supplier", "low_tier_suppliers", parameters=json.dumps(PARAMS),
++                          schema_name="공급망", cypher_template=TEMPLATE)
++    tools.glossary_certify("behavior", "Supplier", "low_tier_suppliers", True, "김", "공급망")
++    assert store.get_behavior(scm["id"], "Supplier", "low_tier_suppliers")["certified"] is True
++    tools.behavior_create("Supplier", "low_tier_suppliers", parameters=json.dumps(PARAMS),
++                          schema_name="공급망", cypher_template=TEMPLATE + " LIMIT 5")
++    assert store.get_behavior(scm["id"], "Supplier", "low_tier_suppliers")["certified"] is False
++    tools.behavior_delete("Supplier", "low_tier_suppliers", "공급망")
++    assert not [e for e in store.list_glossary(scm["id"]) if e["kind"] == "behavior"]
++
++
++def test_schema_surfaces_show_glossary_and_graph_behaviors(store, scm, monkeypatch) -> None:
++    monkeypatch.setattr(cb, "bolt_rows", Runner())
++    tools.behavior_create("Supplier", "low_tier_suppliers", parameters=json.dumps(PARAMS),
++                          schema_name="공급망", cypher_template=TEMPLATE)
++    tools.glossary_certify("behavior", "Supplier", "low_tier_suppliers", True, "김", "공급망")
++    payload = json.loads(tools.schema_get())
++    supplier = next(c for c in payload["classes"] if c["name"] == "Supplier")
++    assert supplier["synonyms"] == ["공급사", "vendor"]
++    (behavior,) = supplier["behaviors"]
++    assert behavior["behavior_type"] == "cypher" and behavior["certified"] is True
++    assert "cypher_template" not in behavior and TEMPLATE not in json.dumps(payload, ensure_ascii=False)
++    listing = json.loads(tools.behavior_list())
++    assert listing["graph_classes"][0]["behaviors"][0]["name"] == "low_tier_suppliers"
++
++    from backend.src.modules.ontology_mcp import adapters
++
++    mcp_view = adapters.ontology_get_schema(None)
++    supplier = next(c for c in mcp_view["classes"] if c["name"] == "Supplier")
++    assert supplier["behaviors"][0]["certified"] is True
++    grouped = adapters.ontology_get_schema("공급망")
++    country = next(p for c in grouped["classes"] if c["class_name"] == "Supplier"
++                   for p in c["properties"] if p["name"] == "country")
++    assert country["synonyms"] == ["소재국", "nation"]
++
++
++# ---------------------------------------------------------------------------
++# 5. 발행
++# ---------------------------------------------------------------------------
++
++class FakeSession:
++    def __init__(self) -> None:
++        self.calls: list[tuple[str, dict]] = []
++
++    def run(self, query, params=None):
++        self.calls.append((query, dict(params or {})))
++        return []
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++
++class FakeDriver:
++    def __init__(self, session: FakeSession) -> None:
++        self._session = session
++
++    def session(self, **kwargs):
++        return self._session
++
++
++def test_publish_carries_glossary_and_hangs_cypher_behaviors_on_the_class(store, scm, monkeypatch) -> None:
++    monkeypatch.setattr(cb, "bolt_rows", Runner())
++    tools.behavior_create("Supplier", "low_tier_suppliers", parameters=json.dumps(PARAMS),
++                          schema_name="공급망", cypher_template=TEMPLATE)
++    store.add_class_to_schema(scm["id"], "Order", "주문")
++    store.upsert_class_binding(scm["id"], "Order", datasource="erp", table_name="orders",
++                               key_columns=["order_id"])
++    store.upsert_class_behavior(scm["id"], "Order", "recent_orders", "SELECT * FROM orders")
++    tools.glossary_certify("class", "Supplier", "", True, "김", "공급망")
++    tools.glossary_certify("behavior", "Supplier", "low_tier_suppliers", True, "김", "공급망")
++
++    session = FakeSession()
++    monkeypatch.setattr(publish, "get_driver", lambda: FakeDriver(session))
++    from backend.src.modules.kinetic import client
++
++    monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
++    publish.publish(scm["id"])
++
++    class_write = next(p for q, p in session.calls if "CREATE (c:_OntologyClass" in q and p["class_name"] == "Supplier")
++    assert json.loads(class_write["synonyms"]) == ["공급사", "vendor"]
++    assert class_write["certified"] is True and class_write["certified_by"] == "김"
++    props = json.loads(class_write["properties"])
++    assert next(p for p in props if p["name"] == "country")["synonyms"] == ["소재국", "nation"]
++
++    behavior_writes = [(q, p) for q, p in session.calls if "HAS_BEHAVIOR" in q]
++    cypher = [(q, p) for q, p in behavior_writes if p["behavior_type"] == "cypher"]
++    sql = [(q, p) for q, p in behavior_writes if p["behavior_type"] == "sql"]
++    assert len(cypher) == 1 and len(sql) == 1
++    query, params = cypher[0]
++    assert "CREATE (c)-[:HAS_BEHAVIOR]->(h)" in query and "_OntologyBinding" not in query
++    assert params["cypher_template"] == TEMPLATE and params["certified"] is True
++    assert "CREATE (b)-[:HAS_BEHAVIOR]->(h)" in sql[0][0] and sql[0][1]["certified"] is False
++    rel_write = next(p for q, p in session.calls if "_OntologyRelationship" in q and "CREATE (r" in q)
++    assert json.loads(rel_write["synonyms"]) == [] and rel_write["certified"] is False
++
++
++# ---------------------------------------------------------------------------
++# 6. REST
++# ---------------------------------------------------------------------------
++
++def test_rest_certification_and_glossary_endpoints(store, scm, monkeypatch) -> None:
++    from backend.src.modules.ontology import api
++
++    body = api.CertificationBody(kind="property", class_name="Supplier", name="country", certified=True)
++    result = asyncio.run(api.set_certification_endpoint(scm["id"], body))
++    assert result["entries"][0]["certified_by"] == "Studio 사용자"
++    assert "published" not in result
++
++    published = []
++    monkeypatch.setattr(publish, "publish", lambda sid: published.append(sid) or {"status": "ok"})
++    body = api.CertificationBody(kind="class", class_name="Supplier", certified_by="박", publish=True)
++    result = asyncio.run(api.set_certification_endpoint(scm["id"], body))
++    assert result["published"] is True and published == [scm["id"]]
++
++    syn = asyncio.run(api.set_glossary_endpoint(
++        scm["id"], api.GlossaryBody(kind="class", class_name="PurchaseOrder", synonyms=["PO", "구매오더"])))
++    assert syn["entries"][0]["synonyms"] == ["PO", "구매오더"]
++    view = asyncio.run(api.get_glossary_endpoint(scm["id"]))
++    assert view["schema"] == "공급망"
++    assert {(e["kind"], e["key"]) for e in view["entries"]} >= {("class", "Supplier"), ("property", "Supplier.country")}
++    assert asyncio.run(api.get_glossary_endpoint("nope"))["error"]
+diff -ruN a/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py b/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py
+--- a/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py	2026-11-07 13:07:14
++++ b/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py	2026-11-07 13:39:24
+@@ -33,8 +33,9 @@
+     monkeypatch.delenv("MCP_ALLOW_DATASOURCE_EXPANSION", raising=False)
+     seen = {}
+ 
+-    def fake(question, mentions=None, schema_name="", drafts=None):
+-        seen.update(question=question, mentions=mentions, schema_name=schema_name, drafts=drafts)
++    def fake(question, mentions=None, schema_name="", drafts=None, certified_only=False):
++        seen.update(question=question, mentions=mentions, schema_name=schema_name, drafts=drafts,
++                    certified_only=certified_only)
+         return {"status": "answerable"}
+ 
+     monkeypatch.setattr(runtime_adapters, "check_answerable", fake)
+@@ -43,7 +44,9 @@
+     assert tool is not None
+     assert tool.fn("협력사 목록", ["협력사"], "") == {"status": "answerable"}
+     assert seen == {"question": "협력사 목록", "mentions": ["협력사"], "schema_name": "",
+-                    "drafts": adapters.draft_schemas}
++                    "drafts": adapters.draft_schemas, "certified_only": False}
++    assert tool.fn("협력사 목록", ["협력사"], "", True) == {"status": "answerable"}
++    assert seen["certified_only"] is True
+     # 스키마: mentions 는 문자열 배열이다 — 에이전트가 쉼표 문자열로 보내지 않게.
+     props = tool.parameters["properties"]
+     assert "question" in tool.parameters.get("required", [])
+diff -ruN a/backend/tests/modules/ontology_mcp/test_ontology_mcp.py b/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
+--- a/backend/tests/modules/ontology_mcp/test_ontology_mcp.py	2026-11-07 13:07:14
++++ b/backend/tests/modules/ontology_mcp/test_ontology_mcp.py	2026-11-07 13:39:24
+@@ -48,6 +48,8 @@
+         "ontology_get_schema",
+         # 답하기 전 검사 — 발행 레지스트리만 읽고, 이름 상수는 읽기 전용 Cypher(LIMIT 20)로 본다.
+         "ontology_check_answerable",
++        # 발행된 behavior(검증된 지표) 실행 — Cypher 는 읽기 전용 그래프 조회, SQL 은 확장 플래그 뒤.
++        "ontology_run_behavior",
+     }
+ 
+ 
+@@ -350,6 +352,7 @@
+         "ontology_list_schemas",
+         "ontology_get_schema",
+         "ontology_check_answerable",
++        "ontology_run_behavior",
+     )
+     for forbidden in {
+         "class_bind_datasource",
+@@ -539,6 +542,7 @@
+         "ontology_list_schemas",
+         "ontology_get_schema",
+         "ontology_check_answerable",
++        "ontology_run_behavior",
+     )
+     for forbidden in {
+         "build_strategy_recommend",
+diff -ruN a/backend/tests/modules/ontology_mcp/test_run_behavior_surface.py b/backend/tests/modules/ontology_mcp/test_run_behavior_surface.py
+--- a/backend/tests/modules/ontology_mcp/test_run_behavior_surface.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology_mcp/test_run_behavior_surface.py	2026-11-07 13:39:24
+@@ -0,0 +1,131 @@
++"""`ontology_run_behavior` 와 용어집 도구의 배선 — 세 경로(MCP 서버 · MCP 경유 답변 도구 · 내장 도구)와
++빌드 모드. 실행 자체는 `ontology_runtime/test_cypher_behavior.py` 가 본다.
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from backend.src.modules.agent_session import mcp_answer_tools as mat
++from backend.src.modules.ontology_mcp import runtime_adapters, server
++from backend.src.shared.kernel import settings as settings_mod
++
++
++@pytest.fixture
++def settings_reset():
++    settings_mod.get_settings.cache_clear()
++    yield
++    settings_mod.get_settings.cache_clear()
++
++
++def test_run_behavior_is_in_the_base_surface(monkeypatch, settings_reset) -> None:
++    assert "ontology_run_behavior" in server.TOOL_NAMES
++    assert "ontology_run_behavior" not in server.DATASOURCE_TOOL_NAMES
++    pytest.importorskip("mcp")
++    monkeypatch.setenv("MCP_ALLOW_DATASOURCE_EXPANSION", "false")
++    settings_mod.get_settings.cache_clear()
++    registered = {t.name for t in server.build_server()._tool_manager.list_tools()}
++    assert registered == set(server.TOOL_NAMES)
++
++
++def test_server_tool_passes_its_arguments(monkeypatch, settings_reset) -> None:
++    pytest.importorskip("mcp")
++    seen = {}
++
++    def fake(class_name, behavior_name, params=None, schema_name="", limit=0):
++        seen.update(class_name=class_name, behavior_name=behavior_name, params=params,
++                    schema_name=schema_name, limit=limit)
++        return {"status": "ok"}
++
++    monkeypatch.setattr(runtime_adapters, "run_behavior", fake)
++    tool = server.build_server()._tool_manager.get_tool("ontology_run_behavior")
++    assert tool.fn("Shipment", "late_shipments", {"min_days": 5}) == {"status": "ok"}
++    assert seen == {"class_name": "Shipment", "behavior_name": "late_shipments",
++                    "params": {"min_days": 5}, "schema_name": "", "limit": 0}
++    props = tool.parameters["properties"]
++    assert {"class_name", "behavior_name", "params"} <= set(props)
++    assert set(tool.parameters.get("required", [])) == {"class_name", "behavior_name"}
++
++
++def test_runtime_adapter_turns_failures_into_a_value(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import behavior_runtime
++
++    def boom(*a, **kw):
++        raise RuntimeError("bolt down")
++
++    monkeypatch.setattr(behavior_runtime, "run_published_behavior", boom)
++    assert "bolt down" in runtime_adapters.run_behavior("A", "b")["error"]
++
++
++def test_mcp_answer_wrapper_parses_params_and_calls_the_server(monkeypatch) -> None:
++    calls = []
++
++    class Client:
++        async def call(self, tool, **arguments):
++            calls.append((tool, arguments))
++            return {"status": "ok", "rows": []}
++
++    monkeypatch.setattr(mat, "get_client", lambda: Client())
++    payload = json.loads(mat.ontology_run_behavior("Shipment", "late_shipments", '{"min_days": 5}'))
++    assert payload["status"] == "ok"
++    assert calls == [("ontology_run_behavior", {"class_name": "Shipment", "behavior_name": "late_shipments",
++                                                "params": {"min_days": 5}, "schema_name": "", "limit": 0})]
++    bad = json.loads(mat.ontology_run_behavior("Shipment", "late_shipments", "{oops"))
++    assert "JSON" in bad["error"] and len(calls) == 1
++    # certified_only 는 켤 때만 서버로 간다.
++    mat.ontology_check_answerable("q", ["x"], "", True)
++    assert calls[-1] == ("ontology_check_answerable",
++                         {"question": "q", "mentions": ["x"], "schema_name": "", "certified_only": True})
++
++
++def test_both_answer_paths_hold_the_tool(monkeypatch, settings_reset) -> None:
++    from backend.src.modules.agent_session import service
++    from backend.src.modules.ontology import tools as ontology_tools
++
++    monkeypatch.setenv("ANSWER_TOOLS_VIA_MCP", "true")
++    monkeypatch.setattr(mat, "server_tool_names", lambda: list(server.TOOL_NAMES))
++    via_mcp = {t.__name__ for t in service.answer_mode_tools(include_datasource=False)}
++    assert "ontology_run_behavior" in via_mcp
++    names = [t.__name__ for t in mat.ALL_TOOLS]
++    assert names.index("ontology_run_behavior") == names.index("ontology_check_answerable") + 1
++
++    settings_mod.get_settings.cache_clear()
++    monkeypatch.setenv("ANSWER_TOOLS_VIA_MCP", "false")
++    builtin = service.answer_mode_tools(include_datasource=False)
++    tool = next(t for t in builtin if t.__name__ == "ontology_run_behavior")
++    assert tool is ontology_tools.ontology_run_behavior
++
++
++def test_builtin_tool_returns_json(monkeypatch) -> None:
++    from backend.src.modules.ontology import tools as ontology_tools
++    from backend.src.modules.ontology_runtime import behavior_runtime
++
++    monkeypatch.setattr(behavior_runtime, "run_published_behavior",
++                        lambda *a, **kw: {"status": "ok", "args": list(a)})
++    payload = json.loads(ontology_tools.ontology_run_behavior("Shipment", "late", '{"a": 1}'))
++    assert payload == {"status": "ok", "args": ["Shipment", "late", '{"a": 1}', "", 0]}
++
++
++def test_build_mode_gets_the_glossary_tools_and_answer_mode_does_not() -> None:
++    from backend.src.modules.agent_bridge_mcp.server import tools_for
++
++    build = {t.__name__ for t in tools_for("build")}
++    assert {"glossary_set", "glossary_certify", "glossary_list"} <= build
++    for mode in ("answer", "answer_nods", "brief_draft"):
++        assert not ({"glossary_set", "glossary_certify"} & {t.__name__ for t in tools_for(mode)}), mode
++
++
++def test_answer_skills_route_to_the_behavior_tool() -> None:
++    from backend.src.modules.agent_session.skill_registry import load_skill
++
++    for name in ("ontologic-agentic-rag", "ontology-answer"):
++        body = load_skill(name).body
++        assert "ontology_run_behavior" in body, name
++        assert "literals" in body and "certified" in body, name
++    build = load_skill("ontology-build")
++    assert "references/glossary-and-metrics.md" in build.body
++    reference = build.references["references/glossary-and-metrics.md"]
++    for needle in ("glossary_set", "glossary_certify", "cypher_template", "협력사", "vendor"):
++        assert needle in reference, needle
+diff -ruN a/backend/tests/modules/ontology_mcp/test_runtime_adapters.py b/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
+--- a/backend/tests/modules/ontology_mcp/test_runtime_adapters.py	2026-11-07 13:07:14
++++ b/backend/tests/modules/ontology_mcp/test_runtime_adapters.py	2026-11-07 13:39:24
+@@ -59,8 +59,8 @@
+ 
+ def test_datasource_tools_absent_by_default(expansion_off) -> None:
+     assert server.tool_names(False) == server.TOOL_NAMES
+-    # 기존 4개 + 답변 가능성 검사(발행 레지스트리만 읽는다). 데이터소스 도구는 여전히 없다.
+-    assert len(server.TOOL_NAMES) == 5
++    # 기존 4개 + 답변 가능성 검사 + 발행된 behavior 실행(SQL 은 이 플래그 뒤). 데이터소스 도구는 여전히 없다.
++    assert len(server.TOOL_NAMES) == 6
+     assert not set(server.DATASOURCE_TOOL_NAMES) & set(server.TOOL_NAMES)
+ 
+ 
+diff -ruN a/backend/tests/modules/ontology_runtime/test_cypher_behavior.py b/backend/tests/modules/ontology_runtime/test_cypher_behavior.py
+--- a/backend/tests/modules/ontology_runtime/test_cypher_behavior.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology_runtime/test_cypher_behavior.py	2026-11-07 13:37:24
+@@ -0,0 +1,247 @@
++"""Cypher behavior — 검증된 지표의 그래프판. 그래프 없이 가짜 실행기로 본다.
++
++지키는 것:
++
++1. 읽기 전용: 쓰기 절·프로시저 호출·USE·여러 문장·주석·카탈로그/레지스트리 라벨을 거부한다.
++2. 매개변수: 선언된 것만, 타입대로 바꿔 **Cypher 매개변수로** 넘긴다 — 템플릿 문자열은 그대로다.
++3. 행 수: max_rows·limit·DATASOURCE_MAX_ROWS 중 작은 값에서 자르고, 잘렸는지 안다.
++4. `ontology_run_behavior` 의 본체: 발행된 정의(그래프)로 돌고, SQL behavior 는 확장이 꺼지면 막힌다,
++   없는 이름이면 후보를 준다, 템플릿은 결과에 없다.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from backend.src.modules.ontology_runtime import behavior_runtime, cypher_behavior as cb
++from backend.src.modules.ontology_runtime import graph_schema
++from backend.src.shared.kernel import settings as settings_mod
++
++TEMPLATE = (
++    "MATCH (s:Shipment)-[:SHIPPED_BY]->(v:Supplier) WHERE s.delay_days > $min_days "
++    "AND v.name = $supplier RETURN s.shipment_no AS shipment, v.name AS supplier "
++    "ORDER BY s.delay_days DESC"
++)
++PARAMS = [
++    {"name": "min_days", "type": "integer", "default": 3},
++    {"name": "supplier", "type": "string", "required": False},
++]
++
++
++class Runner:
++    def __init__(self, rows=None):
++        self.rows = rows if rows is not None else [{"shipment": f"SHP-{i}"} for i in range(5)]
++        self.calls: list[tuple[str, dict, int]] = []
++
++    def __call__(self, query, params, max_records):
++        self.calls.append((query, dict(params), max_records))
++        return ["shipment"], self.rows[:max_records]
++
++
++@pytest.fixture(autouse=True)
++def _settings():
++    settings_mod.get_settings.cache_clear()
++    yield
++    settings_mod.get_settings.cache_clear()
++
++
++# ---------------------------------------------------------------------------
++# 1. 읽기 전용
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("template", [
++    "MATCH (n:Supplier) SET n.tier = 1 RETURN n",
++    "CREATE (n:Supplier {name: 'x'}) RETURN n",
++    "MERGE (n:Supplier {name: $x}) RETURN n",
++    "MATCH (n:Supplier) DETACH DELETE n RETURN count(*)",
++    "MATCH (n:Supplier) REMOVE n.tier RETURN n",
++    "MATCH (n:Supplier) CALL { WITH n RETURN n AS m } RETURN m",
++    "CALL db.labels() YIELD label RETURN label",
++    "LOAD CSV FROM 'file:///x' AS row RETURN row",
++    "MATCH (n:Supplier) FOREACH (x IN [1] | SET n.a = x) RETURN n",
++    "USE other MATCH (n) RETURN n",
++    "MATCH (n:Supplier) RETURN n; MATCH (m) DELETE m",
++    "MATCH (n:Supplier) RETURN n // comment",
++    "MATCH (n:Supplier) /* c */ RETURN n",
++    "MATCH (d:DataSource) RETURN d.password",
++    "MATCH (h:_OntologyBehavior) RETURN h.sql_template",
++    "MATCH (n) WHERE 'DataSource' IN labels(n) RETURN n",
++    "MATCH (n:Supplier) WHERE n.name = {{name}} RETURN n",
++    "MATCH (n:Supplier)",
++])
++def test_write_and_unsafe_templates_are_rejected(template) -> None:
++    with pytest.raises(cb.CypherBehaviorError):
++        cb.validate_template(template, [{"name": "x", "type": "string"}, {"name": "name", "type": "string"}])
++
++
++def test_undeclared_parameter_is_rejected() -> None:
++    with pytest.raises(cb.CypherBehaviorError, match="supplier"):
++        cb.validate_template(TEMPLATE, PARAMS[:1])
++
++
++def test_parameter_declaration_follows_the_sql_rules() -> None:
++    with pytest.raises(cb.CypherBehaviorError, match="지원하지 않는"):
++        cb.validate_template("MATCH (n) WHERE n.a = $a RETURN n", [{"name": "a", "type": "money"}])
++    with pytest.raises(cb.CypherBehaviorError, match="이름"):
++        cb.validate_template("MATCH (n) RETURN n", [{"name": "bad-name", "type": "string"}])
++
++
++def test_property_names_that_merely_contain_keywords_pass() -> None:
++    specs = cb.validate_template(
++        "MATCH (s:Shipment) WHERE s.created_at > $since AND s.settlement = $x "
++        "RETURN s.offset_days AS offset, s.reset_flag AS reset", [
++            {"name": "since", "type": "date", "default": "2026-01-01"},
++            {"name": "x", "type": "string", "default": "a"}])
++    assert set(specs) == {"since", "x"}
++
++
++# ---------------------------------------------------------------------------
++# 2. 매개변수
++# ---------------------------------------------------------------------------
++
++def test_values_are_bound_as_cypher_parameters_not_interpolated() -> None:
++    runner = Runner()
++    hostile = "x' }) DETACH DELETE n //"
++    outcome = cb.run(TEMPLATE, PARAMS, {"min_days": "5", "supplier": hostile}, runner=runner)
++    query, params, _ = runner.calls[0]
++    assert query.startswith(TEMPLATE)
++    assert hostile not in query and "5" not in query.replace("LIMIT", "")[:len(TEMPLATE)]
++    assert params == {"min_days": 5, "supplier": hostile}
++    assert outcome["arguments"] == {"min_days": 5, "supplier": hostile}
++
++
++def test_defaults_types_and_unknown_arguments() -> None:
++    assert cb.bind_parameters(PARAMS, {}) == {"min_days": 3, "supplier": None}
++    with pytest.raises(cb.CypherBehaviorError, match="integer"):
++        cb.bind_parameters(PARAMS, {"min_days": "three"})
++    with pytest.raises(cb.CypherBehaviorError, match="선언되지 않은 인자"):
++        cb.bind_parameters(PARAMS, {"limit": 1})
++    with pytest.raises(cb.CypherBehaviorError, match="필수"):
++        cb.bind_parameters([{"name": "who", "type": "string"}], {})
++    specs = [{"name": "s", "type": "enum", "enum": ["OPEN", "CLOSED"]},
++             {"name": "d", "type": "date"}, {"name": "ids", "type": "integer_list"},
++             {"name": "flag", "type": "boolean"}]
++    bound = cb.bind_parameters(specs, {"s": "OPEN", "d": "2026-11-07T10:00:00", "ids": ["1", 2],
++                                       "flag": "yes"})
++    assert bound == {"s": "OPEN", "d": "2026-11-07", "ids": [1, 2], "flag": True}
++    with pytest.raises(cb.CypherBehaviorError, match="허용되지 않은"):
++        cb.bind_parameters(specs, {"s": "PAID", "d": "2026-01-01", "ids": [1], "flag": True})
++    with pytest.raises(cb.CypherBehaviorError, match="배열"):
++        cb.bind_parameters(specs, {"s": "OPEN", "d": "2026-01-01", "ids": "1,2", "flag": True})
++
++
++def test_missing_defaults_decides_the_smoke_run() -> None:
++    assert cb.missing_defaults(PARAMS) == []
++    assert cb.missing_defaults([{"name": "who", "type": "string"}]) == ["who"]
++
++
++# ---------------------------------------------------------------------------
++# 3. 행 수
++# ---------------------------------------------------------------------------
++
++def test_row_cap_appends_limit_and_reports_truncation(monkeypatch) -> None:
++    monkeypatch.setenv("DATASOURCE_MAX_ROWS", "500")
++    runner = Runner()
++    outcome = cb.run(TEMPLATE, PARAMS, {}, max_rows=3, runner=runner)
++    query, _, max_records = runner.calls[0]
++    assert query.endswith(" LIMIT 4") and max_records == 4
++    assert outcome["row_count"] == 3 and outcome["truncated"] is True and outcome["limit"] == 3
++    small = cb.run(TEMPLATE, PARAMS, {}, max_rows=10, runner=Runner(rows=[{"shipment": "a"}]))
++    assert small["truncated"] is False and small["row_count"] == 1
++
++
++def test_template_with_its_own_limit_is_capped_client_side(monkeypatch) -> None:
++    monkeypatch.setenv("DATASOURCE_MAX_ROWS", "2")
++    runner = Runner()
++    template = "MATCH (s:Shipment) WITH s ORDER BY s.delay_days DESC LIMIT 10 RETURN s.shipment_no AS shipment"
++    outcome = cb.run(template, [], {}, max_rows=200, runner=runner)
++    query, _, max_records = runner.calls[0]
++    assert query == template and max_records == 3
++    assert outcome["row_count"] == 2 and outcome["truncated"] is True
++
++
++# ---------------------------------------------------------------------------
++# 4. 발행된 behavior 실행 (ontology_run_behavior)
++# ---------------------------------------------------------------------------
++
++def _published(kind="cypher", template=TEMPLATE, certified=True):
++    return {"schema_name": "공급망", "class_name": "Shipment", "name": "late_shipments",
++            "description": "늦은 선적", "behavior_type": kind, "parameters": PARAMS,
++            "template": template, "output_columns": [], "result_kind": "rows", "max_rows": 200,
++            "golden_question": "", **({"certified": True, "certified_by": "김"} if certified else {})}
++
++
++def test_run_published_cypher_behavior(monkeypatch) -> None:
++    monkeypatch.setattr(graph_schema, "get_behavior", lambda c, b, s=None: _published())
++    runner = Runner()
++    result = behavior_runtime.run_published_behavior(
++        "Shipment", "late_shipments", '{"min_days": 4}', runner=runner)
++    assert result["status"] == "ok" and result["certified"] is True and result["certified_by"] == "김"
++    assert result["behavior_type"] == "cypher" and result["row_count"] == 5
++    assert runner.calls[0][1] == {"min_days": 4, "supplier": None}
++    # 템플릿은 결과에 실리지 않는다.
++    assert TEMPLATE not in str(result) and "template" not in result
++
++
++def test_run_published_behavior_rejects_bad_arguments_with_the_declaration(monkeypatch) -> None:
++    monkeypatch.setattr(graph_schema, "get_behavior", lambda c, b, s=None: _published())
++    result = behavior_runtime.run_published_behavior("Shipment", "late_shipments", {"min_days": "x"},
++                                                     runner=Runner())
++    assert "integer" in result["error"] and result["parameters"] == PARAMS
++    bad_json = behavior_runtime.run_published_behavior("Shipment", "late_shipments", "[1]")
++    assert "params" in bad_json["error"]
++
++
++def test_a_tampered_registry_template_is_still_refused(monkeypatch) -> None:
++    monkeypatch.setattr(graph_schema, "get_behavior",
++                        lambda c, b, s=None: _published(template="MATCH (n) DETACH DELETE n RETURN 1"))
++    runner = Runner()
++    result = behavior_runtime.run_published_behavior("Shipment", "late_shipments", {}, runner=runner)
++    assert "읽기 전용" in result["error"] and runner.calls == []
++
++
++def test_unknown_behavior_lists_the_available_ones(monkeypatch) -> None:
++    monkeypatch.setattr(graph_schema, "get_behavior", lambda c, b, s=None: None)
++    monkeypatch.setattr(graph_schema, "list_class_behaviors",
++                        lambda c, s=None: [{"name": "late_shipments", "certified": True}])
++    result = behavior_runtime.run_published_behavior("Shipment", "nope")
++    assert "없습니다" in result["error"] and result["available"][0]["name"] == "late_shipments"
++
++
++def test_sql_behavior_needs_datasource_expansion(monkeypatch) -> None:
++    monkeypatch.setattr(graph_schema, "get_behavior",
++                        lambda c, b, s=None: _published(kind="sql", template="SELECT 1"))
++    monkeypatch.setenv("MCP_ALLOW_DATASOURCE_EXPANSION", "false")
++    settings_mod.get_settings.cache_clear()
++    result = behavior_runtime.run_published_behavior("Shipment", "late_shipments")
++    assert result["disabled"] is True and "MCP_ALLOW_DATASOURCE_EXPANSION" in result["error"]
++
++
++def test_ambiguous_behavior_is_not_guessed(monkeypatch) -> None:
++    def ambiguous(c, b, s=None):
++        raise graph_schema.AmbiguousClass(c, ["A", "B"])
++
++    monkeypatch.setattr(graph_schema, "get_behavior", ambiguous)
++    result = behavior_runtime.run_published_behavior("Shipment", "late_shipments")
++    assert result["ambiguous"] is True and result["schema_names"] == ["A", "B"]
++
++
++def test_get_behavior_reads_both_attachment_points(monkeypatch) -> None:
++    seen = []
++
++    def fake_read(cypher, params=None):
++        seen.append(cypher)
++        if "HAS_BINDING" in cypher:
++            return []
++        return [{"schema_name": "공급망", "name": "late_shipments", "description": "d",
++                 "behavior_type": "cypher", "parameters": '[{"name": "min_days", "type": "integer"}]',
++                 "cypher_template": TEMPLATE, "sql_template": None, "output_columns": None,
++                 "result_kind": None, "max_rows": 50, "golden_question": None,
++                 "certified": True, "certified_by": "김", "synonyms": '["지연 입고"]'}]
++
++    monkeypatch.setattr(graph_schema, "_read", fake_read)
++    behavior = graph_schema.get_behavior("Shipment", "late_shipments")
++    assert behavior["template"] == TEMPLATE and behavior["max_rows"] == 50
++    assert behavior["parameters"][0]["name"] == "min_days"
++    assert behavior["certified"] is True and behavior["synonyms"] == ["지연 입고"]
++    assert len(seen) == 2 and all("$class_name" in q and "$behavior_name" in q for q in seen)
+diff -ruN a/backend/tests/modules/ontology_runtime/test_glossary_answerability.py b/backend/tests/modules/ontology_runtime/test_glossary_answerability.py
+--- a/backend/tests/modules/ontology_runtime/test_glossary_answerability.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology_runtime/test_glossary_answerability.py	2026-11-07 14:00:20
+@@ -0,0 +1,473 @@
++"""`ontology_check_answerable` 의 0006 확장 — 동의어 · 인증 · 리터럴 확인 · behavior 경로.
++
++예제 온톨로지와 가짜(레지스트리·인스턴스 확인)는 `test_answerability.py` 의 것을 그대로 쓴다. 여기서
++더하는 가짜는 리터럴 확인(`literal` · `distinct`)뿐이다 — 그래프는 열지 않는다.
++
++지키는 것:
++
++1. 동의어(한국어·영어)로 클래스·속성·behavior 에 닿고, 그 일치의 signal 은 "synonym" 이다.
++2. 일치마다 certified 가 실리고, certified_only(인자·환경변수)면 인증 안 된 용어만 닿은 말은 덮이지
++   않는다 — 끄는 쪽은 인자가 아니라 배포다.
++3. 필터 값: 같은 값 → exact, 대소문자만 다름 → case_variant, 가까운 값 → near_miss(되묻기),
++   없는 값 → not_found(부분 답), 다른 클래스의 속성에만 있음 → found_in(되묻기), 예산 → unchecked.
++   모델이 적어 둔 값(설명 "OPEN/CLOSED/ON_HOLD")은 지금 행이 없어도 documented(답할 수 있다)이고,
++   가까운 값도 적어 둔 값까지 본다.
++4. 골든 퀘스천·동의어가 behavior 를 가리키면 route 가 behavior 이고 `behavior` 가 그 이름이다.
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from backend.src.modules.ontology_runtime import answerability as A
++
++from .test_answerability import (
++    SCHEMA,
++    FakeProber,
++    FakeRegistry,
++    NoEmbedding,
++    _models,
++    _snapshot,
++)
++
++VALUES = {
++    ("PurchaseOrder", "status"): ["OPEN", "CLOSED", "ON_HOLD"],
++    ("SalesOrder", "status"): ["NEW", "SHIPPED"],
++}
++
++
++class LiteralProber(FakeProber):
++    """`graph_schema.probe_literal` · `distinct_values` 와 같은 규칙의 가짜."""
++
++    def __init__(self, values=None, **kw):
++        super().__init__(**kw)
++        self.values = VALUES if values is None else values
++        self.literal_calls: list[tuple] = []
++
++    def literal(self, label, prop, value, limit):
++        self.literal_calls.append(("literal", label, prop, value))
++        return [v for v in self.values.get((label, prop), [])
++                if v == value or v.strip().lower() == value.strip().lower()][:limit]
++
++    def distinct(self, label, prop, limit):
++        self.literal_calls.append(("distinct", label, prop))
++        return list(self.values.get((label, prop), []))[:limit]
++
++
++def _glossary_snapshot(extra=None) -> dict:
++    snapshot = _snapshot()
++    for cls in snapshot["classes"]:
++        if cls["class_name"] == "Supplier":
++            cls["synonyms"] = ["공급사", "공급업체", "supplier", "vendor"]
++            cls["certified"] = True
++            for prop in cls["properties"]:
++                if prop["name"] == "country":
++                    prop["synonyms"] = ["소재국", "nation"]
++        if cls["class_name"] == "PurchaseOrder":
++            cls["certified"] = True
++            for prop in cls["properties"]:
++                if prop["name"] == "status":
++                    prop["certified"] = True
++        if cls["class_name"] == "Shipment":
++            cls["behaviors"] = [{
++                "name": "late_shipments", "description": "지연 일수가 기준을 넘은 입고 선적",
++                "golden_question": "기준보다 늦어진 입고 선적 목록은?",
++                "behavior_type": "cypher", "certified": True,
++                "synonyms": ["지연 입고", "late shipments"],
++            }]
++    if extra:
++        extra(snapshot)
++    return snapshot
++
++
++_VERSION = iter(range(100, 10_000))
++
++
++def check(question, mentions=None, **kw):
++    kw.setdefault("registry", FakeRegistry(models=_models(published_at=float(next(_VERSION))),
++                                           snapshot=_glossary_snapshot()))
++    kw.setdefault("prober", LiteralProber())
++    kw.setdefault("embedder", NoEmbedding())
++    return A.check_answerable(question, mentions, **kw)
++
++
++def _mention(result, text):
++    return next(m for m in result["mentions"] if m["text"] == text)
++
++
++@pytest.fixture(autouse=True)
++def _fresh(monkeypatch: pytest.MonkeyPatch):
++    for name in ("ANSWERABILITY_COVER", "ANSWERABILITY_PROBE_MAX", "ANSWERABILITY_PROBE_BUDGET_SEC",
++                 "ANSWERABILITY_GOLDEN_MIN", "ANSWERABILITY_EMBEDDINGS", "ANSWERABILITY_CERTIFIED_ONLY"):
++        monkeypatch.delenv(name, raising=False)
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++# ---------------------------------------------------------------------------
++# 1. 동의어
++# ---------------------------------------------------------------------------
++
++def test_korean_synonym_reaches_the_class_with_signal_synonym() -> None:
++    result = check("공급사별 발주 금액은?", ["공급사", "발주 금액"])
++    assert result["status"] == "answerable"
++    top = _mention(result, "공급사")["matches"][0]
++    assert (top["class"], top["name"], top["signal"]) == ("Supplier", "Supplier", "synonym")
++    assert top["score"] == 1.0
++    assert result["path"] == ["Supplier", "PurchaseOrder"]
++
++
++def test_english_synonym_reaches_the_class() -> None:
++    result = check("Which vendors have open purchase orders?", ["vendors", "open purchase orders"])
++    assert result["status"] == "answerable"
++    top = _mention(result, "vendors")["matches"][0]
++    # 'vendor' 는 Shipment.vendor_code 에도 어휘로 닿는다 — 용어집의 동의어가 클래스를 앞세운다.
++    assert (top["class"], top["type"], top["signal"]) == ("Supplier", "class", "synonym")
++
++
++def test_without_the_glossary_the_same_word_is_not_covered() -> None:
++    plain = check("공급사 목록", ["공급사"],
++                  registry=FakeRegistry(models=_models(published_at=float(next(_VERSION)))))
++    assert plain["status"] == "not_yet_answerable"
++    assert check("공급사 목록", ["공급사"])["status"] == "answerable"
++
++
++def test_property_synonym_and_class_synonym_compose() -> None:
++    result = check("공급업체 소재국", ["공급업체", "소재국"])
++    assert result["status"] == "answerable"
++    match = _mention(result, "소재국")["matches"][0]
++    assert (match["class"], match["name"], match["signal"]) == ("Supplier", "country", "synonym")
++    # "공급사 국가" — 클래스 동의어 + 속성 용어도 표면이다.
++    composed = check("공급사 국가", ["공급사 국가"])
++    match = _mention(composed, "공급사 국가")["matches"][0]
++    assert (match["class"], match["name"]) == ("Supplier", "country")
++
++
++def test_lexical_beats_synonym_label_when_the_name_itself_matches() -> None:
++    result = check("협력사 목록", ["협력사"])
++    top = _mention(result, "협력사")["matches"][0]
++    assert (top["class"], top["signal"]) == ("Supplier", "lexical")
++
++
++def test_index_builds_synonym_surfaces_only_from_the_glossary() -> None:
++    index = A.build_index(_models(), _glossary_snapshot())
++    supplier = next(t for t in index.terms if t.type == "class" and t.name == "Supplier")
++    assert {s.raw for s, _ in supplier.synonyms} == {"공급사", "공급업체", "supplier", "vendor"}
++    item = next(t for t in index.terms if t.type == "class" and t.name == "Item")
++    assert item.synonyms == []
++
++
++# ---------------------------------------------------------------------------
++# 2. 인증
++# ---------------------------------------------------------------------------
++
++def test_every_match_reports_certification() -> None:
++    result = check("협력사 국가", ["협력사", "국가"])
++    assert _mention(result, "협력사")["matches"][0]["certified"] is True
++    country = [m for m in _mention(result, "국가")["matches"] if m["name"] == "country"]
++    assert country and all(m["certified"] is False for m in country)
++    assert result["certified_only"] is False
++    assert result["status"] == "answerable"
++
++
++def test_certified_only_treats_uncertified_matches_as_uncovered() -> None:
++    result = check("협력사 국가", ["협력사", "국가"], certified_only=True)
++    assert result["certified_only"] is True
++    assert result["status"] == "partially_answerable"
++    assert [u["text"] for u in result["uncovered"]] == ["국가"]
++    assert result["uncertified"] == ["국가"]
++    assert "certified_only" in result["reason"]
++    # 인증된 클래스는 그대로 덮인다.
++    assert _mention(result, "협력사")["covered"] is True
++
++
++def test_certified_only_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("ANSWERABILITY_CERTIFIED_ONLY", "true")
++    result = check("판매 주문 수량", ["판매 주문", "수량"])
++    assert result["certified_only"] is True
++    assert result["status"] == "not_yet_answerable"
++    assert set(result["uncertified"]) == {"판매 주문", "수량"}
++    # 호출자의 False 는 배포의 강제를 풀지 못한다(인자는 켜기만 한다).
++    from backend.src.modules.ontology_mcp import runtime_adapters
++
++    monkeypatch.setattr(A, "GraphRegistry", lambda: FakeRegistry(
++        models=_models(published_at=float(next(_VERSION))), snapshot=_glossary_snapshot()))
++    monkeypatch.setattr(A, "GraphProber", lambda: LiteralProber())
++    monkeypatch.setattr(A, "DefaultEmbedder", lambda: NoEmbedding())
++    via_adapter = runtime_adapters.check_answerable("판매 주문 수량", ["판매 주문", "수량"],
++                                                    certified_only=False)
++    assert via_adapter["certified_only"] is True
++
++
++def test_certified_only_needs_a_certified_behavior_for_the_golden_shortcut() -> None:
++    def uncertify(snapshot):
++        for cls in snapshot["classes"]:
++            for behavior in cls.get("behaviors") or []:
++                behavior["certified"] = False
++
++    registry = FakeRegistry(models=_models(published_at=float(next(_VERSION))),
++                            snapshot=_glossary_snapshot(uncertify))
++    loose = check("기준보다 늦어진 입고 선적 목록은?", registry=registry)
++    assert loose["route"] == "behavior"
++    assert loose["golden_match"]["certified"] is False
++    strict = check("기준보다 늦어진 입고 선적 목록은?", registry=registry, certified_only=True)
++    assert strict["route"] != "behavior"
++    assert strict["behavior"] is None
++
++
++def test_instance_in_an_uncertified_class_is_not_covered_in_certified_only() -> None:
++    result = check("Hanbit 고객의 주문", ["C-7"], certified_only=True)
++    entry = _mention(result, "C-7")
++    assert entry["instance"]["class"] == "Customer"
++    assert entry["covered"] is False and result["uncertified"] == ["C-7"]
++
++
++# ---------------------------------------------------------------------------
++# 3. 리터럴 확인
++# ---------------------------------------------------------------------------
++
++def test_exact_literal_on_the_named_property() -> None:
++    prober = LiteralProber()
++    result = check("OPEN 상태인 발주의 협력사", ["OPEN", "발주", "협력사"], prober=prober)
++    assert result["status"] == "answerable"
++    (literal,) = result["literals"]
++    assert (literal["text"], literal["class"], literal["property"], literal["status"]) == (
++        "OPEN", "PurchaseOrder", "status", "exact")
++    assert literal["certified"] is True
++    # 정확히 맞으면 한 번으로 끝난다 — 값 목록(DISTINCT)은 읽지 않는다.
++    assert prober.literal_calls == [("literal", "PurchaseOrder", "status", "OPEN")]
++    assert result["scorer"]["literal_probes"] == 1
++
++
++def test_case_variant_suggests_the_stored_spelling() -> None:
++    result = check("open 발주", ["open", "발주"])
++    (literal,) = result["literals"]
++    assert literal["status"] == "case_variant" and literal["suggestions"] == ["OPEN"]
++    assert literal["kind"] == "known_value"
++    assert result["status"] == "answerable"
++
++
++def test_near_miss_asks_for_clarification_with_suggestions() -> None:
++    result = check("상태가 CLOSD 인 발주", ["발주", "상태", "CLOSD"])
++    assert result["status"] == "needs_clarification"
++    (literal,) = result["literals"]
++    assert literal["status"] == "near_miss" and literal["suggestions"] == ["CLOSED"]
++    assert "CLOSED" in result["reason"]
++    assert _mention(result, "CLOSD")["literal"]["suggestions"] == ["CLOSED"]
++
++
++def test_not_found_makes_the_answer_partial_and_lists_real_values() -> None:
++    result = check("상태가 PAID 인 발주", ["발주", "상태", "PAID"])
++    assert result["status"] == "partially_answerable"
++    (literal,) = result["literals"]
++    assert literal["status"] == "not_found"
++    assert literal["values"] == ["OPEN", "CLOSED", "ON_HOLD"]
++    assert "PAID" in result["reason"]
++    # 없는 값은 '온톨로지에 없는 용어'가 아니다.
++    assert all(u["text"] != "PAID" for u in result["uncovered"])
++
++
++def test_documented_value_without_rows_is_still_answerable() -> None:
++    # 설명이 "상태 OPEN/CLOSED/ON_HOLD" 인데 지금 데이터는 OPEN 뿐 — ON_HOLD 는 틀린 값이 아니다(답은 0건).
++    only_open = {("PurchaseOrder", "status"): ["OPEN"]}
++    prober = LiteralProber(values=only_open)
++    result = check("상태가 ON_HOLD 인 발주", ["발주", "상태", "ON_HOLD"], prober=prober)
++    assert result["status"] == "answerable"
++    (literal,) = result["literals"]
++    assert (literal["class"], literal["property"], literal["status"]) == ("PurchaseOrder", "status", "documented")
++    # 적어 둔 값이면 값 목록(DISTINCT)까지 읽지 않는다.
++    assert ("distinct", "PurchaseOrder", "status") not in prober.literal_calls
++    lower = check("상태가 on_hold 인 발주", ["발주", "상태", "on_hold"], prober=LiteralProber(values=only_open))
++    assert lower["literals"][0]["status"] == "case_variant" and lower["literals"][0]["suggestions"] == ["ON_HOLD"]
++
++
++def test_near_miss_also_looks_at_documented_values() -> None:
++    only_open = {("PurchaseOrder", "status"): ["OPEN"]}
++    result = check("상태가 CLOSD 인 발주", ["발주", "상태", "CLOSD"], prober=LiteralProber(values=only_open))
++    assert result["status"] == "needs_clarification"
++    assert result["literals"][0]["suggestions"] == ["CLOSED"]
++    # 행이 하나도 없어도 적어 둔 값과 가까우면 되묻는다. 멀면 '확인 못 함'이다.
++    empty = check("상태가 CLOSD 인 발주", ["발주", "상태", "CLOSD"], prober=LiteralProber(values={}))
++    assert empty["literals"][0]["status"] == "near_miss"
++
++
++def _materialized():
++    def drop_virtual(snapshot):
++        snapshot["classes"] = [c for c in snapshot["classes"] if c["binding_kind"] != "virtual"]
++    return FakeRegistry(models=_models(published_at=float(next(_VERSION))), snapshot=_glossary_snapshot(drop_virtual))
++
++
++def test_misspelled_name_asks_back_with_the_name_the_model_knows(monkeypatch: pytest.MonkeyPatch) -> None:
++    # 데이터에 없는 이름은 골든 퀘스천("Shenzhen Goldline PCB 의 미결 발주는 …")과 닮았어도 덮이지 않는다.
++    # '없다'는 모든 클래스를 본 뒤에만 말한다 — 가상 클래스(0건은 결론이 아니다)를 뺀다.
++    monkeypatch.setenv("ANSWERABILITY_PROBE_MAX", "50")
++    result = check("Shenzen Goldline PCB 의 발주", ["Shenzen Goldline PCB", "발주"], registry=_materialized())
++    assert result["status"] == "needs_clarification"
++    typo = _mention(result, "Shenzen Goldline PCB")
++    assert typo["covered"] is False
++    assert typo["instance"] == {"status": "near_miss", "suggestions": ["Shenzhen Goldline PCB"]}
++    assert "Shenzhen Goldline PCB" in result["reason"]
++    # 바른 이름이면 인스턴스로 확인된다. 예산이 모자라 '확인 못 함'이면 되묻지 않는다.
++    assert check("Shenzhen Goldline PCB 의 발주", ["Shenzhen Goldline PCB", "발주"],
++                 registry=_materialized())["status"] == "answerable"
++    assert check("Shenzen Goldline PCB 의 발주", ["Shenzen Goldline PCB", "발주"])["status"] != "needs_clarification"
++
++
++def test_unknown_name_far_from_known_names_is_just_not_covered(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("ANSWERABILITY_PROBE_MAX", "50")
++    result = check("Acme Robotics 의 발주", ["Acme Robotics", "발주"], registry=_materialized())
++    assert result["status"] == "partially_answerable"
++    assert _mention(result, "Acme Robotics")["instance"]["status"] == "not_found"
++
++
++def test_value_only_in_another_class_is_not_a_pass() -> None:
++    result = check("상태가 'SHIPPED' 인 발주", ["상태", "SHIPPED", "발주"])
++    assert result["status"] == "needs_clarification"
++    (literal,) = result["literals"]
++    assert (literal["class"], literal["status"]) == ("PurchaseOrder", "not_found")
++    assert literal["found_in"] == [{"class": "SalesOrder", "property": "status", "value": "SHIPPED"}]
++    assert literal["kind"] == "quoted"
++
++
++def test_context_class_categorical_property_is_checked_without_a_property_word() -> None:
++    result = check("RETURNED 판매 주문", ["RETURNED", "판매 주문"])
++    (literal,) = result["literals"]
++    assert (literal["class"], literal["property"], literal["status"]) == ("SalesOrder", "status", "not_found")
++    assert result["status"] == "partially_answerable"
++    # 같은 질문이 실제 값이면 덮이고 경로에 판매 주문이 들어간다.
++    found = check("SHIPPED 판매 주문", ["SHIPPED", "판매 주문"])
++    assert found["status"] == "answerable" and found["path"] == ["SalesOrder"]
++
++
++def test_a_weak_miss_on_a_word_the_schema_already_covers_is_ignored() -> None:
++    # "ERP" 는 설명 "구매 발주 (ERP)" 로 이미 용어에 닿는다 — 발주 상태의 값이 아니라고 부분 답이 되면 안 된다.
++    result = check("ERP 발주 현황", ["ERP", "발주"])
++    assert result["status"] == "answerable"
++    assert result["literals"] == []
++
++
++def test_literal_probes_share_the_probe_budget(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("ANSWERABILITY_PROBE_MAX", "1")
++    prober = LiteralProber()
++    result = check("상태가 PAID 인 발주", ["발주", "상태", "PAID"], prober=prober)
++    (literal,) = result["literals"]
++    # 첫 조회(같은 값)만 하고 값 목록은 못 읽었다 — '없다'가 아니라 '확인 못 함'.
++    assert literal["status"] == "unchecked"
++    assert result["scorer"]["probes"] <= 1
++    assert len(prober.literal_calls) + len(prober.calls) <= 1
++    assert result["status"] != "partially_answerable" or "PAID" not in result["reason"]
++
++
++def test_no_property_with_data_means_unchecked() -> None:
++    prober = LiteralProber(values={})
++    result = check("상태가 PAID 인 발주", ["발주", "상태", "PAID"], prober=prober)
++    assert result["literals"][0]["status"] == "unchecked"
++
++
++def test_high_cardinality_property_gets_no_near_miss() -> None:
++    many = {("PurchaseOrder", "status"): [f"S{i:02d}" for i in range(30)] + ["CLOSED"]}
++    result = check("상태가 CLOSD 인 발주", ["발주", "상태", "CLOSD"], prober=LiteralProber(values=many))
++    literal = result["literals"][0]
++    assert literal["status"] == "not_found" and literal.get("high_cardinality") is True
++
++
++def test_plain_words_and_codes_without_a_target_are_not_literals() -> None:
++    prober = LiteralProber()
++    result = check("PO-008 발주는 어느 협력사 건이야?", ["PO-008", "협력사"], prober=prober)
++    assert result["literals"] == [] and prober.literal_calls == []
++    assert result["status"] == "answerable"
++
++
++def test_old_probers_without_literal_methods_are_left_alone() -> None:
++    result = check("상태가 PAID 인 발주", ["발주", "상태", "PAID"], prober=FakeProber())
++    assert result["literals"] == []
++
++
++def test_graph_schema_literal_queries_are_parameterized_and_read_only(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import graph_schema
++
++    seen = []
++
++    def fake_read(cypher, params=None):
++        seen.append((cypher, params))
++        return [{"value": "OPEN"}]
++
++    monkeypatch.setattr(graph_schema, "_read", fake_read)
++    assert graph_schema.probe_literal("PurchaseOrder", "status", " open ") == ["OPEN"]
++    cypher, params = seen[-1]
++    assert "toString(n.`status`) = $v" in cypher and "toLower(trim(toString(n.`status`))) = $lv" in cypher
++    assert params["v"] == " open " and params["lv"] == "open" and "open" not in cypher.lower().split("$lv")[0][-5:]
++    assert graph_schema.distinct_values("PurchaseOrder", "status") == ["OPEN"]
++    cypher, params = seen[-1]
++    assert "RETURN DISTINCT" in cypher and params == {"limit": 21}
++    for bad in (("DataSource", "password"), ("_OntologyBehavior", "sql_template"), ("Bad`L", "x"),
++                ("PurchaseOrder", "x`) DETACH DELETE n //")):
++        assert graph_schema.probe_literal(*bad, "x") == []
++        assert graph_schema.distinct_values(*bad) == []
++    assert len(seen) == 2
++
++
++# ---------------------------------------------------------------------------
++# 4. behavior 경로
++# ---------------------------------------------------------------------------
++
++def test_golden_question_routes_to_the_named_cypher_behavior() -> None:
++    result = check("기준보다 늦어진 입고 선적 목록은?")
++    assert result["status"] == "answerable" and result["route"] == "behavior"
++    assert result["behavior"] == {"class": "Shipment", "name": "late_shipments", "behavior_type": "cypher",
++                                  "certified": True, "tool": "ontology_run_behavior"}
++    assert result["golden_match"]["certified"] is True
++
++
++def test_behavior_synonym_routes_to_the_behavior_without_a_golden_question() -> None:
++    result = check("지연 입고 현황", ["지연 입고"])
++    assert result["route"] == "behavior"
++    assert result["behavior"]["name"] == "late_shipments"
++    assert result["behavior_candidates"][0]["mention"] == "지연 입고"
++    assert _mention(result, "지연 입고")["matches"][0]["signal"] == "synonym"
++
++
++def test_model_level_golden_question_has_no_certification() -> None:
++    result = check("3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?")
++    assert result["golden_match"]["behavior"] is None
++    assert result["golden_match"]["certified"] is None
++    assert result["behavior"] is None
++
++
++def test_result_keeps_the_documented_keys_and_serializes() -> None:
++    result = check("OPEN 상태인 발주의 협력사", ["OPEN", "발주", "협력사"])
++    json.dumps(result, ensure_ascii=False)
++    for key in ("literals", "uncertified", "certified_only", "behavior", "behavior_candidates"):
++        assert key in result
++    assert {"probes", "literal_probes"} <= set(result["scorer"])
++
++
++def test_published_terms_carry_glossary_and_cypher_behaviors(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import graph_schema
++
++    def fake_read(cypher, params=None):
++        if "HAS_BINDING]->(:_OntologyBinding)-[:HAS_BEHAVIOR]" in cypher:
++            return []
++        if "HAS_BEHAVIOR" in cypher:
++            return [{"schema_name": SCHEMA, "class_name": "Shipment", "name": "late_shipments",
++                     "description": "d", "golden_question": "", "behavior_type": "cypher",
++                     "synonyms": '["지연 입고"]', "certified": True, "certified_by": "김"}]
++        if "HAS_RELATIONSHIP" in cypher:
++            return [{"schema_name": SCHEMA, "name": "SHIPS", "from_class": "Shipment",
++                     "to_class": "PurchaseOrder", "description": "", "synonyms": None, "certified": None}]
++        return [{"schema_name": SCHEMA, "class_name": "Shipment", "description": "입고 선적",
++                 "binding_kind": "materialized", "properties": "[]", "column_map": None,
++                 "key_columns": None, "label_property": None,
++                 "synonyms": '["선적", "inbound"]', "certified": True, "certified_by": "김"}]
++
++    monkeypatch.setattr(graph_schema, "_read", fake_read)
++    terms = graph_schema.published_terms()
++    cls = terms["classes"][0]
++    assert cls["synonyms"] == ["선적", "inbound"] and cls["certified"] is True
++    assert cls["behaviors"] == [{"name": "late_shipments", "description": "d", "golden_question": "",
++                                 "behavior_type": "cypher", "synonyms": ["지연 입고"],
++                                 "certified": True, "certified_by": "김"}]
++    assert "synonyms" not in terms["relationships"][0] and "certified" not in terms["relationships"][0]

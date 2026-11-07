@@ -18,6 +18,7 @@ const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
 const { createCodeApps } = require('./codeapps')
 const credentials = require('./credentials')
+const { createInterchange } = require('./interchange')
 const lang = require('./lang')
 const { tr } = lang
 
@@ -366,9 +367,17 @@ tabs.wireIpc({
   },
 })
 
+// 파일 › 의미 모델 내보내기/가져오기: Apache Ossie YAML (NVIDIA Auto Ontology), resources/interchange/ossie.py
+const interchange = createInterchange({
+  runScript: (input) => services.runStudioScript(rt, dirs, ports, sec, kineticEnv, path.join(rt.resources, 'interchange', 'ossie.py'), log, input),
+  isReady: () => phase === 'ready',
+  log,
+})
+
 function buildMenu() {
   const tpl = [
     { role: 'appMenu' },
+    { label: tr('파일'), submenu: interchange.menuItems() },
     { role: 'editMenu' },
     { label: tr('탭'), submenu: tabs.menuItems() },
     { label: tr('보기'), submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },

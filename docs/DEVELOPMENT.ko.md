@@ -253,8 +253,21 @@ NVIDIA Auto Ontology 와 비교해 가져온 세 가지. 계획·결정은 `docs
     not_yet_answerable · needs_clarification · not_published), 골든 퀘스천 일치, 3단계 안의 관계 경로, 상수의 인스턴스 확인.
     질의 스킬 둘이 스키마를 읽은 뒤 먼저 부른다. 설정은 `ANSWERABILITY_*` 환경변수(선택).
   - 시험 패치는 빌드에 쓰지 않는다(빌드는 `tests/` 를 복사하지 않음) — 백엔드 단위 시험을 돌릴 사본에 얹는다.
+- **용어집·인증·값 확인·Cypher behavior** (백엔드 패치 `0006`, 시험 패치 `0006` — NVIDIA auto-ontology 를 읽고 메운 것)
+  - 동의어(`glossary_set`)와 인증(`glossary_certify`)은 `ontology_glossary` 표에 두고 발행할 때 레지스트리로 간다 —
+    발행 전에는 판정에 안 쓰인다. REST `GET/PUT /api/schemas/{id}/glossary`, `PUT /api/schemas/{id}/certification`.
+  - 판정의 값 확인: 같은 값 → 대소문자 → 설명에 적어 둔 값(`documented`) → 가까운 값(값 20개 이하) → 없는 값. 데이터에 없는
+    이름은 골든 퀘스천 속 이름과 가까우면 되묻는다. `certified_only` 는 인자 또는 `ANSWERABILITY_CERTIFIED_ONLY`.
+  - `behavior_create(..., cypher_template=…)` 와 MCP `ontology_run_behavior` — 예제 시드가 `Shipment.late_inbound_shipments`
+    와 동의어·인증을 넣는다(`resources/sample/seed_ontology.py` 의 `seed_glossary`).
+  - 패치를 고칠 때: 0001~0005 를 얹은 사본(a)과 0006 까지 얹은 사본(b)을 두고 b 를 고친 뒤 `diff -ruN a b` 로 다시 만든다
+    (`tests` 는 따로). 새로 만든 패치를 a 의 복사본에 얹어 b 와 같은지 확인한다.
+- **의미 모델 주고받기** — 파일 메뉴 「의미 모델 내보내기/가져오기 (Ossie YAML)…」(`src/main/interchange.js`), 변환은
+  `resources/interchange/ossie.py`(Studio 인터프리터로 실행, stdin/stdout JSON). 형식: `docs/interchange/ossie-format.md`.
 - 시험: 엔진 15·16번, `node --test test/credentials.test.js`, `bash scripts/test-vault.sh`(OpenBao 개발 서버),
-  `node scripts/e2e-credentials.js --dev`(21항목), `node scripts/e2e-grounding.js --dev`(9항목). 결과는 `docs/benchmark/e2e/`.
+  `runtime/studio/python/bin/python3 -I resources/interchange/test_ossie.py`(29),
+  `node scripts/e2e-credentials.js --dev`(21항목), `node scripts/e2e-grounding.js --dev`(9항목), `node scripts/e2e-parity.js --dev`(10항목).
+  결과는 `docs/benchmark/e2e/`. 판정 평가 세트: `node scripts/eval-answerability.js --dev --label <이름>`(37문항, `docs/benchmark/eval/`).
 
 ### 화면 (Ontological 포털과 같은 디자인)
 - `overlay/studio-frontend/src/lite/lite-theme.css` — 포털의 토큰(`#14171c`·`#191d24`·`#20252e`·`#2c333e`, 강조 `#18b6a0`·`#4c8bf5`)을 Studio 토큰에 매핑. 강조색 버튼은 포털처럼 어두운 글자, 그라데이션 제목 제거, 탭·배지·스크롤바 정리. 라이트 테마는 같은 체계의 밝은 판(포털 자체는 다크 전용이라 라이트에서도 포털 영역은 어둡다).

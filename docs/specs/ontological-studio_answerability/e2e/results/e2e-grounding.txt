@@ -12,7 +12,7 @@ suggested:
 ✔ S2 every suggestion has a unique parent and ≥80% of child values in it — []
 ✔ S2 three hops over suggested relationships, across two databases — [{"shipment":"SHP-02","po":"PO-001","supplier":"Shenzhen Goldline PCB"},{"shipment":"SHP-03","po":"PO-002","supplier":"Shenzhen Goldline PCB"}]
 ✔ S3 no advertising data: not_yet_answerable, with the uncovered term — {"status":"not_yet_answerable","uncovered":[{"text":"광고비","nearest":[]}]}
-✔ S3 the golden question: answerable, through the golden behavior or the graph path — {"status":"answerable","route":"graph","golden":{"question":"3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?","class":null,"behavior":null,"score":0.675,"signal":"lexical"},"path":["Shipment","Supplier"]}
+✔ S3 the golden question: answerable, through the golden behavior or the graph path — {"status":"answerable","route":"behavior","golden":{"question":"3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?","class":"Shipment","behavior":"late_inbound_shipments","score":0.675,"signal":"lexical","certified":true},"path":["Shipment","Supplier"]}
 ✔ S3 a constant is looked up among instances — {"status":"answerable","mentions":[["S-KR-01",true,{"status":"resolved","class":"Supplier","label":"한빛정밀","key":{"supplier_id":"S-KR-01"},"property":"supplier_id"}],["협력사",true,null],["발주",true,null]]}
 ✔ S3 an unpublished schema says so — {"status":"not_published","reason":"'no-such-schema' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요."}
 S2+S3 passed (9 checks)

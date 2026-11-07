@@ -6,15 +6,19 @@
   "tests": {
     "unit": [
       "test/credentials.test.js",
-      "resources/relinfer/test_relinfer.py"
+      "resources/relinfer/test_relinfer.py",
+      "resources/interchange/test_ossie.py"
     ],
     "e2e": [
       "scripts/e2e-credentials.js",
-      "scripts/e2e-grounding.js"
+      "scripts/e2e-grounding.js",
+      "scripts/e2e-parity.js"
     ],
-    "run": "node --test test/credentials.test.js && runtime/studio/python/bin/python3 -I resources/relinfer/test_relinfer.py"
+    "run": "node --test test/credentials.test.js && runtime/studio/python/bin/python3 -I resources/relinfer/test_relinfer.py && runtime/studio/python/bin/python3 -I resources/interchange/test_ossie.py"
   },
-  "regressions": [],
+  "regressions": [
+    "docs/benchmark/eval/answerability-ko.json"
+  ],
   "specs": [
     {
       "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
@@ -27,6 +31,10 @@
     {
       "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
       "id": "ontological-studio_answerability"
+    },
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_ossie-interchange"
     }
   ],
   "videos": [

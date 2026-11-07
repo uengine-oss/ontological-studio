@@ -1,0 +1,3523 @@
+diff -ruN a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py	2026-11-07 13:07:14
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py	2026-11-07 13:29:38
+@@ -191,21 +191,45 @@
+ 
+ 
+ def ontology_check_answerable(
+-    question: str, mentions: list[str] | None = None, schema_name: str = ""
++    question: str, mentions: list[str] | None = None, schema_name: str = "",
++    certified_only: bool = False,
+ ) -> str:
+     """답하기 전에 — 발행된 온톨로지가 이 질문을 덮는지 본다. 질문마다 한 번, `graph://schema` 다음.
+ 
+     `mentions` 에 질문의 명사구 1~5개(클래스·속성·관계가 될 말, 또는 "PO-008"·협력사 이름 같은
+-    이름 상수)를 넣는다. 숫자·날짜·의문사·꾸밈말은 뺀다. `status` 가 다음 행동을 정한다 —
+-    answerable(→ `route`), partially_answerable(덮인 부분만 답하고 빈 곳을 밝힘),
+-    not_yet_answerable(멈추고 없는 말과 `nearest` 를 알림), needs_clarification(되묻기),
+-    not_published(발행부터).
++    이름 상수, "OPEN" 같은 필터 값)를 넣는다. 숫자·날짜·의문사·꾸밈말은 뺀다. `status` 가 다음
++    행동을 정한다 — answerable(→ `route`, behavior 면 `behavior` 를 ontology_run_behavior 로),
++    partially_answerable(덮인 부분만 답하고 빈 곳을 밝힘), not_yet_answerable(멈추고 없는 말과
++    `nearest` 를 알림), needs_clarification(되묻기 — 모호한 상수, 가까운 값 `literals[].suggestions`),
++    not_published(발행부터). 일치마다 `certified`(인증) 가 붙고, `certified_only=true` 면 인증된
++    용어만 덮은 것으로 본다.
+     """
+ 
+-    return _call("ontology_check_answerable", question=question, mentions=list(mentions or []),
+-                 schema_name=schema_name)
++    arguments: dict = {"question": question, "mentions": list(mentions or []),
++                       "schema_name": schema_name}
++    if certified_only:
++        arguments["certified_only"] = True
++    return _call("ontology_check_answerable", **arguments)
+ 
+ 
++def ontology_run_behavior(
++    class_name: str, behavior_name: str, params: str = "{}", schema_name: str = "", limit: int = 0,
++) -> str:
++    """발행된 behavior(검증된 지표)를 실행한다 — 읽기 전용.
++
++    `ontology_check_answerable` 이 `route: "behavior"` 로 `behavior` 를 가리키면 쿼리를 직접 쓰지
++    말고 이것을 먼저 부른다. `params` 는 매개변수 이름 → 값의 JSON 객체(빠진 것은 기본값).
++    결과의 `certified` 는 승인된 지표인지다 — 답에 밝힌다.
++    """
++
++    try:
++        parsed = json.loads(params) if isinstance(params, str) and params.strip() else (params or {})
++    except ValueError as exc:
++        return json.dumps({"error": f"params 가 올바른 JSON 이 아닙니다: {exc}"}, ensure_ascii=False)
++    return _call("ontology_run_behavior", class_name=class_name, behavior_name=behavior_name,
++                 params=parsed, schema_name=schema_name, limit=limit)
++
++
+ def ontology_list_schemas() -> str:
+     """스키마 그룹 목록 — 그룹별 클래스와 엔티티 수."""
+ 
+@@ -290,6 +314,7 @@
+ ALL_TOOLS = (
+     ontology_graph_schema,
+     ontology_check_answerable,
++    ontology_run_behavior,
+     ontology_list_schemas,
+     ontology_get_schema,
+     ontology_list_entities,
+diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-11-07 13:07:14
++++ b/backend/src/modules/agent_session/service.py	2026-11-07 13:29:38
+@@ -45,6 +45,7 @@
+     neo4j_cypher,
+     neo4j_cypher_readonly,
+     ontology_check_answerable,
++    ontology_run_behavior,
+     relationship_create,
+     schema_create_class,
+     schema_create_relationship_type,
+@@ -57,6 +58,9 @@
+ from ..ontology.tools import (
+     build_strategy_recommend,
+     causal_discover,
++    glossary_certify,
++    glossary_list,
++    glossary_set,
+     reverse_bind_apply,
+     reverse_bind_preview,
+ )
+@@ -191,6 +195,10 @@
+     behavior_delete,
+     behavior_list,
+     behavior_invoke,
++    # 업무 용어집 — 동의어와 인증. 인증은 사용자가 명시적으로 요청할 때만(스킬이 정한다).
++    glossary_set,
++    glossary_certify,
++    glossary_list,
+     # 키네틱 액션 정의 (spec 014). 정의만 한다 — 실행 도구는 act 모드에, 승인은 어디에도 없다.
+     action_create,
+     action_list,
+@@ -231,6 +239,8 @@
+     schema_get,
+     # 답하기 전에 발행된 온톨로지가 질문을 덮는지 본다 — 표준 MCP 경유와 같은 구현이다.
+     ontology_check_answerable,
++    # 발행된 behavior(검증된 지표)를 실행한다 — 표준 MCP 경유와 같은 구현이다.
++    ontology_run_behavior,
+     entity_search,
+     neo4j_cypher_readonly,
+     graph_stats,
+diff -ruN a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+--- a/backend/src/modules/agent_session/session_store.py	2026-11-07 13:07:14
++++ b/backend/src/modules/agent_session/session_store.py	2026-11-07 13:20:52
+@@ -544,6 +544,24 @@
+                          target_class, target_field, lag),
+             FOREIGN KEY (schema_id) REFERENCES ontology_schemas(id) ON DELETE CASCADE
+         );
++
++        -- 업무 용어집 — 동의어와 인증(certification). 정의(schema_classes 의 properties JSON,
++        -- class_behaviors)와 따로 둔다: 화면·에이전트가 클래스를 다시 저장해도(속성 JSON 을 통째로
++        -- 바꿔도) 동의어·인증이 지워지지 않게. 키는 element_provenance 와 같은 관례다.
++        CREATE TABLE IF NOT EXISTS ontology_glossary (
++            schema_id      TEXT NOT NULL,
++            element_kind   TEXT NOT NULL,   -- class | property | relationship | behavior
++            element_key    TEXT NOT NULL,   -- Class | Class.prop | Class.behavior | REL:From:To
++            synonyms       TEXT NOT NULL DEFAULT '[]',
++            certified      INTEGER NOT NULL DEFAULT 0,
++            certified_by   TEXT NOT NULL DEFAULT '',
++            certified_at   REAL,
++            -- 정의가 바뀌어 인증이 풀렸을 때 그 사유. 다시 인증하면 지운다.
++            certification_note TEXT NOT NULL DEFAULT '',
++            updated_at     REAL NOT NULL,
++            PRIMARY KEY (schema_id, element_kind, element_key),
++            FOREIGN KEY (schema_id) REFERENCES ontology_schemas(id) ON DELETE CASCADE
++        );
+     """)
+     # Migrate: add intent/golden_questions columns if missing
+     try:
+@@ -595,6 +613,13 @@
+             "ALTER TABLE class_behaviors ADD COLUMN behavior_type TEXT NOT NULL "
+             "DEFAULT 'sql'"
+         )
++    # Migrate: Cypher behavior (검증된 지표의 그래프판). 기존 행은 빈 문자열 — SQL behavior 그대로다.
++    try:
++        conn.execute("SELECT cypher_template FROM class_behaviors LIMIT 1")
++    except Exception:
++        conn.execute(
++            "ALTER TABLE class_behaviors ADD COLUMN cypher_template TEXT NOT NULL DEFAULT ''"
++        )
+     conn.commit()
+ 
+ 
+@@ -685,7 +710,7 @@
+             "FROM schema_relationships WHERE schema_id = ?",
+             (s[0],),
+         ).fetchall()
+-        result.append({
++        entry = {
+             "id": s[0], "name": s[1], "description": s[2],
+             "intent": s[3] or "", "golden_questions": json.loads(s[4]) if s[4] else [],
+             "golden_commands": _golden_commands(s[0]),
+@@ -701,7 +726,9 @@
+                  "description": r[3], "properties": json.loads(r[4]) if r[4] else []}
+                 for r in rels
+             ],
+-        })
++        }
++        _apply_glossary(s[0], entry["classes"], entry["relationships"])
++        result.append(entry)
+     return result
+ 
+ 
+@@ -727,7 +754,7 @@
+         "FROM schema_relationships WHERE schema_id = ?",
+         (schema_id,),
+     ).fetchall()
+-    return {
++    result = {
+         "id": row[0], "name": row[1], "description": row[2],
+         "intent": row[3] or "", "golden_questions": json.loads(row[4]) if row[4] else [],
+         "golden_commands": _golden_commands(row[0]),
+@@ -744,6 +771,8 @@
+             for r in rels
+         ],
+     }
++    _apply_glossary(schema_id, result["classes"], result["relationships"])
++    return result
+ 
+ 
+ def get_schema_by_name(name: str, exact: bool = False) -> dict[str, Any] | None:
+@@ -780,16 +809,28 @@
+ def add_class_to_schema(
+     schema_id: str, class_name: str,
+     description: str = "", properties_json: str = "[]",
++    synonyms: Any = None,
+ ) -> None:
+     """Add or update a class in a schema.
+ 
+     An empty description or property list keeps what the class already has —
+     callers that only register a class name (batch_ingest) must not blank its
+-    definition."""
++    definition.
+ 
++    용어집: `synonyms` 를 주면 클래스의 동의어를 바꾼다(None 이면 그대로). 속성 dict 에
++    `synonyms` 가 있으면 그 속성의 동의어로 옮기고, 용어집 칸(동의어·인증)은 속성 JSON 에서
++    뺀다 — 원천은 `ontology_glossary` 하나다. 인증 칸은 여기서 받지 않는다(인증은 따로 한다).
++    정의(설명·속성 타입·속성 설명)가 바뀌면 그 요소의 인증을 푼다.
++    """
++
+     _ensure_schema_tables()
+     conn = _get_conn()
+     now = time.time()
++    properties_json, prop_synonyms = _split_glossary_fields(properties_json)
++    before = conn.execute(
++        "SELECT description, properties FROM schema_classes WHERE schema_id = ? AND class_name = ?",
++        (schema_id, class_name),
++    ).fetchone()
+     conn.execute(
+         "INSERT INTO schema_classes (schema_id, class_name, description, properties, created_at) "
+         "VALUES (?, ?, ?, ?, ?) "
+@@ -800,6 +841,12 @@
+         "ELSE schema_classes.properties END",
+         (schema_id, class_name, description, properties_json, now),
+     )
++    if before is not None:
++        _revoke_changed_class(conn, schema_id, class_name, before, description, properties_json)
++    if synonyms is not None:
++        _write_synonyms(conn, schema_id, "class", class_name, synonyms)
++    for prop_name, values in prop_synonyms.items():
++        _write_synonyms(conn, schema_id, "property", f"{class_name}.{prop_name}", values)
+     conn.execute(
+         "UPDATE ontology_schemas SET updated_at = ? WHERE id = ?",
+         (now, schema_id),
+@@ -828,12 +875,14 @@
+         "FROM schema_classes WHERE schema_id = ?",
+         (schema_id,),
+     ).fetchall()
+-    return [
++    classes = [
+         {"class_name": r[0], "description": r[1],
+          "properties": json.loads(r[2]) if r[2] else [],
+          "binding_kind": r[3] or "materialized"}
+         for r in rows
+     ]
++    _apply_glossary(schema_id, classes, [])
++    return classes
+ 
+ 
+ def find_schemas_for_class(class_name: str) -> list[dict[str, Any]]:
+@@ -891,6 +940,16 @@
+     conn.execute("DELETE FROM class_actions WHERE class_name = ?", (class_name,))
+     conn.execute("DELETE FROM class_datasource_bindings WHERE class_name = ?", (class_name,))
+     conn.execute("DELETE FROM schema_classes WHERE class_name = ?", (class_name,))
++    # 용어집도 — 같은 이름을 다시 쓰면 옛 동의어·인증이 되살아나지 않게.
++    conn.execute(
++        "DELETE FROM ontology_glossary WHERE element_kind = 'class' AND element_key = ?",
++        (class_name,),
++    )
++    conn.execute(
++        "DELETE FROM ontology_glossary WHERE element_kind IN ('property', 'behavior') "
++        "AND substr(element_key, 1, ?) = ?",
++        (len(class_name) + 1, f"{class_name}."),
++    )
+     conn.commit()
+ 
+ 
+@@ -927,6 +986,8 @@
+         "UPDATE class_actions SET class_name = ? WHERE class_name = ?",
+         (new_name, old_name),
+     )
++    # 용어집(동의어·인증)도 따라간다.
++    _rename_glossary_class(conn, old_name, new_name)
+     # Update timestamps of affected schemas
+     schema_ids = conn.execute(
+         "SELECT DISTINCT schema_id FROM schema_classes WHERE class_name = ?",
+@@ -964,11 +1025,13 @@
+         "FROM schema_relationships WHERE schema_id = ?",
+         (schema_id,),
+     ).fetchall()
+-    return [
++    relationships = [
+         {"name": r[0], "from_class": r[1], "to_class": r[2],
+          "description": r[3], "properties": json.loads(r[4]) if r[4] else []}
+         for r in rows
+     ]
++    _apply_glossary(schema_id, [], relationships)
++    return relationships
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -1188,10 +1251,13 @@
+ _BEHAVIOR_COLUMNS = (
+     "schema_id, class_name, behavior_name, description, parameters, sql_template, "
+     "output_columns, result_kind, max_rows, golden_question, verified_at, "
+-    "verify_row_count, created_at, updated_at, behavior_type"
++    "verify_row_count, created_at, updated_at, behavior_type, cypher_template"
+ )
+ 
++#: behavior 판별자. 'sql' 은 데이터소스 SQL 템플릿, 'cypher' 는 그래프(Bolt) 위의 읽기 전용 템플릿.
++BEHAVIOR_TYPES = ("sql", "cypher")
+ 
++
+ def _behavior_row_to_dict(row) -> dict[str, Any]:
+     return {
+         "schema_id": row[0],
+@@ -1208,8 +1274,9 @@
+         "verify_row_count": row[11],
+         "created_at": row[12],
+         "updated_at": row[13],
+-        # 없으면 'sql' 로 읽는다 (계약 §1) — 이 표의 행은 전부 SQL behavior 다.
++        # 없으면 'sql' 로 읽는다 (계약 §1). 'cypher' 행은 cypher_template 을 쓴다.
+         "behavior_type": row[14] or "sql",
++        "cypher_template": row[15] or "",
+     }
+ 
+ 
+@@ -1224,27 +1291,55 @@
+     result_kind: str = "rows",
+     max_rows: int = 200,
+     golden_question: str = "",
++    behavior_type: str = "sql",
++    cypher_template: str = "",
++    synonyms: Any = None,
+ ) -> dict[str, Any]:
+-    """Create or replace one named behavior on a virtual class."""
++    """Create or replace one named behavior on a class.
+ 
++    `behavior_type='sql'`(기본)은 바인딩된 가상 클래스의 SQL 템플릿, `'cypher'` 는 그래프 위의
++    읽기 전용 Cypher 템플릿(`cypher_template`; `sql_template` 은 빈 문자열)이다. 템플릿·매개변수가
++    바뀌면 그 behavior 의 인증을 푼다. `synonyms` 를 주면 behavior 의 동의어를 바꾼다.
++    """
++
+     _ensure_schema_tables()
+     conn = _get_conn()
+     now = time.time()
++    kind = behavior_type if behavior_type in BEHAVIOR_TYPES else "sql"
++    params_json = _json_dump(parameters, "[]")
++    before = conn.execute(
++        "SELECT sql_template, cypher_template, parameters, behavior_type FROM class_behaviors "
++        "WHERE schema_id = ? AND class_name = ? AND behavior_name = ?",
++        (schema_id, class_name, behavior_name),
++    ).fetchone()
+     conn.execute(
+         f"INSERT INTO class_behaviors ({_BEHAVIOR_COLUMNS}) "
+-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
++        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+         "ON CONFLICT(schema_id, class_name, behavior_name) DO UPDATE SET "
+         "description = excluded.description, parameters = excluded.parameters, "
+         "sql_template = excluded.sql_template, output_columns = excluded.output_columns, "
+         "result_kind = excluded.result_kind, max_rows = excluded.max_rows, "
+-        "golden_question = excluded.golden_question, updated_at = excluded.updated_at",
++        "golden_question = excluded.golden_question, updated_at = excluded.updated_at, "
++        "behavior_type = excluded.behavior_type, cypher_template = excluded.cypher_template",
+         (
+             schema_id, class_name, behavior_name, description,
+-            _json_dump(parameters, "[]"), sql_template,
++            params_json, sql_template or "",
+             _json_dump(output_columns, "[]"), result_kind, int(max_rows or 200),
+-            golden_question, None, -1, now, now, "sql",
++            golden_question, None, -1, now, now, kind, cypher_template or "",
+         ),
+     )
++    if before is not None:
++        changed = (
++            (before[0] or "").strip() != (sql_template or "").strip()
++            or (before[1] or "").strip() != (cypher_template or "").strip()
++            or _json_load(before[2], []) != _json_load(params_json, [])
++            or (before[3] or "sql") != kind
++        )
++        if changed:
++            _revoke_certification(conn, schema_id, "behavior", f"{class_name}.{behavior_name}",
++                                  "behavior 템플릿·매개변수가 바뀌어 인증이 풀렸습니다.")
++    if synonyms is not None:
++        _write_synonyms(conn, schema_id, "behavior", f"{class_name}.{behavior_name}", synonyms)
+     conn.execute("UPDATE ontology_schemas SET updated_at = ? WHERE id = ?", (now, schema_id))
+     conn.commit()
+     return get_behavior(schema_id, class_name, behavior_name) or {}
+@@ -1260,7 +1355,7 @@
+         "WHERE schema_id = ? AND class_name = ? AND behavior_name = ?",
+         (schema_id, class_name, behavior_name),
+     ).fetchone()
+-    return _behavior_row_to_dict(row) if row else None
++    return _with_behavior_glossary([_behavior_row_to_dict(row)])[0] if row else None
+ 
+ 
+ def find_behavior_for_class(class_name: str, behavior_name: str) -> dict[str, Any] | None:
+@@ -1274,7 +1369,7 @@
+         "WHERE b.class_name = ? AND b.behavior_name = ? ORDER BY s.updated_at DESC LIMIT 1",
+         (class_name, behavior_name),
+     ).fetchone()
+-    return _behavior_row_to_dict(row) if row else None
++    return _with_behavior_glossary([_behavior_row_to_dict(row)])[0] if row else None
+ 
+ 
+ def list_behaviors_for_class(schema_id: str, class_name: str) -> list[dict[str, Any]]:
+@@ -1287,7 +1382,7 @@
+         "WHERE schema_id = ? AND class_name = ? ORDER BY behavior_name",
+         (schema_id, class_name),
+     ).fetchall()
+-    return [_behavior_row_to_dict(row) for row in rows]
++    return _with_behavior_glossary([_behavior_row_to_dict(row) for row in rows])
+ 
+ 
+ def list_behaviors_for_schema(schema_id: str) -> list[dict[str, Any]]:
+@@ -1300,7 +1395,7 @@
+         "ORDER BY class_name, behavior_name",
+         (schema_id,),
+     ).fetchall()
+-    return [_behavior_row_to_dict(row) for row in rows]
++    return _with_behavior_glossary([_behavior_row_to_dict(row) for row in rows])
+ 
+ 
+ def delete_behavior(schema_id: str, class_name: str, behavior_name: str) -> None:
+@@ -1313,6 +1408,11 @@
+         "WHERE schema_id = ? AND class_name = ? AND behavior_name = ?",
+         (schema_id, class_name, behavior_name),
+     )
++    conn.execute(
++        "DELETE FROM ontology_glossary "
++        "WHERE schema_id = ? AND element_kind = 'behavior' AND element_key = ?",
++        (schema_id, f"{class_name}.{behavior_name}"),
++    )
+     conn.commit()
+ 
+ 
+@@ -1333,6 +1433,289 @@
+         (time.time(), int(row_count), schema_id, class_name, behavior_name),
+     )
+     conn.commit()
++
++
++# ---------------------------------------------------------------------------
++# 업무 용어집 — 동의어(synonyms)와 인증(certification)
++#
++# 요소 하나(클래스·속성·관계·behavior)에 동의어 목록과 인증 표시(누가·언제)를 둔다. 정의와
++# 따로 저장하고, 읽을 때 정의 dict 에 덧붙인다 — **행이 있을 때만** 키를 단다(용어집을 쓰지
++# 않는 스키마의 응답은 예전과 같다). 발행이 이 값을 레지스트리로 옮긴다.
++# ---------------------------------------------------------------------------
++
++GLOSSARY_KINDS = ("class", "property", "relationship", "behavior")
++
++#: 정의 dict(속성 JSON)에 들어와도 저장하지 않는 칸 — 원천은 ontology_glossary 다.
++_GLOSSARY_FIELDS = ("synonyms", "certified", "certified_by", "certified_at", "certification_note")
++
++_MAX_SYNONYMS = 20
++_MAX_SYNONYM_CHARS = 60
++
++
++def glossary_key(kind: str, class_name: str, name: str = "", to_class: str = "") -> str:
++    """요소 키 — `Class`, `Class.prop`, `Class.behavior`, `REL:From:To` (element_provenance 관례)."""
++
++    if kind == "class":
++        return class_name
++    if kind in ("property", "behavior"):
++        return f"{class_name}.{name}"
++    if kind == "relationship":
++        return f"{name}:{class_name}:{to_class}"
++    raise ValueError(f"알 수 없는 용어 종류입니다: {kind} (허용: {', '.join(GLOSSARY_KINDS)})")
++
++
++def normalize_synonyms(values: Any) -> list[str]:
++    """문자열 목록으로. JSON 배열 문자열·쉼표 목록도 받는다. 대소문자만 다른 중복은 뺀다."""
++
++    if values is None:
++        return []
++    if isinstance(values, str):
++        text = values.strip()
++        if text.startswith("["):
++            values = _json_load(text, [])
++        else:
++            values = [part for part in text.replace("\n", ",").split(",")]
++    out: list[str] = []
++    seen: set[str] = set()
++    for value in values if isinstance(values, (list, tuple)) else []:
++        if not isinstance(value, (str, int, float)):
++            continue
++        text = " ".join(str(value).split())[:_MAX_SYNONYM_CHARS]
++        if text and text.casefold() not in seen:
++            seen.add(text.casefold())
++            out.append(text)
++        if len(out) >= _MAX_SYNONYMS:
++            break
++    return out
++
++
++def _glossary_public(row) -> dict[str, Any]:
++    entry = {
++        "synonyms": _json_load(row[0], []),
++        "certified": bool(row[1]),
++        "certified_by": row[2] or "",
++        "certified_at": row[3],
++    }
++    if row[4]:
++        entry["certification_note"] = row[4]
++    return entry
++
++
++def _glossary_map(conn, schema_id: str) -> dict[tuple[str, str], dict[str, Any]]:
++    rows = conn.execute(
++        "SELECT element_kind, element_key, synonyms, certified, certified_by, certified_at, "
++        "certification_note FROM ontology_glossary WHERE schema_id = ?",
++        (schema_id,),
++    ).fetchall()
++    return {(r[0], r[1]): _glossary_public(r[2:]) for r in rows}
++
++
++def _ensure_glossary_row(conn, schema_id: str, kind: str, key: str) -> None:
++    conn.execute(
++        "INSERT OR IGNORE INTO ontology_glossary (schema_id, element_kind, element_key, updated_at) "
++        "VALUES (?, ?, ?, ?)",
++        (schema_id, kind, key, time.time()),
++    )
++
++
++def _write_synonyms(conn, schema_id: str, kind: str, key: str, synonyms: Any) -> list[str]:
++    values = normalize_synonyms(synonyms)
++    _ensure_glossary_row(conn, schema_id, kind, key)
++    conn.execute(
++        "UPDATE ontology_glossary SET synonyms = ?, updated_at = ? "
++        "WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
++        (json.dumps(values, ensure_ascii=False), time.time(), schema_id, kind, key),
++    )
++    return values
++
++
++def _revoke_certification(conn, schema_id: str, kind: str, key: str, note: str) -> bool:
++    """인증돼 있던 요소의 인증을 푼다. 풀었으면 True."""
++
++    cur = conn.execute(
++        "UPDATE ontology_glossary SET certified = 0, certification_note = ?, updated_at = ? "
++        "WHERE schema_id = ? AND element_kind = ? AND element_key = ? AND certified = 1",
++        (note, time.time(), schema_id, kind, key),
++    )
++    return bool(cur.rowcount)
++
++
++def _split_glossary_fields(properties_json: str) -> tuple[str, dict[str, Any]]:
++    """속성 JSON 에서 용어집 칸을 빼고, 속성별 동의어를 따로 돌려준다."""
++
++    props = _json_load(properties_json, None)
++    if not isinstance(props, list) or not any(
++        isinstance(p, dict) and any(k in p for k in _GLOSSARY_FIELDS) for p in props
++    ):
++        return properties_json, {}
++    synonyms: dict[str, Any] = {}
++    cleaned = []
++    for prop in props:
++        if isinstance(prop, dict):
++            prop = dict(prop)
++            if "synonyms" in prop and prop.get("name"):
++                synonyms[str(prop["name"])] = prop.get("synonyms")
++            for key in _GLOSSARY_FIELDS:
++                prop.pop(key, None)
++        cleaned.append(prop)
++    return json.dumps(cleaned, ensure_ascii=False), synonyms
++
++
++def _revoke_changed_class(conn, schema_id: str, class_name: str, before, description: str,
++                          properties_json: str) -> None:
++    """정의가 바뀐 요소의 인증을 푼다 — 인증은 "이 정의가 맞다"는 표시다."""
++
++    if description and description.strip() != (before[0] or "").strip():
++        _revoke_certification(conn, schema_id, "class", class_name,
++                              "클래스 설명이 바뀌어 인증이 풀렸습니다.")
++    new_props = _json_load(properties_json, [])
++    if not isinstance(new_props, list) or not new_props:
++        return  # 빈 목록은 "그대로 둔다"는 뜻이다(위 INSERT 와 같은 규칙)
++    old = {str(p.get("name")): p for p in _json_load(before[1], []) if isinstance(p, dict)}
++    for prop in new_props:
++        if not isinstance(prop, dict) or not prop.get("name"):
++            continue
++        prev = old.get(str(prop["name"]))
++        if prev is None:
++            continue
++        if (str(prev.get("type") or "") != str(prop.get("type") or "")
++                or str(prev.get("description") or "").strip() != str(prop.get("description") or "").strip()):
++            _revoke_certification(conn, schema_id, "property", f"{class_name}.{prop['name']}",
++                                  "속성 타입·설명이 바뀌어 인증이 풀렸습니다.")
++
++
++def _rename_glossary_class(conn, old_name: str, new_name: str) -> None:
++    conn.execute(
++        "UPDATE OR REPLACE ontology_glossary SET element_key = ? "
++        "WHERE element_kind = 'class' AND element_key = ?",
++        (new_name, old_name),
++    )
++    rows = conn.execute(
++        "SELECT schema_id, element_kind, element_key FROM ontology_glossary "
++        "WHERE element_kind IN ('property', 'behavior', 'relationship')",
++    ).fetchall()
++    prefix = f"{old_name}."
++    for schema_id, kind, key in rows:
++        if kind == "relationship":
++            parts = key.split(":")
++            if len(parts) != 3 or old_name not in parts[1:]:
++                continue
++            new_key = ":".join([parts[0]] + [new_name if p == old_name else p for p in parts[1:]])
++        elif key.startswith(prefix):
++            new_key = new_name + "." + key[len(prefix):]
++        else:
++            continue
++        conn.execute(
++            "UPDATE OR REPLACE ontology_glossary SET element_key = ? "
++            "WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
++            (new_key, schema_id, kind, key),
++        )
++
++
++def _apply_glossary(schema_id: str, classes: list[dict], relationships: list[dict]) -> None:
++    """정의 dict 들에 용어집 칸을 덧붙인다(행이 있을 때만)."""
++
++    if not classes and not relationships:
++        return
++    glossary = _glossary_map(_get_conn(), schema_id)
++    if not glossary:
++        return
++    for cls in classes:
++        name = cls.get("class_name") or ""
++        entry = glossary.get(("class", name))
++        if entry:
++            cls.update(entry)
++        props = cls.get("properties")
++        if isinstance(props, list):
++            merged = []
++            for prop in props:
++                if isinstance(prop, dict) and prop.get("name"):
++                    found = glossary.get(("property", f"{name}.{prop['name']}"))
++                    if found:
++                        prop = {**prop, **found}
++                merged.append(prop)
++            cls["properties"] = merged
++    for rel in relationships:
++        found = glossary.get(("relationship", glossary_key(
++            "relationship", rel.get("from_class") or "", rel.get("name") or "", rel.get("to_class") or "")))
++        if found:
++            rel.update(found)
++
++
++def _with_behavior_glossary(behaviors: list[dict]) -> list[dict]:
++    cache: dict[str, dict] = {}
++    for behavior in behaviors:
++        sid = behavior.get("schema_id") or ""
++        if sid not in cache:
++            cache[sid] = _glossary_map(_get_conn(), sid)
++        found = cache[sid].get(("behavior", f"{behavior.get('class_name')}.{behavior.get('behavior_name')}"))
++        if found:
++            behavior.update(found)
++    return behaviors
++
++
++def set_glossary_synonyms(schema_id: str, kind: str, key: str, synonyms: Any) -> dict[str, Any]:
++    """요소 하나의 동의어를 바꾼다(빈 목록이면 지운다). 바뀐 용어집 항목을 돌려준다."""
++
++    if kind not in GLOSSARY_KINDS:
++        raise ValueError(f"알 수 없는 용어 종류입니다: {kind}")
++    _ensure_schema_tables()
++    conn = _get_conn()
++    _write_synonyms(conn, schema_id, kind, key, synonyms)
++    conn.execute("UPDATE ontology_schemas SET updated_at = ? WHERE id = ?", (time.time(), schema_id))
++    conn.commit()
++    return get_glossary_entry(schema_id, kind, key) or {}
++
++
++def set_glossary_certification(
++    schema_id: str, kind: str, key: str, certified: bool, certified_by: str = "",
++) -> dict[str, Any]:
++    """인증하거나(누가·언제를 남긴다) 인증을 거둔다."""
++
++    if kind not in GLOSSARY_KINDS:
++        raise ValueError(f"알 수 없는 용어 종류입니다: {kind}")
++    _ensure_schema_tables()
++    conn = _get_conn()
++    _ensure_glossary_row(conn, schema_id, kind, key)
++    now = time.time()
++    if certified:
++        conn.execute(
++            "UPDATE ontology_glossary SET certified = 1, certified_by = ?, certified_at = ?, "
++            "certification_note = '', updated_at = ? "
++            "WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
++            ((certified_by or "").strip()[:120], now, now, schema_id, kind, key),
++        )
++    else:
++        conn.execute(
++            "UPDATE ontology_glossary SET certified = 0, certified_by = '', certified_at = NULL, "
++            "certification_note = '', updated_at = ? "
++            "WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
++            (now, schema_id, kind, key),
++        )
++    conn.execute("UPDATE ontology_schemas SET updated_at = ? WHERE id = ?", (now, schema_id))
++    conn.commit()
++    return get_glossary_entry(schema_id, kind, key) or {}
++
++
++def get_glossary_entry(schema_id: str, kind: str, key: str) -> dict[str, Any] | None:
++    _ensure_schema_tables()
++    row = _get_conn().execute(
++        "SELECT synonyms, certified, certified_by, certified_at, certification_note "
++        "FROM ontology_glossary WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
++        (schema_id, kind, key),
++    ).fetchone()
++    if not row:
++        return None
++    return {"kind": kind, "key": key, **_glossary_public(row)}
++
++
++def list_glossary(schema_id: str) -> list[dict[str, Any]]:
++    """스키마 하나의 용어집 항목 전부 (종류·키 순)."""
++
++    _ensure_schema_tables()
++    glossary = _glossary_map(_get_conn(), schema_id)
++    return [{"kind": kind, "key": key, **entry}
++            for (kind, key), entry in sorted(glossary.items())]
+ 
+ 
+ # ---------------------------------------------------------------------------
+diff -ruN a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+--- a/backend/src/modules/ontology/api.py	2026-10-22 11:21:07
++++ b/backend/src/modules/ontology/api.py	2026-11-07 13:30:07
+@@ -88,6 +88,8 @@
+     schema_name: str = ""
+     # "" means leave unchanged; set to 'materialized' or 'virtual' to switch.
+     binding_kind: str = ""
++    # 업무 용어집 — None 이면 저장된 동의어를 그대로 둔다(옛 클라이언트가 지우지 않게).
++    synonyms: list[str] | None = None
+ 
+ 
+ class RelationshipBody(BaseModel):
+@@ -120,6 +122,7 @@
+         body.name, body.description,
+         json.dumps(body.properties, ensure_ascii=False),
+         body.schema_name,
++        json.dumps(body.synonyms, ensure_ascii=False) if body.synonyms is not None else "",
+     )
+     return json.loads(result)
+ 
+@@ -294,6 +297,88 @@
+         else json.dumps([c.strip() for c in body.golden_commands if c.strip()], ensure_ascii=False),
+     )
+     return {"status": "ok"}
++
++
++# ---------------------------------------------------------------------------
++# 업무 용어집 — 동의어와 인증. 인증은 사람이 화면에서 하는 일이다(에이전트 도구는 사용자가
++# 명시적으로 요청할 때만 쓴다). 둘 다 SQLite 에 두고 발행이 레지스트리로 옮긴다.
++# ---------------------------------------------------------------------------
++
++class GlossaryBody(BaseModel):
++    kind: str                 # class | property | relationship | behavior
++    class_name: str           # 관계면 출발 클래스
++    name: str = ""            # 속성·behavior·관계 이름
++    synonyms: list[str] = []
++
++
++class CertificationBody(BaseModel):
++    kind: str
++    class_name: str
++    name: str = ""
++    certified: bool = True
++    certified_by: str = ""
++    # 곧바로 다시 발행해 답변 쪽 판정(certified_only)에 반영한다.
++    publish: bool = False
++
++
++def _glossary_schema_name(schema_id: str) -> str | None:
++    from ..agent_session.session_store import get_schema
++
++    schema = get_schema(schema_id)
++    return schema["name"] if schema else None
++
++
++@router.get("/api/schemas/{schema_id}/glossary")
++async def get_glossary_endpoint(schema_id: str):
++    """스키마 그룹의 용어집 — 요소별 동의어·인증과 클래스별 인증 상태(certified/partial/pending)."""
++
++    from .tools import glossary_list
++
++    name = _glossary_schema_name(schema_id)
++    if not name:
++        return {"error": "스키마를 찾을 수 없습니다."}
++    payload = json.loads(glossary_list(name))
++    schemas = payload.get("schemas") or []
++    return schemas[0] if schemas else {"schema": name, "classes": [], "entries": []}
++
++
++@router.put("/api/schemas/{schema_id}/glossary")
++async def set_glossary_endpoint(schema_id: str, body: GlossaryBody):
++    """요소 하나의 동의어를 바꾼다(빈 목록이면 지운다)."""
++
++    from .tools import glossary_set
++
++    name = _glossary_schema_name(schema_id)
++    if not name:
++        return {"error": "스키마를 찾을 수 없습니다."}
++    return json.loads(glossary_set(body.kind, body.class_name, body.name,
++                                   json.dumps(body.synonyms, ensure_ascii=False), name))
++
++
++@router.put("/api/schemas/{schema_id}/certification")
++async def set_certification_endpoint(schema_id: str, body: CertificationBody):
++    """요소 하나를 인증하거나(누가·언제) 인증을 거둔다. `publish` 면 이어서 다시 발행한다."""
++
++    from .tools import glossary_certify
++
++    name = _glossary_schema_name(schema_id)
++    if not name:
++        return {"error": "스키마를 찾을 수 없습니다."}
++    result = json.loads(glossary_certify(
++        body.kind, body.class_name, body.name, body.certified,
++        body.certified_by.strip() or "Studio 사용자", name,
++    ))
++    if body.publish and not result.get("error"):
++        from . import publish
++
++        try:
++            outcome = publish.publish(schema_id)
++            result["published"] = outcome.get("status") == "ok"
++            result.pop("note", None)
++        except Exception as exc:  # noqa: BLE001 - 인증은 저장됐다. 발행 실패만 알린다
++            result["published"] = False
++            result["publish_error"] = str(exc)
++    return result
+ 
+ 
+ class BriefDraftDatasource(BaseModel):
+diff -ruN a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+--- a/backend/src/modules/ontology/publish.py	2026-10-22 11:20:59
++++ b/backend/src/modules/ontology/publish.py	2026-11-07 13:23:21
+@@ -51,6 +51,9 @@
+ BEHAVIOR_TYPE_SQL = "sql"
+ BEHAVIOR_TYPE_ACTION = "action"
+ ACTION_REL = "HAS_ACTION"
++#: 그래프 위의 읽기 전용 Cypher behavior(검증된 지표). 바인딩이 없어도 되므로 **클래스 바로 아래**
++#: `HAS_BEHAVIOR` 로 매달린다 — 바인딩 아래의 SQL behavior 와 경로로도, 판별자로도 갈린다.
++BEHAVIOR_TYPE_CYPHER = "cypher"
+ 
+ REGISTRY_LABELS = (
+     MODEL_LABEL,
+@@ -102,6 +105,59 @@
+     return f"{CONSTRAINT_PREFIX}{digest}"
+ 
+ 
++def _glossary_params(entry: dict) -> dict:
++    """업무 용어집 칸(동의어·인증). 발행 형식 1 에 덧붙는 선택 속성이다 — 옛 리더는 읽지 않을
++    뿐 깨지지 않으므로 FORMAT_VERSION 을 올리지 않는다."""
++
++    return {
++        "synonyms": _json(entry.get("synonyms")),
++        "certified": bool(entry.get("certified")),
++        "certified_by": entry.get("certified_by") or "",
++        "certified_at": entry.get("certified_at"),
++    }
++
++
++_GLOSSARY_SET = (
++    "{v}.synonyms = $synonyms, {v}.certified = $certified, "
++    "{v}.certified_by = $certified_by, {v}.certified_at = $certified_at"
++)
++
++
++def _write_cypher_behavior(session, schema_id: str, class_name: str, behavior: dict) -> None:
++    """Cypher behavior 하나 — `(c:_OntologyClass)-[:HAS_BEHAVIOR]->(h {behavior_type:'cypher'})`.
++
++    템플릿은 발행물에 들어간다(런타임이 실행한다). MCP 응답으로는 나가지 않는다 — SQL 템플릿과
++    같은 규칙이고, 레지스트리 라벨은 `ontology_graph_cypher` 에서 막혀 있다.
++    """
++
++    session.run(
++        f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}})"
++        f"-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}}) "
++        f"CREATE (h:{BEHAVIOR_LABEL} {{behavior_name: $behavior_name}}) "
++        "SET h.behavior_type = $behavior_type, "
++        "    h.class_name = $class_name, h.description = $description, "
++        "    h.parameters = $parameters, h.cypher_template = $cypher_template, "
++        "    h.output_columns = $output_columns, h.result_kind = $result_kind, "
++        "    h.max_rows = $max_rows, h.golden_question = $golden_question, "
++        + _GLOSSARY_SET.format(v="h") + " "
++        "CREATE (c)-[:HAS_BEHAVIOR]->(h)",
++        {
++            "schema_id": schema_id,
++            "class_name": class_name,
++            "behavior_name": behavior.get("behavior_name") or "",
++            "behavior_type": BEHAVIOR_TYPE_CYPHER,
++            "description": behavior.get("description") or "",
++            "parameters": _json(behavior.get("parameters")),
++            "cypher_template": behavior.get("cypher_template") or "",
++            "output_columns": _json(behavior.get("output_columns")),
++            "result_kind": behavior.get("result_kind") or "rows",
++            "max_rows": int(behavior.get("max_rows") or 200),
++            "golden_question": behavior.get("golden_question") or "",
++            **_glossary_params(behavior),
++        },
++    )
++
++
+ def _json(value: Any) -> str:
+     """그래프 속성에 담기 위한 직렬화.
+ 
+@@ -186,6 +242,7 @@
+             "property_count": len(cls.get("properties") or []),
+             "has_binding": binding is not None,
+             "behavior_count": len(behaviors.get(name, [])),
++            "certified": bool(cls.get("certified")),
+             "action_count": len(actions.get(name, [])),
+             "constraint": _constraint_name(name),
+             "key_property": _key_property(binding, cls),
+@@ -345,14 +402,17 @@
+             f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
+             f"CREATE (c:{CLASS_LABEL} {{class_name: $class_name}}) "
+             "SET c.description = $description, c.binding_kind = $binding_kind, "
+-            "    c.properties = $properties "
++            "    c.properties = $properties, "
++            + _GLOSSARY_SET.format(v="c") + " "
+             "CREATE (m)-[:HAS_CLASS]->(c)",
+             {
+                 "schema_id": schema_id,
+                 "class_name": name,
+                 "description": cls.get("description") or "",
+                 "binding_kind": cls.get("binding_kind") or "materialized",
++                # 속성별 동의어·인증은 `get_schema` 가 속성 dict 에 붙여 둔 것이 그대로 실린다.
+                 "properties": _json(cls.get("properties")),
++                **_glossary_params(cls),
+             },
+         )
+ 
+@@ -360,6 +420,10 @@
+         # 뒤에 두면 바인딩 없는 클래스의 액션이 조용히 빠진다.
+         for action in (actions or {}).get(name, []):
+             _write_action(session, schema_id, name, action)
++        # Cypher behavior 도 같은 이유로 여기서 — 그래프만 읽으므로 바인딩이 필요 없다.
++        for behavior in behaviors.get(name, []):
++            if (behavior.get("behavior_type") or BEHAVIOR_TYPE_SQL) == BEHAVIOR_TYPE_CYPHER:
++                _write_cypher_behavior(session, schema_id, name, behavior)
+ 
+         if not binding:
+             continue
+@@ -393,6 +457,8 @@
+         )
+ 
+         for behavior in behaviors.get(name, []):
++            if (behavior.get("behavior_type") or BEHAVIOR_TYPE_SQL) != BEHAVIOR_TYPE_SQL:
++                continue  # Cypher behavior 는 위에서 클래스 아래에 썼다
+             # sql_template 은 발행물에 들어간다 — 런타임이 behavior 를 실행하려면 필요하다.
+             # 대신 MCP 응답에는 나가지 않는다 (spec 001 FR-021). 그 차단은 리더가 아니라
+             # MCP 어댑터가 담당한다.
+@@ -405,7 +471,8 @@
+                 "    h.class_name = $class_name, h.description = $description, "
+                 "    h.parameters = $parameters, h.sql_template = $sql_template, "
+                 "    h.output_columns = $output_columns, h.result_kind = $result_kind, "
+-                "    h.max_rows = $max_rows, h.golden_question = $golden_question "
++                "    h.max_rows = $max_rows, h.golden_question = $golden_question, "
++                + _GLOSSARY_SET.format(v="h") + " "
+                 "CREATE (b)-[:HAS_BEHAVIOR]->(h)",
+                 {
+                     "schema_id": schema_id,
+@@ -419,6 +486,7 @@
+                     "result_kind": behavior.get("result_kind") or "rows",
+                     "max_rows": int(behavior.get("max_rows") or 200),
+                     "golden_question": behavior.get("golden_question") or "",
++                    **_glossary_params(behavior),
+                 },
+             )
+ 
+@@ -427,7 +495,8 @@
+             f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
+             f"CREATE (r:{RELATIONSHIP_LABEL} {{name: $name}}) "
+             "SET r.from_class = $from_class, r.to_class = $to_class, "
+-            "    r.description = $description, r.properties = $properties "
++            "    r.description = $description, r.properties = $properties, "
++            + _GLOSSARY_SET.format(v="r") + " "
+             "CREATE (m)-[:HAS_RELATIONSHIP]->(r)",
+             {
+                 "schema_id": schema_id,
+@@ -436,6 +505,7 @@
+                 "to_class": rel.get("to_class") or "",
+                 "description": rel.get("description") or "",
+                 "properties": _json(rel.get("properties")),
++                **_glossary_params(rel),
+             },
+         )
+ 
+diff -ruN a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+--- a/backend/src/modules/ontology/tools.py	2026-11-07 13:07:14
++++ b/backend/src/modules/ontology/tools.py	2026-11-07 13:28:35
+@@ -236,9 +236,17 @@
+     description: str = "",
+     properties: str = "[]",
+     schema_name: str = "",
++    synonyms: str = "",
+ ) -> str:
+-    """Create or update an ontology class in SQLite (source of truth). schema_name is required."""
++    """Create or update an ontology class in SQLite (source of truth). schema_name is required.
+ 
++    Business glossary: `synonyms` (JSON array or comma list, Korean/English) are other words the
++    documents and data use for this class (e.g. 협력사 → ["공급사", "supplier", "vendor"]). A
++    property dict may carry its own `"synonyms": [...]`. Omit to keep the stored synonyms.
++    Changing a description or a property's type/description revokes that element's
++    certification.
++    """
++
+     from ..agent_session.session_store import (
+         add_class_to_schema,
+         find_schemas_for_class,
+@@ -265,7 +273,12 @@
+                 add_class_to_schema(
+                     schema["id"], name, description,
+                     json.dumps(props, ensure_ascii=False),
++                    synonyms=synonyms if (synonyms or "").strip() else None,
+                 )
++                if (synonyms or "").strip():
++                    from ..agent_session.session_store import normalize_synonyms
++
++                    result["class"]["synonyms"] = normalize_synonyms(synonyms)
+             else:
+                 result["warning"] = f"스키마 '{schema_name}'을(를) 찾을 수 없습니다."
+ 
+@@ -369,15 +382,18 @@
+ 
+ 
+ def _public_behavior(behavior: dict) -> dict:
+-    """Summarize a behavior WITHOUT its SQL template.
++    """Summarize a behavior WITHOUT its SQL/Cypher template.
+ 
+     Two reasons the template is withheld here: it would bloat every agent's
+     context on a routine schema read, and `schema_get()` also feeds the MCP
+     server, where internal SQL should not reach external clients. Callers that
+     genuinely need the template use `class_binding_get`.
++
++    `behavior_type` (sql | cypher) and the glossary fields (`synonyms`, `certified` —
++    an approved metric) travel with it.
+     """
+ 
+-    return {
++    out = {
+         "name": behavior.get("behavior_name", ""),
+         "description": behavior.get("description", ""),
+         "parameters": behavior.get("parameters", []),
+@@ -385,7 +401,13 @@
+         "result_kind": behavior.get("result_kind", "rows"),
+         "verified_at": behavior.get("verified_at"),
+         "golden_question": behavior.get("golden_question", ""),
++        "behavior_type": behavior.get("behavior_type") or "sql",
++        "certified": bool(behavior.get("certified")),
+     }
++    for key in ("synonyms", "certified_by", "certified_at", "certification_note"):
++        if behavior.get(key):
++            out[key] = behavior[key]
++    return out
+ 
+ 
+ def schema_get() -> str:
+@@ -430,12 +452,23 @@
+                     "properties": cls.get("properties", []),
+                     "binding_kind": cls.get("binding_kind") or "materialized",
+                 }
++                # 업무 용어집 — 동의어와 인증(있을 때만).
++                for key in ("synonyms", "certified", "certified_by", "certified_at",
++                            "certification_note"):
++                    if key in cls:
++                        entry[key] = cls[key]
+                 if binding:
+                     entry["binding_kind"] = "virtual"
+                     entry["binding"] = _public_binding(binding)
+                     entry["behaviors"] = [
+                         _public_behavior(behavior) for behavior in behaviors.get(name, [])
+                     ]
++                elif behaviors.get(name):
++                    # 바인딩 없는 클래스의 Cypher behavior(그래프 위의 검증된 지표).
++                    entry["behaviors"] = [
++                        _public_behavior(behavior) for behavior in behaviors.get(name, [])
++                        if (behavior.get("behavior_type") or "sql") == "cypher"
++                    ]
+                 seen_classes[name] = entry
+             for rel in schema.get("relationships", []):
+                 key = (rel["name"], rel["from_class"], rel["to_class"])
+@@ -447,6 +480,8 @@
+                         "to_class": rel["to_class"],
+                         "description": rel.get("description", ""),
+                         "properties": rel.get("properties", []),
++                        **{k: rel[k] for k in ("synonyms", "certified", "certified_by")
++                           if k in rel},
+                     })
+ 
+         schema_classes = sorted(seen_classes.values(), key=lambda c: c["name"])
+@@ -1464,11 +1499,22 @@
+     max_rows: int = 200,
+     golden_question: str = "",
+     schema_name: str = "",
++    cypher_template: str = "",
++    synonyms: str = "",
+ ) -> str:
+-    """Define a named, parameterized query a virtual class can perform on itself.
++    """Define a named, parameterized query a class can perform on itself — a verified metric.
+ 
+     Author one behavior per golden question the class must answer.
+ 
++    Two kinds — pass exactly one template:
++      - `sql_template`: runs on the bound datasource (virtual class; needs a binding).
++      - `cypher_template`: read-only Cypher over the graph (Bolt), for any class — use this
++        where source SQL is unavailable (desktop: data is read through virtual nodes).
++        Parameters are `$name` (bound as Cypher parameters, never interpolated);
++        MATCH/OPTIONAL MATCH/WHERE/WITH/RETURN/ORDER BY/LIMIT only — CREATE, MERGE, SET,
++        DELETE, REMOVE, CALL, LOAD CSV, USE, comments and `;` are rejected; no catalog or
++        registry labels. Rows are capped by the system (max_rows).
++
+     Template rules:
+       - Use {{param}} placeholders; every one must be declared in `parameters`.
+       - Do NOT write LIMIT — the row cap is applied by the system.
+@@ -1485,6 +1531,9 @@
+ 
+     The behavior is smoke-run with each parameter's default before being saved;
+     a template that fails is reported and NOT persisted.
++
++    `synonyms` (JSON array or comma list) are other names users give this metric.
++    Changing the template or parameters of a certified behavior revokes its certification.
+     """
+ 
+     from ..agent_session.session_store import mark_behavior_verified, upsert_class_behavior
+@@ -1501,6 +1550,16 @@
+                 ensure_ascii=False,
+             )
+ 
++        if (cypher_template or "").strip():
++            if (sql_template or "").strip():
++                return json.dumps(
++                    {"error": "sql_template 과 cypher_template 중 하나만 주세요."}, ensure_ascii=False
++                )
++            return _cypher_behavior_create(
++                class_name, behavior_name, description, cypher_template, parameters,
++                output_columns, result_kind, max_rows, golden_question, schema_name, synonyms,
++            )
++
+         binding, error = _binding_or_error(class_name, schema_name)
+         if error:
+             return json.dumps(error, ensure_ascii=False)
+@@ -1552,6 +1611,7 @@
+             result_kind=result_kind or "rows",
+             max_rows=max_rows,
+             golden_question=golden_question,
++            synonyms=synonyms if (synonyms or "").strip() else None,
+         )
+         if smoke_status == "passed":
+             mark_behavior_verified(binding["schema_id"], class_name, behavior_name, 0)
+@@ -1578,15 +1638,96 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++def _cypher_behavior_create(
++    class_name: str, behavior_name: str, description: str, cypher_template: str,
++    parameters: str, output_columns: str, result_kind: str, max_rows: int,
++    golden_question: str, schema_name: str, synonyms: str,
++) -> str:
++    """Cypher behavior — 바인딩이 필요 없다. 검사 → 기본값으로 시험 실행(실패하면 저장 안 함) → 저장."""
++
++    from ..agent_session.session_store import mark_behavior_verified, upsert_class_behavior
++    from ..ontology_runtime import cypher_behavior
++
++    schema_id, error = _resolve_class_schema(class_name, schema_name)
++    if error:
++        return json.dumps(error, ensure_ascii=False)
++    params = json.loads(parameters) if parameters else []
++    outputs = json.loads(output_columns) if output_columns else []
++    try:
++        cypher_behavior.validate_template(cypher_template, params)
++    except cypher_behavior.CypherBehaviorError as exc:
++        return json.dumps({"error": str(exc)}, ensure_ascii=False)
++
++    smoke_status = "skipped"
++    sample_columns: list = []
++    sample_rows = 0
++    missing = cypher_behavior.missing_defaults(params)
++    if not missing:
++        try:
++            outcome = cypher_behavior.run(cypher_template, params, {}, limit=1, max_rows=1)
++        except cypher_behavior.CypherBehaviorError as exc:
++            return json.dumps({"error": str(exc)}, ensure_ascii=False)
++        except Exception as exc:  # noqa: BLE001 - 그래프 오류는 "저장하지 않음"으로 알린다
++            return json.dumps(
++                {"error": "Cypher 검증 실패 — 저장하지 않았습니다.", "detail": str(exc)},
++                ensure_ascii=False,
++            )
++        smoke_status = "passed"
++        sample_columns = outcome["columns"]
++        sample_rows = outcome["row_count"]
++
++    upsert_class_behavior(
++        schema_id, class_name, behavior_name,
++        sql_template="",
++        description=description,
++        parameters=params,
++        output_columns=outputs,
++        result_kind=result_kind or "rows",
++        max_rows=max_rows,
++        golden_question=golden_question,
++        behavior_type="cypher",
++        cypher_template=cypher_template.strip(),
++        synonyms=synonyms if (synonyms or "").strip() else None,
++    )
++    if smoke_status == "passed":
++        mark_behavior_verified(schema_id, class_name, behavior_name, sample_rows)
++    return json.dumps(
++        {
++            "status": "ok",
++            "behavior": {
++                "class": class_name,
++                "name": behavior_name,
++                "behavior_type": "cypher",
++                "description": description,
++                "parameters": params,
++                "output_columns": outputs,
++                "result_kind": result_kind or "rows",
++                "golden_question": golden_question,
++            },
++            "smoke_test": smoke_status,
++            **({"smoke_skipped_reason": f"기본값 없는 필수 매개변수: {', '.join(missing)}"}
++               if missing else {}),
++            "sample_columns": sample_columns,
++            "note": "발행(schema_publish)해야 답변 에이전트가 ontology_run_behavior 로 씁니다.",
++        },
++        ensure_ascii=False,
++        default=str,
++    )
++
++
+ def behavior_delete(class_name: str, behavior_name: str, schema_name: str = "") -> str:
+-    """Delete one behavior from a virtual class."""
++    """Delete one behavior (SQL or Cypher) from a class."""
+ 
+     from ..agent_session.session_store import delete_behavior
+ 
+     try:
+         binding, error = _binding_or_error(class_name, schema_name)
+         if error:
+-            return json.dumps(error, ensure_ascii=False)
++            # Cypher behavior 는 바인딩 없는 클래스에도 있다.
++            schema_id, error = _resolve_class_schema(class_name, schema_name)
++            if error:
++                return json.dumps(error, ensure_ascii=False)
++            binding = {"schema_id": schema_id}
+         delete_behavior(binding["schema_id"], class_name, behavior_name)
+         return json.dumps(
+             {"status": "ok", "deleted": f"{class_name}.{behavior_name}"}, ensure_ascii=False
+@@ -1636,16 +1777,157 @@
+                 ],
+                 "behaviors": [_public_behavior(behavior) for behavior in behaviors],
+             })
+-        return json.dumps(
+-            {"virtual_classes": entries, "count": len(entries)},
+-            ensure_ascii=False,
+-            default=str,
+-        )
++        # 바인딩 없는 클래스의 Cypher behavior(그래프 위의 검증된 지표).
++        from ..agent_session.session_store import list_schemas as _list_schemas
++
++        bound = {(b["schema_id"], b["class_name"]) for b in list_all_bindings()}
++        graph_entries = []
++        for schema in _list_schemas():
++            for cls in schema.get("classes", []):
++                cname = cls["class_name"]
++                if (class_name and cname != class_name) or (schema["id"], cname) in bound:
++                    continue
++                cypher = [b for b in list_behaviors_for_class(schema["id"], cname)
++                          if (b.get("behavior_type") or "sql") == "cypher"]
++                if cypher:
++                    graph_entries.append({
++                        "class": cname, "schema": schema["name"],
++                        "behaviors": [_public_behavior(b) for b in cypher],
++                    })
++        payload = {"virtual_classes": entries, "count": len(entries)}
++        if graph_entries:
++            payload["graph_classes"] = graph_entries
++        return json.dumps(payload, ensure_ascii=False, default=str)
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
+ # ---------------------------------------------------------------------------
++# 업무 용어집 — 동의어와 인증 (빌드 도구). 정의는 SQLite 에 두고 발행이 레지스트리로 옮긴다.
++# ---------------------------------------------------------------------------
++
++def _glossary_target(kind: str, class_name: str, name: str, schema_name: str):
++    """(schema_id, [(kind, key)], error). 요소가 실제로 있는지 확인한다."""
++
++    from ..agent_session.session_store import (
++        GLOSSARY_KINDS,
++        get_schema,
++        glossary_key,
++        list_behaviors_for_class,
++    )
++
++    kind = (kind or "").strip().lower()
++    if kind not in GLOSSARY_KINDS:
++        return None, [], {"error": f"kind 는 {', '.join(GLOSSARY_KINDS)} 중 하나여야 합니다."}
++    schema_id, error = _resolve_class_schema(class_name, schema_name)
++    if error:
++        return None, [], error
++    schema = get_schema(schema_id) or {}
++    cls = next((c for c in schema.get("classes", []) if c["class_name"] == class_name), None)
++    if kind == "class":
++        return schema_id, [(kind, glossary_key(kind, class_name))], None
++    if kind == "property":
++        names = {p.get("name") for p in (cls or {}).get("properties", []) if isinstance(p, dict)}
++        if name not in names:
++            return None, [], {"error": f"'{class_name}' 에 속성 '{name}' 이(가) 없습니다.",
++                              "properties": sorted(n for n in names if n)}
++        return schema_id, [(kind, glossary_key(kind, class_name, name))], None
++    if kind == "behavior":
++        names = {b["behavior_name"] for b in list_behaviors_for_class(schema_id, class_name)}
++        if name not in names:
++            return None, [], {"error": f"'{class_name}' 에 behavior '{name}' 이(가) 없습니다.",
++                              "behaviors": sorted(names)}
++        return schema_id, [(kind, glossary_key(kind, class_name, name))], None
++    rels = [r for r in schema.get("relationships", [])
++            if r["name"] == name and r["from_class"] == class_name]
++    if not rels:
++        return None, [], {"error": f"'{class_name}' 에서 나가는 관계 '{name}' 이(가) 없습니다. "
++                                   "class_name 에 관계의 출발 클래스를 주세요."}
++    return schema_id, [(kind, glossary_key(kind, class_name, name, r["to_class"])) for r in rels], None
++
++
++def glossary_set(kind: str, class_name: str, name: str = "", synonyms: str = "[]",
++                 schema_name: str = "") -> str:
++    """Set the business-glossary synonyms of one element (replaces the list; [] clears it).
++
++    kind: class | property | relationship | behavior. `class_name` is the class (for a
++    relationship, its from_class); `name` is the property / behavior / relationship name.
++    `synonyms`: JSON array or comma list of the words documents and data use, in Korean and
++    English (협력사 → ["공급사", "공급업체", "supplier", "vendor"]). Answerability matching uses
++    them after the next `schema_publish`.
++    """
++
++    from ..agent_session.session_store import set_glossary_synonyms
++
++    try:
++        schema_id, targets, error = _glossary_target(kind, class_name, name, schema_name)
++        if error:
++            return json.dumps(error, ensure_ascii=False)
++        entries = [set_glossary_synonyms(schema_id, k, key, synonyms) for k, key in targets]
++        return json.dumps({"status": "ok", "entries": entries,
++                           "note": "발행(schema_publish)해야 답변 쪽 판정에 반영됩니다."},
++                          ensure_ascii=False, default=str)
++    except Exception as exc:  # noqa: BLE001
++        return json.dumps({"error": str(exc)}, ensure_ascii=False)
++
++
++def glossary_certify(kind: str, class_name: str, name: str = "", certified: bool = True,
++                     certified_by: str = "", schema_name: str = "") -> str:
++    """Certify (or uncertify) one class / property / relationship / behavior definition.
++
++    Certification records that a person approved this definition (who, when). Use it ONLY when
++    the user explicitly asks to certify/approve; put the user's name in `certified_by`.
++    A certified behavior is an approved metric. `ontology_check_answerable` reports it per match
++    and, in certified-only mode, treats uncertified terms as uncovered. Editing the definition
++    later revokes the certification. Publish afterwards.
++    """
++
++    from ..agent_session.session_store import set_glossary_certification
++
++    try:
++        schema_id, targets, error = _glossary_target(kind, class_name, name, schema_name)
++        if error:
++            return json.dumps(error, ensure_ascii=False)
++        who = (certified_by or "").strip() or "build-agent (사용자 요청)"
++        entries = [set_glossary_certification(schema_id, k, key, bool(certified), who)
++                   for k, key in targets]
++        return json.dumps({"status": "ok", "entries": entries,
++                           "note": "발행(schema_publish)해야 답변 쪽 판정에 반영됩니다."},
++                          ensure_ascii=False, default=str)
++    except Exception as exc:  # noqa: BLE001
++        return json.dumps({"error": str(exc)}, ensure_ascii=False)
++
++
++def glossary_list(schema_name: str = "") -> str:
++    """List the business glossary (synonyms + certification) of a schema group.
++
++    Also reports each class's aggregate certification over itself and its properties:
++    certified (all), partial (some), pending (none) — NVIDIA-style term status.
++    """
++
++    from ..agent_session.session_store import get_schema_by_name, list_glossary, list_schemas
++
++    try:
++        schemas = ([get_schema_by_name(schema_name, exact=True)] if schema_name
++                   else list_schemas())
++        out = []
++        for schema in [s for s in schemas if s]:
++            classes = []
++            for cls in schema.get("classes", []):
++                flags = [bool(cls.get("certified"))] + [
++                    bool(p.get("certified")) for p in cls.get("properties", []) if isinstance(p, dict)
++                ]
++                status = ("certified" if all(flags) else "partial" if any(flags) else "pending")
++                classes.append({"class": cls["class_name"], "certification": status,
++                                "synonyms": cls.get("synonyms") or []})
++            out.append({"schema": schema["name"], "classes": classes,
++                        "entries": list_glossary(schema["id"])})
++        return json.dumps({"schemas": out}, ensure_ascii=False, default=str)
++    except Exception as exc:  # noqa: BLE001
++        return json.dumps({"error": str(exc)}, ensure_ascii=False)
++
++
++# ---------------------------------------------------------------------------
+ # 키네틱 액션 (spec 014) — 정의만 한다. 실행은 kinetic-action, 승인은 사람이 화면에서.
+ # ---------------------------------------------------------------------------
+ 
+@@ -2236,10 +2518,12 @@
+     from . import datasource_exec
+ 
+     try:
++        behavior = find_behavior_for_class(class_name, behavior_name)
++        if behavior and (behavior.get("behavior_type") or "sql") == "cypher":
++            return _cypher_behavior_invoke(behavior, arguments, limit)
+         binding, error = _binding_or_error(class_name)
+         if error:
+             return json.dumps(error, ensure_ascii=False)
+-        behavior = find_behavior_for_class(class_name, behavior_name)
+         if not behavior:
+             return json.dumps(
+                 {
+@@ -2308,6 +2592,47 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++def _cypher_behavior_invoke(behavior: dict, arguments: str, limit: int) -> str:
++    """Cypher behavior 실행 — MCP 와 같은 Bolt 런타임, 읽기 전용. 초안(SQLite) 정의로 돈다."""
++
++    from ..agent_session.session_store import mark_behavior_verified
++    from ..ontology_runtime import cypher_behavior
++
++    class_name, behavior_name = behavior["class_name"], behavior["behavior_name"]
++    try:
++        args = json.loads(arguments) if arguments else {}
++        outcome = cypher_behavior.run(
++            behavior.get("cypher_template") or "", behavior.get("parameters") or [], args,
++            limit=limit, max_rows=behavior.get("max_rows") or 0,
++        )
++    except cypher_behavior.CypherBehaviorError as exc:
++        return json.dumps({"error": str(exc), "class": class_name, "behavior": behavior_name},
++                          ensure_ascii=False)
++    except Exception as exc:  # noqa: BLE001 - 실패는 "데이터 없음"이 아니라 실패로 읽혀야 한다
++        return json.dumps({"error": f"Cypher behavior 실행 실패: {exc}", "class": class_name,
++                           "behavior": behavior_name}, ensure_ascii=False)
++    mark_behavior_verified(behavior["schema_id"], class_name, behavior_name, outcome["row_count"])
++    rows, truncated_for_agent = _agent_row_preview(outcome["rows"])
++    return json.dumps(
++        {
++            "status": "ok",
++            "class": class_name,
++            "behavior": behavior_name,
++            "behavior_type": "cypher",
++            "certified": bool(behavior.get("certified")),
++            "arguments": outcome["arguments"],
++            "columns": outcome["columns"],
++            "rows": rows,
++            "row_count": outcome["row_count"],
++            "truncated": outcome["truncated"],
++            "truncated_for_agent": truncated_for_agent,
++            "source": {"graph": "bolt"},
++        },
++        ensure_ascii=False,
++        default=str,
++    )
++
++
+ def entity_fetch(class_name: str, filters: str = "{}", limit: int = 50) -> str:
+     """Fetch instances of a class — one verb for both kinds of class.
+ 
+@@ -2948,8 +3273,31 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++def ontology_run_behavior(
++    class_name: str, behavior_name: str, params: str = "{}", schema_name: str = "", limit: int = 0,
++) -> str:
++    """Run a PUBLISHED behavior (verified metric) — read-only. Prefer it when
++    `ontology_check_answerable` routes to a behavior (`route: "behavior"` → `behavior.name`).
++
++    `params` is a JSON object keyed by the behavior's declared parameter names. Cypher behaviors
++    run over the graph (Bolt); SQL behaviors need datasource expansion. The result says whether
++    the behavior is `certified` (an approved metric). Same implementation as the MCP tool.
++    """
++
++    try:
++        from ..ontology_runtime import behavior_runtime
++
++        result = behavior_runtime.run_published_behavior(
++            class_name, behavior_name, params, schema_name, limit,
++        )
++    except Exception as exc:  # noqa: BLE001
++        result = {"error": f"behavior 를 실행할 수 없습니다: {exc}"}
++    return json.dumps(result, ensure_ascii=False, default=str)
++
++
+ def ontology_check_answerable(
+-    question: str, mentions: list[str] | None = None, schema_name: str = ""
++    question: str, mentions: list[str] | None = None, schema_name: str = "",
++    certified_only: bool = False,
+ ) -> str:
+     """Before answering: can the PUBLISHED ontology answer this question? (read-only, no LLM)
+ 
+@@ -2960,6 +3308,10 @@
+     part, name the gap), not_yet_answerable (stop, explain `uncovered`),
+     needs_clarification (ask), not_published (publish first).
+ 
++    Matches use the published business glossary (signal "synonym"), report `certified`, and
++    check filter values against the data (`literals`). `certified_only=true` (or env
++    ANSWERABILITY_CERTIFIED_ONLY) counts only certified terms as covered.
++
+     Same implementation as the MCP tool of the same name
+     (`ontology_runtime.answerability`); drafts come from the studio SQLite.
+     """
+@@ -2976,6 +3328,7 @@
+ 
+         result = answerability.check_answerable(
+             question, mentions or [], schema_name or "", drafts=_drafts,
++            certified_only=True if certified_only else None,
+         )
+     except Exception as exc:  # noqa: BLE001
+         result = {"error": f"답변 가능성을 판단할 수 없습니다: {exc}"}
+diff -ruN a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-07 13:07:14
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-07 13:29:38
+@@ -412,6 +412,8 @@
+             "output_columns": item.get("output_columns") or [],
+             "result_kind": item.get("result_kind") or "rows",
+             "golden_question": item.get("golden_question") or "",
++            # 승인된 지표인가 (업무 용어집의 인증). 실행은 ontology_run_behavior.
++            "certified": bool(item.get("certified")),
+         }
+         for item in binding.get("behaviors") or []
+     ]
+@@ -484,12 +486,16 @@
+ # ontology_check_answerable  (답하기 전에 — 발행된 온톨로지가 이 질문을 덮는가)
+ # ---------------------------------------------------------------------------
+ 
+-def check_answerable(question: str, mentions=None, schema_name: str = "", drafts=None) -> dict:
++def check_answerable(question: str, mentions=None, schema_name: str = "", drafts=None,
++                     certified_only: bool = False) -> dict:
+     """질문이 발행된 온톨로지로 답할 수 있는지 — LLM 없이 결정적으로 (`answerability`).
+ 
+     `drafts` 는 스튜디오 SQLite 의 스키마 목록을 돌려주는 함수다(`adapters.draft_schemas`). 이
+     모듈은 session_store 를 import 하지 않으므로 서버가 넘긴다. 없으면 `draft_only` 가 빈다 —
+     스튜디오 없는 런타임 전용 환경에서도 판정은 그대로다.
++
++    `certified_only` 는 켜기만 한다(True). 끄는 쪽은 호출자가 아니라 배포의 몫이다 —
++    `ANSWERABILITY_CERTIFIED_ONLY=true` 면 인자와 상관없이 인증된 용어만 센다.
+     """
+ 
+     try:
+@@ -497,6 +503,26 @@
+ 
+         return answerability.check_answerable(
+             question, mentions or [], schema_name or "", drafts=drafts,
++            certified_only=True if certified_only else None,
+         )
+     except Exception as exc:  # noqa: BLE001
+         return {"error": f"답변 가능성을 판단할 수 없습니다: {exc}"}
++
++
++# ---------------------------------------------------------------------------
++# ontology_run_behavior  (발행된 검증 지표 실행 — 읽기 전용)
++# ---------------------------------------------------------------------------
++
++def run_behavior(class_name: str, behavior_name: str, params=None, schema_name: str = "",
++                 limit: int = 0) -> dict:
++    """발행된 behavior 하나를 실행한다. Cypher 는 그래프(Bolt, 읽기 전용), SQL 은 데이터소스 확장이
++    켜져 있을 때만. 템플릿은 결과에 싣지 않는다 (spec 001 FR-021)."""
++
++    try:
++        from ..ontology_runtime import behavior_runtime
++
++        return behavior_runtime.run_published_behavior(
++            class_name, behavior_name, params, schema_name or "", limit or 0,
++        )
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"behavior 를 실행할 수 없습니다: {exc}"}
+diff -ruN a/backend/src/modules/ontology_mcp/server.py b/backend/src/modules/ontology_mcp/server.py
+--- a/backend/src/modules/ontology_mcp/server.py	2026-11-07 13:07:14
++++ b/backend/src/modules/ontology_mcp/server.py	2026-11-07 13:29:38
+@@ -16,15 +16,22 @@
+ # tool is ever registered here — this list is the security boundary.
+ #
+ # `ontology_check_answerable` reads only the published registry (and, for a named
+-# constant, whether such an instance exists — read-only Cypher, LIMIT 20). It is in
+-# the base surface because the answer skills call it right after `graph://schema`,
++# constant or a filter value, whether it exists — read-only Cypher, LIMIT 20/21). It is
++# in the base surface because the answer skills call it right after `graph://schema`,
+ # which is also always there.
++#
++# `ontology_run_behavior` runs a PUBLISHED behavior (a verified metric). Cypher behaviors
++# are read-only graph reads (write clauses rejected at definition and at run time,
++# parameters bound, rows capped) — the same reach as `ontology_list_entities`. SQL
++# behaviors reach live data, so the tool refuses them unless
++# `MCP_ALLOW_DATASOURCE_EXPANSION` is on.
+ TOOL_NAMES = (
+     "ontology_query",
+     "ontology_list_entities",
+     "ontology_list_schemas",
+     "ontology_get_schema",
+     "ontology_check_answerable",
++    "ontology_run_behavior",
+ )
+ 
+ # Hybrid graph+datasource tools. Also strictly read-only — the boundary above
+@@ -168,7 +175,8 @@
+ 
+     @mcp.tool()
+     def ontology_check_answerable(
+-        question: str, mentions: list[str] | None = None, schema_name: str = ""
++        question: str, mentions: list[str] | None = None, schema_name: str = "",
++        certified_only: bool = False,
+     ) -> dict:
+         """Before answering: can the PUBLISHED ontology answer this question?
+ 
+@@ -194,11 +202,45 @@
+         `unchecked` lists constants whose instances could not be checked in time
+         — resolve them with `ontology_resolve_entity` instead of assuming absence.
+         `draft_only` lists terms that exist only in an unpublished draft.
++
++        Business glossary: mentions also match published synonyms (signal
++        `synonym`); every match carries `certified`. With `certified_only=true`
++        (or when the deployment sets ANSWERABILITY_CERTIFIED_ONLY) only certified
++        terms count as covered — the rest are listed in `uncertified`.
++        `literals`: filter values ("OPEN", 'SHIPPED') checked against the
++        property's real values — `exact` / `case_variant` (use the suggested
++        spelling) / `near_miss` (status becomes needs_clarification; ask with
++        `suggestions`) / `not_found` (partially_answerable; say the value does not
++        exist) / `unchecked`. When `route` is `behavior`, `behavior` names the
++        verified metric to run with `ontology_run_behavior`.
+         """
+ 
+         return runtime_adapters.check_answerable(
+-            question, mentions or [], schema_name, drafts=adapters.draft_schemas
++            question, mentions or [], schema_name, drafts=adapters.draft_schemas,
++            certified_only=certified_only,
+         )
++
++    @mcp.tool()
++    def ontology_run_behavior(
++        class_name: str, behavior_name: str, params: dict | None = None,
++        schema_name: str = "", limit: int = 0,
++    ) -> dict:
++        """Run a PUBLISHED behavior — a named, parameterized, verified metric. Read-only.
++
++        Prefer this over writing your own query when `ontology_check_answerable`
++        returns `route: "behavior"` (run `behavior.class` / `behavior.name`) or
++        lists a matching `behavior_candidates` entry. `params` maps the
++        behavior's declared parameter names to values (types are validated and
++        bound as query parameters; omitted ones use their defaults).
++
++        Cypher behaviors read the graph; SQL behaviors need datasource expansion.
++        The result reports `certified` (an approved metric) — say so in the
++        answer. Rows are capped (`truncated`, `truncated_for_agent`). Templates
++        never leave the server. An unknown name returns the class's `available`
++        behaviors.
++        """
++
++        return runtime_adapters.run_behavior(class_name, behavior_name, params or {}, schema_name, limit)
+ 
+     # The published-ontology map is a *resource*, not a tool: it is context the
+     # client reads once to orient itself, not an action. It deliberately omits
+diff -ruN a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+--- a/backend/src/modules/ontology_runtime/answerability.py	2026-11-07 13:07:14
++++ b/backend/src/modules/ontology_runtime/answerability.py	2026-11-07 13:58:49
+@@ -16,12 +16,20 @@
+ 결과는 판정·경로·가장 가까운 용어·초안에만 있는 용어까지 담는다. 임베딩이 없거나 실패해도 어휘
+ 점수만으로 끝까지 돈다 — 데스크톱에는 OpenAI 키가 없는 것이 정상이다.
+ 
++0006 에서 더한 셋:
++
++    동의어       클래스·속성·관계·behavior 의 업무 용어집 동의어로도 맞춘다(signal "synonym")
++    인증         맞은 용어마다 certified 를 싣고, certified_only 면 인증된 용어만 덮은 것으로 본다
++    리터럴 확인   필터 값처럼 보이는 말("OPEN", 'SHIPPED')을 그 속성의 실제 값과 맞춰 본다 —
++                 같은 값 → 대소문자·공백만 다른 값 → 서로 다른 값 21개 안에서 가까운 값(difflib ≥ 0.6)
++
+ 이 모듈은 그래프만 읽는다(`graph_schema`). 스튜디오 SQLite 의 초안은 호출부가 `drafts` 로 넘긴다
+ (`ontology_runtime` 은 session_store 를 import 하지 않는다 — test_no_sqlite_dependency).
+ """
+ 
+ from __future__ import annotations
+ 
++import difflib
+ import json
+ import math
+ import os
+@@ -91,9 +99,20 @@
+         "probe_budget_sec": _env_float("ANSWERABILITY_PROBE_BUDGET_SEC", 2.0),
+         "probe_limit": 20,
+         "max_hops": MAX_HOPS,
++        # 리터럴 확인 — adapted from NVIDIA auto-ontology (Apache-2.0): db_probe 의 DISTINCT LIMIT 21
++        # (20개 이하일 때만 가까운 값을 고른다)과 difflib 0.6 문턱.
++        "literal_distinct_limit": 21,
++        "literal_low_cardinality": 20,
++        "literal_near_miss": 0.6,
++        "literal_targets": 3,
++        "certified_only": _env_flag("ANSWERABILITY_CERTIFIED_ONLY"),
+     }
+ 
+ 
++def _env_flag(name: str) -> bool:
++    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
++
++
+ # ---------------------------------------------------------------------------
+ # 정규화 — 한국어 조사·어미, 영어 복수형
+ # ---------------------------------------------------------------------------
+@@ -428,6 +447,8 @@
+     surfaces: list[tuple[_Text, float]]
+     extra: dict = field(default_factory=dict)
+     embed_text: str = ""
++    #: 업무 용어집의 동의어 — 여기서 맞으면 signal 이 "synonym" 이다.
++    synonyms: list[tuple[_Text, float]] = field(default_factory=list)
+ 
+ 
+ @dataclass
+@@ -533,9 +554,11 @@
+             "type": str(prop.get("type") or "").lower(),
+             "description": str(prop.get("description") or ""),
+             "key": bool(prop.get("key")),
+-            "labels": [str(prop[k]) for k in ("label", "display_name") if prop.get(k)]
+-                      + [str(a) for a in (prop.get("aliases") or prop.get("synonyms") or [])
+-                         if isinstance(a, str)],
++            "labels": [str(prop[k]) for k in ("label", "display_name") if prop.get(k)],
++            "synonyms": _string_list(prop.get("synonyms")) + _string_list(prop.get("aliases")),
++            "certified": bool(prop.get("certified")),
++            # 알려진 값 — 설명에 나열된 값("OPEN/CLOSED")과 속성 정의의 values·enum·top_values.
++            "values": _known_values(prop),
+         }
+     key_columns = {str(k) for k in cls.get("key_columns") or []}
+     for item in cls.get("column_map") or []:
+@@ -545,9 +568,11 @@
+         if not name or name in _SYSTEM_PROPS:
+             continue
+         entry = entries.setdefault(name, {"name": name, "type": "", "description": "", "key": False,
+-                                          "labels": []})
++                                          "labels": [], "synonyms": [], "certified": False,
++                                          "values": []})
+         entry["type"] = entry["type"] or str(item.get("type") or "").lower()
+         entry["description"] = entry["description"] or str(item.get("description") or "")
++        entry["values"] = entry["values"] or _known_values(item)
+         if str(item.get("column") or "") in key_columns:
+             entry["key"] = True
+     for name in key_columns:
+@@ -556,6 +581,43 @@
+     return list(entries.values())
+ 
+ 
++def _string_list(value: Any) -> list[str]:
++    if isinstance(value, str):
++        value = [value]
++    if not isinstance(value, (list, tuple)):
++        return []
++    return [str(v).strip() for v in value if isinstance(v, (str, int, float)) and str(v).strip()]
++
++
++def _known_values(prop: dict) -> list[str]:
++    values = _enum_values(str(prop.get("description") or ""))
++    for key in ("values", "enum", "top_values"):
++        for value in _string_list(prop.get(key)):
++            if value not in values:
++                values.append(value)
++    return values[:50]
++
++
++def _synonym_surfaces(synonyms: Iterable[str], owner_terms: Iterable[str] = ()) -> list[tuple[_Text, float]]:
++    """동의어 표면. 속성이면 "클래스 동의어 + 속성 용어"("공급사 국가")도 넣는다 — `_surfaces` 의
++    "클래스 용어 + 속성 용어" 와 같은 이유다."""
++
++    out: list[tuple[_Text, float]] = []
++    seen: set[str] = set()
++
++    def add(text: str) -> None:
++        t = _Text.of(text)
++        if t.collapsed and t.collapsed not in seen:
++            seen.add(t.collapsed)
++            out.append((t, 1.0))
++
++    for synonym in synonyms:
++        add(synonym)
++    for owner in owner_terms:
++        add(owner)
++    return out
++
++
+ def build_index(models: list[dict], snapshot: dict, version: tuple = ()) -> Index:
+     """레지스트리 스냅숏 → 비교용 색인. 그래프를 읽지 않는 순수 함수(시험이 이것을 직접 쓴다)."""
+ 
+@@ -577,6 +639,8 @@
+                     or p["name"].lower().endswith("_name")]
+         probe_props = identity + [p["name"] for p in props
+                                   if p["name"] not in identity and p["type"] in _STRINGISH]
++        class_synonyms = _string_list(cls.get("synonyms"))
++        class_certified = bool(cls.get("certified"))
+         classes[name] = {
+             "schema": schema,
+             "binding_kind": str(cls.get("binding_kind") or "materialized"),
+@@ -584,27 +648,43 @@
+             "probe_props": [p for p in probe_props if _NAME_PATTERN.match(p)][:12],
+             "key": next((p["name"] for p in props if p["key"]), identity[0] if identity else ""),
+             "description": description,
++            "certified": class_certified,
++            # 리터럴 확인의 대상 — 문자열 속성만(값을 문자로 맞춰 본다).
++            "props": {p["name"]: {"type": p["type"], "values": p["values"], "certified": p["certified"]}
++                      for p in props if _NAME_PATTERN.match(p["name"])},
+         }
+         terms.append(Term("class", name, name, schema,
+                           _surfaces(name, description, [], cfg),
+-                          embed_text=f"{name}: {description}".strip(": ")))
++                          extra={"certified": class_certified},
++                          embed_text=f"{name}: {description} {' '.join(class_synonyms)}".strip(": "),
++                          synonyms=_synonym_surfaces(class_synonyms)))
+         owner = lead_term(description) or name
+-        owner_tokens = _Text.of(f"{name} {owner}").tokens
++        owner_tokens = _Text.of(" ".join([name, owner, *class_synonyms])).tokens
+         for prop in props:
++            term = lead_term(prop["description"]) or prop["name"]
+             terms.append(Term("property", name, prop["name"], schema,
+                               _surfaces(prop["name"], prop["description"], prop["labels"], cfg, owner),
+-                              extra={"owner_tokens": owner_tokens},
+-                              embed_text=f"{name}.{prop['name']}: {prop['description']}".strip(": ")))
++                              extra={"owner_tokens": owner_tokens, "certified": prop["certified"]},
++                              embed_text=f"{name}.{prop['name']}: {prop['description']}".strip(": "),
++                              synonyms=_synonym_surfaces(
++                                  prop["synonyms"],
++                                  [f"{c} {t}" for c in class_synonyms[:6]
++                                   for t in [term, *prop["synonyms"][:3]]])))
+         for behavior in cls.get("behaviors") or []:
+             bname = str(behavior.get("name") or "")
+             if not bname:
+                 continue
+             bdesc = str(behavior.get("description") or "")
++            bcertified = bool(behavior.get("certified"))
++            btype = str(behavior.get("behavior_type") or "sql")
+             terms.append(Term("behavior", name, bname, schema, _surfaces(bname, bdesc, [], cfg),
+-                              embed_text=f"{bname}: {bdesc}".strip(": ")))
++                              extra={"certified": bcertified, "behavior_type": btype},
++                              embed_text=f"{bname}: {bdesc}".strip(": "),
++                              synonyms=_synonym_surfaces(_string_list(behavior.get("synonyms")))))
+             if behavior.get("golden_question"):
+                 golden.append({"question": str(behavior["golden_question"]), "class": name,
+-                               "behavior": bname, "schema": schema})
++                               "behavior": bname, "schema": schema, "certified": bcertified,
++                               "behavior_type": btype})
+ 
+     edges: list[tuple[str, str, str]] = []
+     for rel in snapshot.get("relationships") or []:
+@@ -616,8 +696,10 @@
+             edges.append((a, rname, b))
+         desc = str(rel.get("description") or "")
+         terms.append(Term("relationship", a or None, rname, str(rel.get("schema_name") or ""),
+-                          _surfaces(rname, desc, [], cfg), extra={"to": b},
+-                          embed_text=f"{a} {rname} {b}: {desc}".strip(": ")))
++                          _surfaces(rname, desc, [], cfg),
++                          extra={"to": b, "certified": bool(rel.get("certified"))},
++                          embed_text=f"{a} {rname} {b}: {desc}".strip(": "),
++                          synonyms=_synonym_surfaces(_string_list(rel.get("synonyms")))))
+ 
+     for model in models:
+         for item in model.get("golden_questions") or []:
+@@ -635,10 +717,13 @@
+         seen_q.add(key)
+         item["text"] = _Question.of(key)
+         unique_golden.append(item)
+-        # 골든 퀘스천에 나오는 말은 빌더가 "이것은 답한다"고 적어 둔 범위다.
++        # 골든 퀘스천에 나오는 말은 빌더가 "이것은 답한다"고 적어 둔 범위다. 인증은 그 behavior 의
++        # 것을 따른다 — 모델 수준 골든 퀘스천은 인증 대상이 아니다(None).
+         terms.append(Term("golden_question", item["class"], key, item["schema"],
+                           [(item["text"].full, cfg["golden_term_weight"])],
+-                          extra={"behavior": item["behavior"]}, embed_text=key))
++                          extra={"behavior": item["behavior"],
++                                 "certified": item.get("certified") if item["behavior"] else None},
++                          embed_text=key))
+ 
+     # 골든 퀘스천끼리의 최대 유사도로 문턱을 정한다 — 서로 다른 골든 퀘스천이 닮은 온톨로지일수록
+     # 문턱이 올라간다(발행된 골든 퀘스천 위에서 보정).
+@@ -697,14 +782,24 @@
+ 
+ 
+ class GraphProber:
+-    """인스턴스 확인 — 읽기 전용 Cypher 하나."""
++    """인스턴스·리터럴 확인 — 각각 읽기 전용 Cypher 하나."""
+ 
+     def probe(self, label: str, properties: list[str], value: str, limit: int) -> list[dict]:
+         from . import graph_schema
+ 
+         return graph_schema.probe_instances(label, properties, value, limit)
+ 
++    def literal(self, label: str, prop: str, value: str, limit: int) -> list[str]:
++        from . import graph_schema
+ 
++        return graph_schema.probe_literal(label, prop, value, limit)
++
++    def distinct(self, label: str, prop: str, limit: int) -> list[str]:
++        from . import graph_schema
++
++        return graph_schema.distinct_values(label, prop, limit)
++
++
+ class DefaultEmbedder:
+     """`ontology.embedding.embed_texts` — 실패하면 0 벡터를 주므로 그것을 실패로 읽는다.
+ 
+@@ -817,13 +912,20 @@
+         return []
+     scored = []
+     for i, term in enumerate(terms):
+-        best = 0.0
++        best = best_synonym = 0.0
+         for variant, factor in mention.variants:
+             for surface, weight in term.surfaces:
+                 value = factor * weight * lexical_score(variant, surface)
+                 if value > best:
+                     best = value
++            for surface, weight in term.synonyms:
++                value = factor * weight * lexical_score(variant, surface)
++                if value > best_synonym:
++                    best_synonym = value
+         signal = "lexical"
++        if best_synonym > best:
++            # 업무 용어집이 적어 둔 동의어("공급사" → Supplier). 점수 눈금은 어휘와 같다.
++            best, signal = best_synonym, "synonym"
+         if mvec is not None and tvecs is not None and i < len(tvecs) and tvecs[i] is not None:
+             cos = _cosine(mvec, tvecs[i])
+             # 눈금이 다르다. 어휘가 덮지 못한 것만 코사인으로 본다 — 덮이는지는 코사인 문턱이 정한다.
+@@ -852,9 +954,24 @@
+     return _covered([m for m in entry["scored"] if m["type"] != "golden_question"], cfg)
+ 
+ 
++def _schema_matched(entry: dict, cfg) -> bool:
++    """스키마 용어에 닿았는가(인증과 무관하게). 닿았으면 인스턴스로 확인할 말이 아니다."""
++
++    return any(_above(m, cfg) for m in entry["scored"] if m["type"] != "golden_question")
++
++
++def _above(match: dict, cfg) -> bool:
++    return match["score"] >= (cfg["embedding_cover"] if match["signal"] == "embedding" else cfg["cover"])
++
++
++def _counts(match: dict, cfg) -> bool:
++    """덮었다고 칠 수 있는 일치인가 — 문턱을 넘고, certified_only 면 인증된 용어여야 한다."""
++
++    return _above(match, cfg) and (not cfg.get("certified_only") or bool(match["_term"].extra.get("certified")))
++
++
+ def _covered(scored: list[dict], cfg) -> bool:
+-    return any(m["score"] >= (cfg["embedding_cover"] if m["signal"] == "embedding" else cfg["cover"])
+-               for m in scored)
++    return any(_counts(m, cfg) for m in scored)
+ 
+ 
+ def _public(match: dict, with_signal: bool = True) -> dict:
+@@ -864,6 +981,8 @@
+         out["signal"] = match["signal"]
+     if match["type"] == "relationship" and match["_term"].extra.get("to"):
+         out["to"] = match["_term"].extra["to"]
++    certified = match["_term"].extra.get("certified")
++    out["certified"] = None if certified is None else bool(certified)
+     return out
+ 
+ 
+@@ -872,8 +991,7 @@
+ 
+     if entry.get("instance_class"):
+         return [(entry["instance_class"],)]
+-    covered = [m for m in entry["scored"]
+-               if m["score"] >= (cfg["embedding_cover"] if m["signal"] == "embedding" else cfg["cover"])]
++    covered = [m for m in entry["scored"] if _counts(m, cfg)]
+     if not covered:
+         return []
+     top = covered[0]["score"]
+@@ -949,27 +1067,45 @@
+     return sorted((c for c, info in index.classes.items() if info["probe_props"]), key=rank)
+ 
+ 
++class _Budget:
++    """인스턴스 확인과 리터럴 확인이 함께 쓰는 예산 — 조회 `probe_max` 번, `probe_budget_sec` 초."""
++
++    def __init__(self, cfg) -> None:
++        self.max = int(cfg["probe_max"])
++        self.deadline = time.perf_counter() + float(cfg["probe_budget_sec"])
++        self.used = 0
++
++    def take(self) -> float | None:
++        """조회 한 번을 쓴다. 남은 초를 돌려주고, 예산이 없으면 None."""
++
++        remaining = self.deadline - time.perf_counter()
++        if self.used >= self.max or remaining <= 0:
++            return None
++        self.used += 1
++        return remaining
++
++
+ def _probe(index: Index, mentions: list[tuple[int, Mention]], prober, cfg,
+-           context: list[str]) -> tuple[dict[int, dict], int]:
+-    """스키마에 닿지 않은 mention 을 인스턴스로 확인한다. 예산: 조회 10번·2초(합계).
++           context: list[str], budget: _Budget | None = None) -> tuple[dict[int, dict], int]:
++    """스키마에 닿지 않은 mention 을 인스턴스로 확인한다. 예산: 조회 10번·2초(리터럴 확인과 합계).
+ 
+     상수처럼 보이는 것부터 끝까지 본다 — 모든 클래스를 봐야 '없다'고 말할 수 있다. 나머지는 남은
+     예산으로만. 가상 클래스의 0건(그래프에 노드가 없을 수 있다), 오류, 예산 초과는 '없다'가 아니라
+-    '확인 못 함'이다. 돌려주는 둘째 값은 실제로 보낸 조회 수.
++    '확인 못 함'이다. 돌려주는 둘째 값은 이 호출이 실제로 보낸 조회 수.
+     """
+ 
+     results: dict[int, dict] = {}
+     if prober is None or not mentions:
+         return results, 0
+-    deadline = time.perf_counter() + cfg["probe_budget_sec"]
++    budget = budget or _Budget(cfg)
+     used = 0
+     ordered = sorted(mentions, key=lambda item: (0 if item[1].constant else 1, item[0]))
+     for idx, mention in ordered:
+         hits: list[dict] = []
+         conclusive = True
+         for cls in _probe_order(index, mention, context):
+-            remaining = deadline - time.perf_counter()
+-            if used >= cfg["probe_max"] or remaining <= 0:
++            remaining = budget.take()
++            if remaining is None:
+                 conclusive = False
+                 break
+             info = index.classes[cls]
+@@ -991,6 +1127,241 @@
+     return results, used
+ 
+ 
++def _near_known_names(index: Index, text: str, cfg) -> list[str]:
++    """데이터에 없는 이름과 가까운, 모델이 아는 이름 — 발행된 골든 퀘스천 속 이름 상수
++    ("Shenzen Goldline PCB" → "Shenzhen Goldline PCB"). 인스턴스 확인은 같은 값만 보므로 오타는
++    여기서 잡는다. 데이터 전체에서 비슷한 이름을 찾지는 않는다(조회 예산).
++    """
++
++    known: dict[str, str] = {}
++    for item in index.golden:
++        for name in extract_mentions(item["question"])[0]:
++            if name.casefold() != text.casefold():
++                known.setdefault(name.casefold(), name)
++    close = difflib.get_close_matches(text.casefold(), list(known), n=3, cutoff=cfg["literal_near_miss"])
++    return [known[c] for c in close]
++
++
++# ---------------------------------------------------------------------------
++# 리터럴 확인 — 필터 값("OPEN", 'SHIPPED')이 그 속성의 실제 값인가
++# ---------------------------------------------------------------------------
++
++#: 대문자 코드 꼴 값 — "OPEN", "ON_HOLD", "ON-HOLD", "TIER1". 두 글자 이상, 소문자 없음.
++_CAPS_VALUE = re.compile(r"^[A-Z][A-Z0-9]*(?:[_\-/][A-Z0-9]+)*$")
++_LITERAL_RANK = {"exact": 0, "case_variant": 1, "documented": 1, "near_miss": 2, "not_found": 3, "missing": 3,
++                 "unchecked": 4}
++#: 값으로 확인된 판정 — 그 속성의 클래스가 이 말을 덮는다.
++_LITERAL_OK = ("exact", "case_variant", "documented")
++
++
++def _string_prop(info: dict) -> bool:
++    return info.get("type", "") in _STRINGISH
++
++
++#: 참조·식별 꼴 속성 이름 — 범주 값(상태·등급)이 아니라 다른 것을 가리키는 코드다.
++_REFERENCE_NAME = re.compile(r"(^|_)(id|no|code|key|uuid)$", re.IGNORECASE)
++
++
++def _literal_targets(i: int, entries: list[dict], index: Index, cfg, quoted: set[str],
++                     context: list[str]) -> tuple[str, list[tuple[str, str, str]]]:
++    """(왜 리터럴로 보았나, 확인할 (클래스, 속성, 근거) 목록). 리터럴이 아니면 ("", []).
++
++    근거의 세기 순서: known(속성의 알려진 값과 같다) → named(같은 질문의 다른 말이 그 속성을
++    가리킨다, "상태") → near_known(알려진 값과 비슷하다) → context(다른 말이 가리킨 클래스의 범주형
++    문자열 속성). 앞의 둘은 "그 속성"을 지목하므로 첫 대상이 주 대상이다.
++    """
++
++    text = entries[i]["mention"].text.strip()
++    folded = text.casefold()
++    reason = ""
++    if text in quoted:
++        reason = "quoted"
++    elif _CAPS_VALUE.match(text) and sum(c.isalpha() for c in text) >= 2:
++        reason = "caps"
++    known, near = [], []
++    for cls, info in index.classes.items():
++        for prop, pinfo in info.get("props", {}).items():
++            if not _string_prop(pinfo) or not pinfo.get("values"):
++                continue
++            values = [v.casefold() for v in pinfo["values"]]
++            if folded in values:
++                known.append((cls, prop))
++            elif reason and difflib.get_close_matches(folded, values, n=1, cutoff=cfg["literal_near_miss"]):
++                near.append((cls, prop))
++    if known and not reason:
++        reason = "known_value"
++    if not reason:
++        return "", []
++    # 다른 말이 가리키는 클래스 — 많이 가리킬수록 앞선다("발주"·"발주 상태" → PurchaseOrder).
++    support: dict[str, int] = {}
++    named: list[tuple[str, str]] = []
++    for j, other in enumerate(entries):
++        if j == i:
++            continue
++        for option in _class_options(other, cfg):
++            for cls in option:
++                support[cls] = support.get(cls, 0) + 1
++        # 그 말이 **속성을** 가리킬 때만("상태") — 클래스를 가리키는 말("발주")의 곁가지 속성 일치
++        # ("발주 번호")는 근거가 아니다.
++        if not other["scored"] or other["scored"][0]["type"] != "property":
++            continue
++        props = [m for m in other["scored"] if m["type"] == "property" and _above(m, cfg)]
++        if not props:
++            continue
++        top = props[0]["score"]
++        for match in props:
++            info = index.classes.get(match["class"] or "", {}).get("props", {}).get(match["name"])
++            if match["score"] >= top - 0.1 and info and _string_prop(info):
++                named.append((match["class"], match["name"]))
++    rank = lambda pair: (-support.get(pair[0], 0), 0 if pair[0] in context else 1)  # noqa: E731
++    ordered: list[tuple[str, str, str]] = []
++    seen: set[tuple[str, str]] = set()
++
++    def add(pairs, tier):
++        for pair in pairs:
++            if pair not in seen:
++                seen.add(pair)
++                ordered.append((pair[0], pair[1], tier))
++
++    add(sorted(known, key=rank), "known")
++    add(sorted(named, key=rank), "named")
++    add(sorted(near, key=rank), "near_known")
++    # 범주 값을 지목할 근거가 없으면 다른 말이 가리킨 클래스의 범주형 속성을 본다. 숫자가 섞인 코드
++    # ("PO-008")는 범주 값이 아니라 식별자다 — 인스턴스 확인이 맡는다.
++    if not ordered and not any(c.isdigit() for c in text):
++        for cls in sorted((c for c in support if c in index.classes), key=lambda c: -support[c]):
++            info = index.classes[cls]
++            for prop, pinfo in info.get("props", {}).items():
++                if (_string_prop(pinfo) and prop not in info["identity"]
++                        and not _REFERENCE_NAME.search(prop) and pinfo.get("type") not in ("id", "uuid")):
++                    add([(cls, prop)], "context")
++    return reason, ordered[: cfg["literal_targets"]]
++
++
++def _check_literal_target(prober, index: Index, cls: str, prop: str, text: str, budget: _Budget,
++                          cfg, near: bool = True) -> dict:
++    """한 (클래스, 속성)에서 값 하나 — 같은 값/대소문자·공백만 다른 값 → 서로 다른 값 21개 안의 가까운 값.
++
++    adapted from NVIDIA auto-ontology (Apache-2.0) `db_probe/literal_check.py`: 정확히 → 변형 → 값이
++    적은(20개 이하) 속성에서만 가까운 값(difflib ≥ 0.6). 값이 하나도 없으면(가상 클래스, 적재 안 됨)
++    '없다'가 아니라 '확인 못 함'이다. `near` 가 거짓이면 첫 조회만 한다(없음 = "missing").
++
++    NVIDIA 에 없는 것: 모델이 적어 둔 값(설명 "NORMAL/HIGH/URGENT", values·enum)은 지금 그 값인 행이
++    없어도 맞는 값이다 — "documented"(답은 0건일 수 있다). 가까운 값도 적어 둔 값까지 함께 본다.
++    """
++
++    documented = list((index.classes.get(cls, {}).get("props", {}).get(prop) or {}).get("values") or [])
++
++    def from_model() -> dict | None:
++        if text in documented:
++            return {"status": "documented", "suggestions": []}
++        folded = [v for v in documented if v.casefold() == text.casefold()]
++        return {"status": "case_variant", "suggestions": folded[:1], "documented": True} if folded else None
++
++    left = budget.take()
++    if left is None:
++        return {"status": "unchecked"}
++    done, found = _bounded(_PROBE_POOL, lambda: prober.literal(cls, prop, text, 5), left)
++    if not done or not isinstance(found, list):
++        return {"status": "unchecked"}
++    found = [str(v) for v in found if v is not None]
++    if text in found:
++        return {"status": "exact", "suggestions": []}
++    if found:
++        return {"status": "case_variant", "suggestions": found[:3]}
++    model = from_model()
++    if model:
++        return model
++    if not near:
++        return {"status": "missing"}
++    left = budget.take()
++    if left is None:
++        return {"status": "unchecked"}
++    done, values = _bounded(_PROBE_POOL,
++                            lambda: prober.distinct(cls, prop, cfg["literal_distinct_limit"]), left)
++    if not done or not isinstance(values, list):
++        return {"status": "unchecked"}
++    values = [str(v) for v in values if v is not None]
++    if not values and not documented:
++        return {"status": "unchecked"}
++    if len(values) > cfg["literal_low_cardinality"]:
++        return {"status": "not_found", "suggestions": [], "high_cardinality": True}
++    by_fold: dict[str, str] = {}
++    for value in values + documented:
++        by_fold.setdefault(value.casefold(), value)
++    close = difflib.get_close_matches(text.casefold(), list(by_fold), n=3, cutoff=cfg["literal_near_miss"])
++    if close:
++        return {"status": "near_miss", "suggestions": [by_fold[c] for c in close]}
++    if not values:
++        return {"status": "unchecked"}  # 행이 없다 — 적어 둔 값만으로 '없다'고 하지 않는다
++    return {"status": "not_found", "suggestions": [], "values": values}
++
++
++def _check_literals(entries: list[dict], index: Index, prober, cfg, question: str,
++                    context: list[str], budget: _Budget) -> dict[int, dict]:
++    """리터럴로 보이는 mention 마다 결과 하나. 확인 방법이 없는 prober 면 건너뛴다.
++
++    주 대상(known·named)이 있으면 그 속성의 판정이 결과다 — 값이 다른 클래스의 속성에만 있으면
++    (`found_in`) "있다"가 아니라 "그 속성에는 없다"이다("발주 상태 SHIPPED" 는 판매 주문의 상태다).
++    약한 근거(near_known·context)뿐이면 대상들 중 어디든 있으면 있는 것이다.
++    """
++
++    if prober is None or not hasattr(prober, "literal") or not hasattr(prober, "distinct"):
++        return {}
++    quoted = {m.strip() for m in _QUOTED.findall(unicodedata.normalize("NFKC", question or ""))}
++    out: dict[int, dict] = {}
++    for i, entry in enumerate(entries):
++        reason, targets = _literal_targets(i, entries, index, cfg, quoted, context)
++        if not targets:
++            continue
++        text = entry["mention"].text.strip()
++        strong = targets[0][2] in ("known", "named")
++        primary: dict | None = None
++        found_in: list[dict] = []
++        checked: list[str] = []
++        candidates: list[dict] = []
++        for position, (cls, prop, tier) in enumerate(targets):
++            # 값 목록(DISTINCT)은 한 속성에서만 읽는다 — 주 대상, 또는 약한 근거면 첫 대상.
++            want_near = (primary is None) if strong else position == 0
++            result = _check_literal_target(prober, index, cls, prop, text, budget, cfg, near=want_near)
++            if result["status"] == "unchecked":
++                continue
++            checked.append(f"{cls}.{prop}")
++            result = {"text": text, "class": cls, "property": prop, **result, "kind": reason,
++                      "certified": bool(index.classes[cls]["props"][prop].get("certified"))}
++            if strong and primary is None:
++                primary = result
++                if result["status"] in _LITERAL_OK:
++                    break
++                continue
++            if result["status"] in _LITERAL_OK:
++                if strong:
++                    found_in.append({"class": cls, "property": prop,
++                                     "value": (result["suggestions"] or [text])[0]})
++                    continue
++                primary = result
++                break
++            candidates.append(result)
++        if primary is None:
++            ranked = sorted(candidates, key=lambda r: _LITERAL_RANK.get(r["status"], 9))
++            primary = ranked[0] if ranked else {"text": text, "class": targets[0][0],
++                                                "property": targets[0][1], "status": "unchecked",
++                                                "kind": reason, "certified": False}
++        if primary["status"] == "missing":
++            primary["status"] = "not_found"
++        if (not strong and primary["status"] in ("near_miss", "not_found")
++                and _schema_matched(entry, cfg)):
++            # 약한 근거(문맥 클래스의 아무 범주 속성)의 '없음'은, 이미 용어로 닿은 말("ERP" ↔ 설명
++            # "구매 발주 (ERP)")에게는 근거가 못 된다 — 값이 아니라 용어였을 뿐이다.
++            continue
++        primary.setdefault("suggestions", [])
++        primary["checked"] = checked
++        if found_in and primary["status"] in ("near_miss", "not_found"):
++            primary["found_in"] = found_in
++        out[i] = primary
++    return out
++
++
+ def _judge_hits(index: Index, value: str, hits: list[dict], conclusive: bool) -> dict:
+     lowered = value.strip().lower()
+     exact, loose = [], []
+@@ -1056,11 +1427,13 @@
+                 continue
+             if ("class", cname, cname) not in published:
+                 terms.append(Term("class", cname, cname, sname,
+-                                  _surfaces(cname, str(cls.get("description") or ""), [], cfg)))
++                                  _surfaces(cname, str(cls.get("description") or ""), [], cfg),
++                                  synonyms=_synonym_surfaces(_string_list(cls.get("synonyms")))))
+             for prop in _prop_entries(cls):
+                 if ("property", cname, prop["name"]) not in published:
+                     terms.append(Term("property", cname, prop["name"], sname,
+-                                      _surfaces(prop["name"], prop["description"], prop["labels"], cfg)))
++                                      _surfaces(prop["name"], prop["description"], prop["labels"], cfg),
++                                      synonyms=_synonym_surfaces(prop["synonyms"])))
+         for rel in schema.get("relationships") or []:
+             rname = str(rel.get("name") or "")
+             if rname and ("relationship", rel.get("from_class") or None, rname) not in published:
+@@ -1097,11 +1470,18 @@
+     prober=None,
+     embedder=None,
+     drafts: Callable | None = None,
++    certified_only: bool | None = None,
+ ) -> dict:
+-    """`ontology_check_answerable` 의 본체. 예외를 던지지 않고 `{"error": ...}` 로 돌려준다."""
++    """`ontology_check_answerable` 의 본체. 예외를 던지지 않고 `{"error": ...}` 로 돌려준다.
+ 
++    `certified_only` 가 참이면(없으면 `ANSWERABILITY_CERTIFIED_ONLY`) 인증된 용어만 덮은 것으로
++    본다 — 인증 안 된 용어에만 닿는 말은 `uncovered` 로 가고 `uncertified` 에 이름이 남는다.
++    """
++
+     started = time.perf_counter()
+     cfg = config()
++    if certified_only is not None:
++        cfg["certified_only"] = bool(certified_only)
+     q = re.sub(r"\s+", " ", str(question or "")).strip()
+     if not q:
+         return {"error": "question 이 필요합니다."}
+@@ -1130,6 +1510,7 @@
+ 
+     def finish(payload: dict) -> dict:
+         payload["mentions_source"] = source
++        payload["certified_only"] = bool(cfg["certified_only"])
+         payload["elapsed_ms"] = int(round((time.perf_counter() - started) * 1000))
+         return payload
+ 
+@@ -1157,6 +1538,7 @@
+             "golden_match": None, "path": None,
+             "draft_only": _draft_hits(built, drafts, None, cfg),
+             "unchecked": [],
++            "literals": [],
+             "reason": reason + " 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요.",
+             "scorer": {"embedding": False, "thresholds": thresholds},
+         })
+@@ -1197,32 +1579,66 @@
+     if source == "question" and len(entries) >= 2:
+         entries = _merge_adjacent(entries, index, cfg, has_hangul)
+ 
+-    # 2) 이름 상수 → 인스턴스
++    # 2) 이름 상수 → 인스턴스, 필터 값 → 그 속성의 실제 값. 두 확인이 예산 하나를 나눠 쓴다.
+     context: list[str] = []
+     for entry in entries:
+         for option in _class_options(entry, cfg):
+             for cls in option:
+                 if cls not in context:
+                     context.append(cls)
++    budget = _Budget(cfg)
++    literal_results = _check_literals(entries, index, prober, cfg, q, context, budget)
++    literal_probes = budget.used
++    for i, result in literal_results.items():
++        entry = entries[i]
++        entry["literal"] = result
++        if result["status"] in _LITERAL_OK:
++            # 값으로 확인됐다 — 그 속성의 클래스가 이 말을 덮는다. 이름이 우연히 닮은 용어
++            # ("SHIPPED" ↔ 관계 SHIPPED_BY)보다 데이터가 확인해 준 클래스가 경로에 들어간다.
++            if cfg["certified_only"] and not result.get("certified"):
++                if not entry["covered"]:
++                    entry["uncertified"] = True
++            else:
++                entry["covered"] = True
++                entry["instance_class"] = result["class"]
+     # 클래스·속성·관계·behavior 에 닿지 않은 말은 인스턴스를 본다. 골든 퀘스천 문장에만 나오는
+     # 이름("Shenzhen Goldline PCB")도 — 그 이름이 실제로 있는지는 데이터가 말한다.
+-    to_probe = [(i, e["mention"]) for i, e in enumerate(entries) if not _schema_covered(e, cfg)]
+-    probes, probe_count = _probe(index, to_probe, prober, cfg, context)
++    to_probe = [(i, e["mention"]) for i, e in enumerate(entries)
++                if not _schema_matched(e, cfg)
++                and (e.get("literal") or {}).get("status") not in _LITERAL_OK]
++    probes, _ = _probe(index, to_probe, prober, cfg, context, budget)
+     unchecked: list[str] = []
+     for i, result in probes.items():
+         entry = entries[i]
+         status = result.get("status")
++        literal_verdict = (entry.get("literal") or {}).get("status") in ("near_miss", "not_found")
+         if status == "unchecked":
+-            if entry["mention"].constant:
++            if entry["mention"].constant and not literal_verdict:
+                 entry["unchecked"] = True
+                 unchecked.append(entry["mention"].text)
+             continue
++        if status in ("resolved", "value", "ambiguous") and entry.get("literal"):
++            # 이름으로 확인됐다 — 필터 값이 아니었다. 리터럴 판정은 버린다.
++            entry.pop("literal", None)
++        if status == "not_found" and literal_verdict:
++            continue  # 리터럴 판정(값 없음·가까운 값)이 더 구체적이다
+         entry["instance"] = dict(result)
+         if status in ("resolved", "value"):
+-            entry["covered"] = True
+-            entry["instance_class"] = result.get("class")
++            if cfg["certified_only"] and not index.classes.get(result.get("class") or "", {}).get("certified"):
++                entry["uncertified"] = True
++                entry["covered"] = False
++            else:
++                entry["covered"] = True
++                entry["instance_class"] = result.get("class")
+         elif status == "ambiguous":
+             entry["covered"] = False
++        elif status == "not_found" and entry["mention"].constant and not _schema_matched(entry, cfg):
++            # 데이터에 없는 이름(확정)은 골든 퀘스천 문장과 닮았다고 덮이지 않는다 — 그 문장 속
++            # 이름은 다른 이름이다. 모델이 아는 가까운 이름이 있으면 되묻는다.
++            entry["covered"] = False
++            near_names = _near_known_names(index, entry["mention"].text, cfg)
++            if near_names:
++                entry["instance"] = {"status": "near_miss", "suggestions": near_names}
+ 
+     # 3) 골든 퀘스천
+     golden_match, golden_best = None, 0.0
+@@ -1252,10 +1668,17 @@
+                                  or top_score - runner_up[0] >= cfg["golden_runner_up_margin"]):
+             golden_match = {"question": top["question"], "class": top["class"],
+                             "behavior": top["behavior"], "score": round(top_score, 3),
+-                            "signal": top_signal}
++                            "signal": top_signal,
++                            "certified": bool(top.get("certified")) if top["behavior"] else None}
++    # certified_only 에서 인증 안 된 behavior 의 골든 퀘스천은 지름길이 되지 못한다(표시는 남긴다).
++    golden_usable = bool(golden_match) and not (
++        cfg["certified_only"] and golden_match.get("behavior") and not golden_match.get("certified"))
+ 
+-    # 4) 경로
+-    graded = [e for e in entries if not e.get("unchecked")]
++    # 4) 경로 — 값 문제(가까운 값·없는 값)가 있는 말은 "없는 용어"가 아니므로 따로 센다
++    literal_issue = [e for e in entries
++                     if (e.get("literal") or {}).get("status") in ("near_miss", "not_found")
++                     and not e["covered"]]
++    graded = [e for e in entries if not e.get("unchecked") and e not in literal_issue]
+     covered = [e for e in graded if e["covered"]]
+     path, hops = _connect(index, [_class_options(e, cfg) for e in covered])
+     covered_classes = {c for e in covered for opt in _class_options(e, cfg)[:1] for c in opt}
+@@ -1272,7 +1695,7 @@
+     elif not entries:
+         status = "needs_clarification"
+         reason = "질문에서 온톨로지와 맞춰 볼 명사구를 찾지 못했습니다. 무엇을 묻는지 확인하세요."
+-    elif golden_match and not uncovered:
++    elif golden_usable and not uncovered:
+         status = "answerable"
+         route = "behavior" if golden_match.get("behavior") else "graph"
+         if golden_match.get("class") and not path:
+@@ -1288,7 +1711,7 @@
+         reason = "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+     elif covered:
+         status = "partially_answerable"
+-        route = "behavior" if golden_match and golden_match.get("behavior") else "graph"
++        route = "behavior" if golden_usable and golden_match.get("behavior") else "graph"
+         if not uncovered and not path:
+             reason = (f"용어는 모두 있지만 클래스들({', '.join(sorted(covered_classes))})이 발행된 "
+                       f"관계로 {MAX_HOPS}홉 안에 이어지지 않습니다.")
+@@ -1298,16 +1721,93 @@
+         status = "not_yet_answerable"
+         reason = "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+ 
++    # 인증 — certified_only 에서 인증 안 된 용어에만 닿은 말
++    uncertified = [e["mention"].text for e in entries
++                   if not e["covered"] and (e.get("uncertified") or (
++                       cfg["certified_only"] and any(_above(m, cfg) for m in e["scored"])))]
++    if uncertified and status in ("partially_answerable", "not_yet_answerable"):
++        reason += " (certified_only: 인증되지 않은 용어에만 닿는 말 — " + ", ".join(uncertified) + ")"
++
++    # 리터럴 — 가까운 값은 되묻고, 없는 값은 부분 답이다
++    literals = [e["literal"] for e in entries if e.get("literal")]
++    near = [lit for lit in literals if lit["status"] == "near_miss" or lit.get("found_in")]
++    missing = [lit for lit in literals if lit["status"] == "not_found" and not lit.get("found_in")]
++    if near:
++        def _ask(lit: dict) -> str:
++            options = [repr(v) for v in lit["suggestions"]]
++            options += [f"{f['class']}.{f['property']} = {f['value']!r}" for f in lit.get("found_in", [])]
++            return (f"'{lit['text']}' 은(는) {lit['class']}.{lit['property']} 에 정확히 없습니다 — "
++                    f"{', '.join(options)} 중 무엇인가요?")
++        hint = "; ".join(_ask(lit) for lit in near)
++        reason = (reason + " " if status == "needs_clarification" and ambiguous else "") + \
++            f"값이 정확히 맞지 않습니다: {hint}"
++        status = "needs_clarification"
++    elif missing:
++        hint = "; ".join(f"'{lit['text']}' 은(는) {lit['class']}.{lit['property']} 에 없는 값입니다"
++                         + (f"(있는 값: {', '.join(lit['values'][:10])})" if lit.get("values") else "")
++                         for lit in missing)
++        if status in ("answerable", "partially_answerable") or not graded:
++            if status == "answerable" or not graded:
++                reason = hint + "."
++            else:
++                reason = f"{reason} / {hint}."
++            status = "partially_answerable"
++            route = route or "graph"
++        else:
++            reason = f"{reason} / {hint}."
++
++    # 이름 — 데이터에 없는 이름이 모델이 아는 이름과 가까우면 되묻는다
++    near_names = [e for e in entries if (e.get("instance") or {}).get("status") == "near_miss"]
++    if near_names:
++        hint = "; ".join(f"'{e['mention'].text}' 은(는) 데이터에 없습니다 — "
++                         f"{', '.join(repr(v) for v in e['instance']['suggestions'])} 인가요?"
++                         for e in near_names)
++        reason = (reason + " / " if status == "needs_clarification" else "") + f"이름이 정확히 맞지 않습니다: {hint}"
++        status = "needs_clarification"
++
++    # behavior 경로 — 골든 퀘스천이 behavior 를 가리키면 그것을 이름으로 준다(ontology_run_behavior).
++    # 골든 퀘스천이 없어도 어떤 말의 가장 가까운 용어가 behavior 면(동의어 "지연 입고") 그것이 경로다.
++    direct = next((e["scored"][0] for e in covered
++                   if e["scored"] and e["scored"][0]["type"] == "behavior" and _counts(e["scored"][0], cfg)),
++                  None)
++    if direct is not None and route == "graph" and not golden_usable:
++        route = "behavior"
++    behavior = None
++    chosen, name, cls = None, None, None
++    if route == "behavior" and golden_usable and golden_match.get("behavior"):
++        chosen = next((t for t in index.terms if t.type == "behavior" and t.cls == golden_match["class"]
++                       and t.name == golden_match["behavior"]), None)
++        name, cls = golden_match["behavior"], golden_match["class"]
++    elif route == "behavior" and direct is not None:
++        chosen, name, cls = direct["_term"], direct["name"], direct["class"]
++    if route == "behavior" and name:
++        behavior = {
++            "class": cls, "name": name,
++            "behavior_type": (chosen.extra.get("behavior_type") if chosen else None) or "sql",
++            "certified": bool(chosen.extra.get("certified")) if chosen else False,
++            "tool": "ontology_run_behavior",
++        }
++    behavior_candidates = []
++    for entry in entries:
++        for m in entry["scored"]:
++            if m["type"] == "behavior" and _above(m, cfg):
++                item = {"class": m["class"], "name": m["name"],
++                        "behavior_type": m["_term"].extra.get("behavior_type") or "sql",
++                        "certified": bool(m["_term"].extra.get("certified")), "mention": entry["mention"].text}
++                if all((c["class"], c["name"]) != (item["class"], item["name"]) for c in behavior_candidates):
++                    behavior_candidates.append(item)
++
+     mentions_out = []
+     for entry in entries:
+         m = entry["mention"]
+-        threshold_ok = [x for x in entry["scored"]
+-                        if x["score"] >= (cfg["embedding_cover"] if x["signal"] == "embedding" else cfg["cover"])]
++        threshold_ok = [x for x in entry["scored"] if _above(x, cfg)]
+         item = {"text": m.text, "covered": bool(entry["covered"]),
+                 "kind": "constant" if m.constant else "term",
+                 "matches": [_public(x) for x in threshold_ok[:3]]}
+         if entry.get("instance"):
+             item["instance"] = entry["instance"]
++        if entry.get("literal"):
++            item["literal"] = {k: entry["literal"][k] for k in ("status", "class", "property", "suggestions")}
+         if entry.get("unchecked"):
+             item["checked"] = False
+         mentions_out.append(item)
+@@ -1324,6 +1824,8 @@
+         "status": status,
+         "coverage": round(coverage, 3),
+         "route": route,
++        "behavior": behavior,
++        "behavior_candidates": behavior_candidates,
+         "mentions": mentions_out,
+         "uncovered": uncovered_out,
+         "golden_match": golden_match,
+@@ -1331,12 +1833,15 @@
+         "path_relationships": hops if path else [],
+         "draft_only": draft_only,
+         "unchecked": unchecked,
++        "uncertified": uncertified,
++        "literals": literals,
+         "reason": reason,
+         "scorer": {
+             "embedding": use_embedding,
+             "thresholds": thresholds,
+             "golden_best": golden_best,
+-            "probes": probe_count,
++            "probes": budget.used,
++            "literal_probes": literal_probes,
+         },
+     })
+ 
+diff -ruN a/backend/src/modules/ontology_runtime/behavior_runtime.py b/backend/src/modules/ontology_runtime/behavior_runtime.py
+--- a/backend/src/modules/ontology_runtime/behavior_runtime.py	1970-01-01 09:00:00
++++ b/backend/src/modules/ontology_runtime/behavior_runtime.py	2026-11-07 13:28:55
+@@ -0,0 +1,147 @@
++"""발행된 behavior(검증된 지표)를 실행한다 — `ontology_run_behavior` 의 본체.
++
++정의는 **그래프의 발행 레지스트리**에서 읽는다(스튜디오 SQLite 아님). Cypher behavior 는 MCP 와 같은
++Bolt 런타임에서 읽기 전용으로, SQL behavior 는 데이터소스 확장이 허용될 때만(그 경계는
++`MCP_ALLOW_DATASOURCE_EXPANSION`) 바인딩된 테이블 안에서 돈다. 템플릿은 결과에 싣지 않는다
++(spec 001 FR-021 과 같은 규칙).
++"""
++
++from __future__ import annotations
++
++import json
++from typing import Any
++
++from . import cypher_behavior, graph_schema
++
++
++def _args(params: Any) -> dict:
++    if params is None or params == "":
++        return {}
++    if isinstance(params, dict):
++        return params
++    if isinstance(params, str):
++        parsed = json.loads(params)
++        if not isinstance(parsed, dict):
++            raise ValueError("params 는 JSON 객체여야 합니다.")
++        return parsed
++    raise ValueError("params 는 JSON 객체여야 합니다.")
++
++
++def _preview_cap() -> int:
++    from ...shared.kernel.settings import get_settings
++
++    return int(get_settings().datasource_agent_row_preview)
++
++
++def _sql_allowed() -> bool:
++    from ...shared.kernel.settings import get_settings
++
++    return bool(get_settings().mcp_allow_datasource_expansion)
++
++
++def run_published_behavior(
++    class_name: str,
++    behavior_name: str,
++    params: Any = None,
++    schema_name: str = "",
++    limit: int = 0,
++    *,
++    allow_sql: bool | None = None,
++    runner=None,
++) -> dict:
++    """예외를 던지지 않고 `{"error": ...}` 로 돌려준다."""
++
++    cname, bname = (class_name or "").strip(), (behavior_name or "").strip()
++    if not cname or not bname:
++        return {"error": "class_name 과 behavior_name 이 필요합니다."}
++    try:
++        args = _args(params)
++    except ValueError as exc:
++        return {"error": f"params 가 올바르지 않습니다: {exc}"}
++    try:
++        behavior = graph_schema.get_behavior(cname, bname, schema_name.strip() or None)
++    except graph_schema.AmbiguousClass as exc:
++        return {"error": str(exc), "ambiguous": True, "schema_names": exc.schema_names}
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"그래프에서 behavior 를 읽을 수 없습니다: {exc}"}
++    if not behavior:
++        try:
++            available = graph_schema.list_class_behaviors(cname, schema_name.strip() or None)
++        except Exception:  # noqa: BLE001
++            available = []
++        return {
++            "error": f"발행된 '{cname}' 클래스에 '{bname}' behavior 가 없습니다.",
++            "available": available,
++            "hint": "초안에만 있으면 구축 대화에서 발행해야 합니다.",
++        }
++
++    head = {
++        "class": cname,
++        "behavior": bname,
++        "behavior_type": behavior["behavior_type"],
++        "certified": bool(behavior.get("certified")),
++        **({"certified_by": behavior["certified_by"]} if behavior.get("certified_by") else {}),
++        "description": behavior.get("description") or "",
++    }
++    if behavior["behavior_type"] == "cypher":
++        try:
++            outcome = cypher_behavior.run(
++                behavior["template"], behavior["parameters"], args,
++                limit=limit, max_rows=behavior.get("max_rows") or 0, runner=runner,
++            )
++        except cypher_behavior.CypherBehaviorError as exc:
++            return {**head, "error": str(exc), "parameters": behavior["parameters"]}
++        except Exception as exc:  # noqa: BLE001 - 실패를 "데이터 없음"으로 바꾸지 않는다
++            return {**head, "error": f"behavior 실행에 실패했습니다: {exc}"}
++        cap = _preview_cap()
++        rows = outcome["rows"]
++        return {
++            **head,
++            "status": "ok",
++            "arguments": outcome["arguments"],
++            "columns": outcome["columns"],
++            "rows": rows[:cap],
++            "row_count": outcome["row_count"],
++            "truncated": outcome["truncated"],
++            "truncated_for_agent": len(rows) > cap,
++            "source": {"graph": "bolt"},
++        }
++
++    if behavior["behavior_type"] != "sql":
++        return {**head, "error": f"실행할 수 없는 behavior 종류입니다: {behavior['behavior_type']}"}
++    if not (_sql_allowed() if allow_sql is None else allow_sql):
++        return {**head, "disabled": True,
++                "error": "SQL behavior 는 데이터소스 확장이 켜져 있을 때만 실행됩니다 "
++                         "(MCP_ALLOW_DATASOURCE_EXPANSION=false)."}
++    from ..ontology import datasource_exec
++
++    try:
++        binding = graph_schema.get_binding(cname, schema_name.strip() or None)
++    except graph_schema.AmbiguousClass as exc:
++        return {**head, "error": str(exc), "ambiguous": True, "schema_names": exc.schema_names}
++    if not binding:
++        return {**head, "error": f"'{cname}' 의 데이터소스 바인딩이 발행돼 있지 않습니다."}
++    try:
++        sql = datasource_exec.bind_sql_template(
++            behavior["template"], behavior["parameters"], args, binding,
++            limit=limit or binding.get("default_limit") or 0, max_rows=behavior.get("max_rows") or 0,
++        )
++    except datasource_exec.SqlBindError as exc:
++        return {**head, "error": str(exc), "parameters": behavior["parameters"]}
++    outcome = datasource_exec.run_direct_sql(sql, binding.get("datasource") or "")
++    if outcome.get("status") != "ok":
++        return {**head, "error": outcome.get("error", "실행에 실패했습니다."),
++                **({"disabled": True} if outcome.get("disabled") else {})}
++    cap = _preview_cap()
++    rows = outcome.get("rows") or []
++    return {
++        **head,
++        "status": "ok",
++        "arguments": args,
++        "columns": outcome.get("columns") or [],
++        "rows": rows[:cap],
++        "row_count": outcome.get("row_count", len(rows)),
++        "truncated": bool(outcome.get("truncated")),
++        "truncated_for_agent": len(rows) > cap,
++        "source": {"datasource": binding.get("datasource"), "table": binding.get("table_name")},
++    }
+diff -ruN a/backend/src/modules/ontology_runtime/cypher_behavior.py b/backend/src/modules/ontology_runtime/cypher_behavior.py
+--- a/backend/src/modules/ontology_runtime/cypher_behavior.py	1970-01-01 09:00:00
++++ b/backend/src/modules/ontology_runtime/cypher_behavior.py	2026-11-07 13:21:42
+@@ -0,0 +1,283 @@
++"""Cypher behavior — 그래프 위의 **검증된 지표**. SQL behavior 의 그래프판이다.
++
++데스크톱(Ontological Studio)에서는 원천 SQL 이 막혀 있고(브리지 501) 원천 데이터는 가상 노드로
++Bolt 위에서 Cypher 로 읽는다. 그래서 "이 질문은 이 정의로 센다"를 고정해 둘 곳이 SQL 템플릿이 아니라
++Cypher 템플릿이어야 한다. 규칙은 SQL behavior 와 같다:
++
++    매개변수   `parameters` 에 선언한 것만(이름·타입 규칙은 datasource_exec 와 같은 `_spec_index`)
++    값       타입대로 바꾼 뒤 **Cypher 매개변수**($name)로 넘긴다 — 문자열로 끼워 넣지 않는다
++    읽기 전용  쓰기 절·프로시저 호출·여러 문장·주석·카탈로그/레지스트리 라벨을 거부한다
++    행 수     max_rows · 요청 limit · DATASOURCE_MAX_ROWS 중 가장 작은 값에서 자른다
++
++실행은 MCP 와 같은 Bolt 런타임이다(`ontology.tools.get_driver` + `session_kwargs`, READ_ACCESS).
++이 모듈은 스튜디오 SQLite 를 모른다 — 발행된 정의(그래프)든 초안(SQLite)이든 호출부가 넘긴다.
++"""
++
++from __future__ import annotations
++
++import re
++from datetime import date, datetime
++from typing import Any, Callable
++
++from ..ontology.datasource_exec import SqlBindError, _spec_index, effective_limit
++from ..ontology.publish import REGISTRY_LABELS
++
++
++class CypherBehaviorError(ValueError):
++    """템플릿이나 인자가 규칙을 어겼다. 메시지는 에이전트가 읽고 고칠 수 있는 한국어다."""
++
++
++#: 그래프를 바꾸는 절, 관리 명령, 다른 그래프로 건너가는 USE. 프로시저 호출은 읽기 전용이라도
++#: 막는다(무엇을 하는지 정적으로 알 수 없다) — MCP 의 `ontology_graph_cypher` 와 같은 경계.
++_WRITE_CLAUSE = re.compile(
++    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|FOREACH|CALL|LOAD\s+CSV|ALTER|GRANT|DENY|REVOKE)\b",
++    re.IGNORECASE,
++)
++_USE_CLAUSE = re.compile(r"(?<![.\w`])USE\s+[`A-Za-z_]", re.IGNORECASE)
++_RETURN = re.compile(r"\bRETURN\b", re.IGNORECASE)
++_LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
++_UNION = re.compile(r"\bUNION\b", re.IGNORECASE)
++_PARAM = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
++_BACKTICK_PARAM = re.compile(r"\$`")
++_SQL_PLACEHOLDER = re.compile(r"\{\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}\}")
++
++#: 카탈로그(평문 접속 정보)와 발행 레지스트리(템플릿) 라벨 — `runtime_adapters.BLOCKED_LABELS*` 와 같다.
++BLOCKED_LABELS = ("DataSource", "Schema", "Table", "Column") + tuple(REGISTRY_LABELS)
++
++_LIST_CAP = 200
++_STRING_MAX = 200
++_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
++
++
++def _blocked_label(template: str) -> str | None:
++    for label in BLOCKED_LABELS:
++        if re.search(rf":\s*`?{re.escape(label)}`?\b", template, re.IGNORECASE):
++            return label
++        if re.search(rf"['\"]{re.escape(label)}['\"]", template, re.IGNORECASE):
++            return label
++    return None
++
++
++def validate_template(template: str, parameters: list[dict] | None) -> dict[str, dict]:
++    """저장 전에 통과해야 하는 정적 검사. 선언된 매개변수 색인을 돌려준다."""
++
++    text = (template or "").strip()
++    if not text:
++        raise CypherBehaviorError("Cypher 템플릿이 비어 있습니다.")
++    if ";" in text:
++        raise CypherBehaviorError("Cypher 템플릿은 문장 하나여야 합니다(세미콜론 금지).")
++    if "//" in text or "/*" in text:
++        raise CypherBehaviorError("Cypher 템플릿에 주석(// 또는 /* */)을 쓸 수 없습니다.")
++    if _SQL_PLACEHOLDER.search(text):
++        raise CypherBehaviorError(
++            "Cypher 템플릿의 매개변수는 {{name}} 이 아니라 $name 으로 씁니다(값은 Cypher 매개변수로 넘어갑니다)."
++        )
++    match = _WRITE_CLAUSE.search(text) or _USE_CLAUSE.search(text)
++    if match:
++        raise CypherBehaviorError(
++            f"Cypher behavior 는 읽기 전용입니다 — '{match.group(0).strip()}' 을(를) 쓸 수 없습니다. "
++            "MATCH / OPTIONAL MATCH / WHERE / WITH / RETURN / ORDER BY / LIMIT 만 쓰세요."
++        )
++    blocked = _blocked_label(text)
++    if blocked:
++        raise CypherBehaviorError(
++            f"'{blocked}' 라벨은 조회할 수 없습니다(데이터 패브릭 카탈로그·발행 레지스트리)."
++        )
++    if not _RETURN.search(text):
++        raise CypherBehaviorError("Cypher 템플릿에 RETURN 이 없습니다.")
++    if _BACKTICK_PARAM.search(text):
++        raise CypherBehaviorError("매개변수 이름은 $name 꼴(영문·숫자·밑줄)로 씁니다.")
++    try:
++        specs = _spec_index(parameters or [])
++    except SqlBindError as exc:
++        raise CypherBehaviorError(str(exc)) from exc
++    unknown = sorted(set(_PARAM.findall(text)) - set(specs))
++    if unknown:
++        raise CypherBehaviorError(
++            f"선언되지 않은 매개변수가 템플릿에 있습니다: {', '.join(unknown)}"
++        )
++    return specs
++
++
++# ---------------------------------------------------------------------------
++# 값 — 타입대로 바꾼다. 문자열로 끼워 넣지 않으므로 따옴표를 거부할 이유는 없다(SQL 과 다른 점).
++# ---------------------------------------------------------------------------
++
++def _no_control(text: str) -> str:
++    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
++        raise CypherBehaviorError(f"값에 제어문자가 포함되어 있습니다: {text!r}")
++    return text
++
++
++def coerce_value(value: Any, spec: dict) -> Any:
++    kind = str(spec.get("type") or "string").strip().lower()
++    name = spec.get("name")
++    if value is None:
++        raise CypherBehaviorError(f"매개변수 '{name}'의 값이 없습니다.")
++    try:
++        if kind == "integer":
++            if isinstance(value, bool):
++                raise ValueError
++            return int(str(value).strip())
++        if kind == "float":
++            if isinstance(value, bool):
++                raise ValueError
++            return float(str(value).strip())
++        if kind == "boolean":
++            if isinstance(value, bool):
++                return value
++            text = str(value).strip().lower()
++            if text in {"true", "1", "yes", "y"}:
++                return True
++            if text in {"false", "0", "no", "n"}:
++                return False
++            raise ValueError
++        if kind == "date":
++            if isinstance(value, datetime):
++                return value.date().isoformat()
++            if isinstance(value, date):
++                return value.isoformat()
++            return date.fromisoformat(str(value).strip()[:10]).isoformat()
++        if kind == "datetime":
++            if isinstance(value, datetime):
++                return value.isoformat(timespec="seconds")
++            return datetime.fromisoformat(str(value).strip()).isoformat(timespec="seconds")
++    except (TypeError, ValueError) as exc:
++        raise CypherBehaviorError(f"매개변수 '{name}'에 {kind} 로 바꿀 수 없는 값입니다: {value!r}") from exc
++    if kind == "enum":
++        allowed = [str(v) for v in spec.get("enum") or []]
++        if not allowed:
++            raise CypherBehaviorError(f"enum 매개변수 '{name}'에 허용 값 목록(enum)이 없습니다.")
++        if str(value) not in allowed:
++            raise CypherBehaviorError(f"허용되지 않은 값입니다: {value!r}. 허용 값: {', '.join(allowed)}")
++        return str(value)
++    if kind == "identifier":
++        text = str(value).strip()
++        if not _IDENTIFIER.match(text):
++            raise CypherBehaviorError(f"식별자 형식이 아닙니다(영문/숫자/밑줄): {value!r}")
++        allowed = spec.get("allowed")
++        if allowed and text not in {str(a) for a in allowed}:
++            raise CypherBehaviorError(f"허용되지 않은 값입니다: {text}")
++        return text
++    if kind in ("string_list", "integer_list"):
++        if isinstance(value, str) or not hasattr(value, "__iter__"):
++            raise CypherBehaviorError(f"목록 매개변수 '{name}'에는 배열을 넘겨야 합니다.")
++        items = list(value)
++        if not items:
++            raise CypherBehaviorError(f"목록 매개변수 '{name}'가 비어 있습니다.")
++        if len(items) > _LIST_CAP:
++            raise CypherBehaviorError(f"목록 원소가 너무 많습니다(최대 {_LIST_CAP}개).")
++        element = {**spec, "type": "string" if kind == "string_list" else "integer"}
++        return [coerce_value(item, element) for item in items]
++    # string / escaped_string
++    text = str(value)
++    limit = int(spec.get("max_length") or _STRING_MAX)
++    if len(text) > limit:
++        raise CypherBehaviorError(f"값이 최대 길이({limit}자)를 초과했습니다.")
++    return _no_control(text)
++
++
++def bind_parameters(parameters: list[dict] | None, args: dict | None) -> dict[str, Any]:
++    """선언된 매개변수마다 값(인자 → 기본값)을 타입대로 바꾼 dict. 모르는 인자는 거부한다."""
++
++    try:
++        specs = _spec_index(parameters or [])
++    except SqlBindError as exc:
++        raise CypherBehaviorError(str(exc)) from exc
++    args = dict(args or {})
++    unknown = sorted(set(args) - set(specs))
++    if unknown:
++        raise CypherBehaviorError(f"선언되지 않은 인자입니다: {', '.join(unknown)}")
++    bound: dict[str, Any] = {}
++    for name, spec in specs.items():
++        if args.get(name) is not None:
++            bound[name] = coerce_value(args[name], spec)
++        elif spec.get("default") is not None:
++            bound[name] = coerce_value(spec["default"], spec)
++        elif spec.get("required", True):
++            raise CypherBehaviorError(f"필수 매개변수 값이 없습니다: {name}")
++        else:
++            bound[name] = None
++    return bound
++
++
++def missing_defaults(parameters: list[dict] | None) -> list[str]:
++    """기본값 없는 필수 매개변수 — 이것이 있으면 저장 전 시험 실행을 건너뛴다(SQL 과 같은 규칙)."""
++
++    return [str(spec.get("name")) for spec in parameters or []
++            if spec.get("required", True) and spec.get("default") is None]
++
++
++# ---------------------------------------------------------------------------
++# 실행
++# ---------------------------------------------------------------------------
++
++def _plain(value: Any) -> Any:
++    if value is None or isinstance(value, (str, int, float, bool)):
++        return value
++    if isinstance(value, (list, tuple)):
++        return [_plain(v) for v in value]
++    if isinstance(value, dict):
++        return {str(k): _plain(v) for k, v in value.items()}
++    if hasattr(value, "labels") and hasattr(value, "element_id"):  # Node
++        return {"_element_id": value.element_id,
++                **{k: _plain(v) for k, v in dict(value).items() if k != "embedding"}}
++    if hasattr(value, "type") and hasattr(value, "start_node"):  # Relationship
++        return {"type": value.type, **{k: _plain(v) for k, v in dict(value).items()}}
++    iso = getattr(value, "iso_format", None)
++    if callable(iso):
++        return iso()
++    return str(value)
++
++
++def bolt_rows(query: str, params: dict, max_records: int) -> tuple[list[str], list[dict]]:
++    """MCP 와 같은 Bolt 런타임에서 읽기 전용으로 돈다. `max_records` 를 넘기면 거기서 멈춘다."""
++
++    from neo4j import READ_ACCESS
++
++    from ..ontology.tools import get_driver, session_kwargs
++
++    driver = get_driver()
++    with driver.session(**session_kwargs(default_access_mode=READ_ACCESS)) as session:
++        result = session.run(query, params)
++        keys = list(result.keys())
++        rows: list[dict] = []
++        for record in result:
++            rows.append({k: _plain(v) for k, v in record.items()})
++            if len(rows) >= max_records:
++                break
++        return keys, rows
++
++
++def run(
++    template: str,
++    parameters: list[dict] | None,
++    args: dict | None = None,
++    *,
++    limit: int = 0,
++    max_rows: int = 0,
++    runner: Callable[[str, dict, int], tuple[list[str], list[dict]]] | None = None,
++) -> dict:
++    """검사 → 값 바꾸기 → 읽기 전용 실행. 규칙 위반은 `CypherBehaviorError` 로 던진다.
++
++    행 상한은 `effective_limit(limit, max_rows)`. 템플릿에 LIMIT·UNION 이 없으면 끝에 `LIMIT n+1`
++    을 붙여 DB 가 덜 읽게 하고, 어느 경우든 n+1 행에서 읽기를 멈춰 잘렸는지를 안다.
++    """
++
++    validate_template(template, parameters)
++    bound = bind_parameters(parameters, args)
++    cap = effective_limit(limit, max_rows)
++    query = template.strip()
++    if not _LIMIT.search(query) and not _UNION.search(query):
++        query = f"{query} LIMIT {cap + 1}"
++    keys, rows = (runner or bolt_rows)(query, bound, cap + 1)
++    truncated = len(rows) > cap
++    rows = rows[:cap]
++    return {
++        "columns": keys,
++        "rows": rows,
++        "row_count": len(rows),
++        "truncated": truncated,
++        "limit": cap,
++        "arguments": bound,
++    }
+diff -ruN a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+--- a/backend/src/modules/ontology_runtime/graph_schema.py	2026-11-07 13:07:14
++++ b/backend/src/modules/ontology_runtime/graph_schema.py	2026-11-07 13:22:45
+@@ -320,7 +320,7 @@
+         f"OPTIONAL MATCH (b)-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL}) "
+         "RETURN m.name AS schema_name, c.class_name AS class_name, "
+         "       c.description AS description, c.binding_kind AS binding_kind, "
+-        "       c.properties AS properties, "
++        "       c.properties AS properties, c.synonyms AS synonyms, c.certified AS certified, "
+         "       b.datasource AS datasource, b.source_schema AS source_schema, "
+         "       b.table_name AS table_name, b.key_columns AS key_columns, "
+         "       count(h) AS behavior_count "
+@@ -353,6 +353,12 @@
+             "native_key": native_keys.get(name, []),
+             "behavior_count": int(row.get("behavior_count") or 0),
+         }
++        # 업무 용어집(발행 형식 1 에 덧붙은 선택 칸) — 있을 때만 싣는다.
++        synonyms = _loads(row.get("synonyms"), [])
++        if synonyms:
++            entry["synonyms"] = synonyms
++        if row.get("certified"):
++            entry["certified"] = True
+         if row.get("datasource"):
+             # 외부 표면에는 {datasource, schema, table} 수준만 나간다 — host·port·계정은
+             # 애초에 발행되지도 않았다 (constitution V, spec 001 FR-022).
+@@ -466,7 +472,7 @@
+         "                parameters: h.parameters, sql_template: h.sql_template, "
+         "                output_columns: h.output_columns, result_kind: h.result_kind, "
+         "                max_rows: h.max_rows, golden_question: h.golden_question, "
+-        "                behavior_type: h.behavior_type}) AS behaviors",
++        "                behavior_type: h.behavior_type, certified: h.certified}) AS behaviors",
+         {"class_name": class_name, "schema_name": schema_name},
+     )
+     if not rows:
+@@ -490,6 +496,7 @@
+             "result_kind": item.get("result_kind") or "rows",
+             "max_rows": int(item.get("max_rows") or 200),
+             "golden_question": item.get("golden_question") or "",
++            "certified": bool(item.get("certified")),
+         })
+ 
+     return {
+@@ -719,36 +726,58 @@
+         "RETURN m.name AS schema_name, c.class_name AS class_name, "
+         "       c.description AS description, c.binding_kind AS binding_kind, "
+         "       c.properties AS properties, b.column_map AS column_map, "
+-        "       b.key_columns AS key_columns, b.label_property AS label_property",
++        "       b.key_columns AS key_columns, b.label_property AS label_property, "
++        "       c.synonyms AS synonyms, c.certified AS certified, c.certified_by AS certified_by",
+         params,
+     )
++    # SQL behavior 는 바인딩 아래, Cypher behavior 는 클래스 바로 아래에 매달린다(발행 참고).
++    behavior_columns = (
++        "RETURN m.name AS schema_name, c.class_name AS class_name, "
++        "       h.behavior_name AS name, h.description AS description, "
++        "       h.golden_question AS golden_question, h.behavior_type AS behavior_type, "
++        "       h.synonyms AS synonyms, h.certified AS certified, h.certified_by AS certified_by"
++    )
+     behaviors = _read(
+         f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL})"
+         f"-[:HAS_BINDING]->(:{BINDING_LABEL})-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL}) "
+         "WHERE $schema_name IS NULL OR m.name = $schema_name "
+-        "RETURN m.name AS schema_name, c.class_name AS class_name, "
+-        "       h.behavior_name AS name, h.description AS description, "
+-        "       h.golden_question AS golden_question",
++        + behavior_columns,
+         params,
++    ) + _read(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL})"
++        f"-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL}) "
++        "WHERE $schema_name IS NULL OR m.name = $schema_name "
++        + behavior_columns,
++        params,
+     )
+     relationships = _read(
+         f"MATCH (m:{MODEL_LABEL})-[:HAS_RELATIONSHIP]->(r:{RELATIONSHIP_LABEL}) "
+         "WHERE $schema_name IS NULL OR m.name = $schema_name "
+         "RETURN m.name AS schema_name, r.name AS name, r.from_class AS from_class, "
+-        "       r.to_class AS to_class, r.description AS description",
++        "       r.to_class AS to_class, r.description AS description, "
++        "       r.synonyms AS synonyms, r.certified AS certified",
+         params,
+     )
+     by_class: dict[tuple, list[dict]] = {}
++    seen: set[tuple] = set()
+     for row in behaviors:
+-        if row.get("name"):
+-            by_class.setdefault((row.get("schema_name"), row.get("class_name")), []).append({
+-                "name": row.get("name"),
+-                "description": row.get("description") or "",
+-                "golden_question": row.get("golden_question") or "",
+-            })
++        if not row.get("name"):
++            continue
++        key = (row.get("schema_name"), row.get("class_name"), row.get("name"))
++        if key in seen:
++            continue
++        seen.add(key)
++        entry = {
++            "name": row.get("name"),
++            "description": row.get("description") or "",
++            "golden_question": row.get("golden_question") or "",
++        }
++        if (row.get("behavior_type") or "sql") != "sql":
++            entry["behavior_type"] = row.get("behavior_type")
++        by_class.setdefault(key[:2], []).append(_with_glossary(entry, row))
+     return {
+         "classes": [
+-            {
++            _with_glossary({
+                 "schema_name": row.get("schema_name"),
+                 "class_name": row.get("class_name"),
+                 "description": row.get("description") or "",
+@@ -758,24 +787,123 @@
+                 "key_columns": _loads(row.get("key_columns"), []),
+                 "label_property": row.get("label_property") or "",
+                 "behaviors": by_class.get((row.get("schema_name"), row.get("class_name")), []),
+-            }
++            }, row)
+             for row in classes
+             if row.get("class_name")
+         ],
+         "relationships": [
+-            {
++            _with_glossary({
+                 "schema_name": row.get("schema_name"),
+                 "name": row.get("name") or "",
+                 "from_class": row.get("from_class") or "",
+                 "to_class": row.get("to_class") or "",
+                 "description": row.get("description") or "",
+-            }
++            }, row)
+             for row in relationships
+             if row.get("name")
+         ],
+     }
+ 
+ 
++def _with_glossary(entry: dict, row: dict) -> dict:
++    """발행된 용어집 칸(동의어·인증)을 있을 때만 붙인다 — 없는 발행물의 모양은 예전과 같다."""
++
++    synonyms = _loads(row.get("synonyms"), [])
++    if synonyms:
++        entry["synonyms"] = [str(s) for s in synonyms if isinstance(s, (str, int, float))]
++    if row.get("certified"):
++        entry["certified"] = True
++        if row.get("certified_by"):
++            entry["certified_by"] = row.get("certified_by")
++    return entry
++
++
++def get_behavior(class_name: str, behavior_name: str, schema_name: str | None = None) -> dict | None:
++    """발행된 behavior **하나**의 실행 정의 — 템플릿까지. `ontology_run_behavior` 의 뒷단이다.
++
++    Cypher behavior 는 클래스 아래(`HAS_BEHAVIOR`), SQL behavior 는 바인딩 아래에서 찾는다. 같은
++    이름이 여러 발행 모델에 있으면 `AmbiguousClass` — 임의로 고르지 않는다(`get_binding` 과 같은 규칙).
++    템플릿은 실행에만 쓰고 바깥 표면으로 내보내지 않는 것은 호출부(MCP 어댑터)의 책임이다.
++    """
++
++    params = {"class_name": class_name, "behavior_name": behavior_name, "schema_name": schema_name}
++    columns = (
++        "RETURN m.name AS schema_name, h.behavior_name AS name, h.description AS description, "
++        "       h.behavior_type AS behavior_type, h.parameters AS parameters, "
++        "       h.cypher_template AS cypher_template, h.sql_template AS sql_template, "
++        "       h.output_columns AS output_columns, h.result_kind AS result_kind, "
++        "       h.max_rows AS max_rows, h.golden_question AS golden_question, "
++        "       h.certified AS certified, h.certified_by AS certified_by, h.synonyms AS synonyms"
++    )
++    rows = _read(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}})"
++        f"-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL} {{behavior_name: $behavior_name}}) "
++        "WHERE $schema_name IS NULL OR m.name = $schema_name " + columns,
++        params,
++    ) + _read(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}})"
++        f"-[:HAS_BINDING]->(:{BINDING_LABEL})"
++        f"-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL} {{behavior_name: $behavior_name}}) "
++        "WHERE $schema_name IS NULL OR m.name = $schema_name " + columns,
++        params,
++    )
++    rows = [r for r in rows if r.get("name")]
++    if not rows:
++        return None
++    owners = sorted({str(r.get("schema_name") or "") for r in rows})
++    if len(owners) > 1:
++        raise AmbiguousClass(class_name, owners)
++    row = rows[0]
++    kind = row.get("behavior_type") or "sql"
++    return _with_glossary({
++        "schema_name": row.get("schema_name"),
++        "class_name": class_name,
++        "name": row.get("name"),
++        "description": row.get("description") or "",
++        "behavior_type": kind,
++        "parameters": _loads(row.get("parameters"), []),
++        "template": (row.get("cypher_template") if kind == "cypher" else row.get("sql_template")) or "",
++        "output_columns": _loads(row.get("output_columns"), []),
++        "result_kind": row.get("result_kind") or "rows",
++        "max_rows": int(row.get("max_rows") or 200),
++        "golden_question": row.get("golden_question") or "",
++    }, row)
++
++
++def list_class_behaviors(class_name: str, schema_name: str | None = None) -> list[dict]:
++    """발행된 클래스 하나의 behavior 요약(템플릿 없음) — 이름을 잘못 부른 호출에 후보로 준다."""
++
++    params = {"class_name": class_name, "schema_name": schema_name}
++    columns = (
++        "RETURN h.behavior_name AS name, h.description AS description, "
++        "       h.behavior_type AS behavior_type, h.parameters AS parameters, "
++        "       h.certified AS certified"
++    )
++    rows = _read(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}})"
++        f"-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL}) "
++        "WHERE $schema_name IS NULL OR m.name = $schema_name " + columns,
++        params,
++    ) + _read(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}})"
++        f"-[:HAS_BINDING]->(:{BINDING_LABEL})-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL}) "
++        "WHERE $schema_name IS NULL OR m.name = $schema_name " + columns,
++        params,
++    )
++    out, seen = [], set()
++    for row in rows:
++        if row.get("name") and row["name"] not in seen:
++            seen.add(row["name"])
++            out.append({
++                "name": row["name"],
++                "description": row.get("description") or "",
++                "behavior_type": row.get("behavior_type") or "sql",
++                "parameters": _loads(row.get("parameters"), []),
++                "certified": bool(row.get("certified")),
++            })
++    return out
++
++
+ _PROBE_BLOCKED = frozenset({"DataSource", "Schema", "Table", "Column"})
+ 
+ 
+@@ -810,3 +938,44 @@
+         node = row.get("n") or {}
+         result.append({k: v for k, v in dict(node).items() if k != "embedding"})
+     return result
++
++
++def _literal_target_ok(label: str, prop: str) -> bool:
++    return (bool(_NAME_PATTERN.match(label or "")) and not label.startswith("_")
++            and label not in _PROBE_BLOCKED and bool(_NAME_PATTERN.match(prop or "")))
++
++
++def probe_literal(label: str, prop: str, value: str, limit: int = 5) -> list[str]:
++    """`value` 가 `label.prop` 의 값으로 있는가 — 같은 값, 또는 `toLower(trim(toString()))` 가 같은 값.
++
++    값 확인(`answerability` 의 리터럴 검사) 한 번에 쓰는 **읽기 전용** 조회 하나. 실제로 저장된
++    값을 (중복 없이) 돌려주므로 호출부가 정확히 같은지, 대소문자·공백만 다른지 가른다. 라벨·속성은
++    발행된 것만 들어오고 `_NAME_PATTERN` 으로 한 번 더 거른다. 값은 Cypher 매개변수다.
++    """
++
++    if not _literal_target_ok(label, prop):
++        return []
++    text = str(value or "")
++    rows = _read(
++        f"MATCH (n:`{label}`) WHERE toString(n.`{prop}`) = $v "
++        f"OR toLower(trim(toString(n.`{prop}`))) = $lv "
++        f"RETURN DISTINCT toString(n.`{prop}`) AS value LIMIT $limit",
++        {"v": text, "lv": text.strip().lower(), "limit": max(1, min(int(limit or 5), 20))},
++    )
++    return [str(r["value"]) for r in rows if r.get("value") is not None]
++
++
++def distinct_values(label: str, prop: str, limit: int = 21) -> list[str]:
++    """`label.prop` 의 서로 다른 값 — 최대 `limit` 개(기본 21: 20개를 넘으면 값이 많은 속성이다).
++
++    리터럴이 정확히 맞지 않을 때 가까운 값(near-miss)을 찾는 데 쓴다. 읽기 전용 조회 하나.
++    """
++
++    if not _literal_target_ok(label, prop):
++        return []
++    rows = _read(
++        f"MATCH (n:`{label}`) WHERE n.`{prop}` IS NOT NULL "
++        f"RETURN DISTINCT toString(n.`{prop}`) AS value LIMIT $limit",
++        {"limit": max(1, min(int(limit or 21), 50))},
++    )
++    return [str(r["value"]) for r in rows if r.get("value") is not None]
+diff -ruN a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+--- a/skills/ontologic-agentic-rag/SKILL.md	2026-11-07 13:07:14
++++ b/skills/ontologic-agentic-rag/SKILL.md	2026-11-07 13:35:00
+@@ -36,6 +36,8 @@
+   기반 조회용. 수치가 아니라 **무엇이 있는지**를 물을 때 여기서 시작합니다.
+ - `ontology_check_answerable` — 답하기 전 검사(아래 「답할 수 있는지 먼저 본다」). 이 도구만은
+   없거나 오류를 돌려줘도 멈추지 않습니다. 판정 없이 아래 순서로 진행하고, 그 사실을 답에 적으세요.
++- `ontology_run_behavior` — 발행된 behavior(**검증된 지표**) 실행. 검사가 behavior 로 보내면 직접
++  쿼리를 쓰기 전에 이것부터 씁니다. 없으면 behavior 정의대로 SQL·Cypher 를 쓰면 됩니다.
+ 
+ **하나라도 없으면 추측하지 말고 다음을 알린 뒤 멈추세요:**
+ 
+@@ -67,7 +69,9 @@
+    질문이면 아래 단계로 내려가지 않습니다.
+ 1. `graph://schema` 를 **한 번** 읽어 어떤 클래스가 있고 어느 것이 데이터소스를 갖는지 봅니다
+ 2. 질문마다 **한 번** `ontology_check_answerable(question, mentions)` 를 부르고 `status` 대로
+-   합니다(아래 절). `answerable`·`partially_answerable` 일 때만 3단계로 내려갑니다
++   합니다(아래 절). `answerable`·`partially_answerable` 일 때만 3단계로 내려갑니다.
++   `route` 가 `behavior` 면 **검증된 behavior 를 먼저** — `ontology_run_behavior(behavior.class,
++   behavior.name, params)`. 그 결과로 답이 되면 아래 단계는 건너뜁니다
+ 3. 질문이 대상을 **이름으로** 부르면(`고정밀 베어링 A형`, `낙동강 유역`)
+    `ontology_resolve_entity` 로 캐노니컬 키를 먼저 얻습니다 — 그래프 탐색은 키에서 시작합니다.
+    2단계가 그 이름을 `instance.status: "resolved"` 로 돌려줬으면 그 `key` 를 그대로 씁니다
+@@ -88,7 +92,8 @@
+ **mentions 뽑는 법** — 질문에서 명사구 1~5개를 뽑아 `mentions` 로 넘깁니다.
+ 
+ - 넣는 것: 클래스·속성·관계가 될 말(`협력사`, `발주 금액`, `입고 선적`), 그리고 **이름 상수**
+-  (`PO-008`, `Shenzhen Goldline PCB`, 고객 이름). 상수는 여러 단어여도 **한 덩어리**로 넣습니다.
++  (`PO-008`, `Shenzhen Goldline PCB`, 고객 이름)와 **필터 값**(`OPEN`, `'SHIPPED'`, `긴급`).
++  상수는 여러 단어여도 **한 덩어리**로 넣고, 값은 질문에 쓰인 철자 그대로 넣습니다.
+ - 빼는 것: 숫자·날짜·기간(`3일`, `2025년 1월`), 의문사(`무엇`·`어느`·`몇`), 일반어(`목록`·`정보`·
+   `현황`), 집계어(`합계`·`평균`·`건수`), 꾸밈말과 조건(`늦어진`, `미결`, `가장 큰`, `3일 넘게`).
+ - 조사는 떼고(`협력사의` → `협력사`), **질문에 쓰인 말 그대로** 넣습니다. 스키마 이름으로 바꾸지
+@@ -99,10 +104,10 @@
+ 
+ | `status` | 할 일 |
+ |---|---|
+-| `answerable` | `route` 를 따릅니다. `behavior` → 골든 퀘스천의 behavior 가 먼저입니다. `golden_match.class` 로 `ontology_get_datasource_schema` 를 불러 그 behavior(`golden_match.behavior`)의 설명·매개변수·출력 컬럼을 보고, 그 정의대로 SQL 을 씁니다. `graph` → `path` 의 클래스들을 `path_relationships` 로 잇는 Cypher 부터 씁니다 |
++| `answerable` | `route` 를 따릅니다. `behavior` → 검사가 이름을 준 behavior(`behavior.class`·`behavior.name`)를 `ontology_run_behavior` 로 **먼저** 실행합니다(매개변수는 질문의 값, 나머지는 기본값). 그 도구가 없으면 `ontology_get_datasource_schema(behavior.class)` 로 behavior 의 설명·매개변수·출력 컬럼을 보고 그 정의대로 SQL 을 씁니다. `graph` → `path` 의 클래스들을 `path_relationships` 로 잇는 Cypher 부터 씁니다 |
+ | `partially_answerable` | 덮인 부분만 조회해 답하고, `uncovered` 의 말은 **발행된 온톨로지에 없다**고 답에 밝힙니다. `path` 가 `null` 이면 덮인 클래스들이 관계로 이어지지 않는다는 뜻입니다 — 클래스마다 따로 답하고 둘 사이의 연결을 지어내지 마세요 |
+ | `not_yet_answerable` | **조회하지 말고 멈춥니다.** `uncovered` 의 말과 `nearest`(가장 가까운 용어)를 보여 주고, 지금 온톨로지로는 답할 수 없다고 말합니다. 지어내지 않습니다 |
+-| `needs_clarification` | 이름 상수가 여러 클래스의 인스턴스와 같습니다. `instance.candidates` 를 보여 주고 어느 것인지 사용자에게 묻습니다 |
++| `needs_clarification` | 이름 상수가 여러 클래스의 인스턴스와 같거나(`instance.candidates`), 필터 값이 그 속성에 정확히 없고 가까운 값이 있습니다(`literals[].suggestions`·`found_in`). 후보를 보여 주고 어느 것인지 사용자에게 묻습니다 — 가까운 값으로 바꿔 조회하지 않습니다 |
+ | `not_published` | 발행된 온톨로지가 없습니다. 구축 대화에서 「발행해 줘」라고 하면 발행된다고 안내하고 멈춥니다 |
+ 
+ - `draft_only` 가 있으면 "그 용어는 초안 스키마(`schema`)에는 있지만 아직 발행되지 않았다"고 함께
+@@ -112,7 +117,13 @@
+   인스턴스가 없다는 뜻입니다. 비슷한 이름은 `ontology_resolve_entity` 로 한 번 찾아볼 수 있습니다.
+ - `not_yet_answerable` 이나 `uncovered` 가 나왔는데 `graph://schema` 에 **같은 뜻의 용어가 분명히**
+   있으면(`공급업체` ↔ `협력사 (ERP)`) 그 말로 바꿔 **한 번만** 다시 부르고, 바꾼 사실을 답에
+-  밝힙니다. 두 번째 판정이 최종입니다.
++  밝힙니다. 두 번째 판정이 최종입니다. 발행된 동의어로 맞은 일치는 `signal: "synonym"` 입니다.
++- **필터 값**(`literals`): `exact` 는 그대로, `case_variant` 는 `suggestions` 의 철자로 조회합니다.
++  `not_found` 는 그 값이 그 속성에 **없다**는 뜻입니다(`values` 가 실제 값) — 0건을 "해당 없음"으로
++  지어내지 말고 "그런 값이 없다"고 답합니다. `unchecked` 는 확인하지 못한 것입니다.
++- **인증**: 일치마다 `certified` 가 붙습니다. 답에 쓴 지표(behavior)가 인증돼 있으면 "승인된 지표"라고
++  밝힙니다. `uncertified` 에 이름이 있으면(인증된 용어만 쓰는 배포) 그 말은 **승인된 정의가 없어서**
++  답하지 않는다고 말합니다.
+ 
+ ## 작업 경로
+ 
+diff -ruN a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+--- a/skills/ontology-answer/SKILL.md	2026-11-07 13:07:14
++++ b/skills/ontology-answer/SKILL.md	2026-11-07 13:35:00
+@@ -33,6 +33,7 @@
+ - `behavior_list`, `behavior_invoke`, `entity_fetch`, `datasource_sql_query` — 데이터소스 확장
+ - `ontology_check_answerable` — 답하기 전 검사(아래 「답할 수 있는지 먼저 본다」). 이 도구만은 없거나
+   오류를 돌려줘도 멈추지 않습니다. 판정 없이 아래 순서로 진행하고, 그 사실을 답에 적으세요.
++- `ontology_run_behavior` — **발행된** behavior(검증된 지표) 실행. 검사가 behavior 로 보내면 이것부터.
+ 
+ **하나라도 없으면 답변을 시도하지 말고 다음을 알린 뒤 멈추세요:**
+ 
+@@ -91,7 +92,8 @@
+ **mentions 뽑는 법** — 질문에서 명사구 1~5개를 뽑아 `mentions` 로 넘깁니다.
+ 
+ - 넣는 것: 클래스·속성·관계가 될 말(`협력사`, `발주 금액`, `입고 선적`), 그리고 **이름 상수**
+-  (`PO-008`, `Shenzhen Goldline PCB`, 고객 이름). 상수는 여러 단어여도 **한 덩어리**로 넣습니다.
++  (`PO-008`, `Shenzhen Goldline PCB`, 고객 이름)와 **필터 값**(`OPEN`, `'SHIPPED'`, `긴급`).
++  상수는 여러 단어여도 **한 덩어리**로 넣고, 값은 질문에 쓰인 철자 그대로 넣습니다.
+ - 빼는 것: 숫자·날짜·기간(`3일`, `2025년 1월`), 의문사(`무엇`·`어느`·`몇`), 일반어(`목록`·`정보`·
+   `현황`), 집계어(`합계`·`평균`·`건수`), 꾸밈말과 조건(`늦어진`, `미결`, `가장 큰`, `3일 넘게`).
+ - 조사는 떼고(`협력사의` → `협력사`), **질문에 쓰인 말 그대로** 넣습니다. 스키마 이름으로 바꾸지
+@@ -102,10 +104,10 @@
+ 
+ | `status` | 할 일 |
+ |---|---|
+-| `answerable` | `route` 를 따릅니다. `behavior` → 골든 퀘스천의 behavior(`golden_match.behavior`)를 `behavior_invoke` 로 먼저 실행합니다. `graph` → `path` 의 클래스들을 `path_relationships` 로 잇는 조회부터 합니다 |
++| `answerable` | `route` 를 따릅니다. `behavior` → 검사가 이름을 준 behavior(`behavior.class`·`behavior.name`)를 `ontology_run_behavior` 로 먼저 실행합니다(발행된 정의 — 없으면 `behavior_invoke`). `graph` → `path` 의 클래스들을 `path_relationships` 로 잇는 조회부터 합니다 |
+ | `partially_answerable` | 덮인 부분만 조회해 답하고, `uncovered` 의 말은 **발행된 온톨로지에 없다**고 답에 밝힙니다. `path` 가 `null` 이면 덮인 클래스들이 관계로 이어지지 않는다는 뜻입니다 — 클래스마다 따로 답하고 둘 사이의 연결을 지어내지 마세요 |
+ | `not_yet_answerable` | **조회하지 말고 멈춥니다.** `uncovered` 의 말과 `nearest`(가장 가까운 용어)를 보여 주고, 지금 온톨로지로는 답할 수 없다고 말합니다. 지어내지 않습니다 |
+-| `needs_clarification` | 이름 상수가 여러 클래스의 인스턴스와 같습니다. `instance.candidates` 를 보여 주고 어느 것인지 사용자에게 묻습니다 |
++| `needs_clarification` | 이름 상수가 여러 클래스의 인스턴스와 같거나(`instance.candidates`), 필터 값이 그 속성에 정확히 없고 가까운 값이 있습니다(`literals[].suggestions`·`found_in`). 후보를 보여 주고 어느 것인지 사용자에게 묻습니다 — 가까운 값으로 바꿔 조회하지 않습니다 |
+ | `not_published` | 발행된 온톨로지가 없습니다. 구축 대화에서 「발행해 줘」라고 하면 발행된다고 안내하고 멈춥니다 |
+ 
+ - `draft_only` 가 있으면 "그 용어는 초안 스키마(`schema`)에는 있지만 아직 발행되지 않았다"고 함께
+@@ -115,7 +117,12 @@
+   그대로 씁니다. `"not_found"` 는 그 이름 그대로인 인스턴스가 없다는 뜻입니다.
+ - `not_yet_answerable` 이나 `uncovered` 가 나왔는데 `schema_get` 에 **같은 뜻의 용어가 분명히**
+   있으면(`공급업체` ↔ `협력사 (ERP)`) 그 말로 바꿔 **한 번만** 다시 부르고, 바꾼 사실을 답에
+-  밝힙니다. 두 번째 판정이 최종입니다.
++  밝힙니다. 두 번째 판정이 최종입니다. 발행된 동의어로 맞은 일치는 `signal: "synonym"` 입니다.
++- **필터 값**(`literals`): `exact` 는 그대로, `case_variant` 는 `suggestions` 의 철자로 조회합니다.
++  `not_found` 는 그 값이 그 속성에 **없다**는 뜻입니다(`values` 가 실제 값) — "그런 값이 없다"고
++  답합니다. `unchecked` 는 확인하지 못한 것입니다.
++- **인증**: 일치마다 `certified` 가 붙습니다. 답에 쓴 지표가 인증돼 있으면 "승인된 지표"라고 밝히고,
++  `uncertified` 의 말은 승인된 정의가 없어서 답하지 않는다고 말합니다.
+ 
+ ## 핵심 규칙
+ 
+diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
+--- a/skills/ontology-build/SKILL.md	2026-10-22 16:38:23
++++ b/skills/ontology-build/SKILL.md	2026-11-07 13:34:26
+@@ -138,16 +138,7 @@
+ | 표 (CSV·엑셀, 패턴 C) | `table_ingest(source, mapping_json, schema_name)` | 원천 점검 규칙(`expectations`)을 반드시 넣는다 — 코드 결측·중복, 범위, 참조 |
+ | 문서 구조 (조·항·호, 패턴 A) | 파서 → `batch_ingest` | 식별자 결측·끝점 없는 관계·정의역 위반은 자동으로 보류된다 |
+ 
+-`table_ingest` 의 매핑 예:
+-```json
+-{"source_system": "ERP", "class": "Vendor", "key": "vendor_id", "name": "vendor_name",
+- "properties": {"credit_score": "credit_score"},
+- "relations": [{"column": "main_product", "predicate": "SUPPLIES", "target_class": "Product"}],
+- "expectations": [{"type": "not_null", "column": "vendor_id"}, {"type": "unique", "column": "vendor_id"},
+-                  {"type": "between", "column": "credit_score", "min": 0, "max": 100},
+-                  {"type": "fk", "column": "main_product", "ref": {"class": "Product", "property": "name"}}]}
+-```
+-엑셀은 먼저 CSV 로 바꿔 출력 디렉터리에 두고 그 경로를 넘깁니다.
++`table_ingest` 의 매핑 예는 `references/ingestion-patterns.md` 의 패턴 C 에 있습니다.
+ 
+ **문서 구조 소스(materialized 클래스)**: 모든 업로드 파일을 탐색하고, 파일별 파서를 작성·실행한 뒤
+ `batch_ingest` 로 적재합니다.
+@@ -169,6 +160,11 @@
+    적어야 답변 단계가 두 클래스를 이을 수 있습니다. → 같은 문서 6번 절.
+ 5. 골든 퀘스천마다 behavior 를 만듭니다. → 같은 문서 7번 절.
+ 
++**업무 용어집·검증된 지표**: 클래스·속성·behavior 를 만들 때 문서와 데이터가 쓰는 **다른 이름**
++(협력사·공급사·supplier·vendor)을 동의어로 넣습니다. 원천 SQL 을 못 쓰면(데스크톱) 골든 퀘스천의
++지표를 `cypher_template` behavior 로 고정합니다. 인증은 사용자가 요청할 때만.
++→ **`references/glossary-and-metrics.md` 를 읽으세요.**
++
+ ### Phase 2.5: 골든 커맨드 → 액션 (Command-Driven)
+ 
+ `[골든 커맨드]` 가 있을 때만 합니다. → **`references/golden-commands.md` 를 읽으세요.**
+@@ -231,6 +227,7 @@
+ - `system_list` · `system_operations` · `schema_publish` · `action_dry_run`: 골든 커맨드용
+   (읽기·발행·plan 만 — 실행·승인 없음). → `references/golden-commands.md`
+ - `system_query`: 등록 시스템 GET 조회 → 인스턴스 적재. → `references/golden-commands.md` 0절
++- `glossary_set` · `glossary_certify` · `glossary_list`: 동의어·인증 (용어집 참조 자료)
+ 
+ 데이터소스 도구와 전략 도구는 각각 `references/datasource-binding.md` ·
+ `references/strategies.md` 에 있습니다.
+diff -ruN a/skills/ontology-build/references/datasource-binding.md b/skills/ontology-build/references/datasource-binding.md
+--- a/skills/ontology-build/references/datasource-binding.md	2026-08-08 09:53:14
++++ b/skills/ontology-build/references/datasource-binding.md	2026-11-07 13:34:26
+@@ -221,6 +221,9 @@
+ `behavior_create` 는 저장 전에 기본값으로 **실제 SQL 을 실행해 검증**합니다. 실패하면 저장되지 않고
+ 오류가 반환되므로 SQL 을 고쳐 다시 시도하세요.
+ 
++원천 SQL 을 쓸 수 없는 환경(데스크톱 — 원천은 가상 노드로 Cypher 로 읽는다)에서는 `sql_template` 대신
++`cypher_template` 으로 같은 behavior 를 만듭니다. 규칙은 용어집·검증된 지표 참조 자료에 있습니다.
++
+ ## 8. 두 세계를 잇는 법
+ 
+ materialized 클래스와 virtual 클래스 사이의 관계는 **타입만 정의**하고 인스턴스 관계는 만들지
+diff -ruN a/skills/ontology-build/references/glossary-and-metrics.md b/skills/ontology-build/references/glossary-and-metrics.md
+--- a/skills/ontology-build/references/glossary-and-metrics.md	1970-01-01 09:00:00
++++ b/skills/ontology-build/references/glossary-and-metrics.md	2026-11-07 13:34:26
+@@ -0,0 +1,69 @@
++# 업무 용어집과 검증된 지표 (동의어 · 인증 · Cypher behavior)
++
++답변 에이전트는 질문의 말을 **발행된** 온톨로지의 용어에 맞춰 봅니다(`ontology_check_answerable`).
++사용자는 클래스 이름이나 설명과 다른 말로 묻습니다 — 「공급사」「vendor」로 물으면 「협력사 (ERP)」
++클래스에 닿지 않아 "온톨로지에 없다"가 됩니다. 용어집이 그 틈을 메웁니다.
++
++## 1. 동의어 — 문서와 데이터가 쓰는 다른 이름
++
++클래스·속성·behavior(관계도 된다)마다, **문서·데이터·사용자 질문에 실제로 나오는** 다른 이름을
++동의어로 넣습니다. 한국어와 영어를 함께 넣습니다.
++
++| 요소 | 예 |
++|---|---|
++| 클래스 `Supplier` (협력사) | `["공급사", "공급업체", "거래처", "supplier", "vendor"]` |
++| 속성 `Supplier.country` (국가) | `["소재국", "nation"]` |
++| behavior `late_shipments` | `["지연 입고", "납기 지연", "late shipments"]` |
++
++- 만들 때: `schema_create_class(name, description, properties, schema_name, synonyms='["공급사","vendor"]')`,
++  속성 dict 에 `"synonyms": [...]`, `behavior_create(..., synonyms=...)`.
++- 나중에: `glossary_set(kind, class_name, name, synonyms, schema_name)` — kind 는
++  `class`·`property`·`relationship`(class_name 은 출발 클래스)·`behavior`. 목록을 **바꿉니다**(`[]` 는 지움).
++- **근거가 있는 말만** 넣습니다 — 업로드 문서·데이터소스 컬럼명·코드값·사용자가 쓴 말. 뜻이 다른 말을
++  넣으면(협력사 ↔ 고객) 판정이 틀립니다. 다른 클래스의 이름과 겹치는 말은 넣지 마세요.
++- 코드값(`OPEN/CLOSED/ON_HOLD`)은 동의어가 아니라 속성 설명이나 속성 dict 의 `"values"` 에 적습니다 —
++  답변 쪽이 필터 값으로 알아보고 실제 값과 맞춰 봅니다.
++
++## 2. 인증 — 사람이 승인한 정의
++
++`glossary_certify(kind, class_name, name, certified=true, certified_by="<사용자 이름>", schema_name)` 는
++"이 정의(또는 이 지표)가 맞다고 사람이 확인했다"는 표시입니다. 누가·언제가 남습니다.
++
++- **사용자가 명시적으로 인증·승인해 달라고 할 때만** 씁니다. 스스로 인증하지 마세요.
++  `certified_by` 에는 사용자 이름을 넣습니다(모르면 묻습니다).
++- 인증된 behavior 는 **승인된 지표**입니다. 답변 쪽은 일치마다 `certified` 를 보고, 배포가
++  `ANSWERABILITY_CERTIFIED_ONLY=true` 면 인증된 용어만 답에 씁니다.
++- 정의를 바꾸면(클래스 설명, 속성 타입·설명, behavior 템플릿·매개변수) **인증이 풀립니다** — 다시 인증을
++  받아야 합니다. 바꾸기 전에 사용자에게 알리세요.
++- 현황: `glossary_list(schema_name)` — 클래스마다 certified(전부)·partial(일부)·pending(없음).
++
++## 3. Cypher behavior — 그래프 위의 검증된 지표
++
++원천 SQL 을 쓸 수 없는 환경(데스크톱 — 원천은 가상 노드로, Bolt 위 Cypher 로 읽는다)에서는 골든
++퀘스천의 지표를 `cypher_template` 으로 고정합니다. 바인딩이 필요 없습니다.
++
++```
++behavior_create(class_name="Shipment", behavior_name="late_shipments",
++  description="지연 일수가 기준을 넘은 입고 선적과 그 협력사·발주",
++  cypher_template="MATCH (s:Shipment)-[:SHIPPED_BY]->(v:Supplier) WHERE s.delay_days > $min_days
++                   OPTIONAL MATCH (s)-[:SHIPS]->(po:PurchaseOrder)
++                   RETURN s.shipment_no AS shipment, s.delay_days AS delay_days,
++                          v.name AS supplier, po.po_id AS po ORDER BY delay_days DESC",
++  parameters='[{"name":"min_days","type":"integer","default":3}]',
++  golden_question="<골든 퀘스천 원문>", synonyms='["지연 입고","late shipments"]')
++```
++
++- 매개변수는 `$name` — 값은 **Cypher 매개변수로** 넘어갑니다(문자열로 끼워 넣지 않음). 템플릿의 모든
++  `$name` 은 `parameters` 에 선언합니다. 타입 규칙은 SQL behavior 와 같습니다(integer·enum·date…).
++- **읽기 전용**: MATCH / OPTIONAL MATCH / WHERE / WITH / RETURN / ORDER BY / LIMIT 만. CREATE·MERGE·SET·
++  DELETE·REMOVE·CALL·LOAD CSV·USE, 주석, `;` 는 거부됩니다. 카탈로그(`DataSource`·`Table`…)와
++  발행 레지스트리(`_Ontology*`) 라벨은 쓸 수 없습니다.
++- 행 수 상한은 시스템이 붙입니다(`max_rows`). 집계는 Cypher 가 합니다(`count`, `avg`).
++- 저장 전에 기본값으로 **실제로 실행**합니다. 실패하면 저장되지 않습니다 — 고쳐서 다시.
++  기본값 없는 필수 매개변수가 있으면 시험 실행을 건너뛰므로, 가능하면 기본값을 주세요.
++- 검증: `behavior_invoke(class_name, behavior_name, arguments)` 로 실제 행을 확인합니다.
++
++## 4. 발행
++
++동의어·인증·behavior 는 스튜디오에 저장되고 **발행해야** 답변 쪽(`ontology_check_answerable`,
++`ontology_run_behavior`)에 반영됩니다. 바꾼 뒤 `schema_publish(schema_name)`.
+diff -ruN a/skills/ontology-build/references/ingestion-patterns.md b/skills/ontology-build/references/ingestion-patterns.md
+--- a/skills/ontology-build/references/ingestion-patterns.md	2026-10-06 21:23:47
++++ b/skills/ontology-build/references/ingestion-patterns.md	2026-11-07 13:34:26
+@@ -23,6 +23,17 @@
+ 전략: `table_ingest(source, mapping_json, schema_name)` — 컬럼/필드 직접 매핑, ID·FK 로 관계 연결.
+ 매핑에 원천 점검 규칙(`expectations`)을 넣어 잘못된 행을 그래프에 들이지 않습니다.
+ 
++`table_ingest` 의 매핑 예:
++```json
++{"source_system": "ERP", "class": "Vendor", "key": "vendor_id", "name": "vendor_name",
++ "properties": {"credit_score": "credit_score"},
++ "relations": [{"column": "main_product", "predicate": "SUPPLIES", "target_class": "Product"}],
++ "expectations": [{"type": "not_null", "column": "vendor_id"}, {"type": "unique", "column": "vendor_id"},
++                  {"type": "between", "column": "credit_score", "min": 0, "max": 100},
++                  {"type": "fk", "column": "main_product", "ref": {"class": "Product", "property": "name"}}]}
++```
++엑셀은 먼저 CSV 로 바꿔 출력 디렉터리에 두고 그 경로를 넘깁니다.
++
+ ## 패턴 D — 데이터소스 바인딩 → 가상 클래스 (데이터 패브릭에 등록된 DB 테이블)
+ 
+ 등록된 데이터소스의 테이블이 **이미 진실의 원천**인 경우입니다. 행을 Neo4j에 복제하지 않습니다.

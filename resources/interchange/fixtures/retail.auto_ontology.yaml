@@ -1,0 +1,112 @@
+# Test fixture (test_ossie.py). NVIDIA Auto Ontology's native model document — the default format of
+# its POST /api/model/export — shaped after auto_ontology/server/model_interchange/schemas.py @ 2a24f5d:
+# a catalog (data_layer) and a semantic layer of terms, column attributes, semantic foreign keys, SQL
+# attributes grouped by source, and custom analyses.
+data_layer:
+  databases:
+  - id: db-retail
+    dialect: postgresql
+    schemas:
+    - id: sch-main
+      name: main
+      database_name: retail
+      tables:
+      - id: tbl-orders
+        name: orders
+        description: Customer orders
+        pk:
+        - order_id
+        type: table
+        columns:
+        - id: col-orders-order-id
+          name: order_id
+          type: INTEGER
+          is_nullable: false
+          is_unique: true
+        - id: col-orders-customer-id
+          name: customer_id
+          type: INTEGER
+        - id: col-orders-total
+          name: total
+          type: NUMERIC(12,2)
+          description: Order total
+        - id: col-orders-placed-at
+          name: placed_at
+          type: TIMESTAMP WITH TIME ZONE
+      - id: tbl-customers
+        name: customers
+        pk:
+        - customer_id
+        columns:
+        - id: col-customers-customer-id
+          name: customer_id
+          type: INTEGER
+          is_unique: true
+        - id: col-customers-full-name
+          name: full_name
+          type: VARCHAR(200)
+  foreign_keys:
+  - source_column_id: col-orders-customer-id
+    target_column_id: col-customers-customer-id
+  joins:
+  - source_table_id: tbl-orders
+    target_table_id: tbl-customers
+    join_columns:
+    - source: customer_id
+      target: customer_id
+semantic_layer:
+  terms:
+  - id: term-order
+    name: Sales Order
+    description: An order a customer placed
+    represents:
+    - tbl-orders
+    columns_attributes:
+    - id: attr-order-id
+      name: order id
+      column_id: col-orders-order-id
+    - id: attr-order-total
+      name: total
+      description: Order total incl. discounts
+      column_id: col-orders-total
+    - id: attr-order-placed
+      name: placed at
+      column_id: col-orders-placed-at
+  - id: term-customer
+    name: Customer
+    represents:
+    - tbl-customers
+    columns_attributes:
+    - id: attr-customer-id
+      name: customer id
+      column_id: col-customers-customer-id
+    - id: attr-customer-name
+      name: Full Name (legal)
+      column_id: col-customers-full-name
+  semantic_fks:
+  - column_attribute_id: attr-customer-id
+    column_id: col-orders-customer-id
+  sql_attributes:
+    manual:
+    - id: sa-big-order
+      name: big order
+      description: Orders above 1000
+      sql: SELECT * FROM "retail"."main"."orders" WHERE total > 1000
+      term_id: term-order
+    table: []
+    sql:
+    - id: sa-total-with-tax
+      name: total with tax
+      sql: SELECT total * 1.1 AS "total with tax" FROM "retail"."main"."orders"
+      term_id: term-order
+    bridge_table: []
+  custom_analyses:
+  - id: ca-orders-per-customer
+    name: Orders per customer
+    description: Average number of orders per customer
+    sql: SELECT COUNT(*) * 1.0 / COUNT(DISTINCT customer_id) FROM "retail"."main"."orders"
+    sql_column_is:
+    - col-orders-customer-id
+zones:
+- id: zone-finance
+  name: finance

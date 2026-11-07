@@ -36,3 +36,50 @@ MCP 도구 `ontology_check_answerable` 은 질문과 질문 속 개념어를 받
 #### Scenario: 판정이 불가이면 멈춘다
 - **WHEN** 판정이 `not_yet_answerable` 이다
 - **THEN** 에이전트는 Cypher 를 지어 실행하지 않고, 덮이지 않은 말과 가장 가까운 후보를 알려 준다
+
+### Requirement: 용어집 — 동의어와 인증
+
+클래스·속성·관계·behavior 마다 동의어(한국어·영어)를 둘 수 있고, 동의어로 닿은 일치는 `signal: synonym` 으로 표시해야 한다(SHALL).
+용어마다 인증 여부가 실려야 하고, `certified_only` 로 물으면 인증된 용어에만 닿은 말을 덮인 것으로 쳐야 한다(SHALL).
+동의어와 인증은 발행한 뒤에만 판정에 쓰여야 한다(SHALL).
+
+#### Scenario: 동의어로 묻는다
+- **WHEN** "공급사별 발주 금액" 을 묻는다(「공급사」는 협력사 Supplier 의 동의어)
+- **THEN** 「공급사」는 Supplier 에 `synonym` 으로 닿고 상태는 `answerable` 이다
+
+#### Scenario: 인증된 용어만으로 답하라고 한다
+- **WHEN** "안전재고가 가장 많은 품목은?" 을 `certified_only` 로 묻는다(안전재고 속성은 인증 전)
+- **THEN** 상태는 `answerable` 이 아니고 인증 안 된 말에 「안전재고」가 있다. 같은 질문을 그냥 물으면 `answerable` 이다
+
+### Requirement: 질문 속 값을 데이터로 확인한다
+
+질문 속 필터 값(대문자 코드·따옴표 값)은 그 속성의 실제 값인지 확인해야 한다(SHALL). 같은 값이면 통과, 대소문자만 다르면 저장된
+철자를 알려 주고, 가까운 값이면 되묻고(`needs_clarification`), 없는 값이면 부분 답(`partially_answerable`)이어야 한다(SHALL).
+모델이 설명에 적어 둔 값("NORMAL/HIGH/URGENT")은 지금 그 값인 행이 없어도 맞는 값(`documented`)이어야 한다(SHALL).
+데이터에 없는 이름은 발행된 골든 퀘스천 속 이름과 가까우면 그 이름을 들어 되물어야 한다(SHALL).
+
+#### Scenario: 저장된 값
+- **WHEN** "우선순위가 NORMAL 인 선적" 을 묻는다
+- **THEN** NORMAL 은 Shipment.priority 의 값(`exact`)이고 상태는 `answerable` 이다
+
+#### Scenario: 적어 둔 값
+- **WHEN** "우선순위가 URGENT 인 선적" 을 묻는다(예제의 선적은 모두 NORMAL)
+- **THEN** URGENT 는 `documented` 이고 상태는 `answerable` 이다
+
+#### Scenario: 오타 값
+- **WHEN** "우선순위가 URGNET 인 선적" 을 묻는다
+- **THEN** 상태는 `needs_clarification` 이고 제안에 URGENT 가 있다
+
+#### Scenario: 오타 이름
+- **WHEN** "Shenzen Goldline PCB 의 발주" 를 묻는다
+- **THEN** 상태는 `needs_clarification` 이고 "Shenzhen Goldline PCB" 인지 되묻는다
+
+### Requirement: 검증된 Cypher behavior
+
+behavior 는 SQL 말고 Cypher 템플릿(매개변수 `$name`)으로도 정의할 수 있고, 골든 퀘스천이나 동의어가 behavior 를 가리키면
+판정은 `route: behavior` 와 그 이름을 돌려줘야 한다(SHALL). MCP 도구 `ontology_run_behavior` 는 발행된 behavior 를 매개변수로
+실행해 행을 돌려줘야 한다(SHALL).
+
+#### Scenario: 늦어진 입고 선적
+- **WHEN** 골든 퀘스천 "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?" 를 묻고, 판정이 가리킨 `Shipment.late_inbound_shipments` 를 `min_days: 3` 으로 실행한다
+- **THEN** 판정은 인증된 behavior 를 가리키고, 실행 결과는 SHP-03(9일)·SHP-02(7일)과 그 발주(PO-002·PO-001), 협력사 Shenzhen Goldline PCB 이다

@@ -61,3 +61,30 @@
 - 관계 추론은 LLM 없이도 돈다(NVIDIA 는 임베딩 키가 없으면 건너뜀). LLM(cliagents 한 턴)은 이름이 다른 FK 후보를 고를 때만 쓴다.
 - 답변 가능 판정은 NVIDIA 의 coverage 수치 대신 상태 5가지(answerable · partially_answerable · not_yet_answerable · needs_clarification · not_published)를 쓴다 — 구축 때 골든 퀘스천 상태 이름과 같게.
 - 벤치마킹은 NVIDIA 기본 모델(Nemotron NIM)로 돌린다. 임베딩 차원이 2048 로 고정이라 OpenAI 키로 바꾸면 기본 구성이 아니게 된다 — NVIDIA API 키(`nvapi-`)는 사용자 계정이 필요하다.
+
+## 5. 2차 — NVIDIA 코드를 읽고 모자란 곳 메우기 (2026-11-07)
+
+사용자 지시: "nvidia 코드를 읽어서 우리가 부족한 부분을 참고하여 보완". `NVIDIA/auto-ontology` @2a24f5d 를 읽고(실행·복사 없음,
+Apache-2.0 출처는 코드 주석에) 우리에게 없던 것을 Studio 패치 0006 과 앱으로 넣었다.
+
+| NVIDIA 에 있던 것 | 우리가 넣은 것 | 어디 |
+|---|---|---|
+| 용어집 동의어 | 클래스·속성·관계·behavior 동의어(한·영), 판정 `signal: synonym`, 발행 뒤에만 반영 | 0006, 도구 `glossary_set` · REST `/api/schemas/{id}/glossary` |
+| 인증(배지) | 인증 + **강제**(`certified_only` 인자·환경변수) | 0006, 도구 `glossary_certify` · REST `/certification` |
+| `db_probe/literal_check.py` | 같은 값 → 대소문자 → 가까운 값(값 20개 이하) + **모델이 적어 둔 값**(`documented`) + **오타 이름 되묻기**(골든 퀘스천 속 이름) | 0006 `answerability.py` |
+| 검증된 계산식(SQL) | **Cypher behavior**(그래프 경로를 따라가는 계산) + MCP `ontology_run_behavior` | 0006 `cypher_behavior.py` |
+| Apache Ossie YAML | 파일 메뉴 내보내기·가져오기(Ossie 와 NVIDIA 고유 YAML), 우리 개념은 `x-ontological` 확장 | `src/main/interchange.js`, `resources/interchange/ossie.py` |
+| 공개 평가(BIRD·BEAVER) | 한국어 답변 가능 판정 평가 세트 37문항 | `docs/benchmark/eval/` |
+| 커넥터 10종(DW 포함) | **안 함** — 외부 FDW 빌드가 이 환경의 실행 정책에 막힘 | — |
+| 여러 사용자 SSO·RBAC | **안 함** — 데스크톱 단일 사용자 제품 범위 밖 | — |
+
+**S6 따라잡기** (`e2e-parity.js`, 10/10): 동의어 「공급사」로 답변 가능 → `certified_only` 면 인증 안 된 「안전재고」는 안 덮임 →
+NORMAL(저장된 값)·URGENT(적어 둔 값)·URGNET(되묻기, URGENT 제안) → 골든 퀘스천이 인증된 Cypher behavior 를 가리키고 실행하면
+SHP-03·SHP-02 → 파일 메뉴로 예제 내보내기(Ossie) → NVIDIA 고유 YAML 가져오기(새 스키마 retail).
+
+**평가 세트** (37문항, 기대 판정은 데이터를 보고 사람이 정함 — 우리가 만든 세트라 우리 쪽에 유리할 수 있다):
+
+| | 0006 전 | 0006 후 |
+|---|---|---|
+| 개념어를 줄 때 | 31/37 (83.8%) — 동의어 0/4, 되묻기 0/2 | 37/37 (100%) |
+| 질문만 줄 때 | 28/37 (75.7%) | 32/37 (86.5%) — 남은 5개는 질문에서 명사구를 뽑는 대체 규칙("수는"·"이번 주인"·"들어온"·"S-KR-01") |
