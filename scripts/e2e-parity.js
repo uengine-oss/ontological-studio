@@ -134,6 +134,8 @@ async function main() {
     await app.evaluate((_, f) => { global.__open = f; global.__target = '' }, fixture)
     const before = ((await (await fetch(`${web}/api/schemas`)).json()).schemas || []).length
     await clickFile(1)
+    // The schema appears before its classes are all written — the report dialog marks the end of the import.
+    await waitFor(() => app.evaluate(() => global.__dialogs.some((d) => /^(가져왔습니다|가져오지 못했습니다)$/.test(d.title))))
     const after = await waitFor(async () => {
       const list = (await (await fetch(`${web}/api/schemas`)).json()).schemas || []
       return list.length > before && list
@@ -142,7 +144,7 @@ async function main() {
     const detail = imported && await (await fetch(`${web}/api/schemas/${imported.id}`)).json()
     const dialogs = await app.evaluate(() => global.__dialogs)
     result.dialogs = dialogs.map((d) => d.title)
-    check("import: NVIDIA's native YAML becomes a new schema with classes", imported && detail && (detail.classes || []).length > 0,
+    check("import: NVIDIA's native YAML becomes a new schema with classes", imported && detail && ['Customer', 'SalesOrder'].every((c) => (detail.classes || []).some((x) => x.class_name === c)),
       { schema: imported && imported.name, classes: detail && (detail.classes || []).map((c) => c.class_name) })
   } finally {
     await app.close()

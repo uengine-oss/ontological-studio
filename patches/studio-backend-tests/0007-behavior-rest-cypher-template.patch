@@ -1,0 +1,44 @@
+diff -ruN b/backend/tests/modules/ontology/test_glossary_store.py c/backend/tests/modules/ontology/test_glossary_store.py
+--- b/backend/tests/modules/ontology/test_glossary_store.py	2026-11-07 13:39:24
++++ c/backend/tests/modules/ontology/test_glossary_store.py	2026-11-09 08:28:27
+@@ -426,3 +426,40 @@
+     assert view["schema"] == "공급망"
+     assert {(e["kind"], e["key"]) for e in view["entries"]} >= {("class", "Supplier"), ("property", "Supplier.country")}
+     assert asyncio.run(api.get_glossary_endpoint("nope"))["error"]
++
++
++def test_rest_saves_a_cypher_behavior_and_reads_it_back_with_its_template(store, scm, monkeypatch) -> None:
++    # 그래프 화면의 클래스 편집에서 쓰는 길: 바인딩 없는 클래스의 Cypher behavior 를 REST 로 고치고 다시 읽는다.
++    from backend.src.modules.ontology import datasource_api as dapi
++
++    runner = Runner()
++    monkeypatch.setattr(cb, "bolt_rows", runner)
++    body = dapi.BehaviorBody(cypher_template=TEMPLATE, parameters=PARAMS, description="차수 이하 협력사",
++                             golden_question="2차 이하 협력사는?", schema_name="공급망", synonyms=["주요 협력사"])
++    saved = asyncio.run(dapi.put_behavior("Supplier", "low_tier_suppliers", body))
++    assert saved["status"] == "ok" and saved["smoke_test"] == "passed" and runner.calls
++
++    one = asyncio.run(dapi.get_behavior_endpoint("Supplier", "low_tier_suppliers", schema_name="공급망"))
++    behavior = one["behavior"]
++    assert behavior["behavior_type"] == "cypher" and behavior["cypher_template"] == TEMPLATE
++    assert behavior["parameters"] == PARAMS and behavior["synonyms"] == ["주요 협력사"]
++    # schema_name 없이도 찾는다(그래프 화면은 클래스 이름만 안다).
++    assert asyncio.run(dapi.get_behavior_endpoint("Supplier", "low_tier_suppliers"))["behavior"]["golden_question"] == "2차 이하 협력사는?"
++
++    # 동의어를 보내지 않은 저장은 동의어를 그대로 둔다.
++    body = dapi.BehaviorBody(cypher_template=TEMPLATE, parameters=PARAMS, description="고친 설명", schema_name="공급망")
++    asyncio.run(dapi.put_behavior("Supplier", "low_tier_suppliers", body))
++    again = store.get_behavior(scm["id"], "Supplier", "low_tier_suppliers")
++    assert again["description"] == "고친 설명" and again["synonyms"] == ["주요 협력사"]
++
++    # 쓰기 템플릿은 REST 로도 저장되지 않는다.
++    bad = dapi.BehaviorBody(cypher_template="MATCH (s:Supplier) SET s.tier = 0 RETURN s", schema_name="공급망")
++    assert "읽기 전용" in asyncio.run(dapi.put_behavior("Supplier", "evil_behavior", bad))["error"]
++    assert store.get_behavior(scm["id"], "Supplier", "evil_behavior") is None
++
++
++def test_rest_reading_an_unknown_behavior_is_an_error_value(store, scm) -> None:
++    from backend.src.modules.ontology import datasource_api as dapi
++
++    assert "없습니다" in asyncio.run(dapi.get_behavior_endpoint("Supplier", "nope_behavior"))["error"]
++    assert asyncio.run(dapi.get_behavior_endpoint("Supplier", "nope_behavior", schema_name="없는 스키마"))["error"]

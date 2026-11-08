@@ -190,6 +190,9 @@ EN = {
     "공급망 운영 담당자가 늦어진 입고·품질 문제를 묻고, 긴급 처리·발주 보류·고객 안내를 시스템에 요청한다":
         "A supply chain operator asks about late shipments and quality issues, and asks the systems to expedite "
         "shipments, hold purchase orders and notify customers",
+    "지연 일수가 기준을 넘는 입고 선적과 그 발주 · 협력사":
+        "Inbound shipments delayed beyond a threshold, with their purchase order and supplier",
+    "지연 일수 기준": "Delay threshold in days",
 }
 
 
@@ -263,7 +266,7 @@ def seed_glossary(sid: str) -> dict:
         b = LATE_SHIPMENTS
         r = json.loads(tools.behavior_create(
             b["class_name"], b["behavior_name"], description=_l(b["description"]), cypher_template=b["cypher_template"],
-            parameters=json.dumps(b["parameters"], ensure_ascii=False), golden_question=GOLDEN_QUESTIONS[0], schema_name=SCHEMA))
+            parameters=json.dumps(_l(b["parameters"]), ensure_ascii=False), golden_question=GOLDEN_QUESTIONS[0], schema_name=SCHEMA))
         out["behavior"] = r.get("error") or "ok"
         if not r.get("error") and hasattr(ss, "set_glossary_certification"):
             ss.set_glossary_certification(sid, "behavior", ss.glossary_key("behavior", b["class_name"], b["behavior_name"]),

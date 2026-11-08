@@ -262,11 +262,22 @@ NVIDIA Auto Ontology 와 비교해 가져온 세 가지. 계획·결정은 `docs
     와 동의어·인증을 넣는다(`resources/sample/seed_ontology.py` 의 `seed_glossary`).
   - 패치를 고칠 때: 0001~0005 를 얹은 사본(a)과 0006 까지 얹은 사본(b)을 두고 b 를 고친 뒤 `diff -ruN a b` 로 다시 만든다
     (`tests` 는 따로). 새로 만든 패치를 a 의 복사본에 얹어 b 와 같은지 확인한다.
+- **그래프 편집: 노드 자리 유지와 클래스의 행위** (프런트 패치 `patches/studio-frontend/0010`, 백엔드 패치·시험 패치 `0007`,
+  스펙 `docs/specs/ontological-studio_graph-editing/`)
+  - 그래프는 노드 자리를 보기·스키마 필터마다 기억한다(창의 localStorage `ontology-graph-positions:v1:<보기>:<필터>`,
+    포트가 고정이라 앱을 다시 켜도 남는다). 데이터가 바뀌면 지우고 다시 그리지 않고 제자리에서 고친다(`syncCytoscape`) —
+    새 노드만 이웃 곁 빈자리(`placeNewNodes`), 이름이 바뀐 노드는 옛 자리. 자동 배치는 기억이 없을 때와 배치 방식 선택·⟲ 「다시 배치」 때만.
+  - 클래스 자세히 보기·편집에 「행위」: 스키마가 싣는 behavior + `GET /api/schema/classes/{c}/actions`. Cypher behavior 는 그 자리에서
+    편집(`GET/PUT /api/schema/classes/{c}/behaviors/{n}` — 0007 이 PUT 에 `cypher_template`·`synonyms`, 템플릿을 주는 GET 을 더했다),
+    SQL behavior·액션은 「정보」 탭 클래스 편집기를 그 탭·그 항목으로 연다(AppShell `openClassEditor`).
+  - 패치를 고칠 때: 프런트는 Studio 원본 + `overlay/` + 0001~0009 를 얹은 사본(a)과 그 복사본(b)을 두고 b 의 `src` 를 고친 뒤
+    `diff -ruN a/src b/src` 로 0010 을 다시 만든다(만든 패치를 a 의 복사본에 얹어 b 와 같은지 확인). 백엔드 0007 은 위 0006 과 같은 방식(사본 b→c).
 - **의미 모델 주고받기** — 파일 메뉴 「의미 모델 내보내기/가져오기 (Ossie YAML)…」(`src/main/interchange.js`), 변환은
   `resources/interchange/ossie.py`(Studio 인터프리터로 실행, stdin/stdout JSON). 형식: `docs/interchange/ossie-format.md`.
 - 시험: 엔진 15·16번, `node --test test/credentials.test.js`, `bash scripts/test-vault.sh`(OpenBao 개발 서버),
   `runtime/studio/python/bin/python3 -I resources/interchange/test_ossie.py`(29),
-  `node scripts/e2e-credentials.js --dev`(21항목), `node scripts/e2e-grounding.js --dev`(9항목), `node scripts/e2e-parity.js --dev`(10항목).
+  `node scripts/e2e-credentials.js --dev`(21항목), `node scripts/e2e-grounding.js --dev`(9항목), `node scripts/e2e-parity.js --dev`(10항목),
+  `node scripts/e2e-graph-editing.js --dev [--en]`(18항목, 영어 모드 3항목 — 앱을 한 번 다시 켠다).
   결과는 `docs/benchmark/e2e/`. 판정 평가 세트: `node scripts/eval-answerability.js --dev --label <이름>`(37문항, `docs/benchmark/eval/`).
 
 ### 화면 (Ontological 포털과 같은 디자인)
@@ -500,8 +511,11 @@ overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricData
                           src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js, WidgetActions.vue} (온톨로지 앱)
 patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
                           0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김, 0004 보드 낮/밤 테마,
-                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱, 0007 위젯 액션 버튼·표 행 선택)
-patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류)
+                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱, 0007 위젯 액션 버튼·표 행 선택,
+                          0008 보드 여러 패치 카드·시스템 상태 경고, 0009 개발자 링크, 0010 그래프 노드 자리 유지·클래스 행위)
+patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류,
+                          0003 보드 품질·적재, 0004 영어 답, 0005 답변 가능 판정, 0006 용어집·인증·값 확인·Cypher behavior,
+                          0007 behavior REST 의 Cypher 템플릿) — 시험은 patches/studio-backend-tests/ (빌드에 안 씀)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py

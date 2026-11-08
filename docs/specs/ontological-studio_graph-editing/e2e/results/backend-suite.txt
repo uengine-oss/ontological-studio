@@ -1,0 +1,4 @@
+ERROR backend/tests/modules/agent_session/test_distribution.py::test_version_agrees_across_skill_plugin_and_marketplace[triple-extract]
+ERROR backend/tests/modules/agent_session/test_distribution.py::test_marketplace_sources_exist
+ERROR backend/tests/modules/agent_session/test_distribution.py::test_marketplace_shape
+2 failed, 1209 passed, 10 errors in 13.62s
