@@ -191,7 +191,13 @@ fn refresh_alias_views(tid: i32) {
 }
 
 fn drop_alias_views(tid: i32) {
-    crate::cypher::views::drop_all_views();
+    // Scoped to this graph. Upstream called `drop_all_views()` here; that
+    // function no longer exists because a schema change must not invalidate
+    // another graph's views (540dcfb) — doing so makes an unrelated project's
+    // next query rebuild its views for no reason it can see.
+    if let Some(gid) = crate::cypher::views::graph_of_type(tid) {
+        crate::cypher::views::drop_views_for_graph(gid);
+    }
     for sub in labeling::og_subtypes(tid) {
         if let Some(name) = types::try_type_name(sub) {
             types::drop_alias_view(&name);

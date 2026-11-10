@@ -119,6 +119,9 @@
   ```
   `mv` 는 새 inode 로 바꾸므로 돌던 프로세스는 옛 파일을 계속 본다. 재시작 뒤 확장의 C 함수를 `fmgr_c_validator` 로 훑어
   심볼이 다 있는지 본다. 생성된 SQL 이 설치본과 주석만 다르면 `ALTER EXTENSION` 은 필요 없다.
+  주석 말고도 다르면(테이블 컬럼·함수 인자) 확장 버전이 같아도 카탈로그를 맞춰야 한다 — `scripts/migrations/` 의 SQL 을
+  새 `.so` 를 넣은 직후·재시작 전에 슈퍼유저로 실행한다. 함수 인자 수가 바뀐 채로 두면 새 `.so` 가 옛 정의로 불려 잘못 읽는다.
+  예: 2026-11-10 상류 main 으로 올리며 `og_grant`·`og_revoke` 에 graph 인자, `og_catalog.grantee.graph` 추가(`ontological-0001-…`).
 
 ## 8. 고친 엔진이 다시 빌드하면 사라진다
 

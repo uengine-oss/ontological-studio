@@ -20,3 +20,8 @@ END $$;
 
 SELECT og_drop_graph('vb') \g /dev/null
 \echo 12_view_rollback: reached the end
+
+-- The suite counts a file as run only if this prints: a file that dies on its
+-- first statement produces one error and stops, which by count alone looks the
+-- same as a file that reached its one expected error (tests/run.sh).
+\echo 'OG_TEST_END'

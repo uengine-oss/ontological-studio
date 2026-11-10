@@ -704,6 +704,19 @@ END $$;
 -- someone puts it in a list, which is the direction this should fail in.
 -- ============================================================================
 
+-- Building a type view is the owner's job, not the reader's.
+--
+-- The view is materialised lazily, on the first query that mentions the label,
+-- and it is dropped wholesale whenever the schema changes. That put `CREATE ON
+-- SCHEMA og_data` on the read path: a role holding only SELECT could not run
+-- the query that would have built the view, so any read-only role broke after
+-- every schema change. Running the build as the owner costs nothing in
+-- containment — the view is `security_invoker`, so its reader is still checked
+-- against the storage tables it selects from.
+-- Upstream declares the builder SECURITY DEFINER in Rust
+-- (`#[pg_extern(security_definer)] og__ensure_view`), so there is nothing
+-- to ALTER here any more. The reasoning above is why it matters, and holds.
+
 DO $$
 DECLARE
     f record;
@@ -720,13 +733,29 @@ BEGIN
         n := n + 1;
     END LOOP;
     RAISE NOTICE
-        'ontological: EXECUTE revoked from PUBLIC on % functions. Grant access with og_grant(''role'', ''read''|''write''|''admin'').',
+        'ontological: EXECUTE revoked from PUBLIC on % functions. Grant access with og_grant(''role'', ''read''|''write''|''admin'', ''graph''|''*'').',
         n;
 END
 $$;
 
-COMMENT ON FUNCTION og_grant(text, text) IS
-  'Grant a role standing privileges on og_catalog and og_data. Levels nest: write includes read, admin includes both. The role must already exist — roles are cluster-wide and outlive DROP EXTENSION, so this does not create one. The grant is recorded in og_catalog.grantee and replayed onto storage tables created later.';
+-- …with one exception. Views are built lazily, and the first read of a label
+-- after any schema change is what builds one. That read can come from any role,
+-- so gating the builder behind a grant makes a reader fail with
+-- `permission denied for function og__ensure_view` at an arbitrary later moment —
+-- and only sometimes, since whoever reads first rebuilds it for everyone.
+--
+-- `og_grant` does list og__ensure_view, but function grants are issued once at
+-- grant time and never replayed. A role granted before an engine upgrade that
+-- adds a function therefore never receives it. Table grants do not have this
+-- problem: `apply_to_table` replays them onto storage created later.
+--
+-- Handing this one out costs nothing in containment, for the same reason it is
+-- SECURITY DEFINER above: the view it builds carries `security_invoker`, so the
+-- caller is still checked against the storage tables underneath it.
+GRANT EXECUTE ON FUNCTION og__ensure_view(int4, bool) TO PUBLIC;
 
-COMMENT ON FUNCTION og_revoke(text) IS
-  'Take back everything og_grant handed out, and forget the record. The role itself is left alone.';
+COMMENT ON FUNCTION og_grant(text, text, text) IS
+  'Grant a role standing privileges on og_catalog and og_data. Levels nest: write includes read, admin includes both. The third argument scopes the grant to one graph; the default ''*'' means every graph. The role must already exist — roles are cluster-wide and outlive DROP EXTENSION, so this does not create one. The grant is recorded in og_catalog.grantee and replayed onto storage tables created later, but only onto tables in a graph the grant actually names.';
+
+COMMENT ON FUNCTION og_revoke(text, text) IS
+  'Take back what og_grant handed out. Naming a graph takes back that project alone and leaves the role''s other access in place; ''*'' clears the role out entirely. The role itself is left alone either way.';

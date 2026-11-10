@@ -1,7 +1,18 @@
-diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
---- a/engine/src/fabric/mod.rs	2026-11-10 05:53:58.801061459 +0000
-+++ b/engine/src/fabric/mod.rs	2026-11-10 05:53:58.804475619 +0000
-@@ -78,6 +78,17 @@
+From 9e5fabc54213c1087ba1ea05dacf6188a25d20cc Mon Sep 17 00:00:00 2001
+From: Kimsanghoon <sanghoon01@uengine.org>
+Date: Tue, 10 Nov 2026 06:48:22 +0000
+Subject: [PATCH] 0006-fabric-import-types-show-rows-timezone-rel-typecheck
+
+---
+ engine/src/fabric/mod.rs    | 246 ++++++++++++++++++++++++++++++++----
+ engine/src/fabric/sqlish.rs |  34 ++++-
+ 2 files changed, 255 insertions(+), 25 deletions(-)
+
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index ca564b2..193b12c 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -78,6 +78,17 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
      let host = need(&p, "host");
      let user = need(&p, "user");
      let password = param(&p, "password").unwrap_or_default();
@@ -19,7 +30,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
  
      let (fdw, server_opts, mapping_opts) = match engine.as_str() {
          "postgres" | "postgresql" => {
-@@ -180,11 +191,8 @@
+@@ -183,11 +194,8 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                  error!("a schema named '{name}' already holds local tables; choose another datasource name");
              }
              Spi::run(&format!("CREATE SCHEMA IF NOT EXISTS {local}")).expect("schema");
@@ -33,7 +44,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
              protect_server(&srv);
              one::<i64>(
                  "SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
-@@ -243,6 +251,159 @@
+@@ -246,6 +254,159 @@ fn import_options(engine: &str) -> &'static str {
      }
  }
  
@@ -193,7 +204,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
  /// The remote schema a datasource is about, if its parameters name one.
  fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
      match engine {
-@@ -298,7 +459,23 @@
+@@ -301,7 +462,23 @@ fn og_drop_datasource(name: &str) -> String {
      }
      Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&srv)))
          .unwrap_or_else(|e| error!("failed to drop server of '{name}': {e}"));
@@ -218,7 +229,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
      Spi::run(&format!("DROP SCHEMA IF EXISTS {} RESTRICT", ident(name))).ok();
      Spi::run_with_args("DELETE FROM og_catalog.datasource WHERE name = $1", &[name.into()])
          .expect("datasource removal failed");
-@@ -334,11 +511,8 @@
+@@ -337,11 +514,8 @@ fn og_refresh_datasource(name: &str) -> String {
      } else {
          format!(" EXCEPT ({})", have.iter().map(|t| ident(t)).collect::<Vec<_>>().join(", "))
      };
@@ -232,7 +243,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
      protect_server(&srv);
      let now = one::<i64>(
          "SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver WHERE s.srvname = $1",
-@@ -436,11 +610,8 @@
+@@ -439,11 +613,8 @@ fn import_foreign(datasource: &str, remote: &str) -> (String, String) {
          .ok()
          .flatten()
          .unwrap_or_default();
@@ -246,7 +257,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
      protect_server(&srv);
      (lschema, rtable.to_string())
  }
-@@ -554,7 +725,13 @@
+@@ -557,7 +728,13 @@ pub(crate) fn map_relation(
          _ => format!("og_make_id(0, {tid}, hashtextextended(({key})::text, 0) & {LOCAL_MASK})"),
      };
      let mut select = vec![format!("{id_expr} AS id")];
@@ -261,7 +272,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
          let dtype = one::<String>(
              "SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2",
              &[tid.into(), prop.as_str().into()],
-@@ -562,7 +739,13 @@
+@@ -565,7 +742,13 @@ pub(crate) fn map_relation(
          .ok()
          .flatten()
          .unwrap_or_else(|| "text".into());
@@ -276,7 +287,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
      }
      select.push("NULL::jsonb AS __ext".into());
  
-@@ -618,18 +801,35 @@
+@@ -623,18 +806,35 @@ fn og_create_virtual_rel(
      let gid = types::graph_id(graph);
      let s = types::type_id(gid, src_type);
      let d = types::type_id(gid, dst_type);
@@ -317,9 +328,10 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
      let rid = match types::try_type_id(gid, rel_name) {
          Some(r) => r,
          None => types::create_type_inner(graph, rel_name, "relation", &[], false),
-diff -ruN a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
---- a/engine/src/fabric/sqlish.rs	2026-11-10 05:53:58.818061423 +0000
-+++ b/engine/src/fabric/sqlish.rs	2026-11-10 05:53:58.821787779 +0000
+diff --git a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
+index fc0c3fd..6999ccc 100644
+--- a/engine/src/fabric/sqlish.rs
++++ b/engine/src/fabric/sqlish.rs
 @@ -16,7 +16,7 @@
  //! CREATE DATASOURCE erp WITH ENGINE = 'postgres', PARAMETERS = {"host": …, "schema": "erp"}
  //! DROP DATASOURCE erp            REFRESH DATASOURCE erp
@@ -329,7 +341,7 @@ diff -ruN a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
  //! CREATE GRAPH scm               SHOW GRAPHS              USE GRAPH scm
  //! CREATE VIRTUAL NODE Item FROM erp.item KEY item_id [PROPERTIES (name, safety_stock AS safety)]
  //! CREATE VIRTUAL RELATIONSHIP SHIPS FROM Shipment(ref_po_no) TO PurchaseOrder(po_id)
-@@ -355,7 +355,7 @@
+@@ -355,7 +355,7 @@ pub fn is_statement(stmt: &str) -> bool {
                  || (w1 == "DATABASE" && s.to_ascii_uppercase().split_whitespace().any(|x| x.starts_with("ENGINE")))
          }
          "DROP" => matches!(w1, "DATASOURCE" | "VIRTUAL"),
@@ -338,7 +350,7 @@ diff -ruN a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
          "REFRESH" => w1 == "DATASOURCE",
          "MATERIALIZE" => true,
          "EXPLAIN" => w1 == "FABRIC",
-@@ -378,6 +378,7 @@
+@@ -378,6 +378,7 @@ pub fn columns(stmt: &str) -> Vec<String> {
          ["SHOW", "DATASOURCES", ..] => &["name", "engine", "host", "tables"],
          ["SHOW", "TABLES", ..] => &["table", "columns", "virtual_node"],
          ["SHOW", "COLUMNS", ..] => &["column", "type", "nullable", "key"],
@@ -346,7 +358,7 @@ diff -ruN a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
          ["SHOW", "VIRTUAL", "NODES"] => &["node", "source", "key", "properties", "storage"],
          ["SHOW", "VIRTUAL", ..] => &["relationship", "from", "to"],
          ["EXPLAIN", "FABRIC", ..] => &["step", "place", "operation", "rows", "detail"],
-@@ -683,6 +684,35 @@
+@@ -699,6 +700,35 @@ fn translate(
                  lit(ds),
                  lit(rel)
              )

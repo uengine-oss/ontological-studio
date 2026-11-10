@@ -310,3 +310,8 @@ BEGIN
 END $$;
 
 \echo 'schema evolution: all checks passed'
+
+-- The suite counts a file as run only if this prints: a file that dies on its
+-- first statement produces one error and stops, which by count alone looks the
+-- same as a file that reached its one expected error (tests/run.sh).
+\echo 'OG_TEST_END'

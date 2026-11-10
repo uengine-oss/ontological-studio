@@ -103,6 +103,9 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 format!("user {}, password {}", lit(&user), lit(&password)),
             )
         }
+        // `mariadb` 는 MySQL 과 같은 통신 규약이고 `mysql_fdw` 가 그대로 붙는다.
+        // 이름이 없어서 화면이 고르게 해 둔 `mariadb` 가 "unsupported" 로
+        // 떨어지고 있었다(ISS-70 · 2026-10-29).
         "mysql" | "mariadb" | "mindsdb" => {
             let port = param(&p, "port")
                 .unwrap_or_else(|| if engine == "mindsdb" { "47335".into() } else { "3306".into() });
@@ -408,7 +411,7 @@ fn remote_enums(srv: &str) -> Vec<(String, String, Vec<String>)> {
 fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
     match engine {
         "postgres" | "postgresql" => param(p, "schema"),
-        "mysql" | "mariadb" => param(p, "database"),
+        "mysql" | "mariadb" | "mindsdb" => param(p, "database"),
         "oracle" => param(p, "schema"),
         "sqlserver" | "mssql" => Some(param(p, "schema").unwrap_or_else(|| "dbo".into())),
         _ => None,
@@ -765,7 +768,9 @@ pub(crate) fn map_relation(
         select.join(", ")
     ))
     .unwrap_or_else(|e| error!("failed to create virtual view for '{type_name}': {e}"));
-    crate::catalog::privileges::apply_to_view(&table);
+    // (tid, view) — the grants replayed onto a new view are the ones that
+    // reach this type's graph, not every grant on record (see `reaching`).
+    crate::catalog::privileges::apply_to_view(tid, &table);
 
     let pmap: Map<String, Value> =
         picks.iter().map(|(p, c, _)| (p.clone(), Value::String(c.clone()))).collect();

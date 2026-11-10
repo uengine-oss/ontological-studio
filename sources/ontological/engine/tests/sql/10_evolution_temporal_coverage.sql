@@ -192,3 +192,8 @@ SELECT og_drop_action('cov', 'count_p');
 SELECT pg_temp.expect_fail($q$ SELECT og_run_action('cov', 'count_p') $q$, NULL, '%no action named%');
 
 \echo 'coverage 012-014: all checks passed'
+
+-- The suite counts a file as run only if this prints: a file that dies on its
+-- first statement produces one error and stops, which by count alone looks the
+-- same as a file that reached its one expected error (tests/run.sh).
+\echo 'OG_TEST_END'

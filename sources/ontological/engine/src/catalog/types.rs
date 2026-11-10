@@ -7,6 +7,7 @@
 
 use crate::catalog::labeling;
 use pgrx::prelude::*;
+use pgrx::PgTryBuilder;
 
 /// Property types we are willing to materialise as columns. Anything else is
 /// rejected at declaration time rather than failing later at write time.
@@ -86,22 +87,78 @@ pub fn try_type_name(tid: i32) -> Option<String> {
     .flatten()
 }
 
+/// Is this alias name already spoken for by a type in **another** graph?
+///
+/// The alias view lives in one schema (`og_data`) and its name is the bare label,
+/// so `Event` in graph A and `Event` in graph B want the same object. The catalog
+/// lock is per graph (`lock_graph_catalog`), which is exactly the wrong shape for
+/// a schema-global name: it serialises the writers who *cannot* collide and leaves
+/// the ones who *can* running side by side.
+///
+/// Measured 2026-10-15: twenty concurrent creations of the same label name across
+/// two graphs failed three times with `pg_type_typname_nsp_index`; done serially,
+/// the second graph silently took the first graph's view, so reading
+/// `og_data."Event"` in SQL showed **the wrong graph**.
+fn alias_taken_by_other_graph(tid: i32, name: &str) -> bool {
+    crate::spiu::one::<bool>(
+        "SELECT EXISTS (
+           SELECT 1 FROM og_catalog.type t
+            WHERE t.name = $2
+              AND t.graph_id <> (SELECT graph_id FROM og_catalog.type WHERE type_id = $1)
+         )",
+        &[tid.into(), name.into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 pub fn ensure_alias_view(tid: i32, name: &str, table: &str) {
+    // **Do not take a name another graph is using.** Dropping and recreating would
+    // leave that graph's alias pointing here, and a person reading `og_data."Event"`
+    // would get rows from a project they did not ask about. The convenience is not
+    // worth that; the graph that got there first keeps the name.
+    if alias_taken_by_other_graph(tid, name) {
+        pgrx::log!(
+            "alias view for type {tid} ({name}) skipped: another graph already uses that name"
+        );
+        return;
+    }
+
     let view = alias_view_name(name);
     // A type name is user input; quoting is what makes that safe here.
-    let _ = Spi::run(&format!("DROP VIEW IF EXISTS {view}"));
-    if let Err(e) = Spi::run(&format!(
-        "CREATE VIEW {view}{} AS SELECT * FROM {table}",
-        crate::spiu::VIEW_SECURITY
-    )) {
-        // Never fatal: the view is a convenience, and a name that collides with
-        // something already in the schema must not stop a type from existing.
-        pgrx::log!("could not create the alias view for type {tid} ({name}): {e}");
-    } else {
-        // `apply_to_view` quotes what it is given; `view` is quoted already,
-        // and quoting it twice named a relation that does not exist — which
-        // failed every og_add_property once any role had been granted access.
-        crate::catalog::privileges::apply_to_view(&format!("og_data.{name}"));
+    //
+    // **The whole pair runs inside a subtransaction.** The old code caught the
+    // `Err` and logged it, calling itself "never fatal" — but a failed statement
+    // aborts the surrounding transaction in PostgreSQL, so catching the Rust-side
+    // error changed nothing: the caller died anyway with `duplicate key value
+    // violates unique constraint "pg_type_typname_nsp_index"`. That is how a
+    // convenience feature took down eleven writes in one ingestion run
+    // (2026-10-15). `PgTryBuilder` is what this repository uses for exactly this
+    // (docs/05_llm/03_correctable_errors.md).
+    //
+    // 상류는 이 자리를 하위 트랜잭션 없이 두고, 대신 `apply_to_view` 에
+    // `og_data.{name}`(따옴표 없는 꼴)을 넘겨 이중 따옴표 문제를 피했다.
+    // 우리는 그 문제를 **받는 쪽에서** 고쳤다 — `apply_to_*` 가 받은 이름을
+    // 다시 따옴표로 싸지 않는다(privileges.rs 의 그 긴 주석이 경위다).
+    // 그래서 여기서는 우리 꼴을 지킨다: 하위 트랜잭션은 **포기할 수 없다**.
+    let created = PgTryBuilder::new(|| {
+        let _ = Spi::run(&format!("DROP VIEW IF EXISTS {view}"));
+        Spi::run(&format!(
+            "CREATE VIEW {view}{} AS SELECT * FROM {table}",
+            crate::spiu::VIEW_SECURITY
+        ))
+        .is_ok()
+    })
+    .catch_others(|_| {
+        // Never fatal — and now that is true rather than intended.
+        pgrx::log!("could not create the alias view for type {tid} ({name})");
+        false
+    })
+    .execute();
+
+    if created {
+        crate::catalog::privileges::apply_to_view(tid, &view);
     }
 }
 
@@ -219,6 +276,13 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
     if labels.is_empty() {
         error!("CREATE requires a label per new node");
     }
+    // Hold the graph's catalog lock across the whole look-then-create loop.
+    // Taking it only inside `create_type_inner` would still let two writers of
+    // the *same* new label both read "absent" here, and the loser would fail
+    // with "type already exists" — a spurious error for a write that is legal
+    // in Neo4j. The lock is re-entrant within a transaction, so the nested take
+    // inside `create_type_inner` costs nothing.
+    labeling::lock_graph_catalog(gid);
     let mut parents: Vec<String> = Vec::new();
     for name in labels {
         match try_type_id(gid, name) {
@@ -461,6 +525,14 @@ pub fn create_type_inner(
     is_abstract: bool,
 ) -> i32 {
     let gid = graph_id(graph);
+    // Serialise catalog mutation for this graph before looking: the existence
+    // check and the insert have to be one step. Two writers creating the first
+    // node of the same label otherwise both see "absent" and both insert, and
+    // two writers creating *different* labels both relabel the whole graph and
+    // collide on `type_label_pkey`. Cypher creates labels on first write, so
+    // any parallel ingestion hits this — the legacy analyzer did, halfway
+    // through loading an AST.
+    labeling::lock_graph_catalog(gid);
     if try_type_id(gid, name).is_some() {
         error!("type '{name}' already exists in graph '{graph}'");
     }
@@ -512,7 +584,7 @@ pub fn create_type_inner(
             )
         };
         Spi::run(&base).expect("type table creation failed");
-        crate::catalog::privileges::apply_to_table(&table);
+        crate::catalog::privileges::apply_to_table(tid, &table);
         // A view named after the type. The physical table is `n_<type_id>`
         // because a type can be renamed in constant time and its identifier
         // must not move; the cost is that `\dt` shows `n_45` and nothing about

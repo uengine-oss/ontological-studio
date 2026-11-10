@@ -149,3 +149,8 @@ SELECT og_fabric('DROP VIRTUAL NODE Purchase');
 SELECT og_fabric('DROP DATASOURCE loop');
 SELECT 1 / (SELECT (count(*) = 0)::int FROM og_fabric('SHOW DATASOURCES')) AS no_datasource_left;
 SELECT 1 / (to_regnamespace('loop') IS NULL)::int AS schema_gone;
+
+-- The suite counts a file as run only if this prints: a file that dies on its
+-- first statement produces one error and stops, which by count alone looks the
+-- same as a file that reached its one expected error (tests/run.sh).
+\echo 'OG_TEST_END'

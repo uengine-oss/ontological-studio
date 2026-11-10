@@ -1,7 +1,17 @@
-diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
---- a/engine/src/fabric/mod.rs	2026-10-24 19:28:10
-+++ b/engine/src/fabric/mod.rs	2026-10-24 19:59:16
-@@ -55,11 +55,13 @@
+From f7570d1009fc05aec0ca4aeb0bd4a6b6d3c6ac46 Mon Sep 17 00:00:00 2001
+From: Kimsanghoon <sanghoon01@uengine.org>
+Date: Tue, 10 Nov 2026 06:48:22 +0000
+Subject: [PATCH] 0003-fabric-oracle-and-sqlserver-engines
+
+---
+ engine/src/fabric/mod.rs | 49 ++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index eb56c88..ca564b2 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -55,11 +55,13 @@ fn need(params: &Map<String, Value>, k: &str) -> String {
      param(params, k).unwrap_or_else(|| error!("datasource parameter '{k}' is required"))
  }
  
@@ -18,13 +28,7 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
  /// The password goes into a user mapping and nowhere else.
  #[pg_extern]
  fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
-@@ -90,16 +92,49 @@
-                 format!("user {}, password {}", lit(&user), lit(&password)),
-             )
-         }
--        "mysql" | "mindsdb" => {
-+        "mysql" | "mariadb" | "mindsdb" => {
-             let port = param(&p, "port")
+@@ -98,12 +100,43 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                  .unwrap_or_else(|| if engine == "mindsdb" { "47335".into() } else { "3306".into() });
              (
                  "mysql_fdw",
@@ -32,10 +36,9 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
 +                // the connection's character set; mysql_fdw's default ("auto") follows the server
 +                // process locale, which is C here — Korean text would come back as '?'
 +                format!("host {}, port {}, character_set 'utf8mb4'", lit(&host), lit(&port)),
-                 format!("username {}, password {}", lit(&user), lit(&password)),
-             )
-         }
--        other => error!("unsupported datasource engine '{other}': postgres, mysql, mindsdb"),
++                format!("username {}, password {}", lit(&user), lit(&password)),
++            )
++        }
 +        // Oracle: an Easy Connect string. The schema is the owner, in Oracle's own case (usually upper).
 +        "oracle" => {
 +            let port = param(&p, "port").unwrap_or_else(|| "1521".into());
@@ -62,16 +65,16 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
 +                    "servername {}, port {}, database {}, tds_version '7.2', character_set 'UTF-8'",
 +                    lit(&host), lit(&port), lit(&db)
 +                ),
-+                format!("username {}, password {}", lit(&user), lit(&password)),
-+            )
-+        }
-+        other => error!(
+                 format!("username {}, password {}", lit(&user), lit(&password)),
+             )
+         }
+         other => error!(
+-            "unsupported datasource engine '{other}': postgres, mysql, mariadb, mindsdb"
 +            "unsupported datasource engine '{other}': postgres, mysql, mariadb, mindsdb, oracle, sqlserver"
-+        ),
+         ),
      };
  
-     Spi::run(&format!("CREATE EXTENSION IF NOT EXISTS {fdw}"))
-@@ -197,9 +232,13 @@
+@@ -202,9 +235,13 @@ fn protect_server(server: &str) {
  /// `pg_collation` catalog — and read-only accounts on locked-down servers may not see it
  /// ("permission denied for table pg_collation"). Reading through the fabric does not need
  /// the remote collations, so they are not imported.
@@ -85,12 +88,10 @@ diff -ruN a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
          _ => "",
      }
  }
-@@ -208,7 +247,9 @@
- fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
+@@ -214,6 +251,8 @@ fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String>
      match engine {
          "postgres" | "postgresql" => param(p, "schema"),
--        "mysql" => param(p, "database"),
-+        "mysql" | "mariadb" => param(p, "database"),
+         "mysql" | "mariadb" | "mindsdb" => param(p, "database"),
 +        "oracle" => param(p, "schema"),
 +        "sqlserver" | "mssql" => Some(param(p, "schema").unwrap_or_else(|| "dbo".into())),
          _ => None,

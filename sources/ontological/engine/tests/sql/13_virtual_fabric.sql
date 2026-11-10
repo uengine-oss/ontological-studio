@@ -99,3 +99,8 @@ SELECT 1 / (SELECT count(*) FILTER (WHERE code = 'S3' AND name = 'Core') FROM sr
 
 -- EXPECT_ERROR: a virtual relationship is a join, so it has no variable-length form yet.
 SELECT og_cypher('fab', 'MATCH (p:Purchase)-[:FROM_SUPPLIER*1..2]->(s:Supplier) RETURN s');
+
+-- The suite counts a file as run only if this prints: a file that dies on its
+-- first statement produces one error and stops, which by count alone looks the
+-- same as a file that reached its one expected error (tests/run.sh).
+\echo 'OG_TEST_END'

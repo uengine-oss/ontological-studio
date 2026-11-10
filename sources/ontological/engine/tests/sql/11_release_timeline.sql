@@ -125,3 +125,8 @@ SELECT r->>'name', r->>'status', r->>'from_version', r->>'to_version' FROM og_re
 SELECT og_drop_graph('dev') \g /dev/null
 SELECT og_drop_graph('ops') \g /dev/null
 \echo 11_release_timeline: reached the end
+
+-- The suite counts a file as run only if this prints: a file that dies on its
+-- first statement produces one error and stops, which by count alone looks the
+-- same as a file that reached its one expected error (tests/run.sh).
+\echo 'OG_TEST_END'

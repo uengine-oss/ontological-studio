@@ -146,7 +146,7 @@ pub fn enable_table(sub: i32) {
         {
             Spi::run(&format!("GRANT SELECT, INSERT ON {hist} TO {owner}")).ok();
         }
-        crate::catalog::privileges::apply_to_table(&hist);
+        crate::catalog::privileges::apply_to_table(sub, &hist);
     } else {
         sync_history(sub);
     }
