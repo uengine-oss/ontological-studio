@@ -35,16 +35,21 @@
 
 ## 단계
 
-### P0. 엔진을 상류 최신으로 (진행 중)
+### P0. 엔진을 상류 최신으로 — 완료 (269acae)
 - `uengine-oss/ontological-db` main(42bb77b, 스냅숏보다 30커밋 앞) 위로 `patches/ontological/0001~0006` 을 rebase.
   충돌 3건(0003 엔진 목록, 0004 collect NULL, 0005 50쌍 초과) 해결.
 - `fetch-sources.sh` 기준을 `exp/virtual-fabric + 9b88b3a` 에서 `ontological-db main` 으로 바꾸고 `sources/ontological` 스냅숏 갱신.
 - 완료 조건: 빌드, 엔진 SQL 테스트, 데이터셋 소스 5 + 가상 노드 13 재등록, 미리보기·관계 생성 검사 통과.
 
-### P1. 엔진 Cypher 보강 (patches/ontological 0007~, 상류 PR 대상)
+### P1. 엔진 Cypher 보강 — 완료 (patches/ontological 0007, 상류 PR 대상)
 - 시간: `date()`, `datetime()`(인자), `duration('P1D')`, `date/datetime ± duration`, `date.truncate`, `.year/.month/.day` 접근.
 - 배열: 원천 `int[]`/`text[]` → 배열 속성(`int8[]`/`text[]`) 매핑, `UNWIND n.arr`, `x IN n.arr`.
 - 완료 조건: 골든 퀘스천 21개 중 시간·배열 문항(H16·H17 등)이 Cypher 로 정답.
+- 결과: `date()`·`date({timezone})`·`date('…')`·`datetime(…)`·`localdatetime(…)`·`duration('P1D'|{days…})`·
+  `date.truncate`·`datetime.truncate`, `date ± duration` 은 date, 문자열 `+` 는 이어붙이기, 원천 배열 → jsonb 리스트
+  속성(UNWIND·IN·size), `$p IN list` 타입 유지, 쓰기 절 `datetime('…')` 이 지금 시각을 넣던 결함.
+  엔진 회귀 17개 통과(`15_temporal_and_lists.sql` 추가). 통신 데이터 실측: KST 어제 티켓 16건, 케이블 31 경유 회선 26건 — 원천 SQL 과 일치.
+- 엔진에 아직 없는 것: 시각 값의 `.year`/`.month` 접근(대신 `date.truncate`·문자열 비교), `duration.between`.
 
 ### P2. Studio — Cypher behavior (patches/studio-backend 0006~)
 - 바인딩: `class_bind_fabric(class, graph, label, column_map…)` — 클래스 → 가상 노드 라벨. 행이 없으면 SQL 바인딩과 같은 `virtual`.

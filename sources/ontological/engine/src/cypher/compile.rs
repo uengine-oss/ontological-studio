@@ -2006,6 +2006,9 @@ impl Compiler {
             // showed up only for the literal form.
             let ls = match l {
                 Expr::Lit(Lit::Str(_)) => format!("({ls})::text"),
+                // A parameter compiles to its text (`->>`), and a number then sat in the list as
+                // a string: `$id IN n.ids` never matched `[31, …]`. Its jsonb (`->`) keeps the type.
+                Expr::Param(p) => return Ok(format!("(({rs}) @> jsonb_build_array({PARAM} -> {}))", sql_str(p))),
                 _ => ls,
             };
             return Ok(format!("(({rs}) @> to_jsonb({ls}))"));
@@ -2101,6 +2104,17 @@ impl Compiler {
             BinOp::Add if self.is_jsonb_valued(l) || self.is_jsonb_valued(r) => {
                 format!("(to_jsonb({ls}) || to_jsonb({rs}))")
             }
+            // date ± duration is a date in Cypher; PostgreSQL makes it a timestamp
+            BinOp::Add | BinOp::Sub
+                if self.type_of(l).as_deref() == Some("date") && self.type_of(r).as_deref() == Some("interval") =>
+            {
+                let o = if matches!(op, BinOp::Add) { "+" } else { "-" };
+                format!("(({ls} {o} {rs})::date)")
+            }
+            // Cypher `+` on strings concatenates — `toString(d) + 'T00:00:00+09:00'`
+            BinOp::Add if self.type_of(l).as_deref() == Some("text") || self.type_of(r).as_deref() == Some("text") => {
+                format!("(({ls})::text || ({rs})::text)")
+            }
             BinOp::Add => format!("({ls} + {rs})"),
             BinOp::Sub => format!("({ls} - {rs})"),
             BinOp::Mul => format!("({ls} * {rs})"),
@@ -2179,8 +2193,104 @@ impl Compiler {
             Expr::Lit(Lit::Float(_)) => Some("float8".into()),
             Expr::Lit(Lit::Bool(_)) => Some("bool".into()),
             Expr::Lit(Lit::Str(_)) => Some("text".into()),
+            Expr::Func { name, .. } => match name.to_ascii_lowercase().as_str() {
+                "date" | "date.truncate" => Some("date".into()),
+                "datetime" | "datetime.truncate" => Some("timestamptz".into()),
+                "localdatetime" => Some("timestamp".into()),
+                "duration" => Some("interval".into()),
+                "tostring" | "toupper" | "upper" | "tolower" | "lower" | "trim" | "substring" | "replace" => {
+                    Some("text".into())
+                }
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// Neo4j's temporal constructors, as PostgreSQL date/time types.
+    ///
+    /// `date()` · `date('2026-11-09')` · `date(n.when)` · `date({timezone: 'Asia/Seoul'})`,
+    /// the same shapes for `datetime()` and `localdatetime()`, `duration('P1D')` ·
+    /// `duration({days: 1, hours: 2})`, and `date.truncate('month', x)`.
+    /// A `date ± duration` stays a date (see `binary`). Without these, "yesterday"
+    /// or "the last 7 days" could only be asked by precomputing them outside.
+    fn temporal(&mut self, f: &str, args: &[Expr]) -> CResult<String> {
+        // a value given as text — a literal, a parameter, a jsonb scalar (UNWIND/WITH) — or a column
+        let text_or_value = |c: &mut Self, x: &Expr| -> CResult<String> {
+            let sql = c.expr(x, None)?;
+            Ok(if c.is_jsonb_valued(x) { format!("(({sql}) #>> '{{}}')") } else { sql })
+        };
+        let timezone = |c: &mut Self, m: &[(String, Expr)]| -> CResult<Option<String>> {
+            let mut tz = None;
+            for (k, v) in m {
+                match k.as_str() {
+                    "timezone" => tz = Some(format!("({})::text", text_or_value(c, v)?)),
+                    other => {
+                        return Err(format!(
+                            "{f}({{{other}: …}}) is not supported — give the value as a string, \
+                             e.g. {f}('2026-11-09'), or {f}({{timezone: 'Asia/Seoul'}})"
+                        ))
+                    }
+                }
+            }
+            Ok(tz)
+        };
+        Ok(match (f, args) {
+            ("date", []) => "CURRENT_DATE".into(),
+            ("datetime", []) => "now()".into(),
+            ("localdatetime", []) => "localtimestamp".into(),
+            ("date", [Expr::Map(m)]) => match timezone(self, m)? {
+                Some(tz) => format!("((now() AT TIME ZONE {tz})::date)"),
+                None => "CURRENT_DATE".into(),
+            },
+            // an instant is the same instant in every zone
+            ("datetime", [Expr::Map(m)]) => {
+                timezone(self, m)?;
+                "now()".into()
+            }
+            ("localdatetime", [Expr::Map(m)]) => match timezone(self, m)? {
+                Some(tz) => format!("(now() AT TIME ZONE {tz})"),
+                None => "localtimestamp".into(),
+            },
+            ("date", [x]) => format!("(({})::date)", text_or_value(self, x)?),
+            ("datetime", [x]) => format!("(({})::timestamptz)", text_or_value(self, x)?),
+            ("localdatetime", [x]) => format!("(({})::timestamp)", text_or_value(self, x)?),
+            ("duration", [Expr::Map(m)]) => {
+                let mut parts = Vec::new();
+                for (k, v) in m {
+                    let unit = match k.as_str() {
+                        "years" => "years",
+                        "months" => "months",
+                        "weeks" => "weeks",
+                        "days" => "days",
+                        "hours" => "hours",
+                        "minutes" => "mins",
+                        "seconds" => "secs",
+                        other => {
+                            return Err(format!(
+                                "duration({{{other}: …}}): use years, months, weeks, days, hours, minutes, seconds"
+                            ))
+                        }
+                    };
+                    let val = text_or_value(self, v)?;
+                    let cast = if unit == "secs" { "float8" } else { "int" };
+                    parts.push(format!("{unit} => ({val})::{cast}"));
+                }
+                format!("make_interval({})", parts.join(", "))
+            }
+            // ISO 8601 — 'P1D', 'PT2H', 'P1Y2M' — is what PostgreSQL's interval input reads too
+            ("duration", [x]) => format!("(({})::interval)", text_or_value(self, x)?),
+            ("date.truncate" | "datetime.truncate", [unit, x]) => {
+                let u = text_or_value(self, unit)?;
+                let v = text_or_value(self, x)?;
+                if f == "date.truncate" {
+                    format!("(date_trunc(({u})::text, ({v})::timestamp)::date)")
+                } else {
+                    format!("date_trunc(({u})::text, ({v})::timestamptz)")
+                }
+            }
+            _ => return Err(format!("{f}() got {} argument(s) it does not take", args.len())),
+        })
     }
 
     fn func(&mut self, name: &str, args: &[Expr], distinct: bool) -> CResult<String> {
@@ -2253,6 +2363,9 @@ impl Compiler {
                         }
                     }
                 });
+            }
+            "date" | "datetime" | "localdatetime" | "duration" | "date.truncate" | "datetime.truncate" => {
+                return self.temporal(&lname, args);
             }
             _ => {}
         }
@@ -2378,7 +2491,6 @@ impl Compiler {
             "tointeger" => format!("({})::int8", a[0]),
             "tofloat" => format!("({})::float8", a[0]),
             "timestamp" => "extract(epoch from now())::int8".into(),
-            "datetime" => "now()".into(),
             "exists" => format!("({} IS NOT NULL)", a[0]),
             "keys" => format!("to_jsonb(ARRAY(SELECT jsonb_object_keys({})))", a[0]),
             // `properties(n)` is the map a node or relationship already
@@ -2424,7 +2536,8 @@ impl Compiler {
                      id, elementId, labels, type, length, size, head, last, toUpper, toLower, trim, \
                      substring, \
                      replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, \
-                     toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, \
+                     toInteger, toFloat, timestamp, date, datetime, localdatetime, duration, \
+                     date.truncate, datetime.truncate, exists, keys, vector.similarity, \
                      vector.distance, genai.vector.encode"
                 ))
             }
