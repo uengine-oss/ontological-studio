@@ -1,0 +1,195 @@
+'use strict'
+// Read-only SQL over the fabric's foreign tables, for the Studio features that speak SQL: the
+// text2sql `direct-sql` route (behavior templates, query preview, class bindings) and MindsDB-style
+// views (`POST /api/query` CREATE/DROP VIEW mindsdb.*). Off unless studio.env says
+// FABRIC_BRIDGE_SQL=true — without it the bridge keeps answering 501 (HANDOVER §6).
+//
+// Nothing goes to the source databases as text: queries run in the Ontological DB, where each
+// datasource is a schema of foreign tables (telecom_oss.svc_circuit …) and the FDWs push down what
+// they can. They run as og_fabric_sql, a login role that can read those schemas and own views in
+// `mindsdb` and nothing else — not og_catalog, not the graph, not the user mappings' passwords.
+// The superuser connection only grants, it never runs the caller's text.
+
+const ROLE = 'og_fabric_sql'
+const VIEWS = 'mindsdb'
+// A bare word that is one of these stays a keyword even when a source has a column of that name.
+const KEYWORDS = new Set(('select from where and or not in is null as on join left right inner outer full cross group by order ' +
+  'having limit offset union all distinct case when then else end exists between like ilike with asc desc true false ' +
+  'interval date time timestamp cast any some fetch first next rows row only over partition window filter values using natural lateral').split(' '))
+
+function createFabricSql({ pg, host, port, database, superuser, superPassword, password, timezone = 'UTC', maxRows = 1000, log = () => {} }) {
+  const admin = new pg.Pool({ host, port, database, user: superuser, password: superPassword, max: 1, idleTimeoutMillis: 30000 })
+  const ro = new pg.Pool({ host, port, database, user: ROLE, password, max: 4, idleTimeoutMillis: 30000 })
+  const types = {
+    getTypeParser(oid, format) {
+      if (oid === 20 || oid === 1700) return (v) => { const n = Number(v); return Number.isSafeInteger(n) || oid === 1700 ? n : v }
+      if (oid === 1082 || oid === 1114) return (v) => v // date, timestamp: as the source wrote them
+      return pg.types.getTypeParser(oid, format)
+    },
+  }
+  let ready = null
+  let catalog = { at: 0, schemas: [], names: new Map() }
+
+  async function setup() {
+    const lit = password.replace(/'/g, "''")
+    await admin.query(`DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ROLE}') THEN
+          CREATE ROLE ${ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '${lit}';
+        ELSE
+          ALTER ROLE ${ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '${lit}';
+        END IF;
+      END $$`)
+    await admin.query(`CREATE SCHEMA IF NOT EXISTS ${VIEWS} AUTHORIZATION ${ROLE}`)
+  }
+
+  // Datasource schemas, their grants, and the mixed-case names a MySQL-minded query writes bare.
+  async function refresh(force) {
+    if (!ready) ready = setup().catch((e) => { ready = null; throw e })
+    await ready
+    if (!force && Date.now() - catalog.at < 30000) return catalog
+    const { rows } = await admin.query(
+      `SELECT n.nspname AS schema FROM pg_namespace n
+        WHERE n.nspname IN (SELECT name FROM og_catalog.datasource) OR n.nspname LIKE 'og\\_ext\\_%'
+        ORDER BY 1`)
+    const schemas = rows.map((r) => r.schema)
+    for (const s of schemas) {
+      const q = '"' + s.replace(/"/g, '""') + '"'
+      await admin.query(`GRANT USAGE ON SCHEMA ${q} TO ${ROLE}; GRANT SELECT ON ALL TABLES IN SCHEMA ${q} TO ${ROLE}`)
+    }
+    const names = new Map()
+    const { rows: ns } = await admin.query(
+      `SELECT DISTINCT x FROM (
+         SELECT c.relname::text AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY($1)
+         UNION ALL
+         SELECT a.attname::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped) t
+        `, [[...schemas, VIEWS]])
+    for (const { x } of ns) {
+      const k = x.toLowerCase()
+      names.set(k, [...(names.get(k) || []), x])
+    }
+    catalog = { at: Date.now(), schemas: schemas.filter((s) => !s.startsWith('og_ext_')), names }
+    return catalog
+  }
+
+  // MySQL/MindsDB habits → PostgreSQL: `ident` → "ident", bare TB_NODE → "TB_NODE" when the source
+  // spells it that way. Also finds a second statement, which is refused.
+  // A word written exactly as a source spells it wins (cbl_sn and CBL_SN both exist here); otherwise
+  // the one spelling there is; with several and none exact, the word stays as written.
+  const spell = (names, w) => {
+    const all = names.get(w.toLowerCase()) || []
+    const exact = all.includes(w) ? w : all.length === 1 ? all[0] : null
+    return exact && exact !== exact.toLowerCase() ? exact : null
+  }
+  function normalize(text, names) {
+    const sql = text.trim().replace(/;+\s*$/, '')
+    let out = '', i = 0, statements = 1
+    const n = sql.length
+    while (i < n) {
+      const c = sql[i]
+      if (c === "'") {
+        let j = i + 1
+        while (j < n && !(sql[j] === "'" && sql[j + 1] !== "'")) j += sql[j] === "'" ? 2 : 1
+        out += sql.slice(i, j + 1); i = j + 1
+      } else if (c === '"') {
+        const j = sql.indexOf('"', i + 1); const end = j < 0 ? n : j + 1
+        out += sql.slice(i, end); i = end
+      } else if (c === '`') {
+        const j = sql.indexOf('`', i + 1); const end = j < 0 ? n : j
+        const w = sql.slice(i + 1, end)
+        const known = spell(names, w)
+        out += '"' + (known || w).replace(/"/g, '""') + '"'
+        i = end + 1
+      } else if (/[A-Za-z_]/.test(c)) {
+        let j = i + 1
+        while (j < n && /[A-Za-z0-9_$]/.test(sql[j])) j++
+        const w = sql.slice(i, j)
+        const known = spell(names, w)
+        const prev = out.trimEnd().slice(-2)
+        out += known && !KEYWORDS.has(w.toLowerCase()) && !prev.endsWith('::') ? `"${known}"` : w
+        i = j
+      } else {
+        if (c === ';') statements++
+        out += c; i++
+      }
+    }
+    return { sql: out, statements }
+  }
+
+  // `SELECT * FROM `ds` ( inner )` is MindsDB's passthrough: inner runs on ds.
+  function unwrap(sql, datasource) {
+    const m = String(sql || '').trim().replace(/;+\s*$/, '').match(/^SELECT\s+\*\s+FROM\s+[`"]?([A-Za-z0-9_]+)[`"]?\s*\(([\s\S]*)\)\s*$/i)
+    return m ? { sql: m[2].trim(), datasource: m[1] } : { sql: String(sql || '').trim(), datasource }
+  }
+
+  function bad(message) { return Object.assign(new Error(message), { status: 400 }) }
+
+  async function prepare(text, datasource) {
+    const cat = await refresh(false)
+    const u = unwrap(text, datasource)
+    const ds = u.datasource && u.datasource !== VIEWS && cat.schemas.includes(u.datasource) ? u.datasource : ''
+    if (u.datasource && u.datasource !== VIEWS && !ds) throw bad(`datasource '${u.datasource}' is not registered in the fabric`)
+    const norm = normalize(u.sql, cat.names)
+    if (norm.statements > 1) throw bad('one statement only')
+    if (!/^\(*\s*(SELECT|WITH|VALUES)\b/i.test(norm.sql)) throw bad('only SELECT / WITH queries run here')
+    // the named datasource first, so its unqualified tables win; then views and the other sources
+    const path = [...(ds ? [ds] : []), VIEWS, ...cat.schemas.filter((s) => s !== ds)].map((s) => '"' + s.replace(/"/g, '""') + '"').join(', ')
+    return { sql: norm.sql, path, ds }
+  }
+
+  async function withRole(readOnly, seconds, path, fn) {
+    const client = await ro.connect()
+    try {
+      await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN')
+      await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.min(300, seconds | 0 || 60)) * 1000}`)
+      await client.query(`SET LOCAL search_path = ${path}`)
+      // the zone "today"/"yesterday" mean in (CURRENT_DATE, now()::date) and zone-less source columns are in
+      await client.query('SELECT set_config($1, $2, true)', ['TimeZone', timezone])
+      const r = await fn(client)
+      await client.query('COMMIT')
+      return r
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw e
+    } finally { client.release() }
+  }
+
+  async function query(text, datasource, seconds) {
+    const t0 = Date.now()
+    let p = await prepare(text, datasource)
+    const exec = (pp) => withRole(true, seconds, pp.path, (c) => c.query({ text: `SELECT * FROM (${pp.sql}\n) og_q LIMIT ${maxRows}`, rowMode: 'array', types }))
+    let r
+    try { r = await exec(p) } catch (e) {
+      // a datasource registered since the last grant: grant again once and retry
+      if (!/permission denied|does not exist/.test(String(e.message))) throw e
+      await refresh(true); p = await prepare(text, datasource)
+      r = await exec(p)
+    }
+    log(`fabric sql ${p.ds || '*'} → ${r.rowCount} rows`)
+    return { columns: r.fields.map((f) => f.name), rows: r.rows, row_count: r.rowCount, execution_time_ms: Date.now() - t0 }
+  }
+
+  // MindsDB view statements, the two Studio sends: CREATE VIEW mindsdb.x AS (…) / DROP VIEW mindsdb.x
+  async function statement(text) {
+    const s = String(text || '').trim().replace(/;+\s*$/, '')
+    let m = s.match(/^DROP\s+VIEW\s+(IF\s+EXISTS\s+)?(?:`?mindsdb`?\.)?`?([A-Za-z_][A-Za-z0-9_]*)`?$/i)
+    if (m) {
+      await refresh(false)
+      await withRole(false, 30, VIEWS, (c) => c.query(`DROP VIEW IF EXISTS ${VIEWS}.${m[2]}`))
+      return { type: 'ok' }
+    }
+    m = s.match(/^CREATE\s+(OR\s+REPLACE\s+)?VIEW\s+(?:`?mindsdb`?\.)?`?([A-Za-z_][A-Za-z0-9_]*)`?\s+AS\s*\(([\s\S]*)\)$/i)
+    if (m) {
+      const p = await prepare(m[3], '')
+      await withRole(false, 120, p.path, (c) => c.query(`CREATE ${m[1] ? 'OR REPLACE ' : ''}VIEW ${VIEWS}.${m[2]} AS ${p.sql}`))
+      return { type: 'ok' }
+    }
+    throw Object.assign(new Error('이 브리지는 CREATE VIEW mindsdb.<이름> AS (SELECT …) 와 DROP VIEW mindsdb.<이름> 만 받습니다.'), { status: 501 })
+  }
+
+  async function close() { await Promise.allSettled([admin.end(), ro.end()]) }
+
+  return { query, statement, close, normalize }
+}
+
+module.exports = { createFabricSql, ROLE, VIEWS }

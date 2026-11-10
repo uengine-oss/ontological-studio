@@ -12,6 +12,7 @@ const pg = require('./postgres')
 const services = require('./services')
 const web = require('./web')
 const { createBridge } = require('./fabric-bridge')
+const { createFabricSql } = require('./fabric-sql')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
 const { createCodeApps } = require('./codeapps')
@@ -106,7 +107,15 @@ function createRuntime({ rt, dirs, log, hooks = {} }) {
     if (await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
 
     progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
-    const bridge = createBridge(() => s.driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines() })
+    // Studio's SQL features over the fabric — off unless studio.env says FABRIC_BRIDGE_SQL=true (fabric-sql.js)
+    const userEnv = services.readUserEnv(dirs.userEnv)
+    if (/^(1|true|yes|on)$/i.test(userEnv.FABRIC_BRIDGE_SQL || '')) {
+      if (!sec.fabricSqlPassword) { sec.fabricSqlPassword = require('crypto').randomBytes(18).toString('base64url'); pg.saveSecrets(dirs.userData, sec) }
+      s.fabricSql = createFabricSql({ pg: require(path.join(rt.portal, 'node_modules', 'pg')), host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB,
+        superuser: pg.SUPERUSER, superPassword: sec.pgPassword, password: sec.fabricSqlPassword, timezone: userEnv.FABRIC_BRIDGE_SQL_TIMEZONE || 'UTC', log })
+      log('fabric bridge: SQL 허용 (FABRIC_BRIDGE_SQL) — 읽기 전용 역할 og_fabric_sql')
+    }
+    const bridge = createBridge(() => s.driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null })
     const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
     // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
     s.codeapps = createCodeApps({
@@ -239,6 +248,7 @@ function createRuntime({ rt, dirs, log, hooks = {} }) {
       try { if (s.codeapps) s.codeapps.stopAll() } catch {}
       try { if (s.server) s.server.close() } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
+      try { if (s.fabricSql) await s.fabricSql.close() } catch {}
       // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
       await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
         ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])

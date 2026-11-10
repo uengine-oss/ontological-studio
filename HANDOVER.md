@@ -155,6 +155,7 @@
 | 예제 데이터 | virtual_fabric 튜토리얼 이식 | `resources/sample/sample.sql`, `fabric.cypher` |
 
 - `vendor/` 는 생성물이다(`fetch-sources.sh` 가 매번 지우고 다시 만든다). 손으로 바꿀 것은 `patches/` 에 둔다.
+- 패브릭(데이터소스) 쪽에서 겪은 오류와 조치·예방(원천 고유 타입, 타입 다른 관계, 미리보기 501, 복합키, 시간대, `.so` 교체 절차)은 [`docs/fabric-troubleshooting.ko.md`](docs/fabric-troubleshooting.ko.md) 에 모았다. 패치는 `patches/ontological/0006-…`.
 - 패치를 다시 만들 때: 원본을 `git archive` 로 풀어 두 벌(a/b)을 만들고 b 를 고친 뒤 `diff -ruN a b`. 1차·2차 모두 이렇게 만들었다.
 
 ## 4. 이어서 작업하는 법
@@ -209,6 +210,7 @@ open "dist/mac-arm64/Ontology Studio Lite.app"
 - 원본 저장소(`ontological-fabric`, `ontologic/ontology-studio`, `ontological-db`)를 직접 고치거나 커밋하지 않는다. 바꿀 것은 `patches/`·`overlay/` 나 이 프로젝트에서 한다.
 - Studio 가 Ontological 내부 SQL(`og_catalog` 등)을 직접 부르게 만들지 않는다(계층 규칙). 브리지도 패브릭 **문장**만 보낸다.
 - 브리지에 임의 SQL/Cypher 실행 경로를 열지 않는다. 새 쓰기 기능은 "구조화된 요청 → 문장 하나 + dry-run" 모양으로 더한다.
+  - 예외(사용자 결정, 2026-11-10): `studio.env` `FABRIC_BRIDGE_SQL=true` 일 때만 Studio 의 SQL 기능(`text2sql/direct-sql`, MindsDB 식 뷰)을 브리지가 받는다. Ontological DB 안의 외부 테이블 위 읽기 전용 SELECT, 전용 역할 `og_fabric_sql`(`src/main/fabric-sql.js`). 기본은 꺼짐. 포털의 `OG_STUDIO_ALLOW_RAW_SQL` 은 슈퍼유저 SQL 이므로 켜지 않는다.
 - 패키지에 없는 서비스의 기본 주소(:9000, :8095 등)를 열어 두지 않는다 — 이 PC 의 다른 서비스로 샌다.
 - 참고로 받은 로고 그림을 그대로 쓰지 않는다(다른 제품의 것). 로고는 `src/renderer/brand-mark.svg` 하나만 고치고 `npm run icon` 으로 아이콘을 다시 만든다.
 - 이 PC 에서 돌고 있는 다른 서비스와 포트를 건드리지 않는다:

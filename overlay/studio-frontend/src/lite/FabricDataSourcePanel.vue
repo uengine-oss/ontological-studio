@@ -396,6 +396,9 @@
           <label>비밀번호
             <input v-model="connect.form.password" class="fds-mono" type="password" autocomplete="new-password" />
           </label>
+          <label class="span2">원천 시간대 <span class="fds-hint">시간대 없는 날짜시각(MySQL DATETIME 등)을 이 시간대로 읽습니다. 비우면 UTC</span>
+            <input v-model="connect.form.timezone" class="fds-mono" placeholder="Asia/Seoul" spellcheck="false" />
+          </label>
         </div>
         <StatementBox :statement="connectStatement.text" :error="connectStatement.error" />
         <footer>
@@ -498,6 +501,8 @@ const FRIENDLY = [
   [/schema "([^"]+)" is not present|schema "([^"]+)" does not exist/, (m) => `원천에 스키마 ${m[1] || m[2]} 이(가) 없습니다.`],
   [/has no declared property '([^']+)'/, (m) => `노드에 ${m[1]} 속성이 없습니다. 관계는 노드의 속성으로 잇습니다.`],
   [/'([^']+)' is not a column of/, (m) => `${m[1]} 은(는) 이 테이블의 컬럼이 아닙니다.`],
+  [/unknown timezone '([^']+)'/, (m) => `시간대 ${m[1]} 을(를) 모릅니다. Asia/Seoul, UTC 같은 IANA 이름을 쓰세요.`],
+  [/are of different types, so a relationship joining them/, () => '두 속성의 타입이 달라(예: 문자 vs 숫자) 같은 값으로 이을 수 없습니다. 한쪽을 변환한 뷰 노드(CREATE VIRTUAL NODE … AS SELECT …)를 만들고 그 속성으로 이으세요.'],
   [/virtual relationships still join on '([^']+)' \(([^)]*)\)/, (m) => `관계 ${m[2]} 이(가) ${m[1]} 노드를 잇고 있어 지울 수 없습니다. 관계를 먼저 지우세요.`],
 ]
 function friendly(msg) {
@@ -834,7 +839,7 @@ fetch('/fabric-bridge/fabric/engines').then((r) => r.json()).then((j) => { if (A
 const engineForm = computed(() => ENGINE_FORM[connect.form.engine] || ENGINE_FORM.postgres)
 function openConnect() {
   connect.error = ''
-  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', schema: 'public', user: '', password: '' }
+  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', schema: 'public', user: '', password: '', timezone: '' }
   connect.open = true
 }
 function engineChanged() {
@@ -848,6 +853,7 @@ const connectBody = computed(() => {
   if (f.engine === 'oracle' && !f.schema) return null
   const body = { ...f, name: f.name.trim() }
   if (e.schema === null) delete body.schema
+  if (!String(f.timezone || '').trim()) delete body.timezone
   return body
 })
 const connectStatement = useDryRun(connectBody, '/datasources')

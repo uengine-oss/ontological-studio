@@ -54,7 +54,7 @@ const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())) } finally { await s.close() }
@@ -85,7 +85,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
   async function sample(ds, table, limit) {
     const t = (await tables(ds)).find((x) => x.name === table)
     if (!t) throw bad(`table ${ds}.${table} not found`, 404)
-    if (!t.virtual_node) return { columns: [], rows: [], note: `${ds}.${table} 에 가상 노드가 없습니다. CREATE VIRTUAL NODE … FROM ${ds}.${table} KEY … 로 노출하면 읽을 수 있습니다.` }
+    if (!t.virtual_node) return rawRows(ds, table, limit)
     // A table can back more than one node type; the first one is enough to read it — in its own graph.
     const node = (await virtualNodes()).find((n) => n.source === `${ds}.${table}`)
     const label = node ? node.node : String(t.virtual_node).split(',')[0].trim()
@@ -95,6 +95,24 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
     })
     const columns = rows.length ? Object.keys(rows[0]) : []
     return { columns, rows: rows.map((r) => columns.map((c) => r[c])), virtual_node: label, graph: g }
+  }
+  // A table no node type reads yet: SHOW ROWS (patches/ontological) reads it as it is — the key for a
+  // node type is usually picked after looking at the rows. An engine without SHOW ROWS gets the old note.
+  async function rawRows(ds, table, limit) {
+    const n = Math.max(1, Math.min(200, limit | 0 || 10))
+    let recs
+    try {
+      recs = await q(`SHOW ROWS FROM ${ident(ds, '데이터소스 이름')}.${ident(table, '테이블 이름')} LIMIT ${n}`)
+    } catch (e) {
+      if (!/SHOW ROWS|not a fabric statement|expected/i.test(engineMessage(e))) throw e
+      return { columns: [], rows: [], note: `${ds}.${table} 에 가상 노드가 없습니다. CREATE VIRTUAL NODE … FROM ${ds}.${table} KEY … 로 노출하면 읽을 수 있습니다.` }
+    }
+    const rows = recs.map((r) => (typeof r.row === 'string' ? JSON.parse(r.row) : r.row || {}))
+    // the source's column order, not jsonb's (which sorts keys by length)
+    let columns = []
+    try { columns = (await q(`SHOW COLUMNS FROM ${ident(ds)}.${ident(table)}`)).map((c) => c.column) } catch { /* keep row keys */ }
+    if (!columns.length && rows.length) columns = Object.keys(rows[0])
+    return { columns, rows: rows.map((r) => columns.map((c) => r[c])), virtual_node: null }
   }
   // SHOW COLUMNS is this package's addition to Ontological (patches/ontological). An engine
   // without it still answers for mapped tables, with types guessed from a sample row.
@@ -118,11 +136,12 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
 
   // ── writes: one structured body → one fabric statement ──
   // Engines this package has connectors for (scripts/build-fdw.sh) and the parameters each takes.
+  // timezone: the zone of the source's zone-less date-times (MySQL DATETIME); without it they read as UTC.
   const ENGINES = {
-    postgres: { port: 5432, schema: 'public', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password'] },
-    mysql: { port: 3306, required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'user', 'password'] },
-    oracle: { port: 1521, required: ['host', 'service', 'schema', 'user'], keys: ['host', 'port', 'service', 'schema', 'user', 'password'] },
-    sqlserver: { port: 1433, schema: 'dbo', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password'] },
+    postgres: { port: 5432, schema: 'public', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password', 'timezone'] },
+    mysql: { port: 3306, required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'user', 'password', 'timezone'] },
+    oracle: { port: 1521, required: ['host', 'service', 'schema', 'user'], keys: ['host', 'port', 'service', 'schema', 'user', 'password', 'timezone'] },
+    sqlserver: { port: 1433, schema: 'dbo', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password', 'timezone'] },
   }
   const ENGINE_ALIAS = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver' }
   const statements = {
@@ -137,7 +156,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
       const port = Number(b.port || spec.port)
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad('포트는 1~65535 사이 정수여야 합니다.')
       // values go as Bolt parameters; only the keys this engine takes, in its order
-      const vals = { host: b.host, port, database: b.database, service: b.service, schema: b.schema || spec.schema, user: b.user, password: String(b.password || '') }
+      const vals = { host: b.host, port, database: b.database, service: b.service, schema: b.schema || spec.schema, user: b.user, password: String(b.password || ''), timezone: b.timezone ? String(b.timezone).trim() : undefined }
       const keys = spec.keys.filter((k) => vals[k] !== undefined && vals[k] !== '')
       const params = Object.fromEntries(keys.map((k) => [k, k === 'port' ? neo4j.int(port) : vals[k]]))
       const head = `CREATE DATASOURCE ${name} WITH ENGINE = '${engine}', PARAMETERS = `
@@ -243,7 +262,22 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null } 
         return send(200, await fn(m.map(decodeURIComponent), body))
       } catch (e) { return fail(e) }
     }
-    send(501, { status: 'error', type: 'error', error: '이 패키지에서는 원천 DB에 임의 SQL을 보내지 않습니다. Ontological 데이터 패브릭의 가상 노드(Cypher)로 조회하세요.' })
+    // Studio's SQL features, when studio.env FABRIC_BRIDGE_SQL=true (fabric-sql.js): read-only SELECT over
+    // the fabric's foreign tables and views in `mindsdb`, as a role that can read nothing else. Errors
+    // come back as 200 + status 'error' so Studio shows the engine's message, not just "HTTP 4xx".
+    if (sql && req.method === 'POST' && u.pathname === '/text2sql/direct-sql') {
+      try {
+        const b = await readBody(req)
+        return send(200, { status: 'success', ...(await sql.query(b.sql, b.datasource || '', Number(b.max_sql_seconds) || 60)) })
+      } catch (e) { return send(e.status === 413 ? 413 : 200, { status: 'error', error_message: engineMessage(e) }) }
+    }
+    if (sql && req.method === 'POST' && u.pathname === '/api/query') {
+      try {
+        const b = await readBody(req)
+        return send(200, await sql.statement(b.query))
+      } catch (e) { return send(e.status === 501 || e.status === 413 ? e.status : 200, { type: 'error', error: engineMessage(e) }) }
+    }
+    send(501, { status: 'error', type: 'error', error: sql ? '이 경로는 브리지에 없습니다.' : '이 패키지에서는 원천 DB에 임의 SQL을 보내지 않습니다. Ontological 데이터 패브릭의 가상 노드(Cypher)로 조회하세요. (Studio 의 SQL 기능이 필요하면 studio.env 에 FABRIC_BRIDGE_SQL=true)' })
   }
 }
 
