@@ -51,7 +51,7 @@
   엔진 회귀 17개 통과(`15_temporal_and_lists.sql` 추가). 통신 데이터 실측: KST 어제 티켓 16건, 케이블 31 경유 회선 26건 — 원천 SQL 과 일치.
 - 엔진에 아직 없는 것: 시각 값의 `.year`/`.month` 접근(대신 `date.truncate`·문자열 비교), `duration.between`.
 
-### P2. Studio — Cypher behavior (patches/studio-backend 0006~)
+### P2. Studio — Cypher behavior — 완료 (patches/studio-backend 0006)
 - 바인딩: `class_bind_fabric(class, graph, label, column_map…)` — 클래스 → 가상 노드 라벨. 행이 없으면 SQL 바인딩과 같은 `virtual`.
 - behavior: `behavior_type='cypher'`, 템플릿은 Cypher + Bolt 매개변수(`$name`). 문자열 렌더링이 없어져 주입 위험이 준다.
   - 검사: 읽기 전용(쓰기 절·CALL 금지), 바인딩된 라벨만 참조, 매개변수 선언 일치, `LIMIT` 은 시스템이 붙임.
@@ -59,6 +59,17 @@
 - 실행: `datasource_exec.run_cypher(graph, query, params)` (Studio 의 Bolt 드라이버).
 - `behavior_invoke`, REST preview/invoke, MCP 어댑터, 엔티티 해석, 품질 기대값, 인과 — 바인딩 종류에 따라 분기.
 - 완료 조건: `FABRIC_BRIDGE_SQL` 끈 상태에서 구축 에이전트가 바인딩·behavior 생성·검증까지 501 없이 끝냄.
+- 결과 (`patches/studio-backend/0006-fabric-cypher-behaviors.patch`, 새 모듈 `ontology/fabric_cypher.py`):
+  - 바인딩은 새 도구 없이 `class_bind_datasource("…", "fabric:<그래프>", "<라벨>")` — 컬럼은 가상 노드 속성으로 검증.
+  - behavior 는 Cypher 템플릿(`{{param}}` → 타입이 있는 Cypher 리터럴, 기준 별칭 `n`), `behavior_type='cypher'` 로 저장·발행.
+    Bolt `$param` 대신 리터럴 렌더를 택했다 — 기존 SQL 렌더러의 값 검사를 그대로 쓰고, 미리보기에 실제 실행 문장이 보인다.
+  - 검사: 읽기 전용 절만, 바인딩된 라벨만, 선언된 매개변수만, `LIMIT` 은 시스템이, 생성 시 실행 검증.
+    엔진이 별칭이 패턴 변수와 같을 때(`count(*) AS n`) 집계를 틀리게 하므로 그 질의는 거부한다.
+  - SQL 을 만드는 내부 경로(엔티티 조회·해석, 인과 프레임)는 단일 테이블 SQL → Cypher 번역(`sql_to_cypher`)으로,
+    품질 규칙은 Cypher 집계(`compile_cypher`)로. 실행은 Studio 의 Bolt 드라이버(읽기 세션, 시간 상한).
+  - `datasource_list` 에 패브릭 그래프·라벨, `datasource_describe("fabric:<g>")` 에 속성·샘플.
+  - 런타임 실측(통신 그래프): 바인딩 2, behavior 생성·호출(케이블 31 경유 회선, KST 어제 티켓), 거부 3종(SQL·쓰기·범위 밖),
+    엔티티 조회, 미리보기·ad-hoc, 품질 4규칙, 인과 프레임 — 모두 브리지 SQL 경로를 거치지 않음.
 
 ### P3. 키 맞춤 = 뷰 노드
 - MindsDB 뷰(`datasource_view_create`) 대신 패브릭 뷰 노드: `CREATE VIRTUAL NODE X IN g KEY k AS SELECT …`.

@@ -1,0 +1,884 @@
+diff --git a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+index bf3ba87..873e6aa 100644
+--- a/backend/src/modules/agent_session/session_store.py
++++ b/backend/src/modules/agent_session/session_store.py
+@@ -1224,8 +1224,13 @@ def upsert_class_behavior(
+     result_kind: str = "rows",
+     max_rows: int = 200,
+     golden_question: str = "",
++    behavior_type: str = "sql",
+ ) -> dict[str, Any]:
+-    """Create or replace one named behavior on a virtual class."""
++    """Create or replace one named behavior on a virtual class.
++
++    `behavior_type` is "sql" (template over a MindsDB/SQL datasource) or
++    "cypher" (template over fabric virtual nodes); `sql_template` holds either.
++    """
+ 
+     _ensure_schema_tables()
+     conn = _get_conn()
+@@ -1237,12 +1242,13 @@ def upsert_class_behavior(
+         "description = excluded.description, parameters = excluded.parameters, "
+         "sql_template = excluded.sql_template, output_columns = excluded.output_columns, "
+         "result_kind = excluded.result_kind, max_rows = excluded.max_rows, "
+-        "golden_question = excluded.golden_question, updated_at = excluded.updated_at",
++        "golden_question = excluded.golden_question, updated_at = excluded.updated_at, "
++        "behavior_type = excluded.behavior_type",
+         (
+             schema_id, class_name, behavior_name, description,
+             _json_dump(parameters, "[]"), sql_template,
+             _json_dump(output_columns, "[]"), result_kind, int(max_rows or 200),
+-            golden_question, None, -1, now, now, "sql",
++            golden_question, None, -1, now, now, behavior_type or "sql",
+         ),
+     )
+     conn.execute("UPDATE ontology_schemas SET updated_at = ? WHERE id = ?", (now, schema_id))
+diff --git a/backend/src/modules/ontology/causal_ontology.py b/backend/src/modules/ontology/causal_ontology.py
+index 313b28d..41ac9cd 100644
+--- a/backend/src/modules/ontology/causal_ontology.py
++++ b/backend/src/modules/ontology/causal_ontology.py
+@@ -83,7 +83,7 @@ def _fetch_rows(
+ 
+     selected = ", ".join([time_column, *columns])
+     sql = (
+-        f"SELECT {selected} FROM {schema}.{table} "
++        f"SELECT {selected} FROM {f'{schema}.{table}' if schema else table} "
+         f"ORDER BY {time_column} LIMIT {int(limit)}"
+     )
+     return datasource_exec.run_direct_sql(sql, datasource)
+diff --git a/backend/src/modules/ontology/datafabric_client.py b/backend/src/modules/ontology/datafabric_client.py
+index 3b1df41..66b2631 100644
+--- a/backend/src/modules/ontology/datafabric_client.py
++++ b/backend/src/modules/ontology/datafabric_client.py
+@@ -329,3 +329,25 @@ def column_names(datasource: str, table: str, schema: str = "") -> set[str]:
+         return {column["name"] for column in list_columns(datasource, table, schema) if column["name"]}
+     except CatalogUnavailable:
+         return set()
++
++
++def fabric_graphs() -> list[dict]:
++    """Graphs of the Ontological data fabric that hold virtual nodes, with their labels.
++
++    A class can be bound to one of these as datasource ``fabric:<graph>``, table ``<label>`` —
++    it is then read with Cypher (`fabric_cypher`). Empty when the fabric bridge has no such route.
++    """
++
++    try:
++        overview = _get_json(_fabric_url(), "/fabric/overview")
++    except Exception:  # noqa: BLE001 — not every deployment has the fabric overview
++        return []
++    graphs: dict[str, list[dict]] = {}
++    for node in overview.get("virtual_nodes") or []:
++        graph = node.get("graph")
++        if graph and graph != overview.get("graph"):
++            graphs.setdefault(graph, []).append({"label": node.get("node"), "source": node.get("source")})
++    return [
++        {"datasource": f"fabric:{graph}", "graph": graph, "labels": sorted(nodes, key=lambda n: str(n["label"]))}
++        for graph, nodes in sorted(graphs.items())
++    ]
+diff --git a/backend/src/modules/ontology/datasource_exec.py b/backend/src/modules/ontology/datasource_exec.py
+index 46fdb4b..f65baa9 100644
+--- a/backend/src/modules/ontology/datasource_exec.py
++++ b/backend/src/modules/ontology/datasource_exec.py
+@@ -384,9 +384,17 @@ def _check_table_scope(sql: str, binding: dict) -> None:
+ 
+ 
+ def _precheck_sql(sql: str) -> None:
+-    """Fast local mirror of text2sql's SQLGuard, for a clear Korean error."""
++    """Fast local mirror of text2sql's SQLGuard, for a clear Korean error.
++
++    A Cypher query (a class bound to the data fabric, `fabric_cypher`) gets the Cypher rules.
++    """
++
++    from . import fabric_cypher
+ 
+     text = (sql or "").strip()
++    if fabric_cypher.is_cypher(text):
++        fabric_cypher.precheck(text, SqlBindError)
++        return
+     if not text:
+         raise SqlBindError("SQL이 비어 있습니다.")
+     if _FORBIDDEN_SQL_KEYWORDS.search(text):
+@@ -424,7 +432,12 @@ def _spec_index(parameters: list[dict]) -> dict[str, dict]:
+ def validate_sql_template(sql_template: str, parameters: list[dict], binding: dict) -> None:
+     """Static checks a behavior template must pass before it can be stored."""
+ 
++    from . import fabric_cypher
++
+     template = (sql_template or "").strip()
++    if fabric_cypher.is_fabric_binding(binding):
++        _validate_cypher_template(template, parameters, binding)
++        return
+     if not template:
+         raise SqlBindError("SQL 템플릿이 비어 있습니다.")
+     if re.search(r"\bLIMIT\b", template, re.IGNORECASE):
+@@ -455,6 +468,34 @@ def validate_sql_template(sql_template: str, parameters: list[dict], binding: di
+     _check_table_scope(template, binding)
+ 
+ 
++def _validate_cypher_template(template: str, parameters: list[dict], binding: dict) -> None:
++    """A fabric binding's behavior is Cypher: read-only, `{{param}}` placeholders, no final LIMIT."""
++
++    from . import fabric_cypher
++
++    if not template:
++        raise SqlBindError("Cypher 템플릿이 비어 있습니다.")
++    if not fabric_cypher.is_cypher(template):
++        raise SqlBindError(
++            "데이터 패브릭(fabric:<그래프>)에 바인딩된 클래스의 behavior 는 Cypher 로 씁니다 — "
++            f"MATCH ({fabric_cypher.BASE_ALIAS}:{binding.get('table_name')}) … RETURN …"
++        )
++    if fabric_cypher._TRAILING_LIMIT.search(template):
++        raise SqlBindError("템플릿 끝에 LIMIT/SKIP 을 넣을 수 없습니다. 행 수 상한은 시스템이 자동으로 적용합니다.")
++    specs = _spec_index(parameters)
++    placeholders = set(_PLACEHOLDER_PATTERN.findall(template))
++    unknown = placeholders - set(specs) - {BASE_FILTER_MARKER}
++    if unknown:
++        raise SqlBindError(f"선언되지 않은 파라미터가 템플릿에 있습니다: {', '.join(sorted(unknown))}")
++    if (binding.get("base_conditions") or []) and BASE_FILTER_MARKER not in placeholders:
++        raise SqlBindError(
++            "이 클래스에는 기본 조회조건이 있으므로 템플릿의 WHERE 절에 {{__base_filter__}} 마커를 넣어야 합니다 "
++            f"(바인딩된 노드의 변수 이름은 {fabric_cypher.BASE_ALIAS})."
++        )
++    fabric_cypher.precheck(_PLACEHOLDER_PATTERN.sub("0", template), SqlBindError)
++    fabric_cypher.check_scope(template, fabric_cypher.allowed_labels(binding), SqlBindError)
++
++
+ def bind_sql_template(
+     sql_template: str,
+     parameters: list[dict],
+@@ -463,15 +504,19 @@ def bind_sql_template(
+     limit: int = 0,
+     max_rows: int = 0,
+ ) -> str:
+-    """Render a behavior template into executable SQL.
++    """Render a behavior template into executable SQL — or Cypher, for a fabric binding.
+ 
+     The caller never controls LIMIT: the effective cap is the minimum of the
+     requested limit, the behavior's own `max_rows`, and `DATASOURCE_MAX_ROWS`.
+     """
+ 
++    from . import fabric_cypher
++
+     specs = _spec_index(parameters)
+     args = args or {}
+-    base_filter = compile_base_conditions(binding)
++    cypher = fabric_cypher.is_fabric_binding(binding) and fabric_cypher.is_cypher(sql_template or "")
++    base_filter = fabric_cypher.base_filter(binding) if cypher else compile_base_conditions(binding)
++    render = fabric_cypher.render_value if cypher else render_value
+ 
+     def substitute(match: re.Match) -> str:
+         name = match.group(1)
+@@ -481,15 +526,20 @@ def bind_sql_template(
+         if spec is None:
+             raise SqlBindError(f"선언되지 않은 파라미터입니다: {name}")
+         if name in args and args[name] is not None:
+-            return render_value(args[name], spec)
++            return render(args[name], spec)
+         if "default" in spec and spec.get("default") is not None:
+-            return render_value(spec["default"], spec)
++            return render(spec["default"], spec)
+         if spec.get("required", True):
+             raise SqlBindError(f"필수 파라미터 값이 없습니다: {name}")
+         raise SqlBindError(f"파라미터 '{name}'의 값 또는 기본값이 필요합니다.")
+ 
+     sql = _PLACEHOLDER_PATTERN.sub(substitute, sql_template or "")
+ 
++    if cypher:
++        fabric_cypher.check_scope(sql, fabric_cypher.allowed_labels(binding), SqlBindError)
++        fabric_cypher.precheck(sql, SqlBindError)
++        return f"{sql.rstrip().rstrip(';')} LIMIT {effective_limit(limit, max_rows)}"
++
+     # Re-check scope at bind time: the binding may have been narrowed after the
+     # behavior was created.
+     _check_table_scope(sql, binding)
+@@ -549,6 +599,23 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
+             "sql": sql,
+         }
+ 
++    from . import fabric_cypher
++
++    graph = fabric_cypher.graph_of(datasource)
++    if graph:
++        query = sql
++        if not fabric_cypher.is_cypher(sql):
++            # SQL that Studio generated for a bound table (entity_fetch, entity resolution …)
++            try:
++                query = fabric_cypher.sql_to_cypher(sql)
++            except ValueError as exc:
++                return {
++                    "status": "error",
++                    "error": f"데이터 패브릭 클래스는 Cypher 로 조회합니다 — 이 SQL 은 옮길 수 없습니다: {exc}",
++                    "columns": [], "rows": [], "row_count": 0, "sql": sql,
++                }
++        return fabric_cypher.run(query, graph, max_seconds)
++
+     timeout_seconds = max_seconds or settings.text2sql_timeout_seconds
+     payload = {
+         "sql": sql,
+@@ -639,9 +706,14 @@ def prepare_adhoc_sql(sql: str, limit: int = 0) -> str:
+     entire table into a context window.
+     """
+ 
++    from . import fabric_cypher
++
+     text = (sql or "").strip().rstrip(";").strip()
+     _precheck_sql(text)
+-    if re.search(r"\bLIMIT\b", text, re.IGNORECASE):
++    limited = fabric_cypher._TRAILING_LIMIT.search(text) if fabric_cypher.is_cypher(text) else re.search(
++        r"\bLIMIT\b", text, re.IGNORECASE
++    )
++    if limited:
+         raise SqlBindError(
+             "SQL에 LIMIT을 직접 쓰지 마세요. 행 수 상한은 limit 인자로 전달하면 "
+             "시스템이 적용합니다."
+@@ -721,7 +793,24 @@ def prepare_scoped_adhoc_sql(sql: str, bindings: list[dict], limit: int = 0) ->
+             "SQL 조회를 사용할 수 있습니다."
+         )
+ 
++    from . import fabric_cypher
++
+     text = (sql or "").strip().rstrip(";").strip()
++    if fabric_cypher.is_cypher(text):
++        # Cypher reaches only the labels of fabric bindings, and all of them in one graph
++        fabric = [b for b in bindings if fabric_cypher.is_fabric_binding(b)]
++        labels = set().union(*(fabric_cypher.allowed_labels(b) for b in fabric)) if fabric else set()
++        if not labels:
++            raise SqlBindError("Cypher 로 조회할 수 있는 클래스가 없습니다 — 데이터 패브릭(fabric:<그래프>)에 바인딩된 클래스가 없습니다.")
++        fabric_cypher.precheck(text, SqlBindError)
++        fabric_cypher.check_scope(text, labels, SqlBindError)
++        used = fabric_cypher.labels_in(text)
++        graphs = {b["datasource"] for b in fabric if fabric_cypher.allowed_labels(b) & used} or {fabric[0]["datasource"]}
++        if len(graphs) > 1:
++            raise SqlBindError(f"한 Cypher 질의는 한 그래프만 읽습니다: {', '.join(sorted(graphs))}")
++        if fabric_cypher._TRAILING_LIMIT.search(text):
++            raise SqlBindError("LIMIT 을 직접 쓰지 마세요. 행 수 상한은 limit 인자로 전달하면 시스템이 적용합니다.")
++        return f"{text} LIMIT {effective_limit(limit)}", graphs.pop()
+     _precheck_sql(text)
+     if re.search(r"\bLIMIT\b", text, re.IGNORECASE):
+         raise SqlBindError(
+diff --git a/backend/src/modules/ontology/fabric_cypher.py b/backend/src/modules/ontology/fabric_cypher.py
+new file mode 100644
+index 0000000..f44cd42
+--- /dev/null
++++ b/backend/src/modules/ontology/fabric_cypher.py
+@@ -0,0 +1,430 @@
++"""Virtual classes over the Ontological data fabric — Cypher where the rest of the module speaks SQL.
++
++A class bound to ``datasource = "fabric:<graph>"`` and ``table = <Label>`` reads a *virtual node*
++of that graph: the fabric maps a source table onto a node type, and Cypher over it is compiled to
++SQL against the source inside Ontological. Nothing here sends SQL text anywhere (the layering rule
++of the Lite package: Studio speaks Bolt and fabric statements only).
++
++`datasource_exec` dispatches here when a binding or a datasource name is a fabric one, so its
++callers — behaviors, previews, entity_fetch, entity resolution, quality checks — do not branch:
++
++- A behavior template on a fabric binding is **Cypher**, with the same ``{{param}}`` placeholders
++  and the same typed rendering (values become Cypher literals, never spliced text).
++- SQL that Studio *generates* for a bound table (``SELECT cols FROM <table> WHERE …``) is
++  translated by :func:`sql_to_cypher` — a narrow subset: one table, simple predicates.
++"""
++
++from __future__ import annotations
++
++import logging
++import re
++import time
++from typing import Any
++
++logger = logging.getLogger(__name__)
++
++FABRIC_PREFIX = "fabric:"
++#: what the bound label is called inside a template that uses ``{{__base_filter__}}``
++BASE_ALIAS = "n"
++
++_FORBIDDEN = re.compile(
++    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|FOREACH|CALL|USE|LOAD)\b", re.IGNORECASE
++)
++_STRING = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
++_NODE_LABEL = re.compile(r"\(\s*[A-Za-z_][A-Za-z0-9_]*?\s*:\s*`?([A-Za-z_][A-Za-z0-9_]*)`?|\(\s*:\s*`?([A-Za-z_][A-Za-z0-9_]*)`?")
++_CYPHER_HEAD = re.compile(r"^\s*(MATCH|OPTIONAL\s+MATCH|UNWIND|RETURN|WITH\s+(?![A-Za-z_][A-Za-z0-9_]*\s+AS\s*\())", re.IGNORECASE)
++_TRAILING_LIMIT = re.compile(r"\b(LIMIT|SKIP)\s+(\d+|\$\w+|\{\{[^}]*\}\})\s*$", re.IGNORECASE)
++
++
++def graph_of(datasource: str | None) -> str | None:
++    """`fabric:telecom` → `telecom`; anything else → None."""
++
++    text = str(datasource or "")
++    if text.startswith(FABRIC_PREFIX):
++        graph = text[len(FABRIC_PREFIX):].strip()
++        return graph or None
++    return None
++
++
++def is_fabric_binding(binding: dict | None) -> bool:
++    return bool(binding) and graph_of(binding.get("datasource")) is not None
++
++
++def is_cypher(text: str) -> bool:
++    """A query that reads like Cypher (MATCH/UNWIND/RETURN…, or WITH that is not a SQL CTE)."""
++
++    body = _STRING.sub("''", text or "")
++    return bool(_CYPHER_HEAD.match(body)) and re.search(r"\bRETURN\b", body, re.IGNORECASE) is not None
++
++
++def _blank_strings(text: str) -> str:
++    return _STRING.sub("''", text or "")
++
++
++def labels_in(query: str) -> set[str]:
++    """Node labels named in patterns — `(x:Label)`, `(:Label)`."""
++
++    found = set()
++    for a, b in _NODE_LABEL.findall(_blank_strings(query)):
++        found.add(a or b)
++    return found
++
++
++def allowed_labels(binding: dict) -> set[str]:
++    names = {str(binding.get("table_name") or "").strip()}
++    for extra in binding.get("extra_tables") or []:
++        names.add(str(extra.get("table") if isinstance(extra, dict) else extra).strip())
++    return {n for n in names if n}
++
++
++def precheck(query: str, error) -> None:
++    """Read-only, one statement, no comments — the Cypher counterpart of `_precheck_sql`."""
++
++    text = (query or "").strip()
++    if not text:
++        raise error("Cypher 질의가 비어 있습니다.")
++    body = _blank_strings(text)
++    if ";" in body.rstrip().rstrip(";"):
++        raise error("여러 문장을 한 번에 실행할 수 없습니다(세미콜론).")
++    if "//" in body or "/*" in body:
++        raise error("Cypher 주석(// 또는 /* */)은 사용할 수 없습니다.")
++    hit = _FORBIDDEN.search(body)
++    if hit:
++        raise error(f"조회 이외의 Cypher 절은 실행할 수 없습니다: {hit.group(1).upper()}")
++    if not re.search(r"\bRETURN\b", body, re.IGNORECASE):
++        raise error("Cypher 질의는 RETURN 으로 결과를 내야 합니다.")
++    # The engine groups wrongly when a RETURN/WITH alias reuses a pattern variable
++    # (`MATCH (n) RETURN count(*) AS n`), so such a query is refused, not answered wrongly.
++    variables = set(re.findall(r"[(\[]\s*([A-Za-z_]\w*)\s*[:)\]{]", body))
++    shadow = sorted({a for a in re.findall(r"\bAS\s+([A-Za-z_]\w*)", body, re.IGNORECASE)
++                     if a in variables and not re.search(rf"\b{a}\s+AS\s+{a}\b", body)})
++    if shadow:
++        raise error(f"별칭이 패턴 변수와 같습니다: {', '.join(shadow)} — 다른 이름을 쓰세요 (예: count(*) AS cnt).")
++
++
++def check_scope(query: str, labels: set[str], error) -> None:
++    if not labels:
++        return
++    stray = labels_in(query) - labels
++    if stray:
++        raise error(
++            f"바인딩에 선언되지 않은 노드 라벨을 참조합니다: {', '.join(sorted(stray))}. "
++            f"허용 라벨: {', '.join(sorted(labels))}"
++        )
++
++
++# ---------------------------------------------------------------------------
++# Values — the SQL renderers validate; this only changes the spelling
++# ---------------------------------------------------------------------------
++
++def render_value(value: Any, spec: dict) -> str:
++    """One value as a Cypher literal, by declared type (same rules as `datasource_exec.render_value`)."""
++
++    from . import datasource_exec as dx
++
++    kind = str(spec.get("type") or "string").strip().lower()
++    if value is None:
++        raise dx.SqlBindError(f"파라미터 '{spec.get('name')}'의 값이 없습니다.")
++    if kind in {"string_list", "integer_list"}:
++        if isinstance(value, str):
++            raise dx.SqlBindError(f"목록 파라미터 '{spec.get('name')}'에는 배열을 전달해야 합니다.")
++        items = list(value)
++        if not items:
++            raise dx.SqlBindError(f"목록 파라미터 '{spec.get('name')}'가 비어 있습니다.")
++        element = {**spec, "type": "integer" if kind == "integer_list" else "string"}
++        return "[" + ", ".join(render_value(item, element) for item in items) + "]"
++    if kind == "escaped_string":
++        dx._render_escaped_string(value, spec)  # validation only
++        return "'" + str(value).replace("'", "\\'") + "'"
++    rendered = dx.render_value(value, spec)
++    if kind == "boolean":
++        return rendered.lower()
++    if kind == "date":
++        return f"date({rendered})"
++    if kind == "datetime":
++        return f"datetime({rendered})"
++    return rendered
++
++
++def base_filter(binding: dict) -> str:
++    """A binding's always-on conditions, on the bound node `n`."""
++
++    from . import datasource_exec as dx
++
++    parts: list[str] = []
++    for condition in binding.get("base_conditions") or []:
++        column = str(condition.get("column") or "").strip()
++        if not dx._IDENTIFIER_PATTERN.match(column):
++            raise dx.SqlBindError(f"조회조건의 컬럼명이 올바르지 않습니다: {column!r}")
++        op = str(condition.get("op") or "=").strip().upper()
++        prop = f"{BASE_ALIAS}.{column}"
++        spec = {"name": f"base:{column}", "type": condition.get("value_type") or "string",
++                "max_length": condition.get("max_length"), "enum": condition.get("enum")}
++        value = condition.get("value")
++        if op in {"IS NULL", "IS NOT NULL"}:
++            parts.append(f"{prop} {op}")
++        elif op in {"IN", "NOT IN"}:
++            list_type = "integer_list" if spec["type"] in {"integer", "integer_list"} else "string_list"
++            rendered = render_value(value, {**spec, "type": list_type})
++            parts.append(f"{'NOT ' if op == 'NOT IN' else ''}{prop} IN {rendered}")
++        elif op == "BETWEEN":
++            low, high = value
++            parts.append(f"({prop} >= {render_value(low, spec)} AND {prop} <= {render_value(high, spec)})")
++        elif op in {"LIKE", "NOT LIKE"}:
++            parts.append(("NOT " if op == "NOT LIKE" else "") + _like(prop, render_value(value, spec)))
++        elif op in {"=", "!=", "<>", ">", ">=", "<", "<="}:
++            parts.append(f"{prop} {'<>' if op == '!=' else op} {render_value(value, spec)}")
++        else:
++            raise dx.SqlBindError(f"허용되지 않은 조회조건 연산자입니다: {op}")
++    return " AND ".join(parts) if parts else "true"
++
++
++def _like(subject: str, quoted: str) -> str:
++    """SQL LIKE with only leading/trailing % → CONTAINS / STARTS WITH / ENDS WITH / =."""
++
++    inner = quoted[1:-1]
++    lead, trail = inner.startswith("%"), inner.endswith("%") and len(inner) > 1
++    core = inner.strip("%")
++    if "%" in core or "_" in core:
++        # `_` is a wildcard in LIKE; Cypher has regex, but a literal underscore is far more common
++        core_lit = "'" + core + "'"
++        return f"{subject} CONTAINS {core_lit}" if lead and trail else f"{subject} = {core_lit}"
++    lit = "'" + core + "'"
++    if lead and trail:
++        return f"{subject} CONTAINS {lit}"
++    if trail:
++        return f"{subject} STARTS WITH {lit}"
++    if lead:
++        return f"{subject} ENDS WITH {lit}"
++    return f"{subject} = {lit}"
++
++
++# ---------------------------------------------------------------------------
++# Generated SQL → Cypher
++# ---------------------------------------------------------------------------
++
++_SELECT = re.compile(
++    r"^\s*SELECT\s+(?P<distinct>DISTINCT\s+)?(?P<cols>.+?)\s+FROM\s+(?P<table>[`\"\w.]+)"
++    r"(?:\s+(?:AS\s+)?(?P<alias>(?!WHERE\b|ORDER\b|LIMIT\b|GROUP\b)[A-Za-z_]\w*))?"
++    r"(?:\s+WHERE\s+(?P<where>.+?))?(?:\s+ORDER\s+BY\s+(?P<order>.+?))?(?:\s+LIMIT\s+(?P<limit>\d+))?\s*;?\s*$",
++    re.IGNORECASE | re.DOTALL,
++)
++_TOKEN = re.compile(
++    r"\s*(?:(?P<str>'(?:''|[^'])*')|(?P<num>\d+(?:\.\d+)?)|(?P<op><>|!=|>=|<=|=|<|>|\(|\)|,|\*)"
++    r"|(?P<word>[`\"]?[A-Za-z_\uac00-\ud7a3][\w\uac00-\ud7a3]*[`\"]?(?:\.[`\"]?[A-Za-z_]\w*[`\"]?)?))",
++    re.UNICODE,
++)
++_SQL_WORDS = {"AND", "OR", "NOT", "IS", "NULL", "IN", "LIKE", "BETWEEN", "TRUE", "FALSE", "ASC", "DESC"}
++_SQL_FUNCS = {"LOWER": "toLower", "UPPER": "toUpper", "TRIM": "trim", "COALESCE": "coalesce"}
++
++
++def _tokens(text: str) -> list[tuple[str, str]]:
++    out, pos = [], 0
++    while pos < len(text):
++        m = _TOKEN.match(text, pos)
++        if not m or m.end() == pos:
++            if text[pos:].strip():
++                raise ValueError(f"cannot translate near {text[pos:pos + 20]!r}")
++            break
++        kind = next(k for k, v in m.groupdict().items() if v is not None)
++        out.append((kind, m.group(kind)))
++        pos = m.end()
++    return out
++
++
++def _cypher_string(sql_literal: str) -> str:
++    return "'" + sql_literal[1:-1].replace("''", "'").replace("\\", "\\\\").replace("'", "\\'") + "'"
++
++
++def _expr(tokens: list[tuple[str, str]], alias: str) -> str:
++    """WHERE / ORDER BY tokens → Cypher, columns on `alias`.
++
++    Output is a list of *operands and operators*; a function call `toLower(n.x)` is folded into
++    one operand when its `)` arrives, so LIKE can take the operand before it whole.
++    """
++
++    out: list[str] = []
++    stack: list[int] = []  # positions of open parens in `out`
++    i = 0
++    while i < len(tokens):
++        kind, val = tokens[i]
++        up = val.upper()
++        if kind == "str":
++            out.append(_cypher_string(val))
++        elif kind == "num":
++            out.append(val)
++        elif val == "(":
++            stack.append(len(out))
++            out.append("(")
++        elif val == ")":
++            start = stack.pop()
++            inner = " ".join(out[start + 1:])
++            fn = out[start - 1] if start > 0 and out[start - 1] in _SQL_FUNCS.values() else None
++            del out[(start - 1 if fn else start):]
++            out.append(f"{fn}({inner})" if fn else f"({inner})")
++        elif kind == "op":
++            out.append({"!=": "<>"}.get(val, val))
++        elif up in _SQL_FUNCS and i + 1 < len(tokens) and tokens[i + 1][1] == "(":
++            out.append(_SQL_FUNCS[up])
++        elif up == "LIKE" or (up == "NOT" and i + 1 < len(tokens) and tokens[i + 1][1].upper() == "LIKE"):
++            negate = up == "NOT"
++            j = i + (2 if negate else 1)
++            if tokens[j][0] == "str":
++                pat, fn, j = tokens[j][1], None, j + 1
++            elif tokens[j][1].upper() in {"LOWER", "UPPER"} and tokens[j + 1][1] == "(" and tokens[j + 2][0] == "str":
++                pat, fn, j = tokens[j + 2][1], _SQL_FUNCS[tokens[j][1].upper()], j + 4
++            else:
++                raise ValueError("LIKE needs a string pattern")
++            subject = out.pop()
++            # LOWER('%X%') is a constant: fold it here rather than wrap the pattern
++            pat = pat.lower() if fn == "toLower" else pat.upper() if fn == "toUpper" else pat
++            out.append(("NOT " if negate else "") + _like(subject, _cypher_string(pat)))
++            i = j
++            continue
++        elif up == "IN" and i + 1 < len(tokens) and tokens[i + 1][1] == "(":
++            j = i + 2
++            items: list[str] = []
++            while tokens[j][1] != ")":
++                if tokens[j][1] != ",":
++                    items.append(_cypher_string(tokens[j][1]) if tokens[j][0] == "str" else tokens[j][1])
++                j += 1
++            out.append("IN [" + ", ".join(items) + "]")
++            i = j + 1
++            continue
++        elif up in _SQL_WORDS:
++            out.append(up.lower() if up in {"TRUE", "FALSE"} else up)
++        elif kind == "word":
++            name = val.split(".")[-1].strip('`"')
++            out.append(f"{alias}.{name}")
++        else:
++            raise ValueError(f"cannot translate {val!r}")
++        i += 1
++    if stack:
++        raise ValueError("unbalanced parentheses")
++    return " ".join(out).replace(" , ", ", ")
++
++
++def sql_to_cypher(sql: str, labels: set[str] | None = None) -> str:
++    """`SELECT a, b FROM T WHERE … ORDER BY … LIMIT n` over one bound table → Cypher on label T.
++
++    Only what Studio itself generates for a bound class is covered: one table, column lists or
++    `*` / `count(*)`, comparison, AND/OR/NOT, IN (…), IS [NOT] NULL, LIKE with `%` at the ends,
++    LOWER/UPPER/TRIM/COALESCE. Anything else raises ValueError — write Cypher instead.
++    """
++
++    m = _SELECT.match((sql or "").strip())
++    if not m:
++        raise ValueError("only `SELECT … FROM <one table> [WHERE …] [ORDER BY …] [LIMIT n]` translates to Cypher")
++    label = m.group("table").split(".")[-1].strip('`"')
++    if labels is not None and label not in labels:
++        raise ValueError(f"'{label}' is not a bound label ({', '.join(sorted(labels))})")
++    alias = BASE_ALIAS
++    cols = m.group("cols").strip()
++    distinct = "DISTINCT " if m.group("distinct") else ""
++    if cols == "*":
++        ret = alias
++    elif re.fullmatch(r"count\s*\(\s*\*\s*\)(?:\s+AS\s+(\w+))?", cols, re.IGNORECASE):
++        name = re.fullmatch(r"count\s*\(\s*\*\s*\)(?:\s+AS\s+(\w+))?", cols, re.IGNORECASE).group(1) or "count"
++        ret = f"count(*) AS {name}"
++    else:
++        items = []
++        for part in [c.strip() for c in cols.split(",")]:
++            pm = re.fullmatch(r"[`\"]?(\w+)[`\"]?(?:\.[`\"]?(\w+)[`\"]?)?(?:\s+AS\s+[`\"]?(\w+)[`\"]?)?", part, re.IGNORECASE)
++            if not pm:
++                raise ValueError(f"cannot translate select item {part!r}")
++            col = pm.group(2) or pm.group(1)
++            items.append(f"{alias}.{col} AS {pm.group(3) or col}")
++        ret = ", ".join(items)
++    query = f"MATCH ({alias}:{label})"
++    if m.group("where"):
++        query += " WHERE " + _expr(_tokens(m.group("where")), alias)
++    query += f" RETURN {distinct}{ret}"
++    if m.group("order"):
++        query += " ORDER BY " + _expr(_tokens(m.group("order")), alias)
++    if m.group("limit"):
++        query += f" LIMIT {m.group('limit')}"
++    return query
++
++
++# ---------------------------------------------------------------------------
++# Execution
++# ---------------------------------------------------------------------------
++
++def _plain(value: Any) -> Any:
++    from neo4j.graph import Node, Relationship
++
++    if isinstance(value, (Node, Relationship)):
++        return {k: _plain(v) for k, v in dict(value).items() if k not in {"_id", "_type"}}
++    if isinstance(value, dict):
++        return {k: _plain(v) for k, v in value.items()}
++    if isinstance(value, (list, tuple)):
++        return [_plain(v) for v in value]
++    if hasattr(value, "iso_format"):
++        return value.iso_format()
++    if type(value).__module__.startswith("neo4j.time"):
++        return str(value)
++    return value
++
++
++def run(query: str, graph: str, max_seconds: int = 0) -> dict:
++    """Run a read-only Cypher query on a fabric graph; the result has `run_direct_sql`'s shape."""
++
++    from neo4j import READ_ACCESS, Query
++
++    from ...shared.kernel.settings import get_settings
++    from .tools import get_driver
++
++    settings = get_settings()
++    timeout = float(max_seconds or settings.text2sql_timeout_seconds or 60)
++    started = time.time()
++    try:
++        with get_driver().session(database=graph, default_access_mode=READ_ACCESS) as session:
++            result = session.run(Query(query, timeout=timeout))
++            columns = list(result.keys())
++            rows = [{k: _plain(record[k]) for k in columns} for record in result]
++    except Exception as exc:  # noqa: BLE001 — the engine's message is the useful part
++        message = getattr(exc, "message", None) or str(exc)
++        logger.info("fabric cypher on %s failed: %s — %s", graph, message, query)
++        return {"status": "error", "error": message, "columns": [], "rows": [], "row_count": 0, "sql": query}
++    # `RETURN n` (one bare variable) reads like `SELECT *`: the node's properties are the columns
++    if len(columns) == 1 and rows and all(isinstance(r[columns[0]], dict) for r in rows) and re.search(
++        r"\bRETURN\s+(?:DISTINCT\s+)?[A-Za-z_]\w*\s*(?:ORDER\b|SKIP\b|LIMIT\b|$)", _blank_strings(query), re.IGNORECASE
++    ):
++        flat = [r[columns[0]] for r in rows]
++        columns = list(dict.fromkeys(k for r in flat for k in r))
++        rows = [{c: r.get(c) for c in columns} for r in flat]
++    elapsed = int((time.time() - started) * 1000)
++    logger.info("fabric cypher on %s returned %d rows: %s", graph, len(rows), query)
++    return {
++        "status": "ok",
++        "columns": columns,
++        "rows": rows,
++        "row_count": len(rows),
++        "elapsed_ms": elapsed,
++        "truncated": len(rows) >= settings.datasource_max_rows,
++        "sql": query,
++    }
++
++
++def label_columns(graph: str, label: str) -> list[dict]:
++    """Properties of a virtual node, from one row (the fabric declares them; a row shows them)."""
++
++    out = run(f"MATCH (n:{label}) RETURN n LIMIT 1", graph, 20)
++    if out.get("status") != "ok":
++        raise RuntimeError(out.get("error"))
++    if not out["rows"]:
++        return []
++    row = out["rows"][0]
++    def kind(v: Any) -> str:
++        if isinstance(v, bool):
++            return "bool"
++        if isinstance(v, int):
++            return "integer"
++        if isinstance(v, float):
++            return "float"
++        if isinstance(v, (list, dict)):
++            return "jsonb"
++        if isinstance(v, str) and re.match(r"^\d{4}-\d{2}-\d{2}", v):
++            return "timestamp" if "T" in v else "date"
++        return "text"
++    return [{"name": k, "type": kind(v), "nullable": True} for k, v in row.items()]
+diff --git a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+index b65a7ec..bed8d3e 100644
+--- a/backend/src/modules/ontology/publish.py
++++ b/backend/src/modules/ontology/publish.py
+@@ -411,7 +411,7 @@ def _write_registry(
+                     "schema_id": schema_id,
+                     "class_name": name,
+                     "behavior_name": behavior.get("behavior_name") or "",
+-                    "behavior_type": BEHAVIOR_TYPE_SQL,
++                    "behavior_type": behavior.get("behavior_type") or BEHAVIOR_TYPE_SQL,
+                     "description": behavior.get("description") or "",
+                     "parameters": _json(behavior.get("parameters")),
+                     "sql_template": behavior.get("sql_template") or "",
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 772e415..fb4d08f 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -1034,7 +1034,18 @@ def datasource_list() -> str:
+     result = datafabric_client.safe_call(datafabric_client.list_datasources)
+     if isinstance(result, dict):
+         return json.dumps(result, ensure_ascii=False)
+-    return json.dumps({"datasources": result, "count": len(result)}, ensure_ascii=False)
++    fabric = datafabric_client.fabric_graphs()
++    return json.dumps(
++        {
++            "datasources": result,
++            "count": len(result),
++            # virtual nodes of the data fabric: bind a class with datasource="fabric:<graph>",
++            # table="<label>"; its behaviors are then Cypher (MATCH (n:<label>) … RETURN …)
++            **({"fabric": fabric, "fabric_note": "가상 노드에 바인딩하려면 datasource=\"fabric:<그래프>\", "
++                "table=\"<라벨>\". behavior 는 Cypher 템플릿으로 쓴다."} if fabric else {}),
++        },
++        ensure_ascii=False,
++    )
+ 
+ 
+ def datasource_describe(datasource: str, schema: str = "", table: str = "") -> str:
+@@ -1047,11 +1058,30 @@ def datasource_describe(datasource: str, schema: str = "", table: str = "") -> s
+     One tool rather than three keeps the build agent's tool list small.
+     """
+ 
+-    from . import datafabric_client
++    from . import datafabric_client, fabric_cypher
+ 
+     if not datasource:
+         return json.dumps({"error": "datasource 이름이 필요합니다."}, ensure_ascii=False)
+ 
++    graph = fabric_cypher.graph_of(datasource)
++    if graph:
++        # fabric:<graph> — its "tables" are virtual node labels
++        if not table:
++            labels = next((g["labels"] for g in datafabric_client.fabric_graphs() if g["graph"] == graph), [])
++            return json.dumps({"datasource": datasource, "labels": labels, "count": len(labels)}, ensure_ascii=False)
++        try:
++            columns = fabric_cypher.label_columns(graph, table)
++        except Exception as exc:  # noqa: BLE001
++            return json.dumps({"error": str(exc)}, ensure_ascii=False)
++        sample = fabric_cypher.run(f"MATCH (n:{table}) RETURN n LIMIT {_SAMPLE_ROW_LIMIT}", graph, 20)
++        rows = [{k: _truncate_cell(v) for k, v in r.items()} for r in sample.get("rows") or []]
++        return json.dumps(
++            {"datasource": datasource, "table": table, "columns": columns, "sample_rows": rows,
++             "sample_row_count": len(rows),
++             "query_hint": f"MATCH (n:{table}) WHERE n.<속성> = {{{{param}}}} RETURN n.<속성> AS …"},
++            ensure_ascii=False, default=str,
++        )
++
+     if table:
+         columns = datafabric_client.safe_call(
+             datafabric_client.list_columns, datasource, table, schema
+@@ -1279,12 +1309,20 @@ def class_bind_datasource(
+         # outage must not block binding — it just downgrades confidence.
+         catalog_verified = False
+         columns_by_name: dict[str, dict] = {}
++        from . import fabric_cypher
++
+         try:
+-            columns = datafabric_client.list_columns(datasource, table, source_schema)
++            if fabric_cypher.graph_of(datasource):
++                # a virtual node: its properties are the columns
++                columns = fabric_cypher.label_columns(fabric_cypher.graph_of(datasource), table)
++            else:
++                columns = datafabric_client.list_columns(datasource, table, source_schema)
+             columns_by_name = {column["name"]: column for column in columns}
+             catalog_verified = bool(columns_by_name)
+         except datafabric_client.CatalogUnavailable:
+             catalog_verified = False
++        except RuntimeError as exc:
++            return json.dumps({"error": f"가상 노드 '{table}' 를 읽지 못했습니다: {exc}"}, ensure_ascii=False)
+ 
+         if catalog_verified:
+             unknown = sorted(
+@@ -1496,7 +1534,7 @@ def behavior_create(
+     """
+ 
+     from ..agent_session.session_store import mark_behavior_verified, upsert_class_behavior
+-    from . import datasource_exec
++    from . import datasource_exec, fabric_cypher
+ 
+     try:
+         if not _BEHAVIOR_NAME_PATTERN.match(behavior_name or ""):
+@@ -1560,6 +1598,7 @@ def behavior_create(
+             result_kind=result_kind or "rows",
+             max_rows=max_rows,
+             golden_question=golden_question,
++            behavior_type="cypher" if fabric_cypher.is_fabric_binding(binding) else "sql",
+         )
+         if smoke_status == "passed":
+             mark_behavior_verified(binding["schema_id"], class_name, behavior_name, 0)
+diff --git a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+index ac59975..b132e56 100644
+--- a/backend/src/modules/ontology_runtime/graph_schema.py
++++ b/backend/src/modules/ontology_runtime/graph_schema.py
+@@ -477,9 +477,10 @@ def get_binding(class_name: str, schema_name: str | None = None) -> dict | None:
+     for item in row.get("behaviors") or []:
+         if not isinstance(item, dict) or not item.get("name"):
+             continue
+-        # 판별자가 없는 옛 발행물은 SQL 이다 (계약 §1). 키네틱 액션은 `HAS_ACTION` 으로 따로
+-        # 매달려 이 경로에 오지 않지만, 혹시 섞여 들어와도 SQL 로 실행하지 않는다.
+-        if (item.get("behavior_type") or "sql") != "sql":
++        # 판별자가 없는 옛 발행물은 SQL 이다 (계약 §1). 패브릭 바인딩의 behavior 는 Cypher
++        # 템플릿이다. 키네틱 액션은 `HAS_ACTION` 으로 따로 매달려 이 경로에 오지 않지만,
++        # 혹시 섞여 들어와도 실행하지 않는다.
++        if (item.get("behavior_type") or "sql") not in ("sql", "cypher"):
+             continue
+         behaviors.append({
+             "name": item.get("name"),
+@@ -490,6 +491,7 @@ def get_binding(class_name: str, schema_name: str | None = None) -> dict | None:
+             "result_kind": item.get("result_kind") or "rows",
+             "max_rows": int(item.get("max_rows") or 200),
+             "golden_question": item.get("golden_question") or "",
++            "behavior_type": item.get("behavior_type") or "sql",
+         })
+ 
+     return {
+diff --git a/backend/src/modules/quality/expectations.py b/backend/src/modules/quality/expectations.py
+index 43b639b..9cff1b1 100644
+--- a/backend/src/modules/quality/expectations.py
++++ b/backend/src/modules/quality/expectations.py
+@@ -193,6 +193,40 @@ def compile_sql(rule: dict, table: str) -> str:
+     return f"SELECT COUNT(*) AS total, {bad} AS bad FROM {tbl}"
+ 
+ 
++def compile_cypher(rule: dict, label: str) -> str:
++    """`compile_sql` 의 패브릭판 — 가상 노드 라벨 위 `RETURN total, bad` 집계 Cypher.
++    fk 의 ref.table 은 참조되는 라벨이다."""
++
++    rule = validate_rule(rule)
++    col = f"s.{_ident(rule['column'])}"
++    lbl = _ident(label)
++    kind = rule["type"]
++    if kind == "not_null":
++        bad = f"count(*) - count({col})"
++    elif kind == "between":
++        conds = []
++        if rule.get("min") is not None:
++            conds.append(f"{col} < {_literal(rule['min'])}")
++        if rule.get("max") is not None:
++            conds.append(f"{col} > {_literal(rule['max'])}")
++        bad = f"sum(CASE WHEN {' OR '.join(conds)} THEN 1 ELSE 0 END)"
++    elif kind == "unique":
++        bad = f"count({col}) - count(DISTINCT {col})"
++    elif kind == "in_set":
++        values = ", ".join(_literal(v) for v in rule["values"])
++        bad = f"sum(CASE WHEN {col} IS NOT NULL AND NOT {col} IN [{values}] THEN 1 ELSE 0 END)"
++    else:
++        ref = rule.get("ref") or {}
++        if not ref.get("table") or not ref.get("column"):
++            raise RuleError("원천 테이블의 fk 는 ref.table / ref.column 이 필요합니다")
++        rl, rc = _ident(ref["table"].split(".")[-1]), _ident(ref["column"])
++        # 참조 쪽이 여러 개 맞아도 행이 불지 않게 먼저 s 마다 센다.
++        return (f"MATCH (s:{lbl}) OPTIONAL MATCH (r:{rl}) WHERE r.{rc} = {col} "
++                f"WITH s, count(r) AS hits RETURN count(*) AS total, "
++                f"sum(CASE WHEN {col} IS NOT NULL AND hits = 0 THEN 1 ELSE 0 END) AS bad")
++    return f"MATCH (s:{lbl}) RETURN count(*) AS total, {bad} AS bad"
++
++
+ def evaluate_table(datasource: str, table: str, rules: list[dict], *,
+                    run_sql: Callable[[str, str], dict] | None = None) -> dict:
+     """바인딩된 원천 테이블을 집계 SQL 로 검사한다. 행 단위 격리는 하지 않는다 — 원천에서
+@@ -203,7 +237,8 @@ def evaluate_table(datasource: str, table: str, rules: list[dict], *,
+     results, blocked = [], False
+     for raw in rules:
+         rule = validate_rule(raw)
+-        sql = compile_sql(rule, table)
++        # 패브릭 바인딩(fabric:<그래프>)의 table 은 가상 노드 라벨이다.
++        sql = compile_cypher(rule, table) if datasource.startswith("fabric:") else compile_sql(rule, table)
+         out = run_sql(sql, datasource)
+         if out.get("status") != "ok" or not out.get("rows"):
+             results.append({**rule, "code": TYPES[rule["type"]], "passed": False,
