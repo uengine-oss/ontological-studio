@@ -1,7 +1,8 @@
 'use strict'
 // Ontological Studio — Electron main.
 // The services (PostgreSQL → Bolt → portal → Studio …) boot in runtime.js, shared with
-// server mode (src/server/index.js); this file adds the window, tabs, menu and tray.
+// server mode (src/server/index.js); this file adds the window, tabs, menu and tray — and, for
+// MCP, the projects that are not open: they run in the background when asked for (mcp-gateway.js).
 const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron')
 const fs = require('fs')
 const path = require('path')
@@ -9,6 +10,9 @@ const tabs = require('./tabs')
 const tray = require('./tray')
 const { createRuntime, runtimePaths, dataDirs } = require('./runtime')
 const { createProjects } = require('./projects')
+const { readUserEnv } = require('./services')
+const { PREFERRED } = require('./ports')
+const { createWorkers, createGateway } = require('./mcp-gateway')
 const lang = require('./lang')
 const { tr } = lang
 
@@ -82,6 +86,9 @@ function bootPages(js) {
 }
 
 function makeRuntime() {
+  // which project Studio's MCP serves, and where the others are (ontology_mcp/projects.py)
+  process.env.OG_PROJECT_ID = project.id
+  process.env.OG_PROJECTS_ROOT = userData
   return createRuntime({
     rt, dirs, log, sample: project.sample !== false,
     hooks: {
@@ -100,9 +107,55 @@ function makeRuntime() {
 let runtime = makeRuntime()
 let st = runtime.state
 
+// ── MCP reaches every project (mcp-gateway.js) ──
+// The app runs one project — the open one, on the app's ports. Studio's MCP forwards a call for
+// any other project to the gateway here, which runs that project in the background (the worker of
+// server mode: no window, ports and pid files of its own) and stops it again when nobody has
+// called it for a while. Settings, read at start from studio.env (the environment overrides):
+//   STUDIO_MCP_BACKGROUND_PROJECTS  how many run next to the open one — 2; each costs about 0.8 GB, 0: none
+//   STUDIO_PROJECT_IDLE_MINUTES     a background project stops after this long without a call — 30
+//   STUDIO_MCP_GATEWAY_PORT         the gateway's port — 27811; taken: a free one (<userData>/mcp-gateway.json)
+const conf = { ...readUserEnv(path.join(userData, 'studio.env')), ...process.env }
+const setting = (name, fallback) => { const n = Number(conf[name]); return conf[name] !== undefined && conf[name] !== '' && n >= 0 ? n : fallback }
+let switchingTo = null // the project a switch is moving to, until the app's runtime is that project's
+/** The projects the app runs itself, for the gateway: the open one, or both sides of a switch. */
+function openProjects() {
+  const mine = { id: project.id, name: project.name, open: true }
+  if (quitting) return [{ ...mine, phase: 'stopping' }]
+  if (switchingTo) return [{ ...mine, phase: 'stopping' }, ...(switchingTo.id === project.id ? [] : [{ id: switchingTo.id, name: switchingTo.name, phase: 'starting', open: true }])]
+  return [{ ...mine, phase: ['ready', 'error'].includes(st.phase) ? st.phase : 'starting', ports: st.ports, error: st.lastError }]
+}
+// The default project's folder is the app's own — its ports.json and run/ are the open project's,
+// whichever that is. In the background the default project keeps those two elsewhere.
+const backgroundDir = (id) => (id === projects.DEFAULT ? path.join(userData, 'mcp-background') : projects.dirOf(id))
+const appPorts = () => { try { return Object.values(JSON.parse(fs.readFileSync(path.join(userData, 'ports.json'), 'utf8'))) } catch { return [] } }
+const background = createWorkers({
+  userData, projects, log, script: path.join(__dirname, '..', 'server', 'worker.js'),
+  idleMs: setting('STUDIO_PROJECT_IDLE_MINUTES', 30) * 60000,
+  max: Math.floor(setting('STUDIO_MCP_BACKGROUND_PROJECTS', 2)),
+  open: openProjects,
+  workerOptions: (id) => ({
+    root: ROOT, resources: rt.resources, lang: lang.lang,
+    runDir: path.join(backgroundDir(id), 'run'), portsFile: path.join(backgroundDir(id), 'ports.json'),
+    // the open project's ports stay the app's, also while nothing listens on them (a project switch)
+    avoidPorts: [...new Set([...Object.values(PREFERRED), ...appPorts(), ...Object.values(st.ports || {}), gateway.port()])].filter(Boolean),
+  }),
+  // Electron's own binary as Node, like the portal (services.js). The worker writes its own
+  // <project>/logs/project.log; what it could not (a crash before that) lands there too.
+  forkOptions: (id) => {
+    const logDir = path.join(projects.dirOf(id), 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    const err = fs.openSync(path.join(logDir, 'project.log'), 'a')
+    setImmediate(() => fs.closeSync(err)) // the fork that follows has its own copy by then
+    return { execPath: process.execPath, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'ignore', err, 'ipc'], windowsHide: true }
+  },
+})
+const gateway = createGateway({ workers: background, projects, file: path.join(userData, 'mcp-gateway.json'), port: setting('STUDIO_MCP_GATEWAY_PORT', 27811) || 27811, fallback: true })
+
 function bootRuntime() {
   log(`프로젝트 ${project.name} (${project.id}) — ${dirs.userData}`)
-  return runtime.boot().catch(async (err) => {
+  // what a crashed run left of this project as a background one would still hold its data folder
+  return background.reap(project.id).then(() => runtime.boot()).catch(async (err) => {
     runtime.fail(err)
     tray.update()
     bootPages(`window.setError && setError(${JSON.stringify(String(err.message || err))}, ${JSON.stringify(dirs.logDir)})`)
@@ -124,17 +177,22 @@ async function switchProject(id) {
     log(`프로젝트 전환: ${project.id} → ${id}`)
     projects.setActive(id)
     tabs.reset(projectName(next))
-    await runtime.shutdown()
+    // MCP may be running the next project in the background: one PostgreSQL data folder cannot be
+    // opened twice, so that worker stops first (the gateway starts none for it from here on)
+    switchingTo = next
+    await Promise.all([runtime.shutdown(), background.release(id)])
     if (quitting) return false
     project = next
     dirs = dataDirs(projects.dirOf(id), userData)
     runtime = makeRuntime()
     st = runtime.state
+    switchingTo = null
     buildMenu()
     tray.update()
     bootRuntime()
     return true
   } finally {
+    switchingTo = null
     switchingProject = false
   }
 }
@@ -161,6 +219,7 @@ async function projectAction(op, arg = {}) {
       detail: `${p.name}\n\n${tr('이 프로젝트의 데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록이 모두 지워집니다. 되돌릴 수 없습니다.')}`,
     })
     if (response !== 0) return false
+    await background.release(p.id) // MCP may be running it in the background
     projects.remove(p.id)
     log(`프로젝트 삭제: ${p.name} (${p.id})`)
     buildMenu()
@@ -179,6 +238,8 @@ function createWindow() {
  */
 async function switchAgent(choice) {
   if (await runtime.switchAgent(choice)) {
+    // background projects read the agent when they start: the next call starts them with the new one
+    for (const w of [...background.workers.values()]) background.stop(w)
     for (const w of tabs.windows()) {
       for (const t of w.tabs) if (t.target.kind === 'studio') t.view.webContents.reload()
       w.win.webContents.executeJavaScript('typeof load === "function" && load()').catch(() => {})
@@ -282,7 +343,8 @@ let quitting = false
 function shutdown() {
   quitting = true
   tray.destroy()
-  return runtime.shutdown()
+  gateway.close()
+  return Promise.all([runtime.shutdown(), background.stopAll()])
 }
 
 app.on('second-instance', () => {
@@ -322,4 +384,9 @@ app.whenReady().then(() => {
     if (migrated) log(migrated)
     bootRuntime()
   })
+  gateway.listen()
+    .then((port) => log(`MCP 프로젝트 게이트웨이 http://127.0.0.1:${port}/projects/<id>/mcp — 열려 있지 않은 프로젝트는 백그라운드로 ${background.max}개까지`))
+    .catch((e) => log(`MCP 프로젝트 게이트웨이를 열지 못했습니다 (${e.code || e.message}) — MCP 의 project 지정은 열린 프로젝트에만 닿습니다.`))
+  // background projects a crashed run left running (the open one's: bootRuntime)
+  for (const p of projects.list().projects) if (p.id !== project.id) background.reap(p.id)
 })

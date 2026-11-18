@@ -139,7 +139,7 @@
 +
 +        Each project is a separate workspace — its own graph, ontologies, data sources and
 +        dashboards. Returns every project's `id`, `name`, `description`, whether it is
-+        `running` (a stopped one is started on first use in server mode), and which one this
++        `running` (a stopped one is started on first use — see `auto_start`), and which one this
 +        server serves itself (`current`, used when no `project` is given). Pass a project's
 +        `id` or `name` as the `project` argument of any other tool, or put `?project=<id>` on
 +        the MCP URL to make it the connection's default.
@@ -287,8 +287,8 @@
 +  (``?project=`` on the MCP URL or the ``X-OG-Project`` header), else this process's own
 +  project (the behaviour before projects, unchanged);
 +* the call for another project is **forwarded** over MCP to that project's own MCP process —
-+  through the server's loopback gateway (`src/server/index.js`, starts a stopped project and
-+  keeps it from idling out mid-call), or straight to its port when no gateway runs;
++  through the app's loopback gateway (`src/main/mcp-gateway.js`, desktop and server mode: starts a
++  stopped project, keeps it from idling out mid-call), or straight to its port when none runs;
 +* a forwarded call carries ``X-OG-Project-Forwarded: <id>``; the receiving process checks the
 +  id is its own and never forwards again (a stale port must not answer for another project).
 +
@@ -569,7 +569,7 @@
 +# ---------------------------------------------------------------------------
 +
 +def _gateway_base() -> str | None:
-+    """The server's loopback gateway (src/server/index.js writes mcp-gateway.json), if any."""
++    """The app's loopback gateway (src/main/mcp-gateway.js writes mcp-gateway.json), if any."""
 +
 +    root = projects_root()
 +    if root is None:
@@ -612,7 +612,7 @@
 +        r = httpx.get(f"{base}/projects", timeout=3)
 +        r.raise_for_status()
 +        return {w["id"]: w.get("phase", "") for w in r.json().get("workers", [])}
-+    except Exception:  # noqa: BLE001 - no gateway is a normal state (desktop)
++    except Exception:  # noqa: BLE001 - no gateway (the app could not open one, or is gone)
 +        return None
 +
 +
@@ -636,14 +636,14 @@
 +                project=p["id"],
 +            )
 +        except httpx.TransportError:
-+            pass  # the gateway file is stale (server gone): try the project's own port
++            pass  # the gateway file is stale (app or server gone): try the project's own port
 +    port = _project_mcp_port(p["id"])
 +    if port and _port_open(port):
 +        return f"http://127.0.0.1:{port}/mcp", None
 +    return None, error(
 +        "project_not_running",
-+        f"프로젝트 '{p['name']}' ({p['id']}) 가 실행 중이 아닙니다. 서버 모드에서는 자동으로 시작하지만, "
-+        "데스크톱 앱은 한 번에 한 프로젝트만 띄웁니다 — 앱에서 그 프로젝트로 전환한 뒤 다시 호출하세요.",
++        f"프로젝트 '{p['name']}' ({p['id']}) 가 실행 중이 아니고, 대신 띄워 줄 MCP 게이트웨이에도 닿지 않습니다 "
++        "(mcp-gateway.json). 앱을 다시 시작하거나 앱에서 그 프로젝트를 연 뒤 다시 호출하세요.",
 +        project=p["id"],
 +    )
 +

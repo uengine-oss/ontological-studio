@@ -109,21 +109,14 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
 - 특정 프로젝트로 띄우기: `ONTOLOGICAL_STUDIO_PROJECT=<id>`(녹화·시험).
 - **Studio MCP 의 프로젝트 지정**: 읽기 전용 MCP(:27810 `/mcp`) 툴 8개가 선택 인자 `project`(id 또는 이름)를 받고, 연결 기본값은
   `?project=<id>` 또는 헤더 `X-OG-Project` 로 준다. 우선순위는 툴 인자 > 연결 기본값 > 그 MCP 의 프로젝트(기존 동작)이고, 주지 않으면 결과가 예전과 같다.
-  다른 프로젝트 호출은 서버 모드의 MCP 게이트웨이(`127.0.0.1:27811`, `STUDIO_MCP_GATEWAY_PORT`)가 그 프로젝트 워커를 띄워 넘긴다.
+  다른 프로젝트 호출은 MCP 게이트웨이(`127.0.0.1:27811`, `STUDIO_MCP_GATEWAY_PORT`, `src/main/mcp-gateway.js`)가 그 프로젝트 워커를 띄워 넘긴다.
+  서버 모드와 데스크톱 앱이 같은 코드를 쓴다. 데스크톱 앱은 열린 프로젝트를 앱 포트로 직접 돌리고, MCP 가 찾는 **열려 있지 않은 프로젝트**만
+  창 없는 백그라운드 워커(`src/server/worker.js`, 자기 포트·pid 폴더)로 띄운다 — 동시에 2개까지(`STUDIO_MCP_BACKGROUND_PROJECTS`, 하나에 약 0.8 GB,
+  넘으면 가장 오래 안 쓴 것부터 정지), `STUDIO_PROJECT_IDLE_MINUTES`(30) 동안 호출이 없으면 정지. 그 프로젝트로 앱을 전환하면 워커를 먼저 내리고,
+  앱을 끝내면 모두 내린다. 데스크톱 설정은 studio.env, 게이트웨이 포트가 쓰이고 있으면 빈 포트(`<userData>/mcp-gateway.json`).
   목록은 새 툴 `ontology_list_projects`, 범위 제한은 studio.env `MCP_ALLOWED_PROJECTS`(기본 `*`). 패치 `studio-backend/0008`.
   스펙·사용 흐름·에러 코드는 [`mcp-project-scope.ko.md`](mcp-project-scope.ko.md).
 
-
-### 액션 (키네틱 레이어)과 예제 시스템
-
-질의만이 아니라 지시도 된다. 「질의·액션」 탭에서 "3일 넘게 늦어진 입고 선적을 긴급 처리해 줘 (사유: 생산 차질 우려)"라고 하면
-에이전트가 액션 계획을 세우고(대상 2건, 정책 판정), 사람이 계획 카드에서 **승인**한 뒤 "실행해"라고 하면 실행된다.
-"방금 한 처리를 취소해 줘"는 성공한 단계를 역순으로 되돌린다(보상).
-
-- **예제 시스템** (`resources/sample/services/`, `src/main/kinetic.js`) — 실제 회사 시스템처럼 각자 다른 인증을 요구한다.
-  | 시스템 | 하는 일 (operationId) | 인증 |
-  |---|---|---|
-  | `sample-erp` 구매 ERP | 발주 보류·해제(`holdPurchaseOrder`·`releasePurchaseOrder`), 협력사 납기 독촉·철회(`createExpediteRequest`·`withdrawExpediteRequest`) | X-API-Key |
 ### Platform 으로 발행 — 이 프로젝트를 Ontologic Platform 에 올리기
 Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 제품 **Ontologic Platform** 이다. 지금 열린 프로젝트를 Platform 이 불러올 수 있게
 올리는 일을 앱이 한다(전에는 Platform 저장소의 명령줄 도구 `tools/run ogp_publish` 뿐이어서, 앱만 설치한 사람은 올릴 수 없었다).
@@ -184,6 +177,17 @@ Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 
   「데이터소스」 탭에 그대로 보인다**(예: `wms.shipment.priority` 가 URGENT). 첫 시작에 kinetic-action 에 자동 등록되고
   (`시스템 등록` 화면에서 볼 수 있다), 비밀 값은 설치별로 만들어 `secrets.json` 에 두고 kinetic-action 환경변수로만 넘긴다.
 - **예제 온톨로지 「공급망 운영 (예제)」** (`resources/sample/seed_ontology.py`) — 첫 시작에 Studio 의 코드(session_store ·
+
+### 액션 (키네틱 레이어)과 예제 시스템
+
+질의만이 아니라 지시도 된다. 「질의·액션」 탭에서 "3일 넘게 늦어진 입고 선적을 긴급 처리해 줘 (사유: 생산 차질 우려)"라고 하면
+에이전트가 액션 계획을 세우고(대상 2건, 정책 판정), 사람이 계획 카드에서 **승인**한 뒤 "실행해"라고 하면 실행된다.
+"방금 한 처리를 취소해 줘"는 성공한 단계를 역순으로 되돌린다(보상).
+
+- **예제 시스템** (`resources/sample/services/`, `src/main/kinetic.js`) — 실제 회사 시스템처럼 각자 다른 인증을 요구한다.
+  | 시스템 | 하는 일 (operationId) | 인증 |
+  |---|---|---|
+  | `sample-erp` 구매 ERP | 발주 보류·해제(`holdPurchaseOrder`·`releasePurchaseOrder`), 협력사 납기 독촉·철회(`createExpediteRequest`·`withdrawExpediteRequest`) | X-API-Key |
   batch_ingest · publish · action_dry_run)로 만든다. 인스턴스는 패브릭(그래프 `sample` 의 가상 노드)에서 Bolt 로 읽어 적재한다.
   클래스 7개(Supplier·Item·PurchaseOrder·Shipment·Customer·SalesOrder·Claim), 관계 6개, 액션 3개, 골든 퀘스천 3개, 골든 커맨드 4개.
   | 액션 | 단계 (보상) | 되쓰기 |
@@ -344,11 +348,11 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 `dist/Ontological Studio-<버전>-arm64.dmg`(Intel Mac 에서 빌드하면 x64)를 열고 앱을 Applications 폴더로 끌어 놓는다. 같은 내용의
 `…-mac.zip` 도 있다. 개발 중에는 `open "dist/mac-arm64/Ontological Studio.app"`.
 
+| Platform 발행 도구 (`ogp_publish` 와 그것이 쓰는 `ogp_export`·`ogp_bundle`·`ogp_import/chain`·`validate`) | Ontologic Platform 저장소 `tools/` (2026-11-18 작업 폴더 — 파일별 sha256 은 `resources/platform-publish/SOURCE.md`) + `patches/platform-publish/*.patch` | `scripts/fetch-platform-publish.sh` 가 복사 후 패치 → `resources/platform-publish/` |
 - **ad hoc 서명만 있고 공증은 없다**(Apple Developer ID 인증서가 없음, `scripts/adhoc-sign.js` 가 afterPack 에서 번들 전체를 서명).
   인터넷에서 받은 DMG 의 앱을 처음 열면 macOS 가 「확인할 수 없습니다」로 막는다 — 시스템 설정 › 개인정보 보호 및 보안 › 「그래도 열기」
   (macOS 14 이하는 우클릭 › 열기도 된다). 한 번 허용하면 다음부터는 그냥 열린다. 번들 서명이 깨져 있으면 이 길이 없고 「손상되었기 때문에」가 뜬다.
   앱 안의 PostgreSQL·Python·Bolt 등은 격리 표시가 붙어 있어도 막히지 않는다(실측: 런타임 실행 파일·라이브러리 전부에
-| Platform 발행 도구 (`ogp_publish` 와 그것이 쓰는 `ogp_export`·`ogp_bundle`·`ogp_import/chain`·`validate`) | Ontologic Platform 저장소 `tools/` (2026-11-18 작업 폴더 — 파일별 sha256 은 `resources/platform-publish/SOURCE.md`) + `patches/platform-publish/*.patch` | `scripts/fetch-platform-publish.sh` 가 복사 후 패치 → `resources/platform-publish/` |
   `com.apple.quarantine` 을 붙이고 띄워도 정상 기동). 그래도 막히면 `xattr -dr com.apple.quarantine "/Applications/Ontological Studio.app"`.
 - 배포용으로는 Developer ID 서명 + 공증(notarytool)을 해야 한다 — 인증서·계정이 생기면 `electron-builder.yml` 의
   `mac.identity`·`hardenedRuntime`·`notarize` 만 켜면 된다(안의 실행 파일도 모두 서명 대상).
@@ -389,7 +393,7 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 | 비밀번호 | `<userData>/secrets.json` (0600, 설치별 무작위 생성 — superuser `og`, 읽기 전용 `fabric_ro`, 서비스 `sample_svc`, 예제 시스템 키, kinetic 서명 키) |
 | 액션 상태 | `<userData>/kinetic.db` (kinetic-action: 시스템 등록·계획·실행·감사 로그, SQLite) |
 | 로그 | `<userData>/logs/` (desktop · postgres · bolt · portal · backend · mcp · kinetic · erp · wms · crm, `boot-timings.json`) |
-| 포트 (선호값, 사용 중이면 빈 포트로) | PG 27432 · Bolt 27687 · 포털 27474 · backend 27800 · MCP 27810 · MCP 게이트웨이 27811(서버 모드) · UI 27900 · kinetic 27830 · ERP 27841 · WMS 27842 · CRM 27843 — 한 번 정해지면 `ports.json` 에 고정. `ONTOLOGY_LITE_<이름>_PORT` 로 지정 가능. 예제 시스템 포트가 바뀌면 등록 주소를 고친다 |
+| 포트 (선호값, 사용 중이면 빈 포트로) | PG 27432 · Bolt 27687 · 포털 27474 · backend 27800 · MCP 27810 · MCP 게이트웨이 27811 · UI 27900 · kinetic 27830 · ERP 27841 · WMS 27842 · CRM 27843 — 한 번 정해지면 `ports.json` 에 고정. `ONTOLOGY_LITE_<이름>_PORT` 로 지정 가능. 예제 시스템 포트가 바뀌면 등록 주소를 고친다 |
 
 모두 `127.0.0.1` 에만 바인딩한다. PostgreSQL 인증은 scram-sha-256.
 
@@ -541,6 +545,7 @@ src/renderer/brand-*.svg  로고: box·box-small·lockup (make-brand.py 생성, 
 src/main/tray.js          메뉴 막대 아이콘과 메뉴
 resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
+src/main/mcp-gateway.js   프로젝트 워커(시작·유휴 정지·동시 실행 수)와 MCP 프로젝트 게이트웨이 — 데스크톱 앱·서버 모드 공용
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
 overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js, nav-history.js},
                           src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js, WidgetActions.vue} (온톨로지 앱)
@@ -564,9 +569,9 @@ demo/ontology-app/        시연 영상: @멘션 → 대시보드(위젯·구성
 demo/app-actions/        시연 영상: 골든 퀘스천·골든 커맨드 → 위젯 「액션」 버튼(고르기·정책·승인·실행·차트 갱신·취소) → 코드 앱의 act() 버튼
 src/main/codeapps.js      코드 앱: 저장소·에이전트 턴(SSE)·읽기 전용 질의·/apps 정적 제공
 resources/codeapp/        코드 앱 규칙(AGENTS.md)·시작 틀·런타임(og.js · og.css · vue.js · echarts.min.js)
-build/icon.png            앱 아이콘 (npm run icon 으로 생성)
-docs/                     스크린샷, e2e-result.json, measurements.json
-```
 src/main/platform-publish.js  Platform 으로 발행: 설정(토큰은 0600 파일)·올라갈 것·발행 API(/platform-publish/api), 발행 도구 실행
 resources/platform-publish/   Platform 발행 도구 사본(ogp_* — SOURCE.md) + 앱이 부르는 진입점 studio_publish.py
 patches/platform-publish/     발행 도구 사본에 얹는 변경 (0001 manifest studio 에 앱 버전, 0002 로그인 없이 토큰으로), scripts/fetch-platform-publish.sh 가 적용
+build/icon.png            앱 아이콘 (npm run icon 으로 생성)
+docs/                     스크린샷, e2e-result.json, measurements.json
+```

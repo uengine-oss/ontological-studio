@@ -179,6 +179,12 @@
   - 도구가 `og_catalog` 를 psql(읽기 전용)로 직접 읽는 것은 6장 계층 규칙의 예외다(Platform 도구 그대로). 정할 것: `service_role` 키를 PC 에 두는 대신 Platform 이
     발행 전용 토큰을 내주게 할지(지금 키는 그 Supabase 전체 권한이다), 프로젝트 키가 겹치는 것을 막을 방법(지금은 사람이 지킨다), 메뉴 「프로젝트」에도 항목을 둘지,
     Platform 쪽 CLI(여전히 이메일 로그인 · 조직 폴더)를 이 사본과 어떻게 맞춰 갈지.
+- **MCP 는 열려 있지 않은 프로젝트도 모두 (2026-11-18)**: 사용자 요구 "MCP에서는 열려있는 프로젝트가 아니라도 모두 사용가능해야함". 데스크톱 앱에는 MCP 프로젝트
+  게이트웨이가 없어 열린 프로젝트 말고는 `project_not_running` 이었다. 서버 모드의 워커·게이트웨이를 `src/main/mcp-gateway.js` 로 옮겨 두 모드가 함께 쓰고,
+  데스크톱 앱(`src/main/index.js`)은 MCP 가 찾는 프로젝트를 창 없는 백그라운드 워커로 띄운다(동시에 2개 `STUDIO_MCP_BACKGROUND_PROJECTS`, 30분 유휴 정지,
+  전환·삭제·종료 때 정리). 상세·검증은 `docs/mcp-project-scope.ko.md` 2.4·4. Linux(xvfb + Electron)에서 확인했고 macOS·Windows 패키지는 아직이다.
+  패치 `studio-backend/0008` 은 안내 문구만 바뀌었다 — **`runtime/` 은 다시 빌드하지 않았으므로** 다음 `scripts/build-studio.sh` 때 반영된다(동작은 지금 런타임 그대로 된다).
+  운영 중인 서버 모드(:27080)는 다시 시작하지 않았다 — 새 워커부터 새 `worker.js` 를 쓰고, `src/server/index.js` 는 다음 재시작 때 바뀐다.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 
