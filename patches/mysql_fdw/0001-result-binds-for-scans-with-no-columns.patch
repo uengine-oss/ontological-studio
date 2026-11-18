@@ -1,0 +1,58 @@
+mysql_fdw: size the result binds by the remote query's fields, not only by the scan tuple
+
+A pushed-down join (or upper relation) that needs no column has an empty scan tuple while its
+remote query is "SELECT NULL FROM ..." — one result field. mysqlBeginForeignScan allocated
+natts (= 0) MYSQL_BINDs and mysql_stmt_bind_result() copied one, reading past the allocation.
+Depending on what the memory held, the same query worked, failed with
+"failed to bind the MySQL query:" (empty message), or crashed the backend in
+mthd_stmt_fetch_to_bind (signal 11, whole engine restarts).
+
+Seen on Ontologic Platform 2026-11-17: activating a project whose virtual node sits on a view
+joining tables of one MySQL source. Publishing declares each class with
+CREATE (n:_Entity:X ...), and the engine's adopt_if_unplaced probes it with
+"SELECT true FROM <type table> LIMIT 1".
+
+Applies to mysql_fdw REL-2_9_3 (scripts/build-fdw.sh, scripts/build-fdw-linux.sh).
+
+--- a/mysql_fdw.c
++++ b/mysql_fdw.c
+@@ -597,6 +597,7 @@
+ 	mysql_opt  *options;
+ 	ListCell   *lc;
+ 	int			atindex = 0;
++	int			nbinds;
+ 	unsigned long type = (unsigned long) CURSOR_TYPE_READ_ONLY;
+ 	Oid			userid;
+ 	ForeignServer *server;
+@@ -740,8 +741,6 @@
+ 						(void *) &options->fetch_size);
+ 
+ 	festate->table = (mysql_table *) palloc0(sizeof(mysql_table));
+-	festate->table->column = (mysql_column *) palloc0(sizeof(mysql_column) * tupleDescriptor->natts);
+-	festate->table->mysql_bind = (MYSQL_BIND *) palloc0(sizeof(MYSQL_BIND) * tupleDescriptor->natts);
+ 
+ 	festate->table->mysql_res = mysql_stmt_result_metadata(festate->stmt);
+ 	if (NULL == festate->table->mysql_res)
+@@ -752,6 +751,22 @@
+ 
+ 	festate->table->mysql_fields = mysql_fetch_fields(festate->table->mysql_res);
+ 
++	/*
++	 * Size the result binds by what the remote query returns, not only by the
++	 * scan tuple.  A pushed-down join or upper relation that needs no column
++	 * has an empty scan tuple (natts = 0) while its remote query is
++	 * "SELECT NULL FROM ..." - one result field.  mysql_stmt_bind_result()
++	 * copies one MYSQL_BIND per result field, so a zero-length array made it
++	 * read past the allocation: depending on what was there, the scan worked,
++	 * failed with "failed to bind the MySQL query", or crashed the backend in
++	 * mysql_stmt_fetch().  The extra entries stay zeroed, which the client
++	 * library treats as "no buffer".
++	 */
++	nbinds = Max(tupleDescriptor->natts,
++				 (int) mysql_num_fields(festate->table->mysql_res));
++	festate->table->column = (mysql_column *) palloc0(sizeof(mysql_column) * nbinds);
++	festate->table->mysql_bind = (MYSQL_BIND *) palloc0(sizeof(MYSQL_BIND) * nbinds);
++
+ 	foreach(lc, festate->retrieved_attrs)
+ 	{
+ 		int			attnum = lfirst_int(lc) - 1;

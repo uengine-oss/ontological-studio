@@ -219,6 +219,14 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
   커넥터 문자셋, SQL Server 는 TDS 7.2(7.3 이상에서는 DATE·DATETIME2 가 FreeTDS 고정 형식 문자열로 와서 PostgreSQL 날짜로 읽히지 않는다 —
   7.2 에서는 서버가 ISO 문자열로 보낸다. SQL Server 2005 이상·Azure SQL 이 7.2 를 쓴다). MySQL 원격 서버의 TLS 인증서는 MySQL 클라이언트 기본값처럼 **검증하지 않고 암호화만** 한다
   (`MARIADB_TLS_DISABLE_PEER_VERIFICATION`, Connector/C 3.4 는 기본이 검증이라 자체 서명 인증서 서버가 거절됐다).
+- 이 패키지가 mysql_fdw 에 더한 것(`patches/mysql_fdw/0001`, 2026-11-18 — `build-fdw.sh`·`build-fdw-linux.sh` 가 적용, 안 맞으면 빌드 중단):
+  조인을 원천으로 내려보낸 조회가 열을 하나도 가져오지 않을 때(`SELECT true FROM <조인 뷰> LIMIT 1`, `EXISTS (…)` — 원천 질의는
+  `SELECT NULL FROM …`) 결과 바인드 배열을 0칸으로 잡아 배열 밖을 읽던 결함. 같은 질의가 통과하거나, `failed to bind the MySQL query:`
+  로 실패하거나, 엔진 프로세스가 죽었다(signal 11, `libmariadb` `mthd_stmt_fetch_to_bind`). 한 MySQL 원천의 테이블을 조인한 뷰 위의
+  가상 노드 클래스를 발행(타입 선언)할 때 걸린다. 실측(Linux, MariaDB 11.4): 고치기 전 `EXISTS` 10/10 엔진 종료·다른 조회 뒤 열 없는
+  조회 20/20 실패 → 고친 뒤 모두 정상, 보통 조회 결과는 같음. 데스크톱 앱(macOS)은 `build-fdw.sh` 로 다시 빌드해 패키징한 판부터 들어간다
+  (패치는 같은 원본 REL-2_9_3 에 맞지만 **macOS 빌드는 아직 돌려 보지 않았다**). Ontologic Platform 이 이 저장소에서 빌드하는 Linux 실행부는
+  `build-fdw-linux.sh` 가 적용한다. Windows 판에는 mysql_fdw 가 없다.
 - 다시 재 보기: `bash scripts/test-fabric-engines.sh` — 테스트 서버 셋(MySQL·Oracle·SQL Server)을 Docker 로 띄워 데이터를 넣고,
   새 데이터 폴더로 앱을 띄워 연결·컬럼·가상 노드·미리보기·여러 DB 질의를 확인한다(`docs/fabric-engines-result.json`).
   `--internet` 은 EBI 공개 서버까지, `--down` 은 컨테이너 삭제. SQL Server 2022 이미지는 amd64 전용이라 Docker Desktop 의

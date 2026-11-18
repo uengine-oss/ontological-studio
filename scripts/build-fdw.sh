@@ -85,6 +85,10 @@ stage() {
   # the three FDWs, each from a clean copy of its source
   rm -rf "$W/b"; mkdir -p "$W/b"
   tar xzf "$DL/mysql_fdw-2.9.3.tar.gz" -C "$W/b"; tar xzf "$DL/oracle_fdw-2.9.0.tar.gz" -C "$W/b"; tar xzf "$DL/tds_fdw-2.0.5.tar.gz" -C "$W/b"
+  # this package's fixes to mysql_fdw (patches/mysql_fdw) — a patch that no longer fits stops the build
+  for p in "$ROOT"/patches/mysql_fdw/*.patch; do
+    ( cd "$W/b"/mysql_fdw-* && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }
+  done
   # mysql_fdw dlopen()s the client library by name. Point it next to itself instead of the
   # system search path: @loader_path is mysql_fdw.dylib's directory (lib/postgresql).
   ( cd "$W/b"/mysql_fdw-* && sed -i '' 's|^PG_CPPFLAGS += -D _MYSQL_LIBNAME=.*|PG_CPPFLAGS += -D _MYSQL_LIBNAME=\\"@loader_path/../libmariadb.3.dylib\\"|' Makefile )
