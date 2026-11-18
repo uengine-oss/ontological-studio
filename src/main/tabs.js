@@ -13,15 +13,16 @@ const BAR = 38 // the shell's strip; the traffic lights sit inside it (macOS)
 const PRELOAD = path.join(__dirname, '..', 'preload', 'index.js')
 const BOOT = path.join(__dirname, '..', 'renderer', 'boot.html')
 const windows = new Set()
-let ctx = null // { ports, graph, dirs, info: () => {...} } once the services are up
+let ctx = null // { ports, graph, project } once the services are up
+let booting = '' // the project whose services are starting (boot page subtitle)
 let seq = 0
 
 const STUDIO_VIEWS = { build: '온톨로지 구축', act: '질의·액션', board: '대시보드', quality: '품질 검수', datasources: '데이터소스', systems: '시스템 등록', browser: 'Ontological Portal' }
 
 function shellUrl() { return `http://127.0.0.1:${ctx.ports.web}/lite-shell/` }
 function urlFor(t) {
-  // English mode: the portal (its own origin) loads the dictionary and translator from the shell's
-  if (t.kind === 'portal') return `http://127.0.0.1:${ctx.ports.portal}/${lang.lang === 'en' ? `?lang=en&ui=${ctx.ports.web}` : ''}`
+  // the portal starts in the app's language; its 한/EN button can switch it (lite-i18n.js)
+  if (t.kind === 'portal') return `http://127.0.0.1:${ctx.ports.portal}/?lang=${lang.lang}`
   if (t.kind === 'app') return `http://127.0.0.1:${ctx.ports.web}/apps/${encodeURIComponent(t.app)}/`
   const q = new URLSearchParams()
   for (const k of ['view', 'session', 'ds']) if (t[k]) q.set(k, String(t[k]))
@@ -61,7 +62,11 @@ class TabWindow {
     this.win.webContents.on('did-finish-load', () => this.sync())
     this.win.webContents.setWindowOpenHandler(({ url }) => this.routeOpen(url))
     if (ctx) this.win.loadURL(shellUrl())
-    else this.win.loadFile(BOOT, { query: { lang: lang.lang } })
+    else this.loadBoot()
+  }
+
+  loadBoot() {
+    this.win.loadFile(BOOT, { query: { lang: lang.lang, ...(booting ? { project: booting } : {}) } })
   }
 
   tab(id) { return this.tabs.find((t) => t.id === id) }
@@ -222,6 +227,15 @@ function wireIpc(actions) {
   ipcMain.handle('lite:open', anyOfOurs((w, what) => actions.open(String(what))))
   ipcMain.handle('lite:info', anyOfOurs(() => actions.info()))
   ipcMain.handle('lite:is-fullscreen', anyOfOurs((w) => w.win.isFullScreen()))
+  // projects: list · create · update · switch · remove from the home's project panel; a tab (the
+  // Studio rail's project switcher) may list and switch only. Code apps have no preload.
+  ipcMain.handle('lite:projects', (e, op, arg) => {
+    const o = owner(e.sender)
+    op = String(op)
+    if (!o || (o.from === 'tab' && op !== 'list' && op !== 'switch')) return null
+    return actions.projects(op, arg && typeof arg === 'object' ? arg : {})
+  })
+  ipcMain.handle('lite:home', anyOfOurs((w) => w.activate('home')))
 }
 
 /** Menu items that act on the focused window's tabs. */
@@ -244,7 +258,22 @@ function menuItems() {
 /** Services are up: every window swaps its boot page for the shell. */
 function ready(c) {
   ctx = c
+  booting = ''
   for (const w of windows) w.win.loadURL(shellUrl())
 }
 
-module.exports = { TabWindow, ready, wireIpc, menuItems, focused, windows: () => [...windows], BAR }
+/**
+ * Another project is about to start: its tabs (pages of the stopping services) close and every
+ * window shows the boot page until ready() again.
+ */
+function reset(projectName) {
+  ctx = null
+  booting = String(projectName || '')
+  for (const w of windows) {
+    for (const t of [...w.tabs]) w.close(t.id)
+    w.active = 'home'
+    w.loadBoot()
+  }
+}
+
+module.exports = { TabWindow, ready, reset, wireIpc, menuItems, focused, windows: () => [...windows], BAR }

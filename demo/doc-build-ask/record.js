@@ -50,7 +50,9 @@ let seq = 0
 async function main() {
   const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: EN ? 'en' : 'ko' }
   delete env.ELECTRON_RUN_AS_NODE
-  const app = await electron.launch({ args: [ROOT], cwd: ROOT, env })
+  // DEMO_APP: the installed build instead of this checkout; DEMO_SCALE: device scale of the pictures
+  const flags = [...(process.env.DEMO_SCALE ? [`--force-device-scale-factor=${process.env.DEMO_SCALE}`] : []), ...(process.platform === 'linux' ? ['--no-sandbox'] : [])]
+  const app = await electron.launch(process.env.DEMO_APP ? { executablePath: process.env.DEMO_APP, args: flags, env } : { args: [...flags, ROOT], cwd: ROOT, env })
   const shell = await app.firstWindow()
   let tab = null // the active tab's page (null = home)
 

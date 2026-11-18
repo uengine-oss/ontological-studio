@@ -1,0 +1,121 @@
+diff --git a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+index 6f52c83..896fc0c 100644
+--- a/src/features/board/BoardPanel.vue
++++ b/src/features/board/BoardPanel.vue
+@@ -167,6 +167,7 @@
+ <script setup>
+ import { computed, onBeforeUnmount, onMounted, reactive, ref, nextTick, watch } from 'vue'
+ import { GridStack } from 'gridstack'
++import { navState, onNav, pushNav } from '../../lite/nav-history.js'
+ import 'gridstack/dist/gridstack.min.css'
+ import AskPanel from './AskPanel.vue'
+ import BoardGallery from './BoardGallery.vue'
+@@ -360,8 +361,33 @@ onMounted(async () => {
+     const target = props.composeFor
+     emit('composed')
+     await runCompose(target)
++    return
+   }
++  // 뒤로가기로 대시보드 화면에 돌아왔으면, 떠날 때 보던 대시보드·코드 앱을 다시 연다.
++  await goToBoardLocation(navState().board)
++})
++
++// ── 브라우저 뒤로가기 (`lite/nav-history.js`) ──────────────────────────
++// 갤러리 · 대시보드 · 코드 앱 이동을 기록에 남긴다. 위치는 문자열 하나다:
++// '' 갤러리, 'dash:<id>', 'codeapp:<id>', 'new' (저장 전 새 대시보드).
++const boardLocation = computed(() => {
++  if (view.value === 'gallery') return ''
++  if (view.value === 'codeapp') return `codeapp:${codeAppId.value}`
++  return dashboardId.value ? `dash:${dashboardId.value}` : 'new'
++})
++watch(boardLocation, (next, prev) => {
++  // 새 대시보드를 처음 저장하면 id 가 생긴다 — 다른 곳으로 간 것이 아니라 같은 화면이다.
++  pushNav({ board: next }, { replace: prev === 'new' && next.startsWith('dash:') })
+ })
++async function goToBoardLocation(loc = '') {
++  if (loc === boardLocation.value) return
++  if (!loc) return backToGallery()
++  if (loc === 'new') return startNew()
++  if (loc.startsWith('codeapp:')) return openCodeApp(loc.slice('codeapp:'.length))
++  if (loc.startsWith('dash:')) return openDashboard(loc.slice('dash:'.length))
++}
++const stopNav = onNav((s) => { if (s.view === 'board') goToBoardLocation(s.board) })
++onBeforeUnmount(stopNav)
+ 
+ watch(() => props.composeFor, async (schemaName) => {
+   if (!schemaName) return
+diff --git a/src/features/quality/QualityPanel.vue b/src/features/quality/QualityPanel.vue
+index d27ddac..cf693bf 100644
+--- a/src/features/quality/QualityPanel.vue
++++ b/src/features/quality/QualityPanel.vue
+@@ -44,12 +44,13 @@
+ </template>
+ 
+ <script setup>
+-import { onMounted, ref, watch } from 'vue'
++import { onMounted, onUnmounted, ref, watch } from 'vue'
+ import HoldView from './HoldView.vue'
+ import HomeView from './HomeView.vue'
+ import QualityExpertPanel from './QualityExpertPanel.vue'
+ import ReviewDeck from './ReviewDeck.vue'
+ import { useQualityApi } from './useQualityApi'
++import { navState, onNav, pushNav } from '../../lite/nav-history.js'
+ 
+ const props = defineProps({
+   apiBase: { type: String, default: '' },
+@@ -73,7 +74,12 @@ function go(next) {
+   else view.value = next
+ }
+ const schemaId = ref(props.initialSchemaId || '')
+-const view = ref('home')
++const view = ref(navState().quality || 'home')
++
++// 브라우저 뒤로가기 (`lite/nav-history.js`) — 한눈에·확인하기·보류함·고급 이동을 기록에 남긴다.
++watch(view, (next) => pushNav({ quality: next === 'home' ? null : next }))
++const stopNav = onNav((s) => { if (s.view === 'quality') view.value = s.quality || 'home' })
++onUnmounted(stopNav)
+ const schema = ref(null)
+ const summary = ref({})
+ const toast = ref({ text: '', error: false })
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 191dbff..80bfade 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -465,6 +465,7 @@ import ContextPanel from '../features/session/ContextPanel.vue'
+ import TodoPanel from '../features/session/TodoPanel.vue'
+ import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
+ import { useOntologyStudio } from '../shared/hooks/useOntologyStudio.js'
++import { navState, onNav, pushNav } from '../lite/nav-history.js'
+ import { useTheme } from '../shared/hooks/useTheme.js'
+ import Neo4jStatusBadge from '../shared/ui/Neo4jStatusBadge.vue'
+ 
+@@ -727,8 +728,10 @@ function isRailRunning(id) {
+ // list has arrived, so it is not raced by the first load of the default session.
+ const startAt = new URLSearchParams(window.location.search)
+ onMounted(() => {
+-  const v = startAt.get('view')
++  // 새로 고침이면 브라우저 기록에 남은 화면이 우선이다.
++  const v = navState().view || startAt.get('view')
+   if (v && navItems.some((item) => item.id === v)) setView(v)
++  pushNav({ view: view.value }, { replace: true })
+   const s = startAt.get('session')
+   if (!s) return
+   const has = () => [buildSessions.value, actSessions.value, answerSessions.value].some((list) => (list || []).some((x) => x.id === s))
+@@ -789,6 +792,17 @@ function setView(next) {
+   if (CONVERSATIONAL_VIEWS.includes(next) && next !== mode.value) setMode(next)
+ }
+ 
++// 브라우저 뒤로가기·앞으로가기 (`lite/nav-history.js`). 레일 이동마다 기록을 남기고,
++// 기록에서 돌아오면 그 화면으로 간다. 세션 열기처럼 `view` 를 직접 바꾸는 곳도 있어서
++// setView 가 아니라 `view` 를 지켜본다. 기록이 이미 그 화면이면(되돌아온 경우) 남기지 않는다.
++watch(view, (next) => {
++  if (navState().view !== next) pushNav({ view: next }, { reset: true })
++})
++const stopNav = onNav((s) => {
++  if (s.view && navItems.some((item) => item.id === s.view)) setView(s.view)
++})
++onUnmounted(stopNav)
++
+ const rightTab = ref('graph')
+ 
+ // ── 구축 화면의 검수 탭 ──────────────────────────────────────────────────

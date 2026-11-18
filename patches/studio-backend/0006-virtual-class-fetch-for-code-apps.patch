@@ -1,0 +1,165 @@
+diff -ru a/backend/src/modules/ontology/datasource_api.py b/backend/src/modules/ontology/datasource_api.py
+--- a/backend/src/modules/ontology/datasource_api.py	2026-11-10 07:13:43.890012311 +0000
++++ b/backend/src/modules/ontology/datasource_api.py	2026-11-10 07:16:21.653327961 +0000
+@@ -260,6 +260,9 @@
+ class VirtualFetchBody(BaseModel):
+     filters: dict = {}
+     limit: int = 50
++    order_by: str = ""
++    descending: bool = False
++    group_by: list[str] = []
+ 
+ 
+ @router.get("/api/schema/classes/{class_name}/behaviors")
+@@ -359,7 +362,13 @@
+ 
+     result = await anyio.to_thread.run_sync(
+         lambda: entity_fetch(
+-            class_name, json.dumps(body.filters, ensure_ascii=False), body.limit
++            class_name,
++            json.dumps(body.filters, ensure_ascii=False),
++            body.limit,
++            order_by=body.order_by,
++            descending=body.descending,
++            group_by=",".join(body.group_by),
++            preview=False,
+         )
+     )
+     return json.loads(result)
+diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+--- a/backend/src/modules/ontology/tools.py	2026-11-10 07:13:43.889815841 +0000
++++ b/backend/src/modules/ontology/tools.py	2026-11-10 07:16:21.651532260 +0000
+@@ -2355,7 +2355,15 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
+-def entity_fetch(class_name: str, filters: str = "{}", limit: int = 50) -> str:
++def entity_fetch(
++    class_name: str,
++    filters: str = "{}",
++    limit: int = 50,
++    order_by: str = "",
++    descending: bool = False,
++    group_by: str = "",
++    preview: bool = True,
++) -> str:
+     """Fetch instances of a class — one verb for both kinds of class.
+ 
+     For a materialized class this searches Neo4j. For a virtual class it builds
+@@ -2365,7 +2373,14 @@
+ 
+     `filters` is a JSON object keyed by ONTOLOGY PROPERTY NAME. The column map
+     is the allowlist: an unmapped property is rejected, and columns marked
+-    `pii` are never returned.
++    `pii` are never returned. A filter value may also be a range object
++    `{"gte": …, "gt": …, "lte": …, "lt": …}`.
++
++    Virtual classes only: `order_by` (a property, or `_count` when grouping) +
++    `descending` sort before the row cap; `group_by` (properties, comma
++    separated) returns one row per group with its row count in `_count`.
++    `preview=False` returns every row up to the cap — the HTTP path for code
++    apps; the agent keeps the short preview.
+     """
+ 
+     from ..agent_session.session_store import find_binding_for_class
+@@ -2412,10 +2427,31 @@
+                 ensure_ascii=False,
+             )
+ 
++        visible_by_property = {str(m.get("property") or m.get("column")): m for m in visible}
++        groups = [g.strip() for g in str(group_by or "").split(",") if g.strip()]
++        unknown = [g for g in groups if g not in visible_by_property]
++        order = str(order_by or "").strip()
++        if order and order != "_count" and order not in visible_by_property:
++            unknown.append(order)
++        if order == "_count" and not groups:
++            unknown.append(order)
++        if unknown:
++            return json.dumps(
++                {
++                    "error": f"정렬·묶음에 쓸 수 없는 속성입니다: {', '.join(unknown)}",
++                    "available_properties": sorted(visible_by_property),
++                },
++                ensure_ascii=False,
++            )
++
+         key_columns = [str(c) for c in binding.get("key_columns") or []]
+-        select_columns = sorted(
+-            {str(m.get("column")) for m in visible} | set(key_columns)
+-        )
++        if groups:
++            group_columns = [str(visible_by_property[g]["column"]) for g in groups]
++            select_columns = group_columns + ["COUNT(*) AS _count"]
++        else:
++            select_columns = sorted(
++                {str(m.get("column")) for m in visible} | set(key_columns)
++            )
+         table = binding["table_name"]
+         qualified = (
+             f"{binding['source_schema']}.{table}" if binding.get("source_schema") else table
+@@ -2429,7 +2465,20 @@
+         params: list[dict] = []
+         conditions: list[str] = []
+         arguments: dict[str, Any] = {}
+-        for index, (key, value) in enumerate(parsed_filters.items()):
++        range_ops = {"gte": ">=", "gt": ">", "lte": "<=", "lt": "<"}
++        compares: list[tuple[str, str, Any]] = []
++        for key, value in parsed_filters.items():
++            if isinstance(value, dict):
++                bad = [op for op in value if op not in range_ops]
++                if bad:
++                    return json.dumps(
++                        {"error": f"범위 조건은 gte·gt·lte·lt 만 쓸 수 있습니다: {', '.join(bad)}"},
++                        ensure_ascii=False,
++                    )
++                compares += [(key, range_ops[op], v) for op, v in value.items()]
++            else:
++                compares.append((key, "=", value))
++        for index, (key, operator, value) in enumerate(compares):
+             mapping = by_property[key]
+             placeholder = f"f_{index}"
+             params.append({
+@@ -2437,13 +2486,18 @@
+                 "type": mapping.get("type") or "string",
+                 "required": True,
+             })
+-            conditions.append(f"{mapping['column']} = {{{{{placeholder}}}}}")
++            conditions.append(f"{mapping['column']} {operator} {{{{{placeholder}}}}}")
+             arguments[placeholder] = value
+         if binding.get("base_conditions"):
+             conditions.append("{{__base_filter__}}")
+ 
+         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+         template = f"SELECT {', '.join(select_columns)} FROM {qualified}{where}"
++        if groups:
++            template += f" GROUP BY {', '.join(group_columns)}"
++        if order:
++            column = "_count" if order == "_count" else visible_by_property[order]["column"]
++            template += f" ORDER BY {column} {'DESC' if descending else 'ASC'}"
+ 
+         try:
+             sql = datasource_exec.bind_sql_template(
+@@ -2465,6 +2519,8 @@
+             )
+ 
+         property_by_column = {str(m["column"]): str(m.get("property") or m["column"]) for m in visible}
++        if groups:
++            property_by_column["_count"] = "_count"
+         entities = []
+         for row in outcome["rows"]:
+             entity = {
+@@ -2472,12 +2528,12 @@
+                 for column, value in row.items()
+                 if column in property_by_column
+             }
+-            if key_columns:
++            if key_columns and not groups:
+                 identity = "|".join(str(row.get(column, "")) for column in key_columns)
+                 entity["_virtual_id"] = f"{class_name}:{identity}"
+             entities.append(entity)
+ 
+-        preview, truncated_for_agent = _agent_row_preview(entities)
++        preview, truncated_for_agent = _agent_row_preview(entities) if preview else (entities, False)
+         return json.dumps(
+             {
+                 "status": "ok",

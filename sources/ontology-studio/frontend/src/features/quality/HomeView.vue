@@ -72,7 +72,8 @@ const totals = computed(() => props.summary.totals || {})
 const inGraph = computed(() => (totals.value.auto_ingested || 0) + (totals.value.approved || 0) + (totals.value.edited || 0))
 const pending = computed(() => totals.value.pending || 0)
 const held = computed(() => props.summary.dlq_open_total || 0)
-const lastCheckup = computed(() => (props.summary.runs || []).some((r) => r.source_kind === 'identity'))
+// 실행 기록(최근 10건)은 직접 입력·추출로 금방 밀려난다 — 저장된 마지막 점검 보고서로 판단한다.
+const lastCheckup = computed(() => !!props.summary.last_checkup)
 
 const KIND = {
   llm_extract: '문서에서 뽑기', structured: '표 가져오기', identity: '점검 (같은 대상 찾기)',

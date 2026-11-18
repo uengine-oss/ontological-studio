@@ -1,0 +1,33 @@
+diff --git a/src/features/ontology/DataSourceBindingPanel.vue b/src/features/ontology/DataSourceBindingPanel.vue
+index 1be0b76..e0f15e6 100644
+--- a/src/features/ontology/DataSourceBindingPanel.vue
++++ b/src/features/ontology/DataSourceBindingPanel.vue
+@@ -1,5 +1,5 @@
+ <template>
+-  <section class="ds-panel">
++  <section ref="panelEl" class="ds-panel">
+     <header class="ds-panel-header">
+       <div>
+         <h3 class="ds-panel-title">{{ className }}</h3>
+@@ -298,7 +298,7 @@
+ </template>
+ 
+ <script setup>
+-import { computed, reactive, ref, watch } from 'vue'
++import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+ import ClassActionsPanel from '../kinetic/ClassActionsPanel.vue'
+ 
+ const PROP_TYPES = ['string', 'integer', 'float', 'boolean', 'date', 'list']
+@@ -324,6 +324,12 @@ const props = defineProps({
+ 
+ defineEmits(['close'])
+ 
++// 이 창은 「정보」 탭의 스키마 목록 **아래**에 붙는다. 온톨로지가 여럿이면 목록이 길어서
++// ⛁ 를 눌러도 창이 화면 밖(수천 px 아래)에 열려, 버튼이 동작하지 않는 것처럼 보였다.
++// 열릴 때(클래스마다 :key 로 다시 만들어진다) 창으로 스크롤한다.
++const panelEl = ref(null)
++onMounted(() => nextTick(() => panelEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })))
++
+ const tab = ref('binding')
+ const busy = ref(false)
+ const message = ref('')

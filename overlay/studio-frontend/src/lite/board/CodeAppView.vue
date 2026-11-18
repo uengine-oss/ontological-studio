@@ -28,6 +28,10 @@ const draft = ref({ text: '', resources: [] })
 const threadEl = ref(null)
 const startedAt = ref(0)
 const now = ref(Date.now())
+// 보낸 뒤의 단계 — 'sending'(서버 응답 전) · 'preparing'(접수됨, 에이전트 준비 중) · 'working'(에이전트가 움직임)
+const phase = ref('')
+const pending = ref('')        // 서버가 받기 전까지 화면에 먼저 보여 주는 요청
+const sendError = ref('')
 let stop = null
 let tick = null
 
@@ -37,11 +41,17 @@ const md = (t) => String(t || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<'
 let bump = null
 
 // 흐르는 이벤트는 진행 중인 턴(아직 저장 전) 또는 마지막 턴의 재생이다 — 겹치지 않게 뺀다
-const pastTurns = computed(() => (!app.value ? [] : running.value ? app.value.turns : app.value.turns.slice(0, -1)))
+const pastTurns = computed(() => (!app.value ? [] : running.value || phase.value === 'sending' ? app.value.turns : app.value.turns.slice(0, -1)))
+const busy = computed(() => running.value || phase.value === 'sending')
 const elapsed = computed(() => {
-  if (!running.value || !startedAt.value) return ''
+  if (!busy.value || !startedAt.value) return ''
   const s = Math.max(0, Math.round((now.value - startedAt.value) / 1000))
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+})
+const stateText = computed(() => {
+  if (phase.value === 'sending') return '보내는 중…'
+  if (phase.value === 'preparing') return `요청 접수됨 · 에이전트 준비 중 · ${elapsed.value}`
+  return `에이전트가 코드를 쓰는 중 · ${elapsed.value}`
 })
 
 /** 이벤트 → 화면 줄. 토큰은 이어 붙이고, 도구 결과는 그 도구 줄에 붙인다. */
@@ -72,6 +82,7 @@ async function load() {
     app.value = await getApp(props.appId)
     files.value = app.value.files || []
     running.value = !!app.value.running
+    if (!running.value && phase.value !== 'sending') phase.value = ''
     error.value = ''
   } catch (e) { error.value = e.message }
 }
@@ -79,31 +90,67 @@ async function load() {
 function follow() {
   if (stop) stop()
   live.value = []
+  let finished = false
   stop = followEvents(props.appId, (ev) => {
     if (ev.kind === 'done') {
+      finished = true
       running.value = false
+      phase.value = ''
       load().then(() => { rev.value = Date.now(); if (openFile.value) show(openFile.value) })
       return
     }
+    if (ev.kind === 'status') {
+      if (running.value) phase.value = ev.phase === 'started' || phase.value === 'working' ? 'working' : 'preparing'
+      return
+    }
+    if (ev.kind !== 'user' && running.value) phase.value = 'working'
     live.value.push(ev)
     // 파일이 바뀔 때마다 미리보기를 다시 띄운다 — 만들어지는 과정이 보인다
     if (ev.kind === 'tool_result' && /^(Write|Edit|MultiEdit)$/.test(ev.name || '')) {
       clearTimeout(bump); bump = setTimeout(() => { rev.value = Date.now() }, 600)
     }
+  }, 0, () => {
+    // 연결이 `done` 없이 끊겼다 — 서버의 상태를 다시 읽고, 아직 일하는 중이면 이어 받는다
+    if (finished) return
+    setTimeout(async () => { await load(); if (running.value) follow() }, 2000)
   })
 }
 
 async function send({ text, resources } = draft.value) {
   const t = (text || '').trim()
-  if (!t || running.value) return
+  if (!t || busy.value) return
+  // 누른 즉시 요청을 대화에 띄운다 — 서버 답을 기다리는 동안에도 보내는 중임이 보이게
+  sendError.value = ''
+  pending.value = t
+  phase.value = 'sending'
+  startedAt.value = Date.now()
+  if (stop) { stop(); stop = null }
+  live.value = []
   try {
     await startTurn(props.appId, t, resources)
-    composer.value && composer.value.clear()
-    running.value = true
-    startedAt.value = Date.now()
+  } catch (e) {
+    // 답이 없었을 뿐 서버는 받았을 수 있다 — 앱 상태로 확인한다
+    if (e.network) {
+      await load()
+      if (running.value) return accepted()
+    }
+    phase.value = ''
+    pending.value = ''
+    sendError.value = `보내지 못했습니다 — ${e.message} 입력한 내용은 그대로 있으니 다시 보내 주세요.`
     await load()
     follow()
-  } catch (e) { error.value = e.message }
+    return
+  }
+  accepted()
+}
+
+function accepted() {
+  composer.value && composer.value.clear()
+  running.value = true
+  phase.value = 'preparing'
+  pending.value = ''
+  follow()
+  load()
 }
 
 async function show(path) {
@@ -124,7 +171,10 @@ watch(() => live.value.length, async () => {
 
 onMounted(async () => {
   await load()
-  if (running.value) startedAt.value = Date.now()
+  if (running.value) {
+    startedAt.value = Date.parse(app.value.running_since) || Date.now()
+    phase.value = 'working'
+  }
   follow()
   tick = setInterval(() => { now.value = Date.now() }, 1000)
 })
@@ -138,7 +188,7 @@ watch(() => props.appId, async () => { await load(); follow() })
       <button class="ca-btn" data-testid="codeapp-back" @click="emit('back')">‹ 갤러리</button>
       <strong class="ca-name">{{ app ? app.name : '…' }}</strong>
       <span class="ca-kind">코드 앱</span>
-      <span v-if="running" class="ca-state run" data-testid="codeapp-running">에이전트가 코드를 쓰는 중 · {{ elapsed }}</span>
+      <span v-if="busy" class="ca-state run" data-testid="codeapp-running"><i class="ca-spin"></i>{{ stateText }}</span>
       <span v-else-if="app && app.turns.length" class="ca-state" :class="app.turns[app.turns.length - 1].ok ? 'ok' : 'bad'"
             data-testid="codeapp-state">{{ app.turns[app.turns.length - 1].ok ? '완료' : '실패' }} · 수정 {{ app.turns.length }}회</span>
       <span v-if="error" class="ca-err">{{ error }}</span>
@@ -164,15 +214,19 @@ watch(() => props.appId, async () => { await load(); follow() })
             <div v-else-if="s.type === 'error'" class="ca-error">{{ s.text }}</div>
             <div v-else-if="s.type === 'usage'" class="ca-usage">{{ s.text }}</div>
           </template>
-          <div v-if="running" class="ca-busy">· · ·</div>
+          <div v-if="pending" class="ca-user sending" data-testid="codeapp-pending">{{ pending }}</div>
+          <div v-if="busy" class="ca-busy" data-testid="codeapp-progress"><i class="ca-spin"></i>{{
+            phase === 'sending' ? '보내는 중…' : phase === 'preparing' ? '요청을 받았습니다. 에이전트를 준비하고 있습니다…' : '에이전트가 작업하는 중입니다…' }}</div>
         </div>
         <div class="ca-compose">
           <PromptComposer ref="composer" class="ca-box" testid="codeapp-input" compact submit-on-enter
-                          :candidates="candidates" :disabled="running"
-                          :placeholder="running ? '에이전트가 일하는 중입니다…' : '고칠 점을 말하세요 — 예: @Shipment 지연이 3일 넘으면 빨간색으로'"
+                          :candidates="candidates" :disabled="busy"
+                          :placeholder="busy ? '에이전트가 일하는 중입니다…' : '고칠 점을 말하세요 — 예: @Shipment 지연이 3일 넘으면 빨간색으로'"
                           @change="draft = $event" @submit="send" />
-          <button class="ca-btn primary" data-testid="codeapp-send" :disabled="running || !draft.text.trim()" @click="send()">보내기</button>
+          <button class="ca-btn primary" data-testid="codeapp-send" :disabled="busy || !draft.text.trim()" @click="send()">
+            {{ phase === 'sending' ? '보내는 중…' : running ? '작업 중' : '보내기' }}</button>
         </div>
+        <div v-if="sendError" class="ca-send-err" data-testid="codeapp-send-error">{{ sendError }}</div>
       </section>
 
       <section class="ca-right">
@@ -182,7 +236,9 @@ watch(() => props.appId, async () => { await load(); follow() })
             파일 {{ files.length }}</button>
           <span class="ca-url">/apps/{{ appId }}/</span>
         </div>
-        <iframe v-show="tab === 'preview'" class="ca-frame" data-testid="codeapp-preview"
+        <!-- :key — 다시 그릴 때 주소를 바꾸지 않고 iframe 을 새로 만든다. 주소를 바꾸면 그 이동이
+             페이지의 뒤로가기 기록에 쌓여, 뒤로가기가 미리보기 안에서 소모된다. -->
+        <iframe v-show="tab === 'preview'" :key="rev" class="ca-frame" data-testid="codeapp-preview"
                 :src="`/apps/${appId}/?v=${rev}`" title="미리보기"></iframe>
         <div v-show="tab === 'files'" class="ca-files">
           <ul class="ca-flist">
@@ -227,8 +283,13 @@ watch(() => props.appId, async () => { await load(); follow() })
 .ca-tr.bad { color: var(--bd-danger); max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ca-error { margin: 6px 0; color: var(--bd-danger); white-space: pre-wrap; }
 .ca-usage { margin: 4px 0 2px; font-size: 10.5px; color: var(--bd-fg-mute); }
-.ca-busy { color: var(--og-accent); letter-spacing: 3px; animation: ca-blink 1.2s infinite; }
-@keyframes ca-blink { 50% { opacity: 0.3; } }
+.ca-busy { display: flex; align-items: center; gap: 7px; margin: 6px 0; color: var(--og-accent); font-size: 11.5px; }
+.ca-user.sending { opacity: 0.65; }
+.ca-spin { width: 10px; height: 10px; flex: none; display: inline-block; margin-right: 5px; vertical-align: -1px; border-radius: 50%;
+  border: 2px solid var(--accent-line); border-top-color: var(--og-accent); animation: ca-rot 0.8s linear infinite; }
+.ca-busy .ca-spin { margin-right: 0; }
+@keyframes ca-rot { to { transform: rotate(360deg); } }
+.ca-send-err { padding: 0 12px 10px; color: var(--bd-danger); font-size: 11.5px; }
 .ca-compose { display: flex; gap: 6px; align-items: flex-end; padding: 10px 12px; border-top: 1px solid var(--bd-line); flex: none; }
 .ca-box { flex: 1; min-width: 0; background: var(--bd-surface); border: 1px solid var(--bd-line-2); border-radius: 6px; }
 .ca-box:focus-within { border-color: var(--accent-line); }

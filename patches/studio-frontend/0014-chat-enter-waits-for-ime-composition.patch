@@ -1,0 +1,11 @@
+--- a/src/features/chat/ChatPanel.vue	2026-11-13 07:12:23.087513671 +0000
++++ b/src/features/chat/ChatPanel.vue	2026-11-13 07:12:23.089667541 +0000
+@@ -585,6 +585,8 @@
+ }
+ 
+ function onEnter(event) {
++  // 한글 등 IME 조합 중의 Enter 는 조합 확정용 — 여기서 보내면 v-model 이 아직 마지막 글자를 받지 못해 잘린다
++  if (event.isComposing || event.keyCode === 229) return
+   if (!event.shiftKey) {
+     event.preventDefault()
+     onSendWithFiles()

@@ -40,6 +40,27 @@
 - 이 엔진(Ontological)의 Cypher 에서 지킬 것: 노드 패턴마다 라벨을 붙인다, `head()` 와 `WHERE NOT a:Label` 은 없다,
   집계는 `count()`·`sum()`·`avg()`·`collect()`, 매개변수는 `$name`. 오류가 나면 메시지를 읽고 고친다.
 
+### 가상 클래스 — `fetchClass()` 로 읽는다
+
+프롬프트에 「가상 클래스」로 적힌 클래스는 원천 시스템의 테이블에 바인딩돼 있어 **그래프에 인스턴스가 없다**.
+`query()` 로 `MATCH (x:AlarmEvent)` 를 하면 늘 0건이다. 이런 클래스는 SDK 의 `fetchClass()` 로 읽는다 — 원천을
+그 자리에서 읽으므로 실시간으로 늘어나는 데이터도 그대로 보인다.
+
+```js
+import { fetchClass } from '/apps/_runtime/og.js'
+const recent = await fetchClass('AlarmEvent', { orderBy: '발생시각ms', descending: true, limit: 500 })
+const lastHour = await fetchClass('AlarmEvent', { filters: { 발생시각ms: { gte: Date.now() - 3600e3 } }, groupBy: ['장비ID'] })
+// lastHour = [{ 장비ID: 100208, _count: 3 }, …]
+```
+
+- `filters` 는 속성 이름 → 값(같음) 또는 `{gte, gt, lte, lt}`(범위). `groupBy` 를 주면 묶음마다 한 행과 건수 `_count`.
+  `orderBy` 는 속성 이름(묶을 때는 `_count` 도 된다). 한 번에 최대 500행(Studio 상한) — 전체 건수는 `groupBy` 로 센다.
+- 관계가 없으면 키 속성 값으로 클래스끼리 잇는다(예: AlarmEvent.장비ID = NetworkEquipment.장비ID).
+- 쓰기 전에 시험한다:
+  ```bash
+  curl -s {{FETCH_URL}} -H 'content-type: application/json' -d '{"class":"AlarmEvent","limit":3,"order_by":"발생시각ms","descending":true}'
+  ```
+
 ## 액션 — 값을 바꾸는 일은 액션 버튼으로만
 
 프롬프트의 「이 온톨로지의 액션」에 클래스의 액션이 있으면, 그 클래스의 행·카드에 **액션 버튼**을 단다

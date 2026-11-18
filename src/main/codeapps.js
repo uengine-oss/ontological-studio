@@ -13,6 +13,9 @@
 //   /codeapps/api/apps/<id>/events?from=n   SSE: the running (or last) turn's events
 //   /codeapps/api/apps/<id>/file?path=      source of one file
 //   /codeapps/api/query           POST {cypher, params} → {columns, rows}
+//   /codeapps/api/fetch           POST {class, filters, limit, order_by, descending, group_by} → {rows, count}
+//                                 a virtual class (bound to a source table, no instances in the graph) through
+//                                 Studio's /api/schema/classes/<class>/fetch — Cypher sees 0 of them.
 //   /codeapps/api/schema          GET classes · properties · relationships
 //   /codeapps/api/act/*           the ontology's actions, through Studio's action proxy (/api/act/*):
 //                                 actions · plans · plans/by-ids · plan · approve · execute · run · compensate.
@@ -34,6 +37,8 @@ const META = '.app.json'
 const HIDDEN = new Set([META, 'CLAUDE.md', 'AGENTS.md'])
 const SYSTEM_PROPS = new Set(['_id', '_type', '_source_id', '_parent_source_id', 'created_at', 'updated_at', 'embedding'])
 const MAX_ROWS = 5000
+// a virtual class's rows per /fetch call (Studio caps it again at DATASOURCE_MAX_ROWS)
+const MAX_FETCH_ROWS = 5000
 // A turn's events stay in memory while it runs (SSE replay); a long run of tokens or big tool inputs
 // (Write carries the whole file) must not grow the main process without bound.
 const MAX_EVENTS = 2000
@@ -155,14 +160,42 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       desc[`${r.f}|${r.name}|${r.t}`] = r.d
     }
     for (const r of rels) r.description = desc[`${r.from}|${r.type}|${r.to}`] || ''
+    // A virtual class has no instances in the graph: its properties come from the binding's column map,
+    // its example from one row of the source.
+    const bound = (await read('MATCH (b:_OntologyBinding) RETURN b.class_name AS name, b.column_map AS map').catch(() => ({ rows: [] }))).rows
+    await Promise.all(bound.map(async (b) => {
+      const c = classes.find((x) => x.name === b.name)
+      if (!c) return
+      let map = []
+      try { map = JSON.parse(b.map || '[]') } catch { /* 깨진 매핑 */ }
+      c.virtual = true
+      c.count = null
+      c.properties = map.filter((m) => !m.pii).map((m) => m.property || m.column)
+      const one = await fetchClass({ class: b.name, limit: 1 }).catch(() => null)
+      c.example = one && one.rows[0] ? one.rows[0] : null
+    }))
     return { graph, classes, relationships: rels }
+  }
+
+  /** A virtual class's rows through Studio (the binding becomes SQL on the source). */
+  async function fetchClass({ class: cls, filters, limit, order_by, descending, group_by }) {
+    if (!backendPort) throw Object.assign(new Error('Studio 백엔드에 연결되지 않았습니다.'), { status: 503 })
+    const r = await fetch(`http://127.0.0.1:${backendPort}/api/schema/classes/${encodeURIComponent(cls)}/fetch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filters: filters || {}, limit: Math.min(Number(limit) || 500, MAX_FETCH_ROWS), order_by: order_by || '',
+                             descending: !!descending, group_by: Array.isArray(group_by) ? group_by : group_by ? [group_by] : [] }),
+    })
+    const out = await r.json().catch(() => ({}))
+    if (!r.ok || out.error || out.detail) throw Object.assign(new Error(out.error || out.detail || `HTTP ${r.status}`), { status: 400 })
+    return { class: out.class, binding_kind: out.binding_kind, rows: out.entities || [], count: out.count || 0, ...(out.row_count >= 0 ? { row_count: out.row_count } : {}) }
   }
 
   function schemaBlock(s, mentioned) {
     const lines = []
     for (const c of s.classes) {
       const ex = c.example ? Object.fromEntries(Object.entries(c.example).filter(([k]) => !k.startsWith('_')).slice(0, 8)) : null
-      lines.push(`- ${c.name}${mentioned.has(c.name) ? ' ★' : ''} (${c.count ?? '?'}건) 속성: ${c.properties.join(', ')}`
+      lines.push(`- ${c.name}${mentioned.has(c.name) ? ' ★' : ''} (${c.virtual ? '가상 클래스 — fetchClass() 로 읽는다, query() 로는 0건' : `${c.count ?? '?'}건`}) 속성: ${c.properties.join(', ')}`
         + (ex ? `\n    예: ${JSON.stringify(ex)}` : ''))
     }
     lines.push('', '관계:')
@@ -266,6 +299,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     fs.mkdirSync(root, { recursive: true })
     for (const f of fs.readdirSync(templateDir)) fs.copyFileSync(path.join(templateDir, f), path.join(root, f))
     const rules = fs.readFileSync(rulesFile, 'utf8').replace(/\{\{QUERY_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/query`)
+      .replace(/\{\{FETCH_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/fetch`)
       .replace(/\{\{ACTIONS_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/act/actions`)
     fs.writeFileSync(path.join(root, 'CLAUDE.md'), rules)   // Claude Code reads it from the working folder
     fs.writeFileSync(path.join(root, 'AGENTS.md'), rules)   // Codex too
@@ -280,22 +314,42 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     if (running.get(id) && !running.get(id).done) throw Object.assign(new Error('에이전트가 아직 일하는 중입니다.'), { status: 409 })
     const meta = readMeta(id)
     const first = meta.turns.length === 0
-    return Promise.all([schema().catch((e) => ({ classes: [], relationships: [], error: e.message })), actionList()]).then(([s, actions]) => {
+    // The turn is registered and answered at once: the prompt needs the ontology's schema and
+    // actions, which can take seconds on a large graph, and until the reply the screen cannot
+    // tell a request on its way from one that was lost. Progress and failure arrive as events.
+    const turn = { text, resources: resources || [], started_at: new Date().toISOString(), events: [], dropped: 0, done: false, listeners: new Set() }
+    running.set(id, turn)
+    const push = (ev) => {
+      ev = slim(ev)
+      turn.events.push(ev)
+      // keep the request (events[0]) and the latest ones; `dropped` keeps ?from= offsets valid
+      if (turn.events.length > MAX_EVENTS) turn.dropped += turn.events.splice(1, turn.events.length - MAX_EVENTS).length
+      for (const fn of turn.listeners) fn(ev)
+    }
+    push({ kind: 'user', text, resources: resources || [] })
+    push({ kind: 'status', phase: 'preparing' })
+    const finish = (code, final, stderr) => {
+      if (code !== 0 && !turn.events.some((e) => e.kind === 'error')) push({ kind: 'error', message: `에이전트 실행이 끝나지 못했습니다 (exit ${code}) ${(stderr || '').slice(-300)}` })
+      const m = readMeta(id)
+      // only the last turn is replayed (events()); older turns keep their report, not their events
+      for (const t of m.turns) delete t.events
+      m.turns.push({ text, resources: resources || [], started_at: turn.started_at, finished_at: new Date().toISOString(),
+                     ok: code === 0, report: final ? final.text : '', events: turn.events.filter((e) => e.kind !== 'status' && (e.kind !== 'token' || e.text)).slice(-400) })
+      m.updated_at = new Date().toISOString()
+      writeMeta(id, m)
+      turn.done = true
+      push({ kind: 'done', ok: code === 0 })
+      // the turn is in .app.json now: free its events (a later events() replays from there)
+      if (running.get(id) === turn) running.delete(id)
+      turn.listeners.clear(); turn.events = []; turn.child = null
+      log(`code app ${id}: turn ${m.turns.length} ${code === 0 ? 'ok' : 'failed'} (${Math.round((Date.now() - Date.parse(turn.started_at)) / 1000)} s)`)
+    }
+    Promise.all([schema().catch((e) => ({ classes: [], relationships: [], error: e.message })), actionList()]).then(([s, actions]) => {
       const prompt = first
         ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources),
            '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), '',
            '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 curl 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
         : [text, resourceBlock(resources), '', '(같은 앱을 고칩니다. 바뀐 질의는 curl 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
-      const turn = { text, resources: resources || [], started_at: new Date().toISOString(), events: [], dropped: 0, done: false, listeners: new Set() }
-      running.set(id, turn)
-      const push = (ev) => {
-        ev = slim(ev)
-        turn.events.push(ev)
-        // keep the request (events[0]) and the latest ones; `dropped` keeps ?from= offsets valid
-        if (turn.events.length > MAX_EVENTS) turn.dropped += turn.events.splice(1, turn.events.length - MAX_EVENTS).length
-        for (const fn of turn.listeners) fn(ev)
-      }
-      push({ kind: 'user', text, resources: resources || [] })
       const child = spawnTurn()
       turn.child = child
       let buf = ''
@@ -317,26 +371,17 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       })
       let stderr = ''
       child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-2000) })
-      child.on('close', (code) => {
-        const final = [...turn.events].reverse().find((e) => e.kind === 'final')
-        if (code !== 0 && !turn.events.some((e) => e.kind === 'error')) push({ kind: 'error', message: `에이전트 실행이 끝나지 못했습니다 (exit ${code}) ${stderr.slice(-300)}` })
-        const m = readMeta(id)
-        // only the last turn is replayed (events()); older turns keep their report, not their events
-        for (const t of m.turns) delete t.events
-        m.turns.push({ text, resources: resources || [], started_at: turn.started_at, finished_at: new Date().toISOString(),
-                       ok: code === 0, report: final ? final.text : '', events: turn.events.filter((e) => e.kind !== 'token' || e.text).slice(-400) })
-        m.updated_at = new Date().toISOString()
-        writeMeta(id, m)
-        turn.done = true
-        push({ kind: 'done', ok: code === 0 })
-        // the turn is in .app.json now: free its events (a later events() replays from there)
-        if (running.get(id) === turn) running.delete(id)
-        turn.listeners.clear(); turn.events = []; turn.child = null
-        log(`code app ${id}: turn ${m.turns.length} ${code === 0 ? 'ok' : 'failed'} (${Math.round((Date.now() - Date.parse(turn.started_at)) / 1000)} s)`)
-      })
+      child.on('error', (e) => { stderr += String(e.message || e) })
+      child.on('close', (code) => finish(code, [...turn.events].reverse().find((e) => e.kind === 'final'), stderr))
+      child.stdin.on('error', () => {})
       child.stdin.end(JSON.stringify({ prompt, cwd: appDir(id), session_id: meta.session_id, resume: !first }))
-      return { started: true }
+      push({ kind: 'status', phase: 'started' })
+    }).catch((e) => {
+      if (turn.done) return
+      push({ kind: 'error', message: `에이전트를 시작하지 못했습니다: ${e.message || e}` })
+      finish(1, null, '')
     })
+    return { started: true, started_at: turn.started_at }
   }
 
   // ── HTTP ─────────────────────────────────────────────────────────────
@@ -379,6 +424,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         if (isWrite(cypher)) return json(res, 403, { error: '읽기 전용입니다 — CREATE·MERGE·SET·DELETE 같은 쓰기 절은 쓸 수 없습니다.' })
         try { return json(res, 200, await read(cypher, params || {})) } catch (e) { return json(res, 400, { error: String(e.message || e).replace(/^.*?ERROR:\s*/s, '').slice(0, 600) }) }
       }
+      if (url.pathname === '/fetch' && req.method === 'POST') {
+        const b = await body(req)
+        if (!b.class || typeof b.class !== 'string') return json(res, 400, { error: 'class 가 없습니다.' })
+        try { return json(res, 200, await fetchClass(b)) } catch (e) { return json(res, e.status || 400, { error: String(e.message || e).slice(0, 600) }) }
+      }
       if (url.pathname === '/schema') return json(res, 200, await schema())
       if (url.pathname.startsWith('/act/')) return act(req, res, url)
       if (parts[0] !== 'apps') return json(res, 404, { error: 'not found' })
@@ -406,7 +456,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         const m = readMeta(id)
         const t = running.get(id)
         return json(res, 200, { ...m, turns: m.turns.map((x) => ({ text: x.text, resources: x.resources, ok: x.ok, report: x.report, started_at: x.started_at, finished_at: x.finished_at })),
-                                running: !!(t && !t.done), files: files(id), url: `/apps/${id}/` })
+                                running: !!(t && !t.done), running_since: t && !t.done ? t.started_at : null, files: files(id), url: `/apps/${id}/` })
       }
       if (parts[2] === 'turns' && req.method === 'POST') {
         const b = await body(req)

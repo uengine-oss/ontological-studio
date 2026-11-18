@@ -1,0 +1,12 @@
+--- a/src/features/kinetic/SystemRegistryPanel.vue	2026-11-13 05:24:05.706732674 +0000
++++ b/src/features/kinetic/SystemRegistryPanel.vue	2026-11-13 05:24:05.711467248 +0000
+@@ -1379,7 +1379,8 @@
+ .sr-pane h3 { margin: 0 0 4px; font-size: 0.98rem; }
+ .sr-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+ .sr-query { margin-top: 10px; }
+-.sr-query-pre { max-height: 280px; overflow: auto; font-size: 12px; background: #f6f8fa; border-radius: 6px; padding: 8px; margin: 4px 0 0; }
++/* --og-canvas: lite-theme.css 의 테마 캔버스 (라이트 #f6f8fa 그대로, 다크 #111419) */
++.sr-query-pre { max-height: 280px; overflow: auto; font-size: 12px; background: var(--og-canvas, #f6f8fa); color: var(--text); border-radius: 6px; padding: 8px; margin: 4px 0 0; }
+ .sr-row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+ .sr-radio { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 4px; }
+ .sr-input {

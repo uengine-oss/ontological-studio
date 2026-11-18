@@ -1,0 +1,806 @@
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 81d69eb..7bdee84 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -228,9 +228,12 @@
+         </div>
+       </template>
+ 
+-      <div v-if="isStreaming" class="msg msg-assistant">
+-        <div class="msg-avatar">AI</div>
+-        <div class="msg-body"><span class="typing"><span /><span /><span /></span></div>
++      <!-- 코드 앱처럼: 화면을 막지 않고 진행 중임을 보여 준다. 턴은 서버에서 돌기 때문에
++           다른 화면에 다녀와도(새로 고쳐도) 이 대화로 돌아오면 이어서 그려진다. -->
++      <div v-if="isStreaming" class="chat-busy" data-testid="chat-running">
++        <i class="chat-spin"></i>
++        <span>에이전트가 작업하는 중입니다<template v-if="elapsed"> · {{ elapsed }}</template></span>
++        <span class="chat-busy-hint">다른 화면에 다녀와도 이어서 진행됩니다</span>
+       </div>
+     </div>
+ 
+@@ -268,19 +271,11 @@
+         <textarea
+           v-model="inputText"
+           rows="1"
+-          :placeholder="isStreaming ? '작업 중에도 지시를 보낼 수 있습니다 — 방향을 바꾸거나 범위를 좁혀보세요' : inputPlaceholder"
++          :disabled="isStreaming"
++          :placeholder="isStreaming ? '에이전트가 작업하는 중입니다… 끝나면 이어서 지시할 수 있습니다 (■ 중단)' : inputPlaceholder"
+           @keydown.enter.exact="onEnter"
+           @paste="onPaste"
+         />
+-        <button
+-          v-if="isStreaming"
+-          class="btn-steer"
+-          title="작업 중인 에이전트에게 전달"
+-          :disabled="!inputText.trim()"
+-          @click="onSendWithFiles"
+-        >
+-          &#10148;
+-        </button>
+         <button
+           v-if="isStreaming"
+           class="btn-stop"
+@@ -303,7 +298,7 @@
+ </template>
+ 
+ <script setup>
+-import { reactive, ref } from 'vue'
++import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+ import GoldenQuestionReviewPanel from '../ontology/GoldenQuestionReviewPanel.vue'
+ import KineticPlanCard from '../kinetic/KineticPlanCard.vue'
+ import MarkdownContent from '../../shared/ui/MarkdownContent.vue'
+@@ -347,6 +342,11 @@ const props = defineProps({
+     type: Boolean,
+     required: true,
+   },
++  // 진행 중인 턴이 시작된 시각(ms). 돌아와서 다시 따라갈 때는 서버가 알려 준 시작 시각이다.
++  runningSince: {
++    type: Number,
++    default: 0,
++  },
+   messages: {
+     type: Array,
+     required: true,
+@@ -370,6 +370,20 @@ const emit = defineEmits([
+   'answer-ask-user', 'open-review',
+ ])
+ 
++const now = ref(Date.now())
++let ticker = null
++watch(() => props.isStreaming, (running) => {
++  clearInterval(ticker)
++  ticker = running ? setInterval(() => { now.value = Date.now() }, 1000) : null
++  now.value = Date.now()
++}, { immediate: true })
++onUnmounted(() => clearInterval(ticker))
++const elapsed = computed(() => {
++  if (!props.isStreaming || !props.runningSince) return ''
++  const sec = Math.max(0, Math.round((now.value - props.runningSince) / 1000))
++  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
++})
++
+ function setBuildVerdict(message, index, verdict) {
+   const item = message?.buildReport?.goldenQuestions?.[index]
+   if (!item) {
+@@ -617,6 +631,35 @@ async function onSendWithFiles() {
+ </script>
+ 
+ <style scoped>
++.chat-busy {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 8px;
++  margin: 4px 0 12px 44px;
++  color: var(--accent, #3b82f6);
++  font-size: 12.5px;
++}
++
++.chat-busy-hint {
++  color: var(--text-muted);
++  font-size: 11.5px;
++}
++
++.chat-spin {
++  width: 11px;
++  height: 11px;
++  flex: none;
++  border-radius: 50%;
++  border: 2px solid rgba(127, 127, 127, 0.3);
++  border-top-color: var(--accent, #3b82f6);
++  animation: chat-rot 0.8s linear infinite;
++}
++
++@keyframes chat-rot {
++  to { transform: rotate(360deg); }
++}
++
+ .preprocess-card {
+   margin-bottom: 12px;
+   padding: 12px 14px;
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index e9b8fb2..d1cf4ef 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -58,10 +58,10 @@
+         :key="item.id"
+         class="nav-rail-btn"
+         :class="{ active: view === item.id }"
+-        :disabled="item.conversational && isStreaming"
+-        :title="item.label"
++        :title="isRailRunning(item.id) ? `${item.label} — 에이전트 작업 중` : item.label"
+         @click="setView(item.id)"
+       >
++        <span v-if="isRailRunning(item.id)" class="nav-rail-running" data-testid="rail-running"></span>
+         <LiteIcon class="nav-rail-icon" :name="item.id" />
+         <span class="nav-rail-label">{{ item.label }}</span>
+       </button>
+@@ -142,7 +142,6 @@
+         <button
+           class="btn-icon sidebar-new"
+           :title="`새 ${currentModeMeta.label}`"
+-          :disabled="isStreaming"
+           @click="createNewSession()"
+         >+</button>
+         <button
+@@ -165,6 +164,7 @@
+             >
+               <span v-if="s.schema_name" class="session-schema-badge">{{ s.schema_name }}</span>
+               <span class="session-title">{{ s.title || '새 대화' }}</span>
++              <span v-if="isSessionRunning(s.id)" class="session-running" title="에이전트 작업 중"><i></i>진행 중</span>
+               <span class="session-date">{{ formatSessionDate(s.updated_at) }}</span>
+               <button class="session-delete" title="삭제" @click.stop="deleteSession(s.id)">&times;</button>
+             </li>
+@@ -182,6 +182,7 @@
+               @click="openSession(s.id)"
+             >
+               <span class="session-title">{{ s.title || '새 대화' }}</span>
++              <span v-if="isSessionRunning(s.id)" class="session-running" title="에이전트 작업 중"><i></i>진행 중</span>
+               <span class="session-date">{{ formatSessionDate(s.updated_at) }}</span>
+               <button class="session-delete" title="삭제" @click.stop="deleteSession(s.id)">&times;</button>
+             </li>
+@@ -199,6 +200,7 @@
+               @click="openSession(s.id)"
+             >
+               <span class="session-title">{{ s.title || '새 대화' }}</span>
++              <span v-if="isSessionRunning(s.id)" class="session-running" title="에이전트 작업 중"><i></i>진행 중</span>
+               <span class="session-date">{{ formatSessionDate(s.updated_at) }}</span>
+               <button class="session-delete" title="삭제" @click.stop="deleteSession(s.id)">&times;</button>
+             </li>
+@@ -291,6 +293,7 @@
+         :is-neo4j-tool="isNeo4jTool"
+         :is-datasource-tool="isDatasourceTool"
+         :is-streaming="isStreaming"
++        :running-since="runningSince"
+         :messages="messages"
+         :mode-description="currentModeMeta.description"
+         :mode-label="currentModeMeta.label"
+@@ -534,6 +537,9 @@ const {
+   isBuildBriefReady,
+   isNeo4jTool,
+   isStreaming,
++  isSessionRunning,
++  runningModes,
++  runningSince,
+   messages,
+   mode,
+   modeOptions,
+@@ -666,8 +672,9 @@ const selectedSchemaId = computed(() => {
+  * 나머지 둘은 대화가 없는 전체 화면 도구다. 하나의 상태로 합친 이유는, 둘을 따로 두면
+  * "모드는 build 인데 화면은 데이터소스"인 어중간한 조합이 생기기 때문이다.
+  *
+- * `conversational: true` 인 항목만 스트리밍 중 잠근다 — 데이터소스나 Neo4j 를 보는 것은
+- * 진행 중인 대화를 건드리지 않는다.
++ * 에이전트가 일하는 동안에도 레일은 잠그지 않는다. 턴은 서버에서 돌고(`agent_runs`)
++ * 화면은 그것을 따라갈 뿐이라, 어디에 다녀와도 돌아오면 이어서 보인다. 대신 진행 중인
++ * 대화 메뉴에 점을 찍어 알린다 (코드 앱과 같은 방식).
+  */
+ /**
+  * 어느 그래프 콘솔을 끼울지는 **빌드 시점**에 정해진다.
+@@ -707,6 +714,12 @@ const navItems = [
+ 
+ const view = ref(mode.value)
+ 
++// 옛 `answer` 턴도 질의·액션 메뉴 자리에 표시한다 — 레일 항목이 하나로 합쳐졌다.
++function isRailRunning(id) {
++  const modes = runningModes.value
++  return id === 'act' ? modes.includes('act') || modes.includes('answer') : modes.includes(id)
++}
++
+ // Ontology Studio Lite: a tab can start on a view or a conversation (?view=…, ?session=…),
+ // which is how the desktop home opens things. The conversation is opened once the session
+ // list has arrived, so it is not raced by the first load of the default session.
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index 3a3b966..12d623c 100644
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
+@@ -115,6 +115,9 @@ function createModeState(targetMode) {
+     skills: [],
+     refFiles: [],
+     buildBrief: targetMode === 'build' ? createBuildBrief() : null,
++    // 이 모드의 에이전트 턴이 서버에서 진행 중인가 — 모드마다 따로 흐른다.
++    streaming: false,
++    runningSince: 0,
+   }
+ }
+ 
+@@ -156,7 +159,17 @@ export function useOntologyStudio() {
+     answer: createModeState('answer'),
+     act: createModeState('act'),
+   })
+-  const isStreaming = ref(false)
++  // 지금 보고 있는 모드의 턴이 진행 중인가. 턴은 서버에서 돌고(`agent_runs`) 화면은 그것을
++  // 따라갈 뿐이라, 다른 모드·다른 화면으로 가도 멈추지 않는다 — 그래서 모드마다 따로 둔다.
++  const isStreaming = computed({
++    get: () => modeState[mode.value].streaming,
++    set: (value) => {
++      modeState[mode.value].streaming = value
++    },
++  })
++  const runningSince = computed(() => modeState[mode.value].runningSince)
++  // 서버가 진행 중이라고 알려 준 턴들 (`<session>:<mode>`) — 목록·레일의 「진행 중」 표시용.
++  const serverRuns = ref([])
+   const uploadedFiles = ref([])
+   const outputFiles = ref([])
+   const sessionId = ref('default')
+@@ -248,7 +261,10 @@ export function useOntologyStudio() {
+   })
+ 
+   let neo4jInterval = null
+-  let activeEventSource = null
++  let runsTimer = null
++  // 모드 → 이 화면이 따라가는 서버 턴 { es, cursor, sessionId }. 화면을 떠나도 턴은 서버에서
++  // 계속 돈다. 이것은 **구독**일 뿐이라 닫아도(대화 전환) 작업이 멈추지 않는다.
++  const liveStreams = {}
+ 
+   /**
+    * 지금 **실제로** 흐르는 스트림이 있는가.
+@@ -256,17 +272,58 @@ export function useOntologyStudio() {
+    * `isStreaming` 만 보면 안 된다 — 종료 이벤트 없이 끊긴 스트림이 그 깃발을 켠 채로
+    * 남긴다. 그러면 보내기 버튼도 초안 버튼도 영영 잠긴다.
+    */
+-  function hasActiveStream() {
+-    return Boolean(activeEventSource) && activeEventSource.readyState !== 2 // 2 = CLOSED
++  function hasActiveStream(targetMode = mode.value) {
++    const live = liveStreams[targetMode]
++    return Boolean(live) && (live.es.readyState !== 2 || live.retrying) // 2 = CLOSED
+   }
+ 
+   /** 끝난(또는 끊긴) 스트림의 흔적을 치운다. 흐르는 중이면 건드리지 않는다. */
+   function closeStaleStream() {
+-    if (hasActiveStream()) return
+-    activeEventSource = null
+-    isStreaming.value = false
++    for (const m of MODE_KEYS) {
++      if (hasActiveStream(m)) continue
++      delete liveStreams[m]
++      getModeState(m).streaming = false
++    }
++  }
++
++  /**
++   * 이 화면의 구독만 끊는다 — 서버의 턴은 계속 돈다. 대화를 바꾸거나 새로 시작할 때 쓴다.
++   * 돌아오면 `resumeRuns` 가 처음부터 다시 받아 같은 답을 그린다.
++   */
++  function detachStreams() {
++    for (const m of Object.keys(liveStreams)) {
++      liveStreams[m].es.close()
++      liveStreams[m].detached = true
++      delete liveStreams[m]
++      getModeState(m).streaming = false
++    }
+   }
+ 
++  async function fetchServerRuns() {
++    try {
++      const res = await fetch(`${API}/api/agent/runs`)
++      const data = await res.json()
++      serverRuns.value = (data.runs || []).filter((r) => r.running)
++    } catch {
++      serverRuns.value = []
++    }
++    // 진행 중인 것이 있는 동안만 다시 물어본다 — 끝나면 목록의 표시를 걷어야 한다.
++    clearTimeout(runsTimer)
++    if (serverRuns.value.length) runsTimer = setTimeout(fetchServerRuns, 4000)
++  }
++
++  function isSessionRunning(id) {
++    if (id === sessionId.value && MODE_KEYS.some((m) => getModeState(m).streaming)) return true
++    return serverRuns.value.some((r) => r.session_id === id)
++  }
++
++  // 레일의 「진행 중」 점: 지금 대화에서 흐르는 모드 + 서버가 알려 준 다른 대화의 턴.
++  const runningModes = computed(() => {
++    const modes = new Set(MODE_KEYS.filter((m) => modeState[m].streaming))
++    for (const r of serverRuns.value) modes.add(r.mode)
++    return [...modes]
++  })
++
+   function getModeState(targetMode = mode.value) {
+     return modeState[targetMode]
+   }
+@@ -277,6 +334,8 @@ export function useOntologyStudio() {
+ 
+   function resetModeState(targetMode) {
+     const state = getModeState(targetMode)
++    state.streaming = false
++    state.runningSince = 0
+     state.draft = ''
+     replaceItems(state.messages, [])
+     replaceItems(state.todos, [])
+@@ -638,10 +697,12 @@ export function useOntologyStudio() {
+   }
+ 
+   function setMode(nextMode) {
+-    if (!MODES[nextMode] || isStreaming.value) {
++    if (!MODES[nextMode]) {
+       return
+     }
+     if (nextMode === mode.value) {
++      // 진행 중인 턴은 서버에서 계속 돈다 — 이 화면의 구독만 놓는다.
++      detachStreams()
+       // Same mode clicked again → start a fresh blank session locally
+       // Persist current messages before clearing
+       const currentState = getModeState(nextMode)
+@@ -800,11 +861,9 @@ export function useOntologyStudio() {
+     // 이 버튼이 `:disabled` 라 클릭 자체가 발생하지 않아, 아래 안내조차 닿지 못하고
+     // **아무 반응이 없는 화면**이 된다. 실제로 그 증상으로 신고됐다.
+     //
+-    // 실제로 흐르는 스트림이 있는지는 `activeEventSource` 가 말해 준다. 없는데 켜져
++    // 실제로 흐르는 스트림이 있는지는 `liveStreams` 가 말해 준다. 없는데 켜져
+     // 있으면 그것은 상태가 아니라 찌꺼기다.
+-    if (isStreaming.value && !hasActiveStream()) {
+-      isStreaming.value = false
+-    }
++    closeStaleStream()
+ 
+     if (isStreaming.value) {
+       // `status` 를 함께 바꿔야 화면에 보인다 — 오류 문구는 `status === 'error'` 일 때만
+@@ -1080,9 +1139,61 @@ export function useOntologyStudio() {
+         // ignore
+       }
+     }
++    await resumeRuns(targetSessionId)
+     scrollBottom()
+   }
+ 
++  /**
++   * 이 대화에서 서버가 아직 돌리고 있는(또는 끝냈지만 결과가 저장되지 않은) 턴을 다시 따라간다.
++   *
++   * 화면을 떠났다 오거나 탭을 새로 고치면 여기로 온다. 사용자 메시지는 턴을 시작할 때 이미
++   * 저장해 두었으므로, 답 자리 하나를 붙이고 서버 버퍼를 처음부터 다시 받으면 같은 답이 그려진다.
++   */
++  async function resumeRuns(targetSessionId) {
++    if (!targetSessionId || targetSessionId.startsWith('pending_')) return
++    let runs = []
++    try {
++      const res = await fetch(`${API}/api/agent/runs?session_id=${encodeURIComponent(targetSessionId)}`)
++      runs = (await res.json()).runs || []
++    } catch {
++      return
++    }
++    for (const run of runs) {
++      if (!MODE_KEYS.includes(run.mode) || liveStreams[run.mode]) continue
++      if (sessionId.value !== targetSessionId) return
++      const state = getModeState(run.mode)
++      const last = state.messages[state.messages.length - 1]
++      if (last?.role === 'assistant' && !run.running) {
++        // 다른 창이 이미 결과를 저장했다.
++        claimRun(targetSessionId, run.mode)
++        continue
++      }
++      if (last?.role !== 'user') {
++        state.messages.push({ role: 'user', text: run.prompt, mode: run.mode })
++      }
++      state.messages.push({ role: 'assistant', steps: [], files: [], mode: run.mode })
++      state.streaming = true
++      state.runningSince = Math.round((run.started_at || 0) * 1000) || Date.now()
++      followRun({ currentMode: run.mode, prompt: run.prompt, url: attachUrl(run.mode, 0) })
++    }
++  }
++
++  function attachUrl(targetMode, from) {
++    const url = new URL(`${API}/api/stream/attach`, API_URL_BASE)
++    url.searchParams.set('session_id', sessionId.value)
++    url.searchParams.set('mode', targetMode)
++    url.searchParams.set('from', String(from))
++    return url.toString()
++  }
++
++  /** 결과를 저장했으니 서버는 이 턴을 놓아도 된다. */
++  function claimRun(targetSessionId, targetMode) {
++    fetch(
++      `${API}/api/agent/runs?session_id=${encodeURIComponent(targetSessionId)}&mode=${targetMode}`,
++      { method: 'DELETE' },
++    ).catch(() => {})
++  }
++
+   function extractTraversedNodeIds(messages) {
+     const ids = []
+     for (const msg of messages) {
+@@ -1407,21 +1518,45 @@ export function useOntologyStudio() {
+     state.messages.push(userMessage)
+     state.draft = ''
+     traversedNodeIds.value = []
++    // 질문은 지금 저장한다 — 답은 끝날 때 저장되는데, 그 전에 화면을 떠나거나 새로 고쳐도
++    // 돌아왔을 때 무엇을 시켰는지가 남아 있어야 진행 중인 답을 그 아래에 이어 그린다.
++    persistMessages(currentMode)
+     scrollBottom()
+ 
+     state.messages.push({ role: 'assistant', steps: [], files: [], mode: currentMode })
+-    isStreaming.value = true
++    state.streaming = true
++    state.runningSince = Date.now()
++    followRun({ currentMode, prompt, url: buildStreamUrl(prompt, currentMode, buildContext) })
++    fetchServerRuns()
++  }
+ 
++  /**
++   * 서버 턴의 이벤트를 받아 마지막 답 메시지에 그린다. 시작할 때도(`/api/stream`), 돌아와서
++   * 다시 따라갈 때도(`/api/stream/attach`) 같은 처리기를 쓴다. 이벤트마다 SSE id(버퍼 위치)가
++   * 붙어 있어, 연결이 끊기면 그 다음부터 다시 받는다.
++   */
++  function followRun({ currentMode, prompt, url }) {
++    const followedSession = sessionId.value
+     const getAiMsg = () => {
+       const currentMessages = getModeState(currentMode).messages
+       return currentMessages[currentMessages.length - 1]
+     }
+ 
+     let currentTokenIdx = -1
+-    const es = new EventSource(buildStreamUrl(prompt, currentMode, buildContext))
+-    activeEventSource = es
++    const es = new EventSource(url)
++    const live = { es, cursor: 0, retrying: false, detached: false }
++    liveStreams[currentMode] = live
++    const on = (name, handler) => es.addEventListener(name, (event) => {
++      if (event.lastEventId !== '') live.cursor = Number(event.lastEventId) + 1
++      handler(event)
++    })
++    const finish = () => {
++      getModeState(currentMode).streaming = false
++      if (liveStreams[currentMode] === live) delete liveStreams[currentMode]
++      es.close()
++    }
+ 
+-    es.addEventListener('token', (event) => {
++    on('token', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       if (currentTokenIdx >= 0 && aiMsg.steps[currentTokenIdx]?.type === 'token') {
+@@ -1433,7 +1568,7 @@ export function useOntologyStudio() {
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('tool_start', (event) => {
++    on('tool_start', (event) => {
+       const data = JSON.parse(event.data)
+       currentTokenIdx = -1
+       getAiMsg().steps.push({
+@@ -1446,7 +1581,7 @@ export function useOntologyStudio() {
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('tool_result', (event) => {
++    on('tool_result', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       for (let index = aiMsg.steps.length - 1; index >= 0; index -= 1) {
+@@ -1461,29 +1596,29 @@ export function useOntologyStudio() {
+     })
+ 
+     // 키네틱 plan · run (spec 014). id 만 온다 — 카드가 REST 로 전체를 다시 받는다.
+-    es.addEventListener('kinetic_plan', (event) => {
++    on('kinetic_plan', (event) => {
+       const data = JSON.parse(event.data)
+       getAiMsg().steps.push({ type: 'kinetic_plan', ...data })
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('kinetic_run', (event) => {
++    on('kinetic_run', (event) => {
+       const data = JSON.parse(event.data)
+       getAiMsg().steps.push({ type: 'kinetic_run', ...data })
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('neo4j_update', () => {
++    on('neo4j_update', () => {
+       refreshSchema()
+     })
+ 
+-    es.addEventListener('datasource_update', (event) => {
++    on('datasource_update', (event) => {
+       const data = JSON.parse(event.data)
+       getAiMsg().steps.push({ type: 'datasource_update', ...data })
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('schema_created', (event) => {
++    on('schema_created', (event) => {
+       const data = JSON.parse(event.data)
+       const schemaName = data.schema_name
+       if (schemaName) {
+@@ -1498,7 +1633,7 @@ export function useOntologyStudio() {
+       }
+     })
+ 
+-    es.addEventListener('traversed_nodes', (event) => {
++    on('traversed_nodes', (event) => {
+       const data = JSON.parse(event.data)
+       const ids = data.node_ids || []
+       if (ids.length) {
+@@ -1506,14 +1641,14 @@ export function useOntologyStudio() {
+       }
+     })
+ 
+-    es.addEventListener('preprocess_progress', (event) => {
++    on('preprocess_progress', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       updateAssistantPreprocessState(aiMsg, data)
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('preprocess_complete', (event) => {
++    on('preprocess_complete', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       aiMsg.preprocessSummary = data.summary || null
+@@ -1524,12 +1659,12 @@ export function useOntologyStudio() {
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('todos', (event) => {
++    on('todos', (event) => {
+       const data = JSON.parse(event.data)
+       replaceItems(getModeState(currentMode).todos, data.items || [])
+     })
+ 
+-    es.addEventListener('skill_loaded', (event) => {
++    on('skill_loaded', (event) => {
+       const data = JSON.parse(event.data)
+       const currentSkills = getModeState(currentMode).skills
+       if (!currentSkills.includes(data.name)) {
+@@ -1537,7 +1672,7 @@ export function useOntologyStudio() {
+       }
+     })
+ 
+-    es.addEventListener('ref_file', (event) => {
++    on('ref_file', (event) => {
+       const data = JSON.parse(event.data)
+       const currentRefFiles = getModeState(currentMode).refFiles
+       if (!currentRefFiles.includes(data.name)) {
+@@ -1545,17 +1680,17 @@ export function useOntologyStudio() {
+       }
+     })
+ 
+-    es.addEventListener('status', (event) => {
++    on('status', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       aiMsg.statusMessage = data.message || ''
+       scrollBottom()
+     })
+-    es.addEventListener('node_update', scrollBottom)
++    on('node_update', scrollBottom)
+ 
+     // The agent accepted a message sent while it was working. Marking it on the
+     // current reply keeps the transcript honest about why the answer changed.
+-    es.addEventListener('steered', (event) => {
++    on('steered', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       aiMsg.steeredBy = [...(aiMsg.steeredBy || []), data.text || '']
+@@ -1564,7 +1699,7 @@ export function useOntologyStudio() {
+     })
+ 
+     // The agent is asking the user to decide before it goes further.
+-    es.addEventListener('ask_user', (event) => {
++    on('ask_user', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+       aiMsg.askUser = {
+@@ -1574,7 +1709,7 @@ export function useOntologyStudio() {
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('done', (event) => {
++    on('done', (event) => {
+       const data = JSON.parse(event.data)
+       const aiMsg = getAiMsg()
+ 
+@@ -1588,29 +1723,49 @@ export function useOntologyStudio() {
+         aiMsg.files = data.files
+       }
+ 
+-      isStreaming.value = false
+-      activeEventSource = null
+-      es.close()
++      finish()
+       persistMessages(currentMode)
++      claimRun(followedSession, currentMode)
+       autoUpdateSessionTitle(currentMode, prompt)
+       refreshAll()
++      fetchServerRuns()
+       scrollBottom()
+     })
+ 
+-    es.addEventListener('error_event', (event) => {
++    on('error_event', (event) => {
+       const data = JSON.parse(event.data)
+       getAiMsg().steps.push({ type: 'token', text: `\n오류: ${data.message}` })
+-      isStreaming.value = false
+-      activeEventSource = null
+-      es.close()
++      finish()
++      persistMessages(currentMode)
++      // id 가 없는 오류는 턴을 시작하지도 못한 거절이다 — 그때 붙잡혀 있는 턴은 남의 것이다.
++      if (event.lastEventId !== '') claimRun(followedSession, currentMode)
++      fetchServerRuns()
+       scrollBottom()
+     })
+ 
++    // 서버가 이 턴을 더는 갖고 있지 않다 (다른 창이 결과를 가져갔거나 서버가 다시 시작됐다).
++    on('no_run', () => {
++      const aiMsg = getAiMsg()
++      if (aiMsg?.role === 'assistant' && !aiMsg.steps.length) {
++        aiMsg.steps.push({ type: 'token', text: '진행 중이던 작업을 찾지 못했습니다. 다시 보내 주세요.' })
++      }
++      finish()
++      persistMessages(currentMode)
++      fetchServerRuns()
++    })
++
++    // 연결만 끊긴 것일 수 있다 (백엔드 재시작·네트워크). 턴은 서버에서 계속 돌므로, 잠시 뒤
++    // 받은 데까지 이어서 다시 붙는다. 서버에 턴이 없으면 그때 끝낸다.
+     es.onerror = () => {
+-      isStreaming.value = false
+-      activeEventSource = null
+       es.close()
+-      scrollBottom()
++      if (live.detached || liveStreams[currentMode] !== live) return
++      live.retrying = true
++      setTimeout(() => {
++        if (live.detached || liveStreams[currentMode] !== live || sessionId.value !== followedSession) return
++        live.retrying = false
++        delete liveStreams[currentMode]
++        followRun({ currentMode, prompt, url: attachUrl(currentMode, live.cursor) })
++      }, 1500)
+     }
+   }
+ 
+@@ -1742,12 +1897,24 @@ export function useOntologyStudio() {
+   }
+ 
+   function stopStreaming() {
+-    if (!isStreaming.value || !activeEventSource) {
++    if (!isStreaming.value) {
+       return
+     }
+-    activeEventSource.close()
+-    activeEventSource = null
++    const live = liveStreams[mode.value]
++    if (live) {
++      live.detached = true
++      live.es.close()
++      delete liveStreams[mode.value]
++    }
+     isStreaming.value = false
++    // 구독만 끊으면 에이전트는 서버에서 계속 일한다 — 턴 자체를 멈춘다.
++    const params = `session_id=${encodeURIComponent(sessionId.value)}&mode=${mode.value}`
++    fetch(`${API}/api/agent/stop?${params}`, { method: 'POST' })
++      .catch(() => {})
++      .finally(() => {
++        claimRun(sessionId.value, mode.value)
++        fetchServerRuns()
++      })
+ 
+     // Mark any running tool as stopped
+     const currentMessages = getModeState(mode.value).messages
+@@ -1802,13 +1969,14 @@ export function useOntologyStudio() {
+     } catch {
+       sessions.value = []
+     }
++    fetchServerRuns()
+   }
+ 
+   async function createNewSession(title = '') {
+     try {
+-      // 앞 대화의 스트림 흔적을 남기지 않는다. 남으면 `isStreaming` 이 켜진 채로 굳어
+-      // 보내기·초안 버튼이 영영 잠긴다(`hasActiveStream` 주석 참고).
+-      closeStaleStream()
++      // 앞 대화의 턴은 서버에서 계속 돈다 — 이 화면의 구독만 놓는다. 남기면 `isStreaming` 이
++      // 켜진 채로 굳어 보내기·초안 버튼이 영영 잠긴다(`hasActiveStream` 주석 참고).
++      detachStreams()
+       const currentMode = mode.value
+       const params = new URLSearchParams({ title: title || '새 대화', mode: currentMode })
+       const res = await fetch(`${API}/api/sessions?${params}`, {
+@@ -1832,9 +2000,11 @@ export function useOntologyStudio() {
+ 
+   async function switchSession(targetSessionId) {
+     closeStaleStream()
+-    if (targetSessionId === sessionId.value || isStreaming.value) {
++    if (targetSessionId === sessionId.value) {
+       return
+     }
++    // 진행 중인 턴은 서버에서 계속 돈다. 돌아오면 `resumeRuns` 가 이어서 보여 준다.
++    detachStreams()
+     // Save current session messages before switching (skip pending sessions)
+     if (!sessionId.value.startsWith('pending_')) {
+       for (const m of MODE_KEYS) {
+@@ -1871,6 +2041,7 @@ export function useOntologyStudio() {
+         method: 'DELETE',
+       })
+       if (targetSessionId === sessionId.value) {
++        detachStreams()
+         sessionId.value = 'default'
+         for (const key of MODE_KEYS) {
+           resetModeState(key)
+@@ -1917,6 +2088,8 @@ export function useOntologyStudio() {
+     if (neo4jInterval) {
+       clearInterval(neo4jInterval)
+     }
++    clearTimeout(runsTimer)
++    detachStreams()
+   })
+ 
+   return {
+@@ -1993,6 +2166,9 @@ export function useOntologyStudio() {
+     causalDecide,
+     causalApply,
+     isStreaming,
++    runningSince,
++    runningModes,
++    isSessionRunning,
+     messages,
+     mode,
+     modeOptions,
+diff --git a/src/styles.css b/src/styles.css
+index b92b7c6..ba691a9 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -3619,6 +3619,43 @@ body {
+   cursor: not-allowed;
+ }
+ 
++/* 에이전트가 이 메뉴의 대화에서 일하는 중 — 잠그는 대신 알린다. */
++.nav-rail-btn {
++  position: relative;
++}
++
++.nav-rail-running {
++  position: absolute;
++  top: 6px;
++  right: 10px;
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: var(--accent, #3b82f6);
++  animation: nav-rail-pulse 1.4s ease-in-out infinite;
++}
++
++@keyframes nav-rail-pulse {
++  50% { opacity: 0.3; }
++}
++
++.session-running {
++  display: inline-flex;
++  align-items: center;
++  gap: 4px;
++  flex-shrink: 0;
++  font-size: 10.5px;
++  color: var(--accent);
++}
++
++.session-running i {
++  width: 6px;
++  height: 6px;
++  border-radius: 50%;
++  background: currentColor;
++  animation: nav-rail-pulse 1.4s ease-in-out infinite;
++}
++
+ .nav-rail-icon {
+   font-size: 1.15rem;
+ }

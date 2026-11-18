@@ -1,0 +1,288 @@
+--- a/backend/src/modules/ontology/tools.py	2026-11-12 07:59:18.009267081 +0000
++++ b/backend/src/modules/ontology/tools.py	2026-11-12 08:01:01.963353597 +0000
+@@ -2374,7 +2374,7 @@
+     `filters` is a JSON object keyed by ONTOLOGY PROPERTY NAME. The column map
+     is the allowlist: an unmapped property is rejected, and columns marked
+     `pii` are never returned. A filter value may also be a range object
+-    `{"gte": …, "gt": …, "lte": …, "lt": …}`.
++    `{"gte": …, "gt": …, "lte": …, "lt": …}`, or a list (one of those values).
+ 
+     Virtual classes only: `order_by` (a property, or `_count` when grouping) +
+     `descending` sort before the row cap; `group_by` (properties, comma
+@@ -2476,18 +2476,36 @@
+                         ensure_ascii=False,
+                     )
+                 compares += [(key, range_ops[op], v) for op, v in value.items()]
++            elif isinstance(value, list):
++                # one of several values — each still a typed placeholder, OR-ed
++                if not value or len(value) > 200:
++                    return json.dumps(
++                        {"error": f"값 목록은 1~200개여야 합니다: {key}"},
++                        ensure_ascii=False,
++                    )
++                compares.append((key, "in", value))
+             else:
+                 compares.append((key, "=", value))
+-        for index, (key, operator, value) in enumerate(compares):
++        index = 0
++        for key, operator, value in compares:
+             mapping = by_property[key]
+-            placeholder = f"f_{index}"
+-            params.append({
+-                "name": placeholder,
+-                "type": mapping.get("type") or "string",
+-                "required": True,
+-            })
+-            conditions.append(f"{mapping['column']} {operator} {{{{{placeholder}}}}}")
+-            arguments[placeholder] = value
++            names = []
++            for item in value if operator == "in" else [value]:
++                placeholder = f"f_{index}"
++                index += 1
++                params.append({
++                    "name": placeholder,
++                    "type": mapping.get("type") or "string",
++                    "required": True,
++                })
++                arguments[placeholder] = item
++                names.append(placeholder)
++            if operator == "in":
++                conditions.append(
++                    "(" + " OR ".join(f"{mapping['column']} = {{{{{n}}}}}" for n in names) + ")"
++                )
++            else:
++                conditions.append(f"{mapping['column']} {operator} {{{{{names[0]}}}}}")
+         if binding.get("base_conditions"):
+             conditions.append("{{__base_filter__}}")
+ 
+--- a/backend/src/modules/ontology/api.py	2026-11-12 07:59:18.009402171 +0000
++++ b/backend/src/modules/ontology/api.py	2026-11-12 08:01:01.963493637 +0000
+@@ -476,6 +476,18 @@
+                         }
+                     )
+ 
++        # virtual classes store no nodes: their newest rows, read from the sources
++        if limit > 0:
++            import anyio
++            from .virtual_graph import virtual_graph
++
++            extra = await anyio.to_thread.run_sync(
++                lambda: virtual_graph(class_name, schema_name, limit)
++            )
++            for node in extra["nodes"]:
++                nodes.setdefault(node["id"], node)
++            edges += extra["edges"]
++
+         return {"nodes": list(nodes.values()), "edges": edges}
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return {"nodes": [], "edges": [], "error": str(exc)}
+--- a/backend/src/modules/ontology/virtual_graph.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/modules/ontology/virtual_graph.py	1970-01-01 00:00:00.000000000 +0000
+@@ -0,0 +1,207 @@
++"""Virtual classes in the entity graph view (`GET /api/graph`).
++
++A virtual class stores no nodes — its instances are rows of the bound table,
++read at query time (`entity_fetch`). The entity view used to draw only stored
++`_Entity` nodes, so an ontology made of virtual classes showed an empty graph.
++
++Here the view's scope (one class, one schema, or every schema) is filled from
++the sources instead:
++
++1. seeds — the newest rows of each virtual class in scope (by its first
++   date-time property, else date, else key, descending);
++2. one hop — for each schema relationship with a `join_key`
++   (`{"name": "join_key", "from_column": …, "to_column": …}`), the rows on the
++   other end that the seeds point at (one fetch per relationship, values as a
++   list filter). With a class selected both directions are followed; for the
++   whole schema only towards the referenced end, which keeps it bounded;
++3. edges — every loaded pair whose join columns are equal.
++
++Nodes carry `labels: [<class>, "_Virtual"]` and `id = _virtual_id`
++("<class>:<key>"), so the screen can tell them from stored entities (not
++editable, not deletable). Nothing is written to the graph.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++from concurrent.futures import ThreadPoolExecutor
++from typing import Any
++
++logger = logging.getLogger(__name__)
++
++MAX_VALUES = 100        # join values per one-hop fetch
++HOP_ROWS = 50           # rows per one-hop fetch
++MAX_EDGES = 2000
++_TIME_TYPES = ("datetime", "timestamp", "timestamptz")
++
++
++def _schemas_in_scope(class_name: str, schema_name: str) -> list[dict]:
++    from ..agent_session import session_store as store
++
++    if schema_name:
++        s = store.get_schema_by_name(schema_name)
++        return [s] if s else []
++    if class_name:
++        ids = [s["id"] for s in store.find_schemas_for_class(class_name)][:1]
++    else:
++        ids = [s["id"] for s in store.list_schemas()]
++    return [s for s in (store.get_schema(i) for i in ids) if s]
++
++
++def _property_of(binding: dict) -> dict[str, str]:
++    return {
++        str(m["column"]): str(m.get("property") or m["column"])
++        for m in binding.get("column_map") or []
++        if m.get("column") and not m.get("pii")
++    }
++
++
++def _newest_first(binding: dict) -> str:
++    """The property rows are ordered by, newest first."""
++    mapped = [m for m in binding.get("column_map") or [] if m.get("column") and not m.get("pii")]
++    for types in (_TIME_TYPES, ("date",)):
++        for m in mapped:
++            if str(m.get("type") or "").lower() in types:
++                return str(m.get("property") or m["column"])
++    prop = _property_of(binding)
++    for col in binding.get("key_columns") or []:
++        if str(col) in prop:
++            return prop[str(col)]
++    return ""
++
++
++def _fetch(class_name: str, binding: dict, filters: dict, limit: int) -> list[dict]:
++    from .tools import entity_fetch
++
++    order = _newest_first(binding)
++    raw = entity_fetch(
++        class_name,
++        json.dumps(filters, ensure_ascii=False, default=str),
++        limit,
++        order_by=order,
++        descending=bool(order),
++        preview=False,
++    )
++    data = json.loads(raw)
++    if data.get("error"):
++        logger.warning("virtual graph: %s %s — %s", class_name, list(filters), data["error"])
++        return []
++    return [e for e in data.get("entities") or [] if e.get("_virtual_id")]
++
++
++def _node(class_name: str, binding: dict, entity: dict) -> dict:
++    props = {k: v for k, v in entity.items() if k != "_virtual_id"}
++    label_prop = binding.get("label_property") or ""
++    vid = entity["_virtual_id"]
++    label = props.get(label_prop) if label_prop else None
++    return {
++        "id": vid,
++        "label": str(label) if label not in (None, "") else vid.split(":", 1)[-1],
++        "labels": [class_name, "_Virtual"],
++        "properties": props,
++        "virtual": True,
++    }
++
++
++def _join_keys(rel: dict) -> list[tuple[str, str]]:
++    out = []
++    for p in rel.get("properties") or []:
++        if isinstance(p, dict) and p.get("name") == "join_key" and p.get("from_column") and p.get("to_column"):
++            out.append((str(p["from_column"]), str(p["to_column"])))
++    return out
++
++
++def virtual_graph(class_name: str = "", schema_name: str = "", limit: int = 200) -> dict[str, Any]:
++    """Nodes and edges for the virtual classes in the view's scope (see module doc)."""
++
++    from ..agent_session import session_store as store
++
++    if limit <= 0:
++        return {"nodes": [], "edges": []}
++    schemas = _schemas_in_scope(class_name, schema_name)
++    bindings: dict[str, dict] = {}
++    rels: list[dict] = []
++    seen_rels = set()
++    for s in schemas:
++        for b in store.list_bindings_for_schema(s["id"]):
++            # the binding entity_fetch reads with (a class may sit in several schemas)
++            if b["class_name"] not in bindings:
++                bindings[b["class_name"]] = store.find_binding_for_class(b["class_name"]) or b
++        for r in store.list_relationships_for_schema(s["id"]):
++            k = (r["name"], r["from_class"], r["to_class"])
++            if k not in seen_rels and _join_keys(r):
++                seen_rels.add(k)
++                rels.append(r)
++    if class_name and class_name not in bindings:
++        return {"nodes": [], "edges": []}
++    seeds = [class_name] if class_name else sorted(bindings)
++    if not seeds:
++        return {"nodes": [], "edges": []}
++
++    per_class = limit if class_name else max(5, limit // len(seeds))
++    rows: dict[str, dict[str, dict]] = {c: {} for c in bindings}
++
++    def add(c: str, entities: list[dict]) -> None:
++        for e in entities:
++            rows[c].setdefault(e["_virtual_id"], e)
++
++    with ThreadPoolExecutor(max_workers=6) as pool:
++        for c, got in zip(seeds, pool.map(lambda c: _fetch(c, bindings[c], {}, per_class), seeds)):
++            add(c, got)
++
++        # one hop from the seeds along the join keys
++        hops = []
++        for r in rels:
++            fc, tc = r["from_class"], r["to_class"]
++            if fc not in bindings or tc not in bindings:
++                continue
++            for fcol, tcol in _join_keys(r):
++                if fc in seeds and (class_name or fc != tc):
++                    hops.append((fc, fcol, tc, tcol))      # seed points at → referenced rows
++                if class_name and tc in seeds:
++                    hops.append((tc, tcol, fc, fcol))      # rows pointing at the selected class
++
++        def hop(h):
++            src, scol, dst, dcol = h
++            sprop, dprop = _property_of(bindings[src]).get(scol), _property_of(bindings[dst]).get(dcol)
++            if not sprop or not dprop:
++                return dst, []
++            values = []
++            for e in rows[src].values():
++                v = e.get(sprop)
++                if v not in (None, "") and v not in values:
++                    values.append(v)
++                if len(values) >= MAX_VALUES:
++                    break
++            if not values:
++                return dst, []
++            return dst, _fetch(dst, bindings[dst], {dprop: values}, HOP_ROWS)
++
++        for dst, got in pool.map(hop, hops):
++            add(dst, got)
++
++    edges = []
++    for r in rels:
++        fc, tc = r["from_class"], r["to_class"]
++        if not rows.get(fc) or not rows.get(tc):
++            continue
++        for fcol, tcol in _join_keys(r):
++            fprop, tprop = _property_of(bindings[fc]).get(fcol), _property_of(bindings[tc]).get(tcol)
++            if not fprop or not tprop:
++                continue
++            index: dict[str, list[str]] = {}
++            for vid, e in rows[tc].items():
++                v = e.get(tprop)
++                if v not in (None, ""):
++                    index.setdefault(str(v), []).append(vid)
++            for vid, e in rows[fc].items():
++                v = e.get(fprop)
++                for target in index.get(str(v), []) if v not in (None, "") else []:
++                    if target != vid:
++                        edges.append({"from": vid, "to": target, "type": r["name"], "properties": {}})
++            if len(edges) >= MAX_EDGES:
++                break
++
++    nodes = [_node(c, bindings[c], e) for c, es in rows.items() for e in es.values()]
++    return {"nodes": nodes, "edges": edges[:MAX_EDGES]}

@@ -16,6 +16,7 @@
     <button id="new-tab" class="strip-btn" title="홈 — 새로 열 것 고르기 (⌘T)" aria-label="새 탭"></button>
     <div class="strip-fill"></div>
     <div class="strip-right">
+      <button class="strip-proj" id="strip-proj" title="프로젝트 — 바꾸기·새로 만들기" hidden></button>
       <!-- 개발사 표시 (LICENSE-ADDITIONAL-TERMS.md §1): 모든 탭 위에 늘 보이는 유엔진 로고. 문구는 툴팁·부팅 화면·정보 창에. 지우거나 바꾸지 않는다. -->
       <a class="strip-credit" href="https://www.uengine.org" target="_blank" rel="noopener" title="유엔진솔루션즈 개발 — www.uengine.org">
         <span class="strip-credit-mark" role="img" aria-label="uEngine"></span>
@@ -30,6 +31,15 @@
       <div class="brand">
         <img class="brand-lockup" src="/brand-lockup.svg" alt="Ontological Studio">
       </div>
+      <div class="proj" id="proj">
+        <button class="proj-btn" id="proj-btn" aria-haspopup="true"></button>
+        <div class="proj-pop" id="proj-pop" hidden>
+          <div class="proj-pop-label">프로젝트</div>
+          <div class="proj-list" id="proj-list"></div>
+          <button class="proj-new" id="proj-new"></button>
+          <div class="proj-note" id="proj-note" hidden></div>
+        </div>
+      </div>
       <nav class="side-nav" id="side-nav"></nav>
       <div class="side-sep"></div>
       <div class="side-label">바로 열기</div>
@@ -40,6 +50,7 @@
 
     <main class="main">
       <div class="main-inner">
+        <div class="hello-proj" id="hello-proj"></div>
         <h1 class="hello">안녕하세요.<br>무엇을 하고 싶으신가요?</h1>
         <p class="hello-sub">Studio · Ontological DB(데이터 패브릭) · PostgreSQL · 키네틱 액션 — 모두 이 컴퓨터 안에서 돕니다.</p>
         <div class="cards" id="cards"></div>
@@ -59,6 +70,20 @@
       </div>
     </main>
   </div>
+  <dialog class="dlg" id="proj-dlg">
+    <form method="dialog" id="proj-form">
+      <h2 id="proj-dlg-title">새 프로젝트</h2>
+      <p class="dlg-sub" id="proj-dlg-sub">프로젝트마다 데이터소스 · 온톨로지 · 대화 · 앱 · 시스템 등록 · 실행 기록이 따로 저장됩니다.</p>
+      <label class="fld"><span>이름</span><input id="proj-name" maxlength="60" required autocomplete="off" spellcheck="false"></label>
+      <label class="fld"><span>설명 <i>(선택)</i></span><input id="proj-desc" maxlength="200" autocomplete="off"></label>
+      <label class="chk" id="proj-sample-row"><input type="checkbox" id="proj-sample"><span><b>예제 포함</b><small>예제 업무 DB(ERP · WMS · CRM) 데이터소스, 예제 시스템 3개, 「공급망 운영 (예제)」 온톨로지</small></span></label>
+      <div class="dlg-err" id="proj-err" hidden></div>
+      <div class="dlg-btns">
+        <button type="button" class="btn" id="proj-cancel">취소</button>
+        <button type="submit" class="btn primary" id="proj-ok">만들고 열기</button>
+      </div>
+    </form>
+  </dialog>
   <script src="shell.js"></script>
 </body>
 </html>

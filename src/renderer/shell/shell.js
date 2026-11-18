@@ -4,6 +4,10 @@
 // for changes through window.liteShell (preload). The home reads the same /api the
 // Studio tabs use — this page is served from the same origin.
 const S = window.liteShell
+// server mode (src/server/index.js): this page is the home in a plain browser — no tab strip, no
+// preload; projects go through /app/projects, and pages open in this browser tab
+const WEB = !S
+if (WEB) document.body.classList.add('web')
 
 const ICONS = {
   home: '<path d="M4 10.5L12 4l8 6.5"/><path d="M6.5 9v10.5h11V9"/><path d="M10 19.5v-5h4v5"/>',
@@ -27,6 +31,11 @@ const ICONS = {
   folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
   logs: '<path d="M6 3.5h8.5L19 8v12.5H6z"/><path d="M14 3.5V8h5M9 12h7M9 15.5h7M9 19h4"/>',
   dot: '<circle cx="12" cy="12" r="2.5"/>',
+  project: '<path d="M12 3.5l8.5 4.25L12 12 3.5 7.75z"/><path d="M3.5 12L12 16.25 20.5 12"/><path d="M3.5 16.25L12 20.5l8.5-4.25"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+  trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>',
+  chev: '<path d="M7 10l5 5 5-5"/>',
 }
 const icon = (n, cls = 'ic') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ICONS.dot}</svg>`
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
@@ -62,8 +71,12 @@ let query = ''
 
 // ── opening things ──
 function openTarget(target) {
-  if (S) S.openTab(target)
-  else location.href = target.kind === 'portal' ? '/' : `/?${new URLSearchParams(target)}`
+  if (S) return S.openTab(target)
+  if (target.kind === 'portal') return getJSON('/app/portal-info').then((i) => i && window.open(i.url, '_blank'))
+  if (target.kind === 'app') return void (location.href = `/apps/${encodeURIComponent(target.app)}/`)
+  const q = new URLSearchParams()
+  for (const k of ['view', 'session', 'ds']) if (target[k]) q.set(k, target[k])
+  location.href = `/?${q}`
 }
 
 // ── tab strip ──
@@ -123,6 +136,7 @@ paintThemeButton()
 // ── home ──
 function renderCards() {
   $('cards').innerHTML = CARDS.map((c, i) => {
+    if (WEB && c.action) return '' // studio.env and the folders are the server's
     const badges = []
     if (c.llm && info.llmConfigured === false) badges.push('<span class="badge warn">에이전트 설정 필요</span>')
     if (c.kinetic && info.kineticConfigured === false) badges.push('<span class="badge">별도 서비스</span>')
@@ -148,8 +162,7 @@ function renderSide() {
   $('seg').innerHTML = FILTERS.map((f) => `<button class="${filter === f.key ? 'active' : ''}" data-filter="${f.key}">${f.label}</button>`).join('')
   $('side-quick').innerHTML = [
     ['portal', 'browser', 'Ontological Portal'],
-    ['logs', 'logs', '로그 폴더'],
-    ['data', 'folder', '데이터 폴더'],
+    ...(WEB ? [] : [['logs', 'logs', '로그 폴더'], ['data', 'folder', '데이터 폴더']]),
   ].map(([k, ic, label]) => `<button class="side-item" data-quick="${k}">${icon(ic)}<span>${label}</span><span class="go">${icon('arrow')}</span></button>`).join('')
 }
 for (const id of ['side-nav', 'seg']) {
@@ -160,8 +173,9 @@ for (const id of ['side-nav', 'seg']) {
 }
 $('side-quick').addEventListener('click', (e) => {
   const b = e.target.closest('[data-quick]')
-  if (!b || !S) return
-  if (b.dataset.quick === 'portal') S.openTab({ kind: 'portal' })
+  if (!b) return
+  if (b.dataset.quick === 'portal') openTarget({ kind: 'portal' })
+  else if (!S) return
   else S.open(b.dataset.quick)
 })
 $('search-icon').outerHTML = icon('search')
@@ -218,7 +232,7 @@ async function getJSON(u) {
 async function load() {
   const [sessions, schemas, boards, fabric, neo, inf, codeapps] = await Promise.all([
     getJSON('/api/sessions'), getJSON('/api/schemas'), getJSON('/api/board/dashboards'),
-    getJSON('/fabric-bridge/fabric/overview'), getJSON('/api/neo4j/status'), S ? S.info().catch(() => ({})) : {},
+    getJSON('/fabric-bridge/fabric/overview'), getJSON('/api/neo4j/status'), S ? S.info().catch(() => ({})) : getJSON('/app/info'),
     getJSON('/codeapps/api/apps'),
   ])
   info = inf || {}
@@ -251,6 +265,122 @@ async function load() {
   renderCards(); renderSide(); renderRows(); renderStatus(neo)
 }
 
+// ── projects (src/main/projects.js): each its own data; one runs at a time ──
+let proj = { active: null, running: null, projects: [] }
+const running = () => proj.projects.find((p) => p.id === proj.running)
+
+async function loadProjects() {
+  if (S && !S.projects) return
+  try { proj = (S ? await S.projects('list') : await getJSON('/app/projects')) || proj } catch { return }
+  renderProject()
+}
+async function projOp(op, arg = {}) {
+  if (S) return S.projects(op, arg)
+  const r = await fetch('/app/projects', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, ...arg }) })
+  const body = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`)
+  return body
+}
+// server mode: the choice is this person's (a cookie); a project nobody had open starts first —
+// the server answers with a page that reloads itself until it is up, then this home comes back
+const afterSwitch = () => { if (WEB) setTimeout(() => location.reload(), 400) }
+const manage = () => proj.canManage !== false
+function renderProject() {
+  const p = running()
+  $('proj').hidden = !p
+  $('strip-proj').hidden = !p
+  $('hello-proj').innerHTML = p ? `${icon('project')}${esc(p.name)}` : ''
+  if (!p) return
+  document.title = `${p.name} — Ontological Studio`
+  $('proj-btn').innerHTML = `<span class="proj-mark">${icon('project')}</span><span class="proj-txt"><small>프로젝트</small><b>${esc(p.name)}</b></span><span class="chev">${icon('chev')}</span>`
+  $('strip-proj').innerHTML = `${icon('project')}<span>${esc(p.name)}</span>`
+  $('proj-list').innerHTML = proj.projects.map((x) => `
+    <div class="proj-row" data-proj="${esc(x.id)}">
+      <span class="chk-ic">${x.id === proj.running ? icon('check') : ''}</span>
+      <span class="t"><b>${esc(x.name)}</b><small>${esc(x.description || (x.sample ? '예제 데이터 포함' : '빈 프로젝트'))}${x.initialized ? '' : ' · 아직 열지 않음'}</small></span>
+      <span class="acts"${manage() ? '' : ' hidden'}>
+        <button data-proj-edit="${esc(x.id)}" title="이름 · 설명 바꾸기">${icon('edit')}</button>
+        ${x.id === 'default' || x.id === proj.running ? '' : `<button class="del" data-proj-del="${esc(x.id)}" title="삭제">${icon('trash')}</button>`}
+      </span>
+    </div>`).join('')
+  $('proj-new').innerHTML = `${icon('plus')}<span>새 프로젝트</span>`
+  $('proj-new').hidden = !manage()
+  $('proj-note').hidden = !WEB
+  $('proj-note').textContent = manage() ? '프로젝트는 접속한 사람마다 따로 고릅니다.' : '새 프로젝트 · 이름 바꾸기 · 삭제는 관리자만 할 수 있습니다.'
+}
+function togglePop(open = $('proj-pop').hidden) {
+  $('proj-pop').hidden = !open
+  $('proj').classList.toggle('open', open)
+  if (open) loadProjects()
+}
+$('proj-btn').addEventListener('click', () => togglePop())
+$('strip-proj').addEventListener('click', () => { if (S) S.tabs.activate('home'); togglePop(true) })
+document.addEventListener('mousedown', (e) => { if (!$('proj-pop').hidden && !e.target.closest('#proj') && !e.target.closest('#strip-proj')) togglePop(false) })
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('proj-pop').hidden) togglePop(false) })
+
+$('proj-list').addEventListener('click', async (e) => {
+  const ed = e.target.closest('[data-proj-edit]')
+  if (ed) { togglePop(false); return openProjectDialog(proj.projects.find((x) => x.id === ed.dataset.projEdit)) }
+  const del = e.target.closest('[data-proj-del]')
+  if (del) {
+    try {
+      if (S) { if (await S.projects('remove', { id: del.dataset.projDel })) await loadProjects() }
+      else {
+        // the desktop asks in a main-process dialog; here the name typed back is the confirmation
+        const p = proj.projects.find((x) => x.id === del.dataset.projDel)
+        const typed = prompt(`프로젝트 「${p.name}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\n지우려면 프로젝트 이름을 입력하세요.`)
+        if (typed == null) return
+        await projOp('remove', { id: p.id, confirm: typed.trim() })
+        await loadProjects()
+      }
+    } catch (err) { alert(String(err.message || err).replace(/^.*?Error: /, '')) }
+    return
+  }
+  const row = e.target.closest('[data-proj]')
+  if (!row || row.dataset.proj === proj.running) return togglePop(false)
+  const target = proj.projects.find((x) => x.id === row.dataset.proj)
+  if (tabState.tabs.length && !confirm(`「${target.name}」 프로젝트를 엽니다.\n열려 있는 탭 ${tabState.tabs.length}개는 닫힙니다.`)) return
+  togglePop(false)
+  try { await projOp('switch', { id: row.dataset.proj }); afterSwitch() } catch (err) { alert(String(err.message || err).replace(/^.*?Error: /, '')) }
+})
+$('proj-new').addEventListener('click', () => { togglePop(false); openProjectDialog() })
+
+let editing = null // the project being renamed, or null for a new one
+function openProjectDialog(p = null) {
+  editing = p
+  $('proj-dlg-title').textContent = p ? '프로젝트 이름 · 설명' : '새 프로젝트'
+  $('proj-dlg-sub').hidden = !!p
+  $('proj-sample-row').hidden = !!p
+  $('proj-ok').textContent = p ? '저장' : '만들고 열기'
+  $('proj-name').value = p ? p.name : ''
+  $('proj-desc').value = p ? p.description || '' : ''
+  $('proj-sample').checked = false
+  $('proj-err').hidden = true
+  $('proj-ok').disabled = false
+  if (S) S.tabs.activate('home')
+  $('proj-dlg').showModal()
+  $('proj-name').focus()
+}
+window.openProjectDialog = openProjectDialog // menu 프로젝트 › 새 프로젝트… (index.js)
+$('proj-cancel').addEventListener('click', () => $('proj-dlg').close())
+$('proj-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const body = { name: $('proj-name').value, description: $('proj-desc').value }
+  if (!editing && tabState.tabs.length && !confirm(`새 프로젝트를 엽니다.\n열려 있는 탭 ${tabState.tabs.length}개는 닫힙니다.`)) return
+  $('proj-ok').disabled = true
+  try {
+    if (editing) await projOp('update', { id: editing.id, ...body })
+    else { await projOp('create', { ...body, sample: $('proj-sample').checked, open: true }); afterSwitch() }
+    $('proj-dlg').close()
+    loadProjects()
+  } catch (err) {
+    // ipcRenderer.invoke wraps the main's message: "Error invoking remote method 'lite:projects': Error: …"
+    $('proj-err').textContent = String(err.message || err).replace(/^.*?Error: /, '')
+    $('proj-err').hidden = false
+    $('proj-ok').disabled = false
+  }
+})
+
 // ── wiring ──
 renderCards(); renderSide(); renderRows()
 if (S) {
@@ -267,4 +397,5 @@ S.isFullScreen().then((on) => document.body.classList.toggle('full', !!on))
 }
 renderTabs()
 load()
-window.addEventListener('focus', () => { if (tabState.active === 'home') load() })
+loadProjects()
+window.addEventListener('focus', () => { if (tabState.active === 'home') { load(); loadProjects() } })

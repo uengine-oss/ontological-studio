@@ -1,0 +1,85 @@
+--- a/src/features/ontology/OntologyGraphPanel.vue	2026-11-12 08:00:44.149628474 +0000
++++ b/src/features/ontology/OntologyGraphPanel.vue	2026-11-12 08:04:48.552013989 +0000
+@@ -24,6 +24,11 @@
+       가상 클래스 (데이터소스)
+       <span class="graph-legend-note">조회 시점에 데이터를 인출하며 노드를 저장하지 않습니다</span>
+     </div>
++    <div v-if="viewMode === 'entity' && hasVirtualNodes" class="graph-legend">
++      <span class="graph-legend-swatch virtual"></span>
++      가상 클래스의 최신 행
++      <span class="graph-legend-note">원천에서 최신순으로 읽어 온 행과, 관계 조인 키로 한 단계 이어지는 행입니다 (저장·편집되지 않음)</span>
++    </div>
+ 
+     <div v-if="schemas.length" class="graph-schema-bar">
+       <select
+@@ -216,7 +221,7 @@
+             <span class="node-prop-val">{{ truncate(formatPropValue(val), 120) }}</span>
+           </div>
+         </div>
+-        <div class="node-detail-actions">
++        <div v-if="!selectedNode.labels?.includes('_Virtual')" class="node-detail-actions">
+           <button
+             class="btn-traverse"
+             :class="{ 'btn-collapse': expandedNodes.has(selectedNode.id) }"
+@@ -338,6 +343,8 @@
+ })
+ 
+ const isEntity = computed(() => {
++  // rows of a virtual class are read from the source, not stored: nothing to edit
++  if (selectedNode.value?.labels?.includes('_Virtual')) return false
+   return selectedNode.value?.labels?.includes('_Entity') ||
+          (selectedNode.value?.labels && !isOntologyClass.value && selectedNode.value.labels.some(l => l !== 'Relationship'))
+ })
+@@ -659,7 +666,7 @@
+       hideOverlay()
+       selectedNode.value = null
+     }
+-  } else if (data.type === 'entity') {
++  } else if (data.type === 'entity' && !data.virtual) {
+     // Entity instance
+     if (confirm(`엔티티 "${data.label}"을(를) 삭제하시겠습니까?`)) {
+       await fetch(`${props.apiBase}/api/graph/entities/${encodeURIComponent(nodeId)}`, { method: 'DELETE' })
+@@ -1022,6 +1029,7 @@
+ const hasVirtualClasses = computed(() =>
+   (props.schema.classes || []).some((cls) => cls.binding_kind === 'virtual')
+ )
++const hasVirtualNodes = computed(() => (props.graphData.nodes || []).some((n) => n.virtual))
+ 
+ function isClassNode(data) {
+   return data?.type === 'class' || data?.type === 'virtualClass'
+@@ -1128,6 +1136,7 @@
+         color: getClassColor(primaryLabel, classes),
+         properties: node.properties,
+         labels: node.labels,
++        virtual: !!node.virtual,
+       },
+     })
+   }
+@@ -1243,6 +1252,15 @@
+       },
+     },
+     {
++      selector: 'node[type="entity"][?virtual]',
++      style: {
++        'background-opacity': 0.45,
++        'border-width': 1.5,
++        'border-style': 'dashed',
++        'border-color': 'data(color)',
++      },
++    },
++    {
+       selector: 'edge',
+       style: {
+         'width': 1.5,
+@@ -1438,8 +1456,9 @@
+       schemaProperties: data.schemaProperties || [],
+     }
+ 
+-    // Show overlay actions
+-    showOverlay(data.id)
++    // Show overlay actions (rows of a virtual class are not stored: no delete / link)
++    if (data.virtual) hideOverlay()
++    else showOverlay(data.id)
+     editingNodeClass.value = false
+ 
+     // Highlight neighbors

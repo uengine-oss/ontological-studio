@@ -2,12 +2,13 @@
 // Ontological Studio — Electron main.
 // The services (PostgreSQL → Bolt → portal → Studio …) boot in runtime.js, shared with
 // server mode (src/server/index.js); this file adds the window, tabs, menu and tray.
-const { app, BrowserWindow, Menu, shell, ipcMain } = require('electron')
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const tabs = require('./tabs')
 const tray = require('./tray')
 const { createRuntime, runtimePaths, dataDirs } = require('./runtime')
+const { createProjects } = require('./projects')
 const lang = require('./lang')
 const { tr } = lang
 
@@ -53,34 +54,120 @@ else migrateUserData()
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0) }
 const userData = app.getPath('userData')
 lang.init(app, userData)
-const dirs = dataDirs(userData)
+// Projects (projects.js): each its own data folder; the app's folder holds the shared settings
+// and the default project. ONTOLOGICAL_STUDIO_PROJECT opens another one (recordings, tests).
+const projects = createProjects(userData)
+if (process.env.ONTOLOGICAL_STUDIO_PROJECT && projects.get(process.env.ONTOLOGICAL_STUDIO_PROJECT)) projects.setActive(process.env.ONTOLOGICAL_STUDIO_PROJECT)
+let project = projects.get(projects.active())
+// the default project's name is the app's own words (English mode); the others are the user's
+const projectName = (p) => (p.id === projects.DEFAULT ? tr(p.name) : p.name)
+let dirs = dataDirs(projects.dirOf(project.id), userData)
 
 let win = null
 
-fs.mkdirSync(dirs.logDir, { recursive: true })
-const logFile = path.join(dirs.logDir, 'desktop.log')
+fs.mkdirSync(path.join(userData, 'logs'), { recursive: true })
+const logFile = path.join(userData, 'logs', 'desktop.log')
 function log(msg) {
   const line = `${new Date().toISOString()} ${msg}\n`
   fs.appendFileSync(logFile, line)
   if (!app.isPackaged) process.stdout.write(line)
 }
 
-const runtime = createRuntime({
-  rt, dirs, log,
-  hooks: {
-    onProgress(step, detail) {
-      tray.update()
-      if (win && !win.isDestroyed() && win.webContents.getURL().startsWith('file:')) {
-        win.webContents.executeJavaScript(`window.setStep && setStep(${JSON.stringify(step)}, ${JSON.stringify(tr(detail || ''))})`).catch(() => {})
-      }
+/** Windows still showing the boot page (at start, and while a project switch boots). */
+function bootPages(js) {
+  for (const w of tabs.windows()) {
+    const wc = w.win.webContents
+    if (!w.win.isDestroyed() && wc.getURL().startsWith('file:')) wc.executeJavaScript(js).catch(() => {})
+  }
+}
+
+function makeRuntime() {
+  return createRuntime({
+    rt, dirs, log, sample: project.sample !== false,
+    hooks: {
+      onProgress(step, detail) {
+        tray.update()
+        bootPages(`window.setStep && setStep(${JSON.stringify(step)}, ${JSON.stringify(tr(detail || ''))})`)
+      },
+      async afterReady() {
+        const first = tabs.windows()[0]
+        tabs.ready({ ports: runtime.state.ports, graph: runtime.graph, project })
+        if (first) await new Promise((resolve) => first.win.webContents.once('did-finish-load', resolve))
+      },
     },
-    async afterReady() {
-      tabs.ready({ ports: runtime.state.ports, graph: runtime.graph })
-      await new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
-    },
-  },
-})
-const st = runtime.state
+  })
+}
+let runtime = makeRuntime()
+let st = runtime.state
+
+function bootRuntime() {
+  log(`프로젝트 ${project.name} (${project.id}) — ${dirs.userData}`)
+  return runtime.boot().catch(async (err) => {
+    runtime.fail(err)
+    tray.update()
+    bootPages(`window.setError && setError(${JSON.stringify(String(err.message || err))}, ${JSON.stringify(dirs.logDir)})`)
+  })
+}
+
+/**
+ * Open another project: every tab belongs to the running one, so they close; the services stop
+ * and boot again on the other project's folder while the windows show the boot page.
+ */
+let switchingProject = false
+async function switchProject(id) {
+  const next = projects.get(id)
+  if (!next) throw new Error('없는 프로젝트입니다.')
+  if (id === project.id && st.phase !== 'error') return true
+  if (switchingProject || runtime.isSwitching() || !['ready', 'error'].includes(st.phase)) throw new Error('지금은 프로젝트를 바꿀 수 없습니다 — 시작이 끝난 뒤 다시 하세요.')
+  switchingProject = true
+  try {
+    log(`프로젝트 전환: ${project.id} → ${id}`)
+    projects.setActive(id)
+    tabs.reset(projectName(next))
+    await runtime.shutdown()
+    if (quitting) return false
+    project = next
+    dirs = dataDirs(projects.dirOf(id), userData)
+    runtime = makeRuntime()
+    st = runtime.state
+    buildMenu()
+    tray.update()
+    bootRuntime()
+    return true
+  } finally {
+    switchingProject = false
+  }
+}
+
+/** The home's project panel (shell page only — tabs.js). */
+async function projectAction(op, arg = {}) {
+  if (op === 'list') return { ...projects.list(), running: project.id, switching: switchingProject }
+  if (op === 'create') {
+    const p = projects.create({ name: arg.name, description: arg.description, sample: !!arg.sample })
+    log(`프로젝트 생성: ${p.name} (${p.id}${p.sample ? ', 예제 포함' : ''})`)
+    buildMenu()
+    if (arg.open) switchProject(p.id).catch((e) => log(`프로젝트 전환 실패: ${e.message}`))
+    return p
+  }
+  if (op === 'update') { const p = projects.update(String(arg.id), arg); buildMenu(); return p }
+  if (op === 'switch') { switchProject(String(arg.id)).catch((e) => log(`프로젝트 전환 실패: ${e.message}`)); return true }
+  if (op === 'remove') {
+    const p = projects.get(String(arg.id))
+    if (!p) throw new Error('없는 프로젝트입니다.')
+    const w = tabs.focused()
+    const { response } = await dialog.showMessageBox(w ? w.win : undefined, {
+      type: 'warning', buttons: [tr('삭제'), tr('취소')], defaultId: 1, cancelId: 1,
+      message: tr('프로젝트를 삭제할까요?'),
+      detail: `${p.name}\n\n${tr('이 프로젝트의 데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록이 모두 지워집니다. 되돌릴 수 없습니다.')}`,
+    })
+    if (response !== 0) return false
+    projects.remove(p.id)
+    log(`프로젝트 삭제: ${p.name} (${p.id})`)
+    buildMenu()
+    return true
+  }
+  throw new Error(`unknown op ${op}`)
+}
 
 function createWindow() {
   win = new tabs.TabWindow().win
@@ -121,7 +208,7 @@ function agentMenu() {
 function shellOpen(what) {
   if (what === 'settings') return shell.openPath(dirs.userEnv).then(() => true)
   if (what === 'logs') return shell.openPath(dirs.logDir).then(() => true)
-  if (what === 'data') return shell.openPath(userData).then(() => true)
+  if (what === 'data') return shell.openPath(dirs.userData).then(() => true)
   if (what === 'portal' && st.ports) return shell.openExternal(`http://127.0.0.1:${st.ports.portal}/`).then(() => true)
   return Promise.resolve(false)
 }
@@ -139,13 +226,26 @@ ipcMain.handle('lite:nl2cypher', (_e, req) => runtime.translate(req))
 
 tabs.wireIpc({
   open: shellOpen,
-  info: () => runtime.info(app.getVersion()),
+  info: () => ({ ...runtime.info(app.getVersion()), project: { id: project.id, name: project.name, sample: project.sample !== false } }),
+  projects: projectAction,
 })
+
+function projectMenu() {
+  const { projects: list } = projects.list()
+  return [
+    ...list.map((p) => ({ label: projectName(p), type: 'radio', checked: p.id === project.id, enabled: !switchingProject,
+      click: () => switchProject(p.id).catch((e) => dialog.showErrorBox(tr('프로젝트'), e.message)) })),
+    { type: 'separator' },
+    { label: tr('새 프로젝트…'), click: () => { const w = frontWindow(); w.activate('home'); w.win.webContents.executeJavaScript('window.openProjectDialog && openProjectDialog()').catch(() => {}) } },
+    { label: tr('프로젝트 폴더 열기'), click: () => shell.openPath(dirs.userData) },
+  ]
+}
 
 function buildMenu() {
   const tpl = [
     { role: 'appMenu' },
     { role: 'editMenu' },
+    { label: tr('프로젝트'), submenu: projectMenu() },
     { label: tr('탭'), submenu: tabs.menuItems() },
     { label: tr('보기'), submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
       { type: 'separator' }, { label: tr('언어'), submenu: [['ko', '한국어'], ['en', 'English']].map(([code, label]) => (
@@ -158,7 +258,7 @@ function buildMenu() {
       { type: 'separator' },
       { label: tr('설정 파일 열기 (studio.env)'), click: () => shell.openPath(dirs.userEnv) },
       { label: tr('로그 폴더 열기'), click: () => shell.openPath(dirs.logDir) },
-      { label: tr('데이터 폴더 열기'), click: () => shell.openPath(userData) },
+      { label: tr('데이터 폴더 열기'), click: () => shell.openPath(dirs.userData) },
     ] },
     { role: 'windowMenu' },
     { role: 'help', submenu: [
@@ -178,7 +278,9 @@ function switchLanguage(code) {
 }
 
 let stopping = null
+let quitting = false
 function shutdown() {
+  quitting = true
   tray.destroy()
   return runtime.shutdown()
 }
@@ -218,12 +320,6 @@ app.whenReady().then(() => {
   })
   win.webContents.once('did-finish-load', () => {
     if (migrated) log(migrated)
-    runtime.boot().catch(async (err) => {
-      runtime.fail(err)
-      tray.update()
-      if (win && !win.isDestroyed()) {
-        win.webContents.executeJavaScript(`window.setError && setError(${JSON.stringify(String(err.message || err))}, ${JSON.stringify(dirs.logDir)})`).catch(() => {})
-      }
-    })
+    bootRuntime()
   })
 })

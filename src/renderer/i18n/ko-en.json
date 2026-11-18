@@ -1523,9 +1523,88 @@
   "유엔진솔루션즈 개발": "Developed by uEngine Solutions",
   "유엔진솔루션즈 개발 — www.uengine.org": "Developed by uEngine Solutions — www.uengine.org",
   "라이선스와 오픈소스 고지": "License and open-source notices",
-  "유엔진솔루션즈 웹사이트 (www.uengine.org)": "uEngine Solutions website (www.uengine.org)"
+  "유엔진솔루션즈 웹사이트 (www.uengine.org)": "uEngine Solutions website (www.uengine.org)",
+  "연결이 너무 많거나 모자라거나, 함께 가질 수 없는 종류입니다. 데이터를 정리한 뒤 다시 점검하세요.": "There are too many or too few links, or the types can't go together. Clean up the data, then run the checkup again.",
+  "프로젝트": "Project",
+  "프로젝트 — 바꾸기·새로 만들기": "Project — switch or create",
+  "새 프로젝트": "New project",
+  "프로젝트마다 데이터소스 · 온톨로지 · 대화 · 앱 · 시스템 등록 · 실행 기록이 따로 저장됩니다.": "Each project keeps its own data sources, ontologies, conversations, apps, registered systems and run history.",
+  "(선택)": "(optional)",
+  "예제 포함": "Include the sample",
+  "예제 업무 DB(ERP · WMS · CRM) 데이터소스, 예제 시스템 3개, 「공급망 운영 (예제)」 온톨로지": "Sample business DB (ERP · WMS · CRM) data sources, the 3 sample systems and the \"Supply chain operations (sample)\" ontology",
+  "만들고 열기": "Create and open",
+  "프로젝트 이름 · 설명": "Project name · description",
+  "이름 · 설명 바꾸기": "Rename · edit description",
+  "빈 프로젝트": "Empty project",
+  "기본 프로젝트": "Default project",
+  "새 프로젝트…": "New project…",
+  "프로젝트 폴더 열기": "Open project folder",
+  "프로젝트를 삭제할까요?": "Delete this project?",
+  "이 프로젝트의 데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록이 모두 지워집니다. 되돌릴 수 없습니다.": "All of this project's data sources, ontologies, conversations, apps, registered systems and run history will be deleted. This cannot be undone.",
+  "지금은 프로젝트를 바꿀 수 없습니다 — 시작이 끝난 뒤 다시 하세요.": "The project cannot be switched right now — try again once start-up has finished.",
+  "없는 프로젝트입니다.": "No such project.",
+  "프로젝트 이름을 입력하세요.": "Enter a project name.",
+  "프로젝트 이름은 60자까지입니다.": "A project name can be up to 60 characters.",
+  "기본 프로젝트는 지울 수 없습니다.": "The default project cannot be deleted.",
+  "지금 열려 있는 프로젝트는 지울 수 없습니다. 다른 프로젝트로 바꾼 뒤 지우세요.": "The open project cannot be deleted. Switch to another project first.",
+  "예제 데이터 포함": "Sample data included",
+  "홈 — 새 프로젝트 · 관리": "Home — new project · manage",
+  "프로젝트는 접속한 사람마다 따로 고릅니다.": "Each signed-in person chooses their own project.",
+  "새 프로젝트 · 이름 바꾸기 · 삭제는 관리자만 할 수 있습니다.": "Only administrators can create, rename or delete projects.",
+  "올리는 곳": "Destination",
+  "바꾸기": "Change",
+  "Supabase 주소": "Supabase URL",
+  "Process GPT 계정": "Process GPT account",
+  "위치": "Location",
+  "그래프 노드": "Graph nodes",
+  "서버에 닿지 못했습니다.": "Could not reach the server.",
+  "요청 본문이 너무 큽니다.": "The request body is too large."
  },
  "patterns": [
+  [
+   "프로젝트 「{0}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\n지우려면 프로젝트 이름을 입력하세요.",
+   "This deletes the project \"{0}\" and all its data (data sources, ontologies, conversations, apps, registered systems, run history). This cannot be undone.\nType the project name to delete it."
+  ],
+  [
+   "「{0}」 프로젝트를 엽니다.\n이 서버를 쓰는 모든 사람의 화면이 이 프로젝트로 바뀝니다.",
+   "Opening the project \"{0}\".\nEveryone using this server will switch to this project."
+  ],
+  [
+   "발행된 온톨로지가 없습니다 — Studio 에서 먼저 발행하세요 (제외: {0})",
+   "No published ontology — publish one in Studio first (left out: {0})"
+  ],
+  [
+   "「{0}」 프로젝트를 엽니다.\n열려 있는 탭은 모두 닫힙니다.",
+   "Opening the project \"{0}\".\nAll open tabs will close."
+  ],
+  [
+   "「{0}」 프로젝트를 엽니다.\n열려 있는 탭 {1}개는 닫힙니다.",
+   "Opening the project \"{0}\".\nThe {1} open tabs will close."
+  ],
+  [
+   "새 프로젝트를 엽니다.\n열려 있는 탭 {0}개는 닫힙니다.",
+   "Opening the new project.\nThe {0} open tabs will close."
+  ],
+  [
+   "같은 이름의 프로젝트가 있습니다: {0}",
+   "A project with this name already exists: {0}"
+  ],
+  [
+   "📐 연결 규칙 위반 {0}",
+   "📐 Link rule violations {0}"
+  ],
+  [
+   "{0} · 아직 열지 않음",
+   "{0} · not opened yet"
+  ],
+  [
+   "🔢 형식 틀림 {0}",
+   "🔢 Wrong format {0}"
+  ],
+  [
+   "프로젝트: {0}",
+   "Project: {0}"
+  ],
   [
    "대상 {0}건:",
    "Targets ({0}):"
@@ -4395,6 +4474,21 @@
    ".brief-optional",
    "선택",
    "Optional"
+  ],
+  [
+   ".pp",
+   "클래스",
+   "Classes"
+  ],
+  [
+   ".pp",
+   "대시보드",
+   "Dashboards"
+  ],
+  [
+   ".pp",
+   "코드 앱",
+   "Code apps"
   ]
  ]
 }

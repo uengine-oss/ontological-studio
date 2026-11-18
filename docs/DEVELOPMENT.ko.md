@@ -43,7 +43,7 @@ Electron main (Ontological Studio.app)
  ├─ ontological portal Ontological 콘솔 + 관리 API(/api/cypher, /api/schema-change …)
  │                     Electron 자신의 Node 로 실행 (ELECTRON_RUN_AS_NODE=1, Node 별도 번들 없음)
  ├─ Studio backend     FastAPI (번들 CPython 3.12) — NEO4J_URI=bolt://…ontological-bolt
- ├─ Studio MCP         ontology_mcp (HTTP) — 질의응답·보드가 경유하는 표준 MCP
+ ├─ Studio MCP         ontology_mcp (HTTP) — 질의응답·보드가 경유하는 표준 MCP (툴마다 `project` 로 다른 프로젝트 조회 가능)
  ├─ kinetic-action     액션 실행기 (FastAPI + MCP, 직접 모드: 등록 시스템의 base_url 을 직접 부르고 인증을 붙인다)
  │                     계획 → 정책(CEL) → 사람 승인 → 단계 실행(사가) → 실패 시 역순 보상 · 취소. 상태는 <userData>/kinetic.db
  ├─ 예제 시스템 3개    sample-erp(X-API-Key) · sample-wms(Basic) · sample-crm(Bearer) — FastAPI, 각자 DB sample 의 자기 스키마만 고친다
@@ -86,6 +86,33 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
 - **테마** — 탭 줄의 해/달 버튼. 같은 origin 의 `localStorage['os-theme']` 하나를 셸과 모든 Studio 탭이 같이 쓰고, 바뀌면 열린 탭이 즉시 따라간다.
 - preload(`src/preload/index.js`)가 `window.liteShell` 만 노출한다. 탭 조작은 그 창의 셸 페이지가 부를 때만,
   설정 파일·로그 열기는 정해진 대상만 받는다(main 이 보낸 쪽을 확인).
+
+### 프로젝트 — 데이터가 서로 분리된 작업 단위
+데이터소스 · 가상 노드 · 온톨로지 · 대화 · 품질 검수 · 대시보드 · 코드 앱 · 발행본 · 시스템 등록 · 액션 계획/실행 기록이
+모두 **프로젝트별 데이터 폴더**에 따로 저장된다(`src/main/projects.js`). 한 프로젝트의 것은 다른 프로젝트에서 보이지 않는다.
+
+| 위치 | 내용 |
+|---|---|
+| `<userData>/projects.json` | 프로젝트 목록 `{ active, projects: [{ id, name, description, sample, created_at }] }` |
+| `<userData>/` | **기본 프로젝트**(`default`) — 프로젝트 기능 이전의 데이터 폴더 그대로. 옮기지 않는다 |
+| `<userData>/projects/<id>/` | 그 밖의 프로젝트: `pgdata`(PostgreSQL 클러스터 — 그래프·데이터소스), `sessions.db`, `boards/`, `codeapps/`, `releases/`, `kinetic.db`, `sandbox/`, `secrets.json`, `logs/` |
+| `<userData>/` 공용 | `studio.env`(에이전트·키), `settings.json`(언어), `ports.json`, `run/`(pid — 어느 프로젝트의 고아든 회수), `logs/desktop.log`·`server.log` |
+
+- **한 번에 하나**가 돈다(포트는 앱 것). 프로젝트를 바꾸면 열린 탭을 닫고, 서비스를 멈춘 뒤 다른 폴더로 다시 띄운다
+  (`index.js` `switchProject`, `tabs.reset` → 부팅 화면에 프로젝트 이름). 이미 만든 프로젝트는 3~5초, 처음 여는 프로젝트는 initdb 를 포함해 5초 남짓.
+- **화면**: 홈 왼쪽 위 프로젝트 선택(전환 · 이름/설명 바꾸기 · 삭제 · 새 프로젝트), 탭 줄 오른쪽의 프로젝트 칩(어느 탭에서든 지금 프로젝트), 메뉴 「프로젝트」.
+  Studio 안에서는 레일 맨 위 로고가 홈으로 가는 링크이고(데스크톱: 홈 탭, 서버 모드: `/lite-shell/`), 그 아래 프로젝트 버튼으로 바로 전환한다
+  (`overlay/studio-frontend/src/lite/ProjectSwitcher.vue`·`project-nav.js`, 패치 `0010`). Studio 탭은 목록·전환만 할 수 있고 만들기·삭제는 홈에서.
+  삭제는 main 의 확인 창을 거치고, 기본 프로젝트와 지금 열린 프로젝트는 지울 수 없다. preload `liteShell.projects(op, arg)` 는 셸 페이지만 부를 수 있다(탭·코드 앱은 못 부름).
+- **예제 포함**(새 프로젝트 대화상자): 켜면 예제 데이터소스(erp·wms·crm)·예제 시스템 3개·「공급망 운영 (예제)」를 첫 시작에 만든다.
+  끄면(기본) 예제 시스템 프로세스도 띄우지 않는 빈 프로젝트다(`createRuntime({ sample })`). 기본 프로젝트는 예제 포함.
+- 특정 프로젝트로 띄우기: `ONTOLOGICAL_STUDIO_PROJECT=<id>`(녹화·시험).
+- **Studio MCP 의 프로젝트 지정**: 읽기 전용 MCP(:27810 `/mcp`) 툴 8개가 선택 인자 `project`(id 또는 이름)를 받고, 연결 기본값은
+  `?project=<id>` 또는 헤더 `X-OG-Project` 로 준다. 우선순위는 툴 인자 > 연결 기본값 > 그 MCP 의 프로젝트(기존 동작)이고, 주지 않으면 결과가 예전과 같다.
+  다른 프로젝트 호출은 서버 모드의 MCP 게이트웨이(`127.0.0.1:27811`, `STUDIO_MCP_GATEWAY_PORT`)가 그 프로젝트 워커를 띄워 넘긴다.
+  목록은 새 툴 `ontology_list_projects`, 범위 제한은 studio.env `MCP_ALLOWED_PROJECTS`(기본 `*`). 패치 `studio-backend/0008`.
+  스펙·사용 흐름·에러 코드는 [`mcp-project-scope.ko.md`](mcp-project-scope.ko.md).
+
 
 ### 액션 (키네틱 레이어)과 예제 시스템
 
@@ -308,7 +335,7 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 | 비밀번호 | `<userData>/secrets.json` (0600, 설치별 무작위 생성 — superuser `og`, 읽기 전용 `fabric_ro`, 서비스 `sample_svc`, 예제 시스템 키, kinetic 서명 키) |
 | 액션 상태 | `<userData>/kinetic.db` (kinetic-action: 시스템 등록·계획·실행·감사 로그, SQLite) |
 | 로그 | `<userData>/logs/` (desktop · postgres · bolt · portal · backend · mcp · kinetic · erp · wms · crm, `boot-timings.json`) |
-| 포트 (선호값, 사용 중이면 빈 포트로) | PG 27432 · Bolt 27687 · 포털 27474 · backend 27800 · MCP 27810 · UI 27900 · kinetic 27830 · ERP 27841 · WMS 27842 · CRM 27843 — 한 번 정해지면 `ports.json` 에 고정. `ONTOLOGY_LITE_<이름>_PORT` 로 지정 가능. 예제 시스템 포트가 바뀌면 등록 주소를 고친다 |
+| 포트 (선호값, 사용 중이면 빈 포트로) | PG 27432 · Bolt 27687 · 포털 27474 · backend 27800 · MCP 27810 · MCP 게이트웨이 27811(서버 모드) · UI 27900 · kinetic 27830 · ERP 27841 · WMS 27842 · CRM 27843 — 한 번 정해지면 `ports.json` 에 고정. `ONTOLOGY_LITE_<이름>_PORT` 로 지정 가능. 예제 시스템 포트가 바뀌면 등록 주소를 고친다 |
 
 모두 `127.0.0.1` 에만 바인딩한다. PostgreSQL 인증은 scram-sha-256.
 
@@ -461,12 +488,18 @@ src/main/tray.js          메뉴 막대 아이콘과 메뉴
 resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
-overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js},
+overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js, nav-history.js},
                           src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js, WidgetActions.vue} (온톨로지 앱)
 patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
                           0003 질의·액션 예시를 예제 온톨로지 것으로·계획 카드에서 내부 속성 열 숨김, 0004 보드 낮/밤 테마,
-                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱, 0007 위젯 액션 버튼·표 행 선택)
-patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류)
+                          0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱, 0007 위젯 액션 버튼·표 행 선택,
+                          0013 구축·질의·액션 대화가 화면을 잠그지 않고 「진행 중」 표시 — 다른 화면에 다녀오거나 새로 고쳐도 이어서 받음,
+                          0014 바인딩 편집 창이 열릴 때 그 위치로 스크롤 — 긴 스키마 목록 아래 화면 밖에 열려 ⛁ 가 안 되는 것처럼 보이던 것,
+                          0015 그래프에서 클래스를 고르면 액션 목록(이름·버전)과 「액션 편집」 — 정보 탭 편집 창을 액션 탭으로 바로 연다,
+                          0016 브라우저 뒤로·앞으로가기: 레일 화면·대시보드(갤러리/대시보드/코드 앱)·품질 검수 탭을 기록에 남김 — src/lite/nav-history.js,
+                          데스크톱 셸은 마우스 뒤로·앞으로 버튼과 Alt+←/→ (맥 ⌘[ ⌘]))
+patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류,
+                          0009 대화 턴을 SSE 연결과 떼어 서버에서 돌림: 이벤트 버퍼·/api/stream/attach?from=n·/api/agent/runs·/api/agent/stop(CLI 종료))
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py

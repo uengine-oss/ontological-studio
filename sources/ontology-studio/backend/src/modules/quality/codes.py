@@ -40,6 +40,7 @@ SHAPE_MIN_COUNT = "SHAPE_MIN_COUNT"
 SHAPE_MAX_COUNT = "SHAPE_MAX_COUNT"
 SHAPE_DATATYPE = "SHAPE_DATATYPE"
 SHAPE_DISJOINT = "SHAPE_DISJOINT"
+SHAPE_MIN_REL = "SHAPE_MIN_REL"
 ORPHAN_NODE = "ORPHAN_NODE"
 ER_CONFLICT = "ER_CONFLICT"
 
@@ -78,6 +79,7 @@ DESCRIPTIONS: dict[str, str] = {
     SHAPE_MAX_COUNT: "관계 연결 허용 개수 초과",
     SHAPE_DATATYPE: "속성 데이터 타입 위반",
     SHAPE_DISJOINT: "상호 배타 클래스 동시 분류",
+    SHAPE_MIN_REL: "필수 관계 연결 개수 미달",
     ORPHAN_NODE: "관계가 하나도 없는 고립 노드",
     ER_CONFLICT: "다중 소스 간 동일 개체 충돌",
     WRITE_FAILED: "그래프 쓰기 실패",

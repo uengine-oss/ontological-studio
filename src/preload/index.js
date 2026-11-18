@@ -14,6 +14,10 @@ contextBridge.exposeInMainWorld('liteShell', {
   newWindow: () => ipcRenderer.invoke('lite:window:new'),
   /** { kind: 'studio', view?, session?, ds? } | { kind: 'portal' } */
   openTab: (target) => ipcRenderer.invoke('lite:tabs:open', target),
+  /** The window's home tab (the Studio rail's logo). */
+  home: () => ipcRenderer.invoke('lite:home'),
+  /** Projects (projects.js) — each its own data. op: 'list' | 'create' {name, description, sample, open} | 'update' {id, name, description} | 'switch' {id} | 'remove' {id} */
+  projects: (op, arg) => ipcRenderer.invoke('lite:projects', String(op), arg || {}),
   /** Ontological portal: a question in words → { cypher, note, agent, ms, checked, write, error? } (cliagents) */
   nl2cypher: (question, graph) => ipcRenderer.invoke('lite:nl2cypher', { question: String(question), graph: String(graph) }),
   tabs: {

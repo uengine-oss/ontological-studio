@@ -93,6 +93,15 @@ body.os-win32 .strip-right { padding-right: 146px; }
   -webkit-mask: url(uengine-logo.svg) center / contain no-repeat; mask: url(uengine-logo.svg) center / contain no-repeat;
 }
 
+/* the running project, on every tab */
+.strip-proj {
+  -webkit-app-region: no-drag; display: flex; align-items: center; gap: 6px; height: 26px; max-width: 220px; margin: 0 4px 5px 0;
+  padding: 0 9px; border: 0; border-radius: 6px; background: var(--bg-3); color: var(--fg); font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.strip-proj .ic { width: 14px; height: 14px; color: var(--accent); }
+.strip-proj span { overflow: hidden; text-overflow: ellipsis; }
+.strip-proj:hover { background: var(--line); }
+
 /* ── home ──────────────────────────────────────────────────────────── */
 #home { flex: 1; min-height: 0; display: flex; }
 body:not(.at-home) #home { visibility: hidden; }
@@ -110,6 +119,70 @@ body:not(.at-home) #home { visibility: hidden; }
   font-size: 11px; font-weight: 600; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
   border-radius: 999px; padding: 0 8px; line-height: 18px;
 }
+/* project switcher (top of the home's side bar) */
+.proj { position: relative; margin: 0 0 14px; }
+.proj-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg); text-align: left; cursor: pointer;
+}
+.proj-btn:hover, .proj.open .proj-btn { border-color: var(--line-2); }
+.proj-btn .proj-mark { width: 30px; height: 30px; border-radius: 8px; flex: none; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+.proj-btn .proj-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.proj-btn small { font-size: 11px; color: var(--fg-dim); }
+.proj-btn b { font-size: 13.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-btn .chev { color: var(--fg-faint); }
+.proj-pop {
+  position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 10; padding: 6px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); box-shadow: var(--card-shadow);
+}
+.proj-pop-label { font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--fg-dim); padding: 6px 8px 6px; }
+.proj-list { display: flex; flex-direction: column; gap: 1px; max-height: 320px; overflow-y: auto; }
+.proj-row { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+.proj-row:hover { background: var(--bg-3); }
+.proj-row .chk-ic { width: 16px; flex: none; color: var(--accent); }
+.proj-row .t { flex: 1; min-width: 0; }
+.proj-row .t b { display: block; font-size: 13px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-row .t small { display: block; font-size: 11.5px; color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-row .acts { display: flex; gap: 2px; opacity: 0; }
+.proj-row:hover .acts { opacity: 1; }
+.proj-row .acts button { width: 24px; height: 24px; border: 0; border-radius: 5px; background: transparent; color: var(--fg-dim); cursor: pointer; display: grid; place-items: center; }
+.proj-row .acts button:hover { background: var(--line); color: var(--fg); }
+.proj-row .acts button.del:hover { color: var(--err); }
+.proj-row .acts .ic { width: 14px; height: 14px; }
+.proj-new {
+  display: flex; align-items: center; gap: 8px; width: 100%; margin-top: 4px; padding: 8px; border: 0; border-top: 1px solid var(--line);
+  border-radius: 0 0 6px 6px; background: transparent; color: var(--accent); cursor: pointer; font-size: 13px; text-align: left;
+}
+.proj-new:hover { background: var(--bg-3); }
+.proj-note { padding: 6px 8px 4px; font-size: 11.5px; color: var(--fg-dim); }
+/* server mode: a browser tab, no title-bar strip */
+body.web #strip { display: none; }
+.hello-proj { display: inline-flex; align-items: center; gap: 7px; margin-bottom: 14px; padding: 3px 10px 3px 8px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-weight: 600; }
+.hello-proj:empty { display: none; }
+.hello-proj .ic { width: 14px; height: 14px; }
+
+/* dialog */
+.dlg { width: 460px; max-width: calc(100vw - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-2); color: var(--fg); box-shadow: var(--card-shadow); }
+.dlg::backdrop { background: rgba(0, 0, 0, .45); }
+.dlg form { padding: 22px 24px 20px; display: flex; flex-direction: column; gap: 14px; }
+.dlg h2 { margin: 0; font-size: 17px; font-weight: 650; }
+.dlg-sub { margin: -8px 0 0; font-size: 12.5px; color: var(--fg-dim); }
+.fld { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--fg-dim); }
+.fld i { font-style: normal; color: var(--fg-faint); }
+.fld input { height: 36px; padding: 0 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; font-size: 13.5px; outline: 0; }
+.fld input:focus { border-color: var(--accent); }
+.chk { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px; border: 1px solid var(--line); border-radius: 9px; cursor: pointer; }
+.chk input { margin: 2px 0 0; accent-color: var(--accent); }
+.chk b { display: block; font-size: 13px; font-weight: 600; }
+.chk small { display: block; font-size: 12px; color: var(--fg-dim); margin-top: 2px; }
+.dlg-err { font-size: 12.5px; color: var(--err); }
+.dlg-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.btn { height: 34px; padding: 0 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); cursor: pointer; font-size: 13px; }
+.btn:hover { border-color: var(--line-2); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.btn:disabled { opacity: .6; cursor: default; }
+
 .side-nav { display: flex; flex-direction: column; gap: 1px; }
 .side-item {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 8px;

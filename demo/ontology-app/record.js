@@ -36,7 +36,9 @@ let seq = 0
 async function main() {
   const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: L('ko', 'en') }
   delete env.ELECTRON_RUN_AS_NODE
-  const app = await electron.launch({ args: [ROOT], cwd: ROOT, env })
+  // DEMO_APP: the installed build instead of this checkout; DEMO_SCALE: device scale of the pictures
+  const flags = [...(process.env.DEMO_SCALE ? [`--force-device-scale-factor=${process.env.DEMO_SCALE}`] : []), ...(process.platform === 'linux' ? ['--no-sandbox'] : [])]
+  const app = await electron.launch(process.env.DEMO_APP ? { executablePath: process.env.DEMO_APP, args: flags, env } : { args: [...flags, ROOT], cwd: ROOT, env })
   const shell = await app.firstWindow()
   let tab = null // the active tab's page (null = home)
 
@@ -135,7 +137,8 @@ async function main() {
     await b.keyboard.type('@Purch')
     await b.getByTestId('mention-popup').waitFor({ timeout: 5000 }); await sleep(600)
     await snap(3)
-    await b.keyboard.press('Enter')
+    // the class itself, not whichever candidate comes first (a property such as PurchaseOrder.amount_usd can)
+    await b.getByTestId('mention-popup').locator('li[data-kind="class"]', { hasText: 'PurchaseOrder' }).first().click()
     await b.keyboard.type(L('를 협력사별 금액 합계로 보고, ', 'as the total amount per supplier, and '))
     await b.getByTestId('tree-Shipment').dragTo(b.getByTestId('app-prompt'))
     await b.keyboard.type(L(' 는 상태별 건수로 보여 줘', 'as the count per status'))

@@ -1,0 +1,507 @@
+diff --git a/backend/src/modules/agent_session/agent_runs.py b/backend/src/modules/agent_session/agent_runs.py
+new file mode 100644
+index 0000000..425b060
+--- /dev/null
++++ b/backend/src/modules/agent_session/agent_runs.py
+@@ -0,0 +1,185 @@
++"""Agent turns that outlive the page that started them.
++
++A turn used to live inside the SSE response that started it: leave the screen,
++reload the tab or switch conversations and the events had nowhere to go — the
++agent kept working on the server, but its reply never reached the transcript.
++So the UI locked navigation while a turn ran.
++
++Here a turn runs as its own task and keeps every event it emits. The page that
++started it follows the buffer, and a page that comes back later replays it from
++any position (`from`, or the browser's `Last-Event-ID`). That is what lets the
++screen show "in progress" instead of blocking it, the same way code apps work.
++
++A finished turn is kept until a page has taken its result (`claim`) — the
++transcript is saved by the page, so a turn that ended with nobody watching must
++wait for someone to come back — or until it is too old to matter.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++import time
++from dataclasses import dataclass, field
++from typing import AsyncIterator, Callable
++
++#: A finished turn nobody came back for is dropped after this long.
++KEEP_UNCLAIMED_SECONDS = 60 * 60
++#: Keeps idle connections (long tool calls) from being cut by proxies.
++PING_SECONDS = 15.0
++
++
++@dataclass
++class AgentRun:
++    session_id: str
++    mode: str
++    prompt: str
++    started_at: float = field(default_factory=time.time)
++    finished_at: float | None = None
++    #: SSE chunks exactly as `generate_sse` produced them, in order.
++    events: list[str] = field(default_factory=list)
++    done: bool = False
++    #: Set by the stop button; the agent thread checks it between events.
++    cancelled: threading.Event = field(default_factory=threading.Event)
++    #: A page has saved this turn's result — drop it once it is done.
++    claimed: bool = False
++    task: asyncio.Task | None = None
++    _waiters: set[asyncio.Event] = field(default_factory=set)
++
++    def push(self, chunk: str) -> None:
++        self.events.append(chunk)
++        self._wake()
++
++    def finish(self) -> None:
++        self.done = True
++        self.finished_at = time.time()
++        self._wake()
++
++    def _wake(self) -> None:
++        for waiter in list(self._waiters):
++            waiter.set()
++
++    def summary(self) -> dict:
++        return {
++            "session_id": self.session_id,
++            "mode": self.mode,
++            "prompt": self.prompt,
++            "started_at": self.started_at,
++            "running": not self.done,
++            "events": len(self.events),
++        }
++
++
++_runs: dict[tuple[str, str], AgentRun] = {}
++
++
++def _sweep() -> None:
++    now = time.time()
++    for key, run in list(_runs.items()):
++        if not run.done:
++            continue
++        if run.claimed or run.cancelled.is_set() or now - (run.finished_at or now) > KEEP_UNCLAIMED_SECONDS:
++            _runs.pop(key, None)
++
++
++def get_run(session_id: str, mode: str) -> AgentRun | None:
++    _sweep()
++    return _runs.get((session_id, mode))
++
++
++def list_runs(session_id: str = "") -> list[dict]:
++    """Turns a page should pick up: still running, or finished and not yet saved."""
++
++    _sweep()
++    return [
++        run.summary()
++        for run in _runs.values()
++        if (not session_id or run.session_id == session_id)
++        and not run.claimed
++        and not run.cancelled.is_set()
++    ]
++
++
++def start_run(
++    session_id: str,
++    mode: str,
++    prompt: str,
++    source: Callable[[threading.Event], AsyncIterator[str]],
++) -> AgentRun:
++    """Run `source(cancel)` to completion in the background, buffering what it yields."""
++
++    _sweep()
++    run = AgentRun(session_id=session_id, mode=mode, prompt=prompt)
++    _runs[(session_id, mode)] = run
++
++    async def produce() -> None:
++        try:
++            async for chunk in source(run.cancelled):
++                run.push(chunk)
++        except Exception as exc:  # pragma: no cover - surfaced to the page
++            data = json.dumps({"message": str(exc)}, ensure_ascii=False)
++            run.push(f"event: error_event\ndata: {data}\n\n")
++        finally:
++            run.finish()
++            if run.claimed:
++                _sweep()
++
++    run.task = asyncio.create_task(produce())
++    return run
++
++
++async def wait_done(run: AgentRun, timeout: float) -> bool:
++    deadline = time.monotonic() + timeout
++    while not run.done:
++        remaining = deadline - time.monotonic()
++        if remaining <= 0:
++            return False
++        waiter = asyncio.Event()
++        run._waiters.add(waiter)
++        try:
++            await asyncio.wait_for(waiter.wait(), remaining)
++        except asyncio.TimeoutError:
++            pass
++        finally:
++            run._waiters.discard(waiter)
++    return True
++
++
++def claim(session_id: str, mode: str) -> None:
++    run = _runs.get((session_id, mode))
++    if run is None:
++        return
++    run.claimed = True
++    _sweep()
++
++
++async def follow(run: AgentRun, start: int = 0) -> AsyncIterator[str]:
++    """Replay the buffer from `start`, then stream new events until the turn ends.
++
++    Each chunk carries its index as the SSE `id`, so a reconnecting page resumes
++    exactly where it left off. Leaving (the client disconnecting) only ends this
++    generator — the turn itself keeps running.
++    """
++
++    index = max(0, start)
++    while True:
++        while index < len(run.events):
++            yield f"id: {index}\n{run.events[index]}"
++            index += 1
++        if run.done:
++            return
++        waiter = asyncio.Event()
++        run._waiters.add(waiter)
++        try:
++            await asyncio.wait_for(waiter.wait(), PING_SECONDS)
++        except asyncio.TimeoutError:
++            yield ": ping\n\n"
++        finally:
++            run._waiters.discard(waiter)
++
++
++async def no_run() -> AsyncIterator[str]:
++    """Answer an attach for a turn the server no longer has (finished and taken, or restarted)."""
++
++    yield "event: no_run\ndata: {}\n\n"
+diff --git a/backend/src/modules/agent_session/api.py b/backend/src/modules/agent_session/api.py
+index 8538f3a..39427d3 100644
+--- a/backend/src/modules/agent_session/api.py
++++ b/backend/src/modules/agent_session/api.py
+@@ -2,14 +2,17 @@
+ 
+ from __future__ import annotations
+ 
++import json
+ import uuid
+ from typing import Literal
+ 
+-from fastapi import APIRouter, Body
++from fastapi import APIRouter, Body, Header, Query
+ from fastapi.responses import StreamingResponse
+ 
+ from ..files.service import clear_workspace_files
++from . import agent_runs
+ from .service import (
++    cancel_running_agent,
+     clear_session,
+     generate_sse,
+     is_agent_running,
+@@ -28,26 +31,110 @@ from .session_store import (
+ router = APIRouter(tags=["agent-session"])
+ 
+ 
++_SSE_HEADERS = {
++    "Cache-Control": "no-cache, no-store, must-revalidate, no-transform",
++    "Connection": "keep-alive",
++    "X-Accel-Buffering": "no",
++}
++
++_Mode = Literal["build", "answer", "act"]
++
++
++def _sse(body) -> StreamingResponse:
++    return StreamingResponse(body, media_type="text/event-stream", headers=_SSE_HEADERS)
++
++
++async def _refuse(message: str):
++    yield f"event: error_event\ndata: {json.dumps({'message': message}, ensure_ascii=False)}\n\n"
++
++
+ @router.get("/api/stream")
+ async def stream_endpoint(
+     prompt: str = "",
+     session_id: str = "default",
+-    mode: Literal["build", "answer", "act"] = "build",
++    mode: _Mode = "build",
+     build_context: str = "",
++    last_event_id: str | None = Header(None),
+ ):
+-    """Stream agent events to the frontend via SSE."""
++    """Start an agent turn and stream its events via SSE.
++
++    The turn runs on its own (`agent_runs`) — closing this connection does not
++    end it; `/api/stream/attach` picks it up again.
++    """
+ 
+     if not prompt:
+         return {"error": "prompt is required"}
+-    return StreamingResponse(
+-        generate_sse(prompt, session_id, mode, build_context),
+-        media_type="text/event-stream",
+-        headers={
+-            "Cache-Control": "no-cache, no-store, must-revalidate, no-transform",
+-            "Connection": "keep-alive",
+-            "X-Accel-Buffering": "no",
+-        },
++    run = agent_runs.get_run(session_id, mode)
++    if last_event_id is not None and run is not None:
++        # The browser reconnecting on its own: resume, never start the turn again.
++        return _sse(agent_runs.follow(run, _next_index(last_event_id)))
++    if run is not None and not run.done:
++        if not run.cancelled.is_set():
++            return _sse(_refuse("이 대화에서 진행 중인 작업이 있습니다. 끝나거나 중단한 뒤 다시 보내세요."))
++        # A stopped turn is still winding down (the CLI is being closed).
++        await agent_runs.wait_done(run, timeout=15)
++    run = agent_runs.start_run(
++        session_id,
++        mode,
++        prompt,
++        lambda cancel: generate_sse(prompt, session_id, mode, build_context, cancel=cancel),
+     )
++    return _sse(agent_runs.follow(run))
++
++
++def _next_index(last_event_id: str | None) -> int:
++    try:
++        return int(last_event_id) + 1
++    except (TypeError, ValueError):
++        return 0
++
++
++@router.get("/api/stream/attach")
++async def attach_stream(
++    session_id: str = "default",
++    mode: _Mode = "build",
++    start: int = Query(0, alias="from"),
++    last_event_id: str | None = Header(None),
++):
++    """Follow a turn already running (or finished, not yet taken) from event `from`."""
++
++    run = agent_runs.get_run(session_id, mode)
++    if run is None or run.claimed:
++        return _sse(agent_runs.no_run())
++    if last_event_id is not None:
++        start = _next_index(last_event_id)
++    return _sse(agent_runs.follow(run, start))
++
++
++@router.get("/api/agent/runs")
++async def agent_runs_list(session_id: str = ""):
++    """Turns the UI should show as in progress (or whose result it has not saved yet)."""
++
++    return {"runs": agent_runs.list_runs(session_id)}
++
++
++@router.delete("/api/agent/runs")
++async def agent_run_claim(session_id: str = "default", mode: _Mode = "build"):
++    """The page saved this turn's result; the server can let it go once it ends."""
++
++    agent_runs.claim(session_id, mode)
++    return {"status": "ok"}
++
++
++def _stop_run(session_id: str, mode: str) -> bool:
++    run = agent_runs.get_run(session_id, mode)
++    if run is None or run.done:
++        return False
++    run.cancelled.set()
++    cancel_running_agent(session_id, mode)
++    return True
++
++
++@router.post("/api/agent/stop")
++async def stop_agent(session_id: str = "default", mode: _Mode = "build"):
++    """Stop the turn running on this session — the agent itself, not just the stream."""
++
++    return {"stopped": _stop_run(session_id, mode)}
+ 
+ 
+ @router.post("/api/agent/steer")
+@@ -111,6 +198,8 @@ async def create_session(title: str = "", mode: str = "", schema_name: str = "")
+ async def remove_session(session_id: str):
+     """Delete a session and all its messages."""
+ 
++    for mode in ("build", "answer", "act"):
++        _stop_run(session_id, mode)
+     clear_session(session_id)
+     delete_session(session_id)
+     return {"status": "ok"}
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index b01b9b2..4828390 100644
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -234,6 +234,7 @@ def _claude_code_turn(ctx: "_TurnContext"):
+         yield TurnEvent("session", {"session_id": new_session})
+ 
+     proc = _run(argv, ctx.workspace, ctx.env)
++    ctx.procs.append(proc)
+     try:
+         _send(proc, ctx.prompt)
+         #: Messages pushed in that the agent has not answered yet.
+@@ -387,6 +388,7 @@ def _codex_turn(ctx: "_TurnContext"):
+         argv = [ctx.executable, "exec", *options, prompt]
+ 
+     proc = _run(argv, ctx.workspace, ctx.env)
++    ctx.procs.append(proc)
+     try:
+         # The prompt is an argv argument here, but Codex still treats an open
+         # pipe as more input to come and blocks until it closes. It has no
+@@ -556,6 +558,8 @@ class _TurnContext:
+     env: dict
+     #: Messages the user sent while this turn was already running.
+     steering: "queue.Queue[str]" = field(default_factory=lambda: queue.Queue())
++    #: The CLI processes this turn started, so the stop button can close them.
++    procs: list = field(default_factory=list)
+ 
+     def drain_steering(self) -> list[str]:
+         """Take everything queued right now, without blocking."""
+@@ -603,6 +607,8 @@ class CliAgentAdapter:
+         #: Threads with a turn in flight — a steering message only has somewhere
+         #: to go while one is.
+         self._running: set[str] = set()
++        #: The turn context per running thread — `cancel` closes its processes.
++        self._turns: dict[str, _TurnContext] = {}
+ 
+     # -- wiring ----------------------------------------------------------
+ 
+@@ -747,6 +753,7 @@ class CliAgentAdapter:
+         collected = []
+         # Steering can only be delivered while this is set.
+         self._running.add(thread_id)
++        self._turns[thread_id] = ctx
+         try:
+             for event in self._runner(ctx):
+                 if event.kind == "session":
+@@ -761,6 +768,7 @@ class CliAgentAdapter:
+                     yield "cli", {"kind": event.kind, **event.data}
+         finally:
+             self._running.discard(thread_id)
++            self._turns.pop(thread_id, None)
+             # Anything still queued was never delivered; drop it rather than
+             # letting it surface in an unrelated later turn.
+             ctx.drain_steering()
+@@ -811,6 +819,24 @@ class CliAgentAdapter:
+         )
+         return True
+ 
++    def cancel(self, session_id: str, mode: str) -> bool:
++        """Close the CLI running this session's turn (the stop button).
++
++        The build mode runs a follow-up on a suffixed thread (`<session>:<mode>:<id>`),
++        so match the conversation key as a prefix too. Closing the process ends its
++        output, which ends the turn's stream on the agent thread.
++        """
++
++        key = f"{session_id}:{mode}"
++        stopped = False
++        for thread_id, ctx in list(self._turns.items()):
++            if thread_id != key and not thread_id.startswith(key + ":"):
++                continue
++            for proc in list(ctx.procs):
++                proc.close()
++                stopped = True
++        return stopped
++
+     def is_running(self, session_id: str, mode: str) -> bool:
+         return f"{session_id}:{mode}" in self._running
+ 
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index e2353dc..dad8fc6 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -1232,6 +1232,20 @@ def steer_running_agent(session_id: str, mode: AgentMode, text: str) -> bool:
+     return bool(steer(session_id, mode, text))
+ 
+ 
++def cancel_running_agent(session_id: str, mode: AgentMode) -> bool:
++    """Stop the turn in flight on this session, if the backend can be stopped mid-run.
++
++    The external-CLI backend closes its process (and everything it started); the
++    in-process graph has no handle to pull and stops at its next event instead.
++    """
++
++    agent = _agents.get(mode)
++    cancel = getattr(agent, "cancel", None)
++    if cancel is None:
++        return False
++    return bool(cancel(session_id, mode))
++
++
+ def is_agent_running(session_id: str, mode: AgentMode) -> bool:
+     """Whether a steerable turn is in flight on this session."""
+ 
+@@ -1857,8 +1871,14 @@ def _run_agent_in_thread(
+     run_id: str,
+     queue: asyncio.Queue,
+     loop: asyncio.AbstractEventLoop,
++    cancel: threading.Event | None = None,
+ ) -> None:
+-    """Run the synchronous agent stream on a background thread."""
++    """Run the synchronous agent stream on a background thread.
++
++    `cancel` is the stop button: checked between events, so the in-process graph
++    stops at its next step. The CLI backend is closed outright by
++    `cancel_running_agent`, which ends its stream at once.
++    """
+ 
+     try:
+         agent = get_agent(mode)
+@@ -1895,12 +1915,22 @@ def _run_agent_in_thread(
+         max_raw_retries = 10  # prevent infinite loops
+ 
+         for _retry in range(max_raw_retries):
+-            for event_mode, payload in agent.stream(
++            stream = agent.stream(
+                 input_msg,
+                 config=config,
+                 stream_mode=stream_modes,
+-            ):
+-                loop.call_soon_threadsafe(queue.put_nowait, (event_mode, payload))
++            )
++            try:
++                for event_mode, payload in stream:
++                    if cancel is not None and cancel.is_set():
++                        break
++                    loop.call_soon_threadsafe(queue.put_nowait, (event_mode, payload))
++            finally:
++                close = getattr(stream, "close", None)
++                if close is not None:
++                    close()
++            if cancel is not None and cancel.is_set():
++                break
+ 
+             # Check if the last AIMessage contains raw tool calls
+             state = agent.get_state(config)
+@@ -1989,6 +2019,7 @@ async def generate_sse(
+     session_id: str,
+     mode: AgentMode = "build",
+     raw_build_context: str | None = None,
++    cancel: threading.Event | None = None,
+ ):
+     """Yield streaming agent events as SSE messages."""
+ 
+@@ -2072,7 +2103,7 @@ async def generate_sse(
+ 
+     thread = threading.Thread(
+         target=_run_agent_in_thread,
+-        args=(effective_prompt, session_id, mode, run_id, queue, loop),
++        args=(effective_prompt, session_id, mode, run_id, queue, loop, cancel),
+         daemon=True,
+     )
+     thread.start()

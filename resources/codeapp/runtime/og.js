@@ -1,7 +1,8 @@
 // Ontological Studio — 코드 앱 SDK. 에이전트가 만든 앱은 이것 하나로 온톨로지를 읽는다.
 //
-//   import { query, theme, onTheme, color } from '/apps/_runtime/og.js'
+//   import { query, fetchClass, theme, onTheme, color } from '/apps/_runtime/og.js'
 //   const rows = await query('MATCH (s:Supplier) RETURN s.name AS name LIMIT 10')
+//   const logs = await fetchClass('AlarmEvent', { orderBy: '발생시각ms', descending: true })   // 가상 클래스
 //
 // query 는 읽기 전용 Cypher 다(쓰기 절은 서버가 거절한다). 노드는 속성 객체로 오고 `_labels`·`_id` 가
 // 붙는다. 앱과 Studio 는 같은 origin 이라, 테마는 Studio 의 설정(localStorage 'os-theme')을 그대로 따른다.
@@ -21,6 +22,26 @@ export async function query(cypher, params = {}) {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ cypher, params }),
+  })
+  let out = {}
+  try { out = await res.json() } catch { /* 본문 없음 */ }
+  if (!res.ok || out.error) throw new Error(out.error || `HTTP ${res.status}`)
+  return out.rows || []
+}
+
+/**
+ * 가상 클래스(원천 테이블에 바인딩된 클래스 — 그래프에 인스턴스가 없어 query() 로는 0건)의 행 배열.
+ * Studio 가 바인딩을 원천 SQL 로 바꿔 읽는다. 속성 이름은 온톨로지 속성(한글일 수 있다).
+ *
+ *   await fetchClass('AlarmEvent', { orderBy: '발생시각ms', descending: true, limit: 200 })   // 최근 200건
+ *   await fetchClass('AlarmEvent', { filters: { 발생시각ms: { gte: Date.now() - 3600e3 } } })  // 범위: gte·gt·lte·lt
+ *   await fetchClass('AlarmEvent', { groupBy: ['장비ID'] })    // 묶음마다 한 행 + 건수 `_count`
+ */
+export async function fetchClass(cls, { filters = {}, limit = 500, orderBy = '', descending = false, groupBy = [] } = {}) {
+  const res = await fetch(`${API}/fetch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ class: cls, filters, limit, order_by: orderBy, descending, group_by: groupBy }),
   })
   let out = {}
   try { out = await res.json() } catch { /* 본문 없음 */ }

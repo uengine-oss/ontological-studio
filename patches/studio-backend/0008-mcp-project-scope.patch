@@ -1,0 +1,805 @@
+--- a/backend/src/modules/ontology_mcp/server.py
++++ b/backend/src/modules/ontology_mcp/server.py
+@@ -3,9 +3,12 @@
+ from __future__ import annotations
+ 
+ import json
++from typing import Annotated
++
++from pydantic import Field
+ 
+ from ...shared.kernel.settings import get_settings
+-from . import adapters, runtime_adapters
++from . import adapters, projects, runtime_adapters
+ 
+ try:  # mcp SDK is optional at import time (only required to actually serve)
+     from mcp.server.fastmcp import Context
+@@ -19,6 +22,7 @@
+     "ontology_list_entities",
+     "ontology_list_schemas",
+     "ontology_get_schema",
++    "ontology_list_projects",
+ )
+ 
+ # Hybrid graph+datasource tools. Also strictly read-only — the boundary above
+@@ -58,6 +62,33 @@
+     return ", ".join(parts)
+ 
+ 
++#: The optional `project` argument every project-scoped tool takes (projects.py).
++ProjectArg = Annotated[str, Field(description=(
++    "Project to answer for — its id (e.g. `p-b830c2`) or name (e.g. `한우식당`); "
++    "see `ontology_list_projects`. Empty: the connection's default (`?project=` on the MCP URL "
++    "or the `X-OG-Project` header), else this server's own project. Each project has its own "
++    "graph, ontologies and data sources; nothing is shared between them."
++))]
++
++
++async def _scoped(project: str, tool: str, arguments: dict, local, ctx=None):
++    """Run a tool for the project the call is for: here, or forwarded to that project's MCP.
++
++    ``local`` is a zero-argument callable (sync or async) running the tool in this process.
++    Without any project asked for, this is exactly the call as before projects.
++    """
++
++    rt = projects.route(project)
++    if rt.error:
++        return rt.error
++    if not rt.local:
++        return await projects.forward_tool(rt, tool, arguments, ctx)
++    result = local()
++    if hasattr(result, "__await__"):
++        result = await result
++    return rt.annotate(result)
++
++
+ def build_server():
+     """Construct and return a FastMCP server with the four read-only tools."""
+ 
+@@ -82,7 +113,9 @@
+     mcp = FastMCP("ontology-studio-search", transport_security=security)
+ 
+     @mcp.tool()
+-    async def ontology_query(question: str, schema_hint: str = "", ctx: Context = None) -> dict:
++    async def ontology_query(
++        question: str, schema_hint: str = "", project: ProjectArg = "", ctx: Context = None
++    ) -> dict:
+         """Answer a natural-language question over the built ontology.
+ 
+         Streams the Deep Agent's search progress (status, tool calls, referenced
+@@ -122,15 +155,20 @@
+             except Exception:
+                 pass  # notifications are best-effort; never fail the tool on them
+ 
+-        return await adapters.ontology_query_stream(question, schema_hint, emit)
++        return await _scoped(
++            project, "ontology_query", {"question": question, "schema_hint": schema_hint},
++            lambda: adapters.ontology_query_stream(question, schema_hint, emit), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_list_entities(
++    async def ontology_list_entities(
+         class_name: str = "",
+         schema_name: str = "",
+         criteria: str = "",
+         semantic_query: str = "",
+         limit: int = 0,
++        project: ProjectArg = "",
++        ctx: Context = None,
+     ) -> dict:
+         """Retrieve a bundle (list) of entity nodes.
+ 
+@@ -140,25 +178,48 @@
+         properties including ``_source_id`` provenance.
+         """
+ 
+-        return adapters.ontology_list_entities(
+-            class_name=class_name or None,
+-            schema_name=schema_name or None,
+-            criteria=criteria or None,
+-            semantic_query=semantic_query or None,
+-            limit=limit or None,
++        return await _scoped(
++            project, "ontology_list_entities",
++            {"class_name": class_name, "schema_name": schema_name, "criteria": criteria,
++             "semantic_query": semantic_query, "limit": limit},
++            lambda: adapters.ontology_list_entities(
++                class_name=class_name or None,
++                schema_name=schema_name or None,
++                criteria=criteria or None,
++                semantic_query=semantic_query or None,
++                limit=limit or None,
++            ),
++            ctx,
+         )
+ 
+     @mcp.tool()
+-    def ontology_list_schemas() -> dict:
++    async def ontology_list_schemas(project: ProjectArg = "", ctx: Context = None) -> dict:
+         """List all schema groups with their classes and entity counts."""
+ 
+-        return adapters.ontology_list_schemas()
++        return await _scoped(project, "ontology_list_schemas", {}, adapters.ontology_list_schemas, ctx)
+ 
+     @mcp.tool()
+-    def ontology_get_schema(schema_name: str = "") -> dict:
++    async def ontology_get_schema(schema_name: str = "", project: ProjectArg = "", ctx: Context = None) -> dict:
+         """Read the aggregated schema, or one schema group's full definition."""
+ 
+-        return adapters.ontology_get_schema(schema_name or None)
++        return await _scoped(
++            project, "ontology_get_schema", {"schema_name": schema_name},
++            lambda: adapters.ontology_get_schema(schema_name or None), ctx,
++        )
++
++    @mcp.tool()
++    def ontology_list_projects() -> dict:
++        """List the projects this server can answer for.
++
++        Each project is a separate workspace — its own graph, ontologies, data sources and
++        dashboards. Returns every project's `id`, `name`, `description`, whether it is
++        `running` (a stopped one is started on first use in server mode), and which one this
++        server serves itself (`current`, used when no `project` is given). Pass a project's
++        `id` or `name` as the `project` argument of any other tool, or put `?project=<id>` on
++        the MCP URL to make it the connection's default.
++        """
++
++        return projects.list_projects()
+ 
+     # The published-ontology map is a *resource*, not a tool: it is context the
+     # client reads once to orient itself, not an action. It deliberately omits
+@@ -173,15 +234,37 @@
+         title="Published ontology map",
+         mime_type="application/json",
+     )
+-    def graph_schema() -> dict:
++    async def graph_schema() -> dict:
+         """The published ontology: classes, relationships, and which classes are
+         backed by a datasource.
+ 
+         Read this first to orient yourself. Columns and SQL are deliberately
+         absent — fetch one class's columns with `ontology_get_datasource_schema`
+-        at the moment you need them."""
++        at the moment you need them. Follows the connection's default project
++        (`?project=`); `graph://projects/{project}/schema` names one explicitly."""
+ 
+-        return runtime_adapters.graph_schema_resource()
++        rt = projects.route("")
++        if rt.error:
++            return rt.error
++        if not rt.local:
++            return await projects.forward_resource(rt, "graph://schema")
++        return rt.annotate(runtime_adapters.graph_schema_resource())
++
++    @mcp.resource(
++        "graph://projects/{project}/schema",
++        name="project_ontology_map",
++        title="Published ontology map of one project",
++        mime_type="application/json",
++    )
++    async def project_graph_schema(project: str) -> dict:
++        """`graph://schema` of the named project (id or name — see `ontology_list_projects`)."""
++
++        rt = projects.route(project)
++        if rt.error:
++            return rt.error
++        if not rt.local:
++            return await projects.forward_resource(rt, "graph://schema")
++        return rt.annotate(runtime_adapters.graph_schema_resource())
+ 
+     # The 2-step reasoning guide. Its text is NOT assembled here — it comes from
+     # `skills/ontologic-agentic-rag/SKILL.md`, the single source both agent
+@@ -201,8 +284,9 @@
+         return mcp
+ 
+     @mcp.tool()
+-    def ontology_resolve_entity(
+-        text: str, class_name: str = "", limit: int = 5, context: str = ""
++    async def ontology_resolve_entity(
++        text: str, class_name: str = "", limit: int = 5, context: str = "",
++        project: ProjectArg = "", ctx: Context = None,
+     ) -> dict:
+         """Resolve a human name to real instances and their canonical keys.
+ 
+@@ -224,10 +308,17 @@
+         `retrieved_by` (lexical / vector / sql). Narrow with `class_name` when known.
+         """
+ 
+-        return runtime_adapters.resolve_entity(text, class_name, limit, context)
++        return await _scoped(
++            project, "ontology_resolve_entity",
++            {"text": text, "class_name": class_name, "limit": limit, "context": context},
++            lambda: runtime_adapters.resolve_entity(text, class_name, limit, context), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str = "") -> dict:
++    async def ontology_graph_cypher(
++        query: str, params: str = "{}", as_of: str = "", known_at: str = "",
++        project: ProjectArg = "", ctx: Context = None,
++    ) -> dict:
+         """Traverse the ontology graph with read-only Cypher.
+ 
+         Point in time: pass `as_of` (YYYY-MM-DD) to answer with what was valid
+@@ -248,10 +339,16 @@
+         not queryable here.
+         """
+ 
+-        return runtime_adapters.graph_cypher(query, params, as_of, known_at)
++        return await _scoped(
++            project, "ontology_graph_cypher",
++            {"query": query, "params": params, "as_of": as_of, "known_at": known_at},
++            lambda: runtime_adapters.graph_cypher(query, params, as_of, known_at), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_get_datasource_schema(class_name: str, schema_name: str = "") -> dict:
++    async def ontology_get_datasource_schema(
++        class_name: str, schema_name: str = "", project: ProjectArg = "", ctx: Context = None
++    ) -> dict:
+         """Get the datasource schema for ONE class, at the moment you need it.
+ 
+         Returns that class's columns, key columns, always-applied base
+@@ -266,10 +363,16 @@
+         to pick one rather than guessing.
+         """
+ 
+-        return runtime_adapters.get_datasource_schema(class_name, schema_name)
++        return await _scoped(
++            project, "ontology_get_datasource_schema",
++            {"class_name": class_name, "schema_name": schema_name},
++            lambda: runtime_adapters.get_datasource_schema(class_name, schema_name), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_query_datasource_sql(sql: str, limit: int = 0) -> dict:
++    async def ontology_query_datasource_sql(
++        sql: str, limit: int = 0, project: ProjectArg = "", ctx: Context = None
++    ) -> dict:
+         """Run a read-only SELECT for aggregation, ranking, and grouping.
+ 
+         Write the SQL against the `column` values from
+@@ -284,6 +387,9 @@
+         yourself.
+         """
+ 
+-        return runtime_adapters.query_datasource_sql(sql, limit)
++        return await _scoped(
++            project, "ontology_query_datasource_sql", {"sql": sql, "limit": limit},
++            lambda: runtime_adapters.query_datasource_sql(sql, limit), ctx,
++        )
+ 
+     return mcp
+--- /dev/null
++++ b/backend/src/modules/ontology_mcp/projects.py
+@@ -0,0 +1,529 @@
++"""Project scope for the ontology MCP tools.
++
++A project (desktop/server `src/main/projects.js`) is a data folder of its own: its own
++PostgreSQL cluster (graph, data sources, virtual nodes), `sessions.db` (ontologies), boards …
++and **its own copy of this MCP process** on its own port. Nothing is shared between projects,
++so a project is not a filter on one database — it is a different server.
++
++This module lets one MCP endpoint answer for any project:
++
++* which project a call is for — the tool's ``project`` argument, else the connection's default
++  (``?project=`` on the MCP URL or the ``X-OG-Project`` header), else this process's own
++  project (the behaviour before projects, unchanged);
++* the call for another project is **forwarded** over MCP to that project's own MCP process —
++  through the server's loopback gateway (`src/server/index.js`, starts a stopped project and
++  keeps it from idling out mid-call), or straight to its port when no gateway runs;
++* a forwarded call carries ``X-OG-Project-Forwarded: <id>``; the receiving process checks the
++  id is its own and never forwards again (a stale port must not answer for another project).
++
++Errors are returned as ``{"error", "error_code", ...}`` dicts like every other tool here.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import socket
++from dataclasses import dataclass, field
++from datetime import timedelta
++from pathlib import Path
++
++DEFAULT_PROJECT = "default"
++_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
++
++#: Connection-level default (query parameter / header) a client puts on the MCP URL.
++QUERY_PARAM = "project"
++HEADER = "x-og-project"
++#: Set on a call forwarded from another project's MCP: the project id it is meant for.
++FORWARD_HEADER = "x-og-project-forwarded"
++
++#: How long a forwarded call may run (``ontology_query`` drives a whole agent turn).
++FORWARD_TIMEOUT_S = float(os.environ.get("MCP_PROJECT_FORWARD_TIMEOUT", "900"))
++#: How long to wait for a stopped project to start (first start includes initdb + seeding).
++READY_TIMEOUT_S = float(os.environ.get("MCP_PROJECT_READY_TIMEOUT", "240"))
++
++
++# ---------------------------------------------------------------------------
++# Where am I, and which projects exist
++# ---------------------------------------------------------------------------
++
++def _data_dir() -> Path:
++    """This project's data folder (where sessions.db lives — the services' cwd)."""
++
++    db = os.environ.get("SESSION_DB_PATH")
++    return Path(db).resolve().parent if db else Path.cwd().resolve()
++
++
++def projects_root() -> Path | None:
++    """The app's data root (the folder holding ``projects.json``), or None outside the app."""
++
++    explicit = os.environ.get("OG_PROJECTS_ROOT")
++    if explicit:
++        return Path(explicit).resolve()
++    here = _data_dir()
++    if (here / "projects.json").exists():
++        return here
++    if here.parent.name == "projects" and (here.parent.parent / "projects.json").exists():
++        return here.parent.parent
++    return None
++
++
++def self_project_id() -> str | None:
++    """The id of the project this MCP process serves."""
++
++    explicit = os.environ.get("OG_PROJECT_ID")
++    if explicit:
++        return explicit
++    root = projects_root()
++    if root is None:
++        return None
++    here = _data_dir()
++    if here == root:
++        return DEFAULT_PROJECT
++    if here.parent == root / "projects":
++        return here.name
++    return None
++
++
++def project_dir(project_id: str) -> Path | None:
++    root = projects_root()
++    if root is None or not _ID.match(project_id or ""):
++        return None
++    return root if project_id == DEFAULT_PROJECT else root / "projects" / project_id
++
++
++def read_registry() -> list[dict]:
++    """``projects.json``'s projects, with the default one always present (as projects.js reads it)."""
++
++    root = projects_root()
++    if root is None:
++        return []
++    try:
++        data = json.loads((root / "projects.json").read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        data = {}
++    items = [p for p in (data.get("projects") or []) if isinstance(p, dict) and p.get("id")]
++    if not any(p["id"] == DEFAULT_PROJECT for p in items):
++        items.insert(0, {"id": DEFAULT_PROJECT, "name": "기본 프로젝트", "description": "", "sample": True})
++    return items
++
++
++def _norm(text: str) -> str:
++    return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
++
++
++def find_project(ref: str, registry: list[dict] | None = None) -> tuple[dict | None, list[dict]]:
++    """Resolve a project id or name. Returns ``(project, candidates)``.
++
++    Order: exact id → exact name → id/name ignoring case and repeated spaces. ``candidates`` is
++    non-empty only when the loose match is ambiguous.
++    """
++
++    registry = read_registry() if registry is None else registry
++    ref = str(ref or "").strip()
++    if not ref:
++        return None, []
++    for key in ("id", "name"):
++        for p in registry:
++            if p.get(key) == ref:
++                return p, []
++    loose = [p for p in registry if _norm(ref) in (_norm(p.get("id")), _norm(p.get("name")))]
++    if len(loose) == 1:
++        return loose[0], []
++    return None, loose
++
++
++def allowed_projects() -> set[str] | None:
++    """``MCP_ALLOWED_PROJECTS`` (studio.env): ids this MCP may answer for. None = all."""
++
++    raw = os.environ.get("MCP_ALLOWED_PROJECTS", "*").strip()
++    if not raw or raw == "*":
++        return None
++    return {x.strip() for x in raw.split(",") if x.strip()}
++
++
++def is_allowed(project_id: str) -> bool:
++    allowed = allowed_projects()
++    # this process's own project is always reachable: that is what a call without `project` does
++    return allowed is None or project_id in allowed or project_id == self_project_id()
++
++
++def public(p: dict | None) -> dict | None:
++    return {"id": p.get("id"), "name": p.get("name")} if p else None
++
++
++# ---------------------------------------------------------------------------
++# Routing one call
++# ---------------------------------------------------------------------------
++
++def error(code: str, message: str, **extra) -> dict:
++    return {"error": message, "error_code": code, **extra}
++
++
++@dataclass
++class Route:
++    """Where one call goes. ``error`` set → return it; ``local`` → run here; else forward."""
++
++    local: bool = True
++    project: dict | None = None          # the resolved project (None: no project was asked for)
++    requested: str | None = None         # what the caller wrote
++    via: str = ""                        # "argument" | "connection" | "forwarded"
++    error: dict | None = None
++    extra: dict = field(default_factory=dict)
++
++    def annotate(self, result):
++        """Mark a result with the project it answered for (only when a project was asked for)."""
++
++        if self.project is None or not isinstance(result, dict):
++            return result
++        return {**result, "_project": {**public(self.project), "via": self.via}}
++
++
++def current_request():
++    """The HTTP request carrying the current MCP message (None over stdio / outside a request)."""
++
++    try:
++        from mcp.server.lowlevel.server import request_ctx
++
++        return getattr(request_ctx.get(), "request", None)
++    except (LookupError, ImportError):
++        return None
++
++
++def clean_ref(value) -> str:
++    """A project reference as the caller meant it.
++
++    HTTP headers arrive decoded as latin-1 (a UTF-8 name like ``한우식당`` turns into mojibake), and
++    a name inside a resource URI arrives percent-encoded. Both are undone here.
++    """
++
++    text = str(value or "").strip()
++    if text and all(ord(ch) < 256 for ch in text) and any(ord(ch) > 127 for ch in text):
++        try:
++            text = text.encode("latin-1").decode("utf-8")
++        except UnicodeError:
++            pass
++    if "%" in text:
++        from urllib.parse import unquote
++
++        text = unquote(text)
++    return text.strip()
++
++
++def connection_default(request=None) -> str | None:
++    request = request if request is not None else current_request()
++    if request is None:
++        return None
++    try:
++        value = request.query_params.get(QUERY_PARAM) or request.headers.get(HEADER)
++    except AttributeError:
++        return None
++    value = clean_ref(value)
++    return value or None
++
++
++def _available() -> list[dict]:
++    return [public(p) for p in read_registry() if is_allowed(p["id"])]
++
++
++def route(project: str | None = None, request=None) -> Route:
++    """Decide where a call goes: tool argument > connection default > this process's project."""
++
++    request = request if request is not None else current_request()
++    me = self_project_id()
++
++    forwarded = None
++    if request is not None:
++        try:
++            forwarded = request.headers.get(FORWARD_HEADER)
++        except AttributeError:
++            forwarded = None
++    if forwarded:
++        # Sent here by another project's MCP for project `forwarded`. Answer only if that is us —
++        # a stopped project's stale port can be reused by another project's services.
++        if forwarded != me:
++            return Route(error=error(
++                "project_mismatch",
++                f"이 MCP 는 프로젝트 '{me}' 의 것입니다. '{forwarded}' 로 보낸 호출에 답하지 않습니다 "
++                "(그 프로젝트의 포트 정보가 오래되었을 수 있습니다).",
++                project=forwarded,
++            ))
++        p, _ = find_project(me)
++        return Route(local=True, project=p or {"id": me, "name": me}, requested=forwarded, via="forwarded")
++
++    wanted, via = clean_ref(project), "argument"
++    if not wanted:
++        wanted, via = connection_default(request) or "", "connection"
++    if not wanted:
++        return Route(local=True)  # no project asked for: exactly the behaviour before projects
++
++    registry = read_registry()
++    if not registry or me is None:
++        return Route(error=error(
++            "project_scope_unavailable",
++            "이 MCP 는 프로젝트 정보(projects.json)를 찾지 못해 project 지정을 처리할 수 없습니다. "
++            "project 없이 호출하세요.",
++            project=wanted,
++        ))
++    p, candidates = find_project(wanted, registry)
++    if p is None:
++        if candidates:
++            return Route(error=error(
++                "project_ambiguous",
++                f"'{wanted}' 에 해당하는 프로젝트가 여럿입니다. id 로 지정하세요.",
++                project=wanted, candidates=[public(c) for c in candidates],
++            ))
++        return Route(error=error(
++            "project_not_found",
++            f"프로젝트를 찾을 수 없습니다: '{wanted}'. ontology_list_projects 로 id·이름을 확인하세요.",
++            project=wanted, available_projects=_available(),
++        ))
++    if not is_allowed(p["id"]):
++        return Route(error=error(
++            "project_forbidden",
++            f"이 MCP 에서는 프로젝트 '{p['name']}' ({p['id']}) 에 접근할 수 없습니다 (MCP_ALLOWED_PROJECTS).",
++            project=wanted, available_projects=_available(),
++        ))
++    return Route(local=p["id"] == me, project=p, requested=wanted, via=via)
++
++
++# ---------------------------------------------------------------------------
++# Reaching another project's MCP
++# ---------------------------------------------------------------------------
++
++def _gateway_base() -> str | None:
++    """The server's loopback gateway (src/server/index.js writes mcp-gateway.json), if any."""
++
++    root = projects_root()
++    if root is None:
++        return None
++    try:
++        data = json.loads((root / "mcp-gateway.json").read_text(encoding="utf-8"))
++        port = int(data["port"])
++    except (OSError, ValueError, KeyError, TypeError):
++        return None
++    return f"http://127.0.0.1:{port}"
++
++
++def _project_mcp_port(project_id: str) -> int | None:
++    d = project_dir(project_id)
++    if d is None:
++        return None
++    try:
++        return int(json.loads((d / "ports.json").read_text(encoding="utf-8"))["mcp"])
++    except (OSError, ValueError, KeyError, TypeError):
++        return None
++
++
++def _port_open(port: int, timeout: float = 0.5) -> bool:
++    try:
++        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
++            return True
++    except OSError:
++        return False
++
++
++def gateway_status() -> dict[str, str] | None:
++    """``{project id: phase}`` of the running workers, from the gateway (None without one)."""
++
++    base = _gateway_base()
++    if not base:
++        return None
++    import httpx
++
++    try:
++        r = httpx.get(f"{base}/projects", timeout=3)
++        r.raise_for_status()
++        return {w["id"]: w.get("phase", "") for w in r.json().get("workers", [])}
++    except Exception:  # noqa: BLE001 - no gateway is a normal state (desktop)
++        return None
++
++
++async def _endpoint(p: dict) -> tuple[str | None, dict | None]:
++    """The MCP URL serving project ``p`` — starting it through the gateway when needed."""
++
++    import httpx
++
++    base = _gateway_base()
++    if base:
++        try:
++            async with httpx.AsyncClient(timeout=READY_TIMEOUT_S + 10) as client:
++                r = await client.get(f"{base}/projects/{p['id']}/ready", params={"timeout": int(READY_TIMEOUT_S)})
++            body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
++            if r.status_code == 200 and body.get("phase") == "ready":
++                return f"{base}/projects/{p['id']}/mcp", None
++            return None, error(
++                "project_unavailable",
++                f"프로젝트 '{p['name']}' ({p['id']}) 를 시작하지 못했습니다: "
++                f"{body.get('error') or body.get('phase') or r.status_code}",
++                project=p["id"],
++            )
++        except httpx.TransportError:
++            pass  # the gateway file is stale (server gone): try the project's own port
++    port = _project_mcp_port(p["id"])
++    if port and _port_open(port):
++        return f"http://127.0.0.1:{port}/mcp", None
++    return None, error(
++        "project_not_running",
++        f"프로젝트 '{p['name']}' ({p['id']}) 가 실행 중이 아닙니다. 서버 모드에서는 자동으로 시작하지만, "
++        "데스크톱 앱은 한 번에 한 프로젝트만 띄웁니다 — 앱에서 그 프로젝트로 전환한 뒤 다시 호출하세요.",
++        project=p["id"],
++    )
++
++
++def _result_payload(result):
++    """A forwarded CallToolResult → the dict the remote tool returned."""
++
++    texts = [c.text for c in (result.content or []) if getattr(c, "type", "") == "text"]
++    if getattr(result, "isError", False):
++        return error("project_forward_failed", " ".join(texts) or "원격 프로젝트의 도구가 실패했습니다.")
++    data = getattr(result, "structuredContent", None)
++    if isinstance(data, dict):
++        return data
++    for text in texts:
++        try:
++            return json.loads(text)
++        except (TypeError, ValueError):
++            continue
++    return {"text": "\n".join(texts)}
++
++
++async def forward_tool(rt: Route, tool: str, arguments: dict, ctx=None) -> dict:
++    """Run ``tool`` on project ``rt.project``'s own MCP, relaying its log/progress notifications."""
++
++    from mcp import ClientSession
++    from mcp.client.streamable_http import streamablehttp_client
++
++    p = rt.project
++    url, err = await _endpoint(p)
++    if err:
++        return err
++
++    async def on_log(params):
++        if ctx is None:
++            return
++        try:
++            await ctx.log(params.level if params.level in ("debug", "info", "warning", "error") else "info",
++                          str(params.data))
++        except Exception:  # noqa: BLE001 - notifications are best-effort
++            pass
++
++    async def on_progress(progress, total, message):
++        if ctx is None:
++            return
++        try:
++            await ctx.report_progress(progress=progress, total=total, message=message)
++        except Exception:  # noqa: BLE001
++            pass
++
++    try:
++        async with streamablehttp_client(
++            url, headers={FORWARD_HEADER: p["id"]}, timeout=30, sse_read_timeout=FORWARD_TIMEOUT_S,
++        ) as (read, write, _):
++            async with ClientSession(read, write, logging_callback=on_log) as session:
++                await session.initialize()
++                result = await session.call_tool(
++                    tool, arguments,
++                    read_timeout_seconds=timedelta(seconds=FORWARD_TIMEOUT_S),
++                    progress_callback=on_progress,
++                )
++    except Exception as exc:  # noqa: BLE001
++        return error(
++            "project_forward_failed",
++            f"프로젝트 '{p['name']}' ({p['id']}) 의 MCP 호출에 실패했습니다: {_exc_text(exc)}",
++            project=p["id"],
++        )
++    return rt.annotate(_result_payload(result))
++
++
++async def forward_resource(rt: Route, uri: str):
++    """Read resource ``uri`` from project ``rt.project``'s own MCP."""
++
++    from mcp import ClientSession
++    from mcp.client.streamable_http import streamablehttp_client
++
++    p = rt.project
++    url, err = await _endpoint(p)
++    if err:
++        return err
++    try:
++        async with streamablehttp_client(url, headers={FORWARD_HEADER: p["id"]}, timeout=30) as (read, write, _):
++            async with ClientSession(read, write) as session:
++                await session.initialize()
++                result = await session.read_resource(uri)
++    except Exception as exc:  # noqa: BLE001
++        return error(
++            "project_forward_failed",
++            f"프로젝트 '{p['name']}' ({p['id']}) 의 리소스를 읽지 못했습니다: {_exc_text(exc)}",
++            project=p["id"],
++        )
++    for item in result.contents or []:
++        text = getattr(item, "text", None)
++        if text is not None:
++            try:
++                return rt.annotate(json.loads(text))
++            except ValueError:
++                return text
++    return error("project_forward_failed", "원격 리소스가 비어 있습니다.", project=p["id"])
++
++
++def _exc_text(exc: BaseException) -> str:
++    # anyio task groups wrap the real failure in an ExceptionGroup
++    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
++        exc = exc.exceptions[0]
++    return f"{type(exc).__name__}: {exc}"
++
++
++# ---------------------------------------------------------------------------
++# ontology_list_projects
++# ---------------------------------------------------------------------------
++
++def list_projects() -> dict:
++    """Every project this MCP can answer for, with which one it serves itself."""
++
++    registry = read_registry()
++    me = self_project_id()
++    if not registry or me is None:
++        return error(
++            "project_scope_unavailable",
++            "이 MCP 는 프로젝트 정보(projects.json)를 찾지 못했습니다 — 단일 프로젝트로만 동작합니다.",
++        )
++    phases = gateway_status()
++    conn = connection_default()
++    conn_project, _ = find_project(conn, registry) if conn else (None, [])
++    items = []
++    for p in registry:
++        d = project_dir(p["id"])
++        if p["id"] == me:
++            running, phase = True, "ready"
++        elif phases is not None:
++            phase = phases.get(p["id"], "stopped")
++            running = phase == "ready"
++        else:
++            port = _project_mcp_port(p["id"])
++            running = bool(port and _port_open(port, 0.3))
++            phase = "ready" if running else "stopped"
++        items.append({
++            "id": p["id"],
++            "name": p.get("name", ""),
++            "description": p.get("description", ""),
++            "sample": bool(p.get("sample")),
++            "created_at": p.get("created_at"),
++            "initialized": bool(d and (d / "pgdata").exists()),
++            "running": running,
++            "phase": phase,
++            "is_current": p["id"] == me,
++            "allowed": is_allowed(p["id"]),
++        })
++    return {
++        "current": public(next((p for p in registry if p["id"] == me), {"id": me, "name": me})),
++        "connection_default": public(conn_project) if conn_project else (
++            {"id": None, "name": None, "unresolved": conn} if conn else None),
++        "auto_start": phases is not None,
++        "projects": items,
++        "count": len(items),
++        "usage": "다른 프로젝트를 조회하려면 각 도구에 project=<id 또는 이름> 을 주거나, MCP URL 에 "
++                 "?project=<id> (또는 X-OG-Project 헤더) 를 붙여 연결 기본값으로 정하세요. "
++                 "우선순위: 도구 인자 > 연결 기본값 > 이 MCP 의 프로젝트(current).",
++    }

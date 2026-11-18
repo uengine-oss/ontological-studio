@@ -31,14 +31,21 @@ function runtimePaths(ROOT, resources = path.join(ROOT, 'resources')) {
   }
 }
 
-function dataDirs(userData) {
+/**
+ * `userData` is the running project's folder (projects.js); `root` the app's data folder, which
+ * keeps what all projects share: studio.env (agent, keys), ports.json (one project runs at a
+ * time on the app's ports) and run/ (pid files, so a crashed run's processes are reaped
+ * whichever project they belonged to). The default project's folder is the root itself.
+ */
+function dataDirs(userData, root = userData) {
   return {
-    userData,
+    userData, root,
     dataDir: path.join(userData, 'pgdata'),
     logDir: path.join(userData, 'logs'),
-    runDir: path.join(userData, 'run'),
+    runDir: path.join(root, 'run'),
     sandbox: path.join(userData, 'sandbox'),
-    userEnv: path.join(userData, 'studio.env'),
+    userEnv: path.join(root, 'studio.env'),
+    portsFile: path.join(root, 'ports.json'),
   }
 }
 
@@ -46,8 +53,9 @@ function dataDirs(userData) {
  * hooks:
  *   onProgress(step, detail)  a boot step started (the desktop shows it on the boot page)
  *   afterReady()              services are up; the desktop waits here for its first page load
+ * sample: false for a project made without the sample set — no sample data sources, systems or ontology
  */
-function createRuntime({ rt, dirs, log, hooks = {} }) {
+function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
   const T0 = Date.now()
   const timings = {}
   const mark = (k) => { timings[k] = Date.now() - T0 }
@@ -79,10 +87,9 @@ function createRuntime({ rt, dirs, log, hooks = {} }) {
     fs.mkdirSync(dirs.userData, { recursive: true })
     ensureUserEnv()
     await procs.reapOrphans(rt.root, log)
-    const portsFile = path.join(dirs.userData, 'ports.json')
-    const saved = fs.existsSync(portsFile) ? JSON.parse(fs.readFileSync(portsFile, 'utf8')) : {}
+    const saved = fs.existsSync(dirs.portsFile) ? JSON.parse(fs.readFileSync(dirs.portsFile, 'utf8')) : {}
     const ports = s.ports = await ports_.allocate(saved)
-    fs.writeFileSync(portsFile, JSON.stringify(ports, null, 2))
+    fs.writeFileSync(dirs.portsFile, JSON.stringify(ports, null, 2))
     log(`ports ${JSON.stringify(ports)}`)
     const sec = s.sec = pg.secrets(dirs.userData)
     if (kinetic.ensureSecrets(sec)) pg.saveSecrets(dirs.userData, sec)
@@ -104,7 +111,7 @@ function createRuntime({ rt, dirs, log, hooks = {} }) {
     await services.repointFabric(ports, sec, driver, log, dirs)
     // the services added columns (wms.shipment.priority) the existing foreign tables do not have
     if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
-    if (await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
+    if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
 
     progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
     // Studio's SQL features over the fabric — off unless studio.env says FABRIC_BRIDGE_SQL=true (fabric-sql.js)
@@ -131,17 +138,19 @@ function createRuntime({ rt, dirs, log, hooks = {} }) {
     // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
     // and tokens to start, not kinetic-action itself.
     s.kineticEnv = externalKinetic ? null : kinetic.studioEnv(ports, sec)
-    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH })
+    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH, sample })
       .then(async () => {
-        await kinetic.repointSystems(ports, sec, log)
-        await kinetic.registerSystems(ports, sec, log)
+        if (sample) {
+          await kinetic.repointSystems(ports, sec, log)
+          await kinetic.registerSystems(ports, sec, log)
+        }
         s.kineticUp = true; mark('kinetic')
         return true
       })
       .catch((e) => { log(`kinetic-action 을 시작하지 못했습니다 — 액션 없이 계속합니다: ${e.message}`); return false })
     s.agent = await services.startStudio(rt, dirs, ports, sec, s.kineticEnv); mark('studio')
     logAgent()
-    if (await kineticStart) await seedSampleOntology()
+    if (sample && await kineticStart) await seedSampleOntology()
 
     s.phase = 'ready'
     progress('ready', '준비 완료')
@@ -246,7 +255,8 @@ function createRuntime({ rt, dirs, log, hooks = {} }) {
     stopping = (async () => {
       log('shutdown')
       try { if (s.codeapps) s.codeapps.stopAll() } catch {}
-      try { if (s.server) s.server.close() } catch {}
+      // the next project's runtime listens on the same port (project switch): drop open keep-alives too
+      try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
       try { if (s.fabricSql) await s.fabricSql.close() } catch {}
       // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).

@@ -203,24 +203,27 @@ def clusters(schema_id: str, *, read=None) -> list[dict]:
 def detect_conflicts(schema_id: str, *, read=None) -> int:
     prefs = store.preferences(schema_id)
     current = set()
+    counted = 0
     for cluster in clusters(schema_id, read=read):
         for prop, info in cluster["properties"].items():
             if not info["conflict"] or (cluster["cluster_key"], prop) in prefs:
                 continue
             marker = f"conflict:{cluster['cluster_key']}:{prop}"
             current.add(marker)
-            store.add_dlq(schema_id, stage="identity", reason_code=codes.ER_CONFLICT,
+            counted += bool(store.add_dlq(
+                          schema_id, stage="identity", reason_code=codes.ER_CONFLICT,
                           payload={"source": "identity", "cluster_key": cluster["cluster_key"],
                                    "class": cluster["class"], "property": prop,
                                    "values": info["values"],
                                    "members": cluster["members"]},
                           detail=f"{cluster['members'][0]['name']}.{prop}: " + " / ".join(
                               f"{v['source']}={v['value']}" for v in info["values"]),
-                          source_ref=cluster["cluster_key"], candidate_id=marker)
+                          source_ref=cluster["cluster_key"], candidate_id=marker,
+                          respect_discard=True))
     for item in store.list_dlq(schema_id, status="open", limit=5000):
         if item["stage"] == "identity" and item["candidate_id"] not in current:
             store.mark_dlq(item["id"], status="redriven", detail="충돌 해소됨")
-    return len(current)
+    return counted
 
 
 def resolve_conflict(item_id: str, value: Any, source: str, reviewer: str) -> dict:

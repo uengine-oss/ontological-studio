@@ -156,6 +156,9 @@ input, select, textarea { accent-color: var(--accent); }
   background: var(--surface);
 }
 .nav-rail-brand { padding: 2px 0 12px; margin-bottom: 8px; }
+/* the logo is the link home (patch 0010) */
+a.nav-rail-brand { color: inherit; text-decoration: none; cursor: pointer; border-radius: 8px; }
+a.nav-rail-brand:hover .nav-rail-brand-mark { opacity: .8; }
 /* brand: OL mark in a box, one colour (scripts/make-brand.py → src/renderer, copied to public/ by build-frontend.sh) */
 .nav-rail-brand-mark { width: 32px; height: 32px; background: url('/brand-box.svg') center / contain no-repeat; }
 :root[data-theme='dark'] .nav-rail-brand-mark { filter: invert(1); }

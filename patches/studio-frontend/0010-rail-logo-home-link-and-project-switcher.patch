@@ -1,0 +1,32 @@
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -9,7 +9,9 @@
+     <nav class="nav-rail">
+       <!-- 사이드바 헤더가 모드 이름으로 바뀌면서 제품명이 화면에서 사라졌다. 레일 맨 위가
+            그 자리다 — 어느 뷰에 있든 항상 보인다. -->
+-      <div class="nav-rail-brand" title="ONTOLOGIC Studio">
++      <!-- Ontological Studio: the logo is the way home (the launcher — desktop: the home tab,
++           server mode: /lite-shell/), and the running project sits under it (lite/ProjectSwitcher). -->
++      <a class="nav-rail-brand" href="/lite-shell/" title="홈" @click="goLiteHome">
+         <!-- 제품 마크는 L 블록 + 중첩 동그라미다. 좌표·굵기·색은 원본 로고를 그대로 옮긴
+              것이라 임의로 바꾸지 않는다. 바깥 원이 L 의 바깥 모서리(x=260·y=380)에 정확히
+              접하는 것이 이 마크의 성질이라, 반지름이나 중심을 건드리면 접점이 깨진다.
+@@ -48,7 +50,8 @@
+         <!-- 이름표는 두지 않는다. 76px 레일에서는 「ONTOLOGIC / Studio」 가 두 줄로 접히면서
+              마크와 뭉쳐 보였고, 제품명은 창 제목과 부팅 화면이 이미 말한다. 마크만 두고
+              이름은 `title` 로 남긴다 — 확인하고 싶은 사람은 올려 보면 된다. -->
+-      </div>
++      </a>
++      <ProjectSwitcher />
+ 
+       <button
+         v-for="item in navItems"
+@@ -435,6 +438,8 @@
+ // and the rail uses line icons in the Ontological portal's style.
+ import FabricDataSourcePanel from '../lite/FabricDataSourcePanel.vue'
+ import LiteIcon from '../lite/LiteIcon.vue'
++import ProjectSwitcher from '../lite/ProjectSwitcher.vue'
++import { goHome as goLiteHome } from '../lite/project-nav.js'
+ import SystemRegistryPanel from '../features/kinetic/SystemRegistryPanel.vue'
+ import Neo4jBrowserPanel from '../features/datasources/Neo4jBrowserPanel.vue'
+ import OntologicalPortalPanel from '../features/datasources/OntologicalPortalPanel.vue'

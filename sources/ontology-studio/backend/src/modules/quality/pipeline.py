@@ -493,4 +493,5 @@ def summary(schema_id: str) -> dict:
         "reason_descriptions": {code: codes.describe(code) for code in dlq},
         "policy": store.get_policy(schema_id).to_dict(),
         "runs": store.list_runs(schema_id, limit=10),
+        "last_checkup": store.last_report(schema_id, "checkup"),
     }

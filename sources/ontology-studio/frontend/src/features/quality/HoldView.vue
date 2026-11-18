@@ -10,7 +10,9 @@
     </div>
     <div v-if="report" class="report" data-testid="quality-checkup-report">
       <span class="pill" :class="report.missing_values ? 'bad' : 'ok'">✏️ 빠진 값 {{ report.missing_values }}</span>
+      <span class="pill" :class="report.wrong_format ? 'bad' : 'ok'">🔢 형식 틀림 {{ report.wrong_format }}</span>
       <span class="pill" :class="report.unlinked ? 'bad' : 'ok'">🏝️ 연결 없음 {{ report.unlinked }}</span>
+      <span class="pill" :class="report.link_rules ? 'bad' : 'ok'">📐 연결 규칙 위반 {{ report.link_rules }}</span>
       <span class="pill ok">🔗 같은 대상 자동 연결 {{ report.same_entity_linked }}</span>
       <span class="pill" :class="report.same_entity_to_confirm ? 'mid' : 'ok'">🙋 같은 대상인지 확인 {{ report.same_entity_to_confirm }}</span>
       <span class="pill" :class="report.value_conflicts ? 'bad' : 'ok'">⚖️ 값 충돌 {{ report.value_conflicts }}</span>
@@ -155,7 +157,7 @@ function checkup() {
   return run('checkup', async () => {
     report.value = await post('/api/quality/checkup', { schema_id: props.schemaId })
     return report.value
-  }, (r) => `점검을 마쳤어요 — 고칠 것 ${r.missing_values + r.unlinked + r.value_conflicts}건, 확인할 제안 ${r.same_entity_to_confirm + r.suggestions}건`)
+  }, (r) => `점검을 마쳤어요 — 고칠 것 ${r.missing_values + r.wrong_format + r.unlinked + r.link_rules + r.value_conflicts}건, 확인할 제안 ${r.same_entity_to_confirm + r.suggestions}건`)
 }
 
 function retry(list) {

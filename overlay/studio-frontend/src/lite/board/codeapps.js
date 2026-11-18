@@ -4,8 +4,15 @@
  */
 const API = '/codeapps/api'
 
-async function call(path, options = {}) {
-  const res = await fetch(`${API}${path}`, { headers: { 'content-type': 'application/json' }, ...options })
+async function call(path, { timeout = 0, ...options } = {}) {
+  const ctrl = timeout ? new AbortController() : null
+  const timer = ctrl && setTimeout(() => ctrl.abort(), timeout)
+  let res
+  try {
+    res = await fetch(`${API}${path}`, { headers: { 'content-type': 'application/json' }, ...(ctrl ? { signal: ctrl.signal } : {}), ...options })
+  } catch (e) {
+    throw Object.assign(new Error(e.name === 'AbortError' ? '서버 응답이 없습니다.' : '서버에 닿지 못했습니다.'), { network: true })
+  } finally { clearTimeout(timer) }
   let body = {}
   try { body = await res.json() } catch { /* 본문 없음 */ }
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
@@ -16,20 +23,23 @@ export const listApps = () => call('/apps').then((b) => b.apps || [])
 export const getApp = (id) => call(`/apps/${encodeURIComponent(id)}`)
 export const createApp = (name, text, resources) =>
   call('/apps', { method: 'POST', body: JSON.stringify({ name, text, resources }) })
+// 서버는 턴을 등록하자마자 답한다 — 이 시간 안에 답이 없으면 보내졌는지 앱 상태로 확인한다
 export const startTurn = (id, text, resources) =>
-  call(`/apps/${encodeURIComponent(id)}/turns`, { method: 'POST', body: JSON.stringify({ text, resources }) })
+  call(`/apps/${encodeURIComponent(id)}/turns`, { method: 'POST', body: JSON.stringify({ text, resources }), timeout: 15000 })
 export const deleteApp = (id) => call(`/apps/${encodeURIComponent(id)}`, { method: 'DELETE' })
 export const readFile = (id, path) => call(`/apps/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`)
 
 /**
  * 진행 중인(없으면 마지막) 턴의 이벤트를 받는다. 돌려주는 함수로 끊는다.
  * fetch + ReadableStream — EventSource 는 끊김을 스스로 재연결해 이벤트가 두 번 온다.
+ * `onEnd` 는 스트림이 끝나거나 끊기면 불린다(직접 끊은 경우는 빼고) — `done` 없이 끝났다면 상태를 다시 읽을 때다.
  */
-export function followEvents(id, onEvent, from = 0) {
+export function followEvents(id, onEvent, from = 0, onEnd = null) {
   const ctrl = new AbortController()
+  const end = () => { if (!ctrl.signal.aborted && onEnd) onEnd() }
   ;(async () => {
     const res = await fetch(`${API}/apps/${encodeURIComponent(id)}/events?from=${from}`, { signal: ctrl.signal })
-    if (!res.ok || !res.body) return
+    if (!res.ok || !res.body) return end()
     const reader = res.body.getReader()
     const dec = new TextDecoder()
     let buf = ''
@@ -45,7 +55,8 @@ export function followEvents(id, onEvent, from = 0) {
         try { onEvent(JSON.parse(line.slice(6))) } catch { /* 조각 */ }
       }
     }
-  })().catch(() => {})
+    end()
+  })().catch(end)
   return () => ctrl.abort()
 }
 

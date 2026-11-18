@@ -439,12 +439,20 @@ def recent_feedback(schema_id: str, limit: int = 8) -> list[dict]:
 
 def add_dlq(schema_id: str, *, stage: str, reason_code: str, payload: dict,
             reasons: list[str] | None = None, detail: str = "", source_ref: str = "",
-            candidate_id: str = "") -> str:
-    """같은 후보가 다시 실패하면 새 행을 만들지 않고 시도 횟수만 올린다."""
+            candidate_id: str = "", respect_discard: bool = False) -> str:
+    """같은 후보가 다시 실패하면 새 행을 만들지 않고 시도 횟수만 올린다.
+
+    `respect_discard` — 점검(형상·고립·충돌)은 매번 그래프 전체를 다시 훑는다. 사람이 '버리기'로
+    닫은 항목을 다시 만들면 "다시 넣지 않아요" 약속이 깨진다. 이때는 아무것도 하지 않고 "" 를 돌려준다.
+    """
 
     _ready()
     conn = _conn()
     now = time.time()
+    if candidate_id and respect_discard and conn.execute(
+            "SELECT 1 FROM dlq_items WHERE schema_id = ? AND candidate_id = ? "
+            "AND status = 'discarded'", (schema_id, candidate_id)).fetchone():
+        return ""
     if candidate_id:
         row = conn.execute(
             "SELECT id FROM dlq_items WHERE schema_id = ? AND candidate_id = ? AND status = 'open'",
@@ -582,6 +590,14 @@ def save_report(schema_id: str, layer: str, target: str, report: dict) -> str:
                  (rid, schema_id, layer, target, _dumps(report), time.time()))
     conn.commit()
     return rid
+
+
+def last_report(schema_id: str, layer: str) -> dict | None:
+    _ready()
+    row = _conn().execute(
+        "SELECT id, report_json, created_at FROM validation_reports WHERE schema_id = ? "
+        "AND layer = ? ORDER BY created_at DESC LIMIT 1", (schema_id, layer)).fetchone()
+    return {"id": row[0], "report": _loads(row[1], {}), "created_at": row[2]} if row else None
 
 
 def latest_reports(schema_id: str, limit: int = 20) -> list[dict]:

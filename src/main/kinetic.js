@@ -66,10 +66,11 @@ function pyEnv(rt, extra) {
 const { python, baseEnv } = require('./services')
 const secretsEnv = (sec) => ({ ERP_API_KEY: sec.erpApiKey, WMS_BASIC: sec.wmsBasic, CRM_TOKEN: sec.crmToken })
 
-/** Starts the three sample services and kinetic-action; resolves when all answer. */
-async function start(rt, dirs, ports, sec, { superuser, graph }) {
+/** Starts the three sample services (unless the project has no sample set) and kinetic-action; resolves when all answer. */
+async function start(rt, dirs, ports, sec, { superuser, graph, sample = true }) {
   const svcDir = path.join(rt.resources, 'sample', 'services')
-  for (const name of SERVICES) {
+  const samples = sample ? SERVICES : []
+  for (const name of samples) {
     procs.start(name, python(rt), ['-m', 'uvicorn', `${name}:app`, '--host', '127.0.0.1', '--port', String(ports[name]), '--log-level', 'warning', '--timeout-graceful-shutdown', '1'], {
       cwd: svcDir,
       env: { ...pyEnv(rt, svcDir), ...secretsEnv(sec), SAMPLE_DSN: `postgresql://sample_svc:${encodeURIComponent(sec.svcPassword)}@127.0.0.1:${ports.pg}/sample` },
@@ -88,7 +89,7 @@ async function start(rt, dirs, ports, sec, { superuser, graph }) {
     },
   })
   await Promise.all([
-    ...SERVICES.map((n) => procs.waitFor(`예제 ${n.toUpperCase()} 서비스`, () => procs.probeHttp(`http://127.0.0.1:${ports[n]}/health`), { name: n, timeoutMs: 60000 })),
+    ...samples.map((n) => procs.waitFor(`예제 ${n.toUpperCase()} 서비스`, () => procs.probeHttp(`http://127.0.0.1:${ports[n]}/health`), { name: n, timeoutMs: 60000 })),
     procs.waitFor('kinetic-action', () => procs.probeHttp(`http://127.0.0.1:${ports.kinetic}/api/kinetic/health`), { name: 'kinetic', timeoutMs: 60000 }),
   ])
 }

@@ -9,7 +9,7 @@ ontological 이 피하라는 `properties(n)`, `n[k]`, `db.schema.*` 는 쓰지 �
 | min_count (속성) | 클래스 속성의 `required: true` | SHAPE_MIN_COUNT |
 | datatype | 클래스 속성의 `type` | SHAPE_DATATYPE |
 | max_count (관계) | 규칙 `{kind: max_count, class, predicate, max}` | SHAPE_MAX_COUNT |
-| min_rel (관계) | 규칙 `{kind: min_rel, class, predicate, min}` | SHAPE_MIN_COUNT |
+| min_rel (관계) | 규칙 `{kind: min_rel, class, predicate, min}` | SHAPE_MIN_REL |
 | disjoint | 규칙 `{kind: disjoint, classes: [A, B]}` | SHAPE_DISJOINT |
 
 ontological 의 SHACL(spec 006 T019)이 구현되면 관리 API 로 위임할 자리다.
@@ -91,7 +91,7 @@ def compile_shape(shape: dict) -> tuple[str, dict]:
 
 
 CODE = {"min_count": codes.SHAPE_MIN_COUNT, "datatype": codes.SHAPE_DATATYPE,
-        "max_count": codes.SHAPE_MAX_COUNT, "min_rel": codes.SHAPE_MIN_COUNT,
+        "max_count": codes.SHAPE_MAX_COUNT, "min_rel": codes.SHAPE_MIN_REL,
         "disjoint": codes.SHAPE_DISJOINT}
 
 
@@ -131,6 +131,7 @@ def run(schema_id: str, *, read: Callable[[str, dict], list[dict]] | None = None
         except Exception as exc:  # noqa: BLE001 — Shape 하나의 실패가 나머지를 막지 않는다
             results.append({"shape": shape, "error": str(exc)[:200], "violations": 0})
             continue
+        counted = 0
         for row in rows:
             marker = f"shape:{shape['id']}:{row.get('key')}"
             still_open.add(marker)
@@ -139,14 +140,15 @@ def run(schema_id: str, *, read: Callable[[str, dict], list[dict]] | None = None
                 detail += f" — 현재 {row['observed']}"
             if "value" in row:
                 detail += f" — 값 '{row['value']}'"
-            store.add_dlq(schema_id, stage="shape", reason_code=CODE[shape["kind"]],
+            counted += bool(store.add_dlq(
+                          schema_id, stage="shape", reason_code=CODE[shape["kind"]],
                           payload={"source": "shape", "shape": shape, "node": {
                               k: row.get(k) for k in ("key", "name", "source_system")},
                               **({"value": row["value"]} if "value" in row else {})},
                           detail=detail, source_ref=str(row.get("key") or ""),
-                          candidate_id=marker)
+                          candidate_id=marker, respect_discard=True))
         results.append({"shape": shape, "description": describe_shape(shape),
-                        "violations": len(rows),
+                        "violations": counted,
                         "samples": [{k: r.get(k) for k in ("key", "name", "value", "observed")
                                      if k in r} for r in rows[:5]]})
     resolved = 0

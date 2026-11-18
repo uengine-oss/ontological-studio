@@ -37,19 +37,21 @@ def run(schema_id: str, *, read=None) -> dict:
     schema = session_store.get_schema(schema_id) or {}
     orphans = find_orphans(schema, read)
     current = set()
+    counted = 0
     for node in orphans:
         marker = f"orphan:{node['key']}"
         current.add(marker)
-        store.add_dlq(schema_id, stage="lint", reason_code=codes.ORPHAN_NODE,
+        counted += bool(store.add_dlq(schema_id, stage="lint", reason_code=codes.ORPHAN_NODE,
                       payload={"source": "lint", "node": node},
                       detail=f"{node['class']} '{node.get('name')}' — 관계 없음, 관계 재추출 대상",
-                      source_ref=str(node["key"]), candidate_id=marker)
+                      source_ref=str(node["key"]), candidate_id=marker,
+                      respect_discard=True))
     resolved = 0
     for item in store.list_dlq(schema_id, status="open", limit=5000):
         if item["stage"] == "lint" and item["candidate_id"] not in current:
             store.mark_dlq(item["id"], status="redriven", detail="관계가 생겨 해소됨")
             resolved += 1
-    report = {"orphans": len(orphans), "resolved": resolved,
+    report = {"orphans": counted, "resolved": resolved,
               "samples": orphans[:10]}
     store.save_report(schema_id, "lint", "", report)
     return report

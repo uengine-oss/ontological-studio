@@ -1,0 +1,244 @@
+diff --git a/src/features/ontology/DataSourceBindingPanel.vue b/src/features/ontology/DataSourceBindingPanel.vue
+index e0f15e6..d52d026 100644
+--- a/src/features/ontology/DataSourceBindingPanel.vue
++++ b/src/features/ontology/DataSourceBindingPanel.vue
+@@ -320,6 +320,8 @@ const props = defineProps({
+   datasources: { type: Array, default: () => [] },
+   api: { type: Object, required: true },
+   apiBase: { type: String, default: undefined },
++  // 그래프의 「액션 편집」 은 'actions' 로 연다.
++  initialTab: { type: String, default: 'binding' },
+ })
+ 
+ defineEmits(['close'])
+@@ -330,7 +332,7 @@ defineEmits(['close'])
+ const panelEl = ref(null)
+ onMounted(() => nextTick(() => panelEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })))
+ 
+-const tab = ref('binding')
++const tab = ref(props.initialTab)
+ const busy = ref(false)
+ const message = ref('')
+ const messageIsError = ref(false)
+diff --git a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
+index bfd583e..aa1e079 100644
+--- a/src/features/ontology/OntologyGraphPanel.vue
++++ b/src/features/ontology/OntologyGraphPanel.vue
+@@ -215,6 +215,28 @@
+         <div class="node-detail-badges">
+           <span v-for="l in selectedNode.labels" :key="l" class="node-badge">{{ l }}</span>
+         </div>
++        <!-- 클래스에 붙은 액션 (spec 014). 정의·편집은 「정보」 탭의 편집 창 「액션」 탭에서 한다. -->
++        <div v-if="isOntologyClass" class="node-class-actions" data-testid="graph-class-actions">
++          <div class="node-class-actions-head">
++            <span class="node-prop-key">액션</span>
++            <button class="btn-edit-actions" data-testid="graph-edit-actions"
++                    @click="emit('open-actions', selectedNode.label)">액션 편집</button>
++          </div>
++          <div v-if="classActionsState === 'loading'" class="node-class-actions-note">불러오는 중…</div>
++          <div v-else-if="classActionsState === 'error'" class="node-class-actions-note">액션 목록을 불러오지 못했습니다.</div>
++          <div v-else-if="!classActions.length" class="node-class-actions-note">정의된 액션이 없습니다.</div>
++          <!-- 설명은 길다(정책·취소 동작까지 담는다) — 이름만 보이고, 누르면 펼친다. -->
++          <ul v-else class="node-class-actions-list">
++            <li v-for="a in classActions" :key="a.name" class="node-action"
++                :class="{ open: openActions.has(a.name) }" @click="toggleActionDesc(a.name)">
++              <div class="node-action-name">
++                <span class="node-action-caret">{{ openActions.has(a.name) ? '▾' : '▸' }}</span>
++                {{ a.name }} <span class="node-action-ver">v{{ a.version }}</span>
++              </div>
++              <div v-if="openActions.has(a.name)" class="node-action-desc">{{ a.description || '설명이 없습니다.' }}</div>
++            </li>
++          </ul>
++        </div>
+         <div class="node-detail-props">
+           <div v-for="(val, key) in displayProps" :key="key" class="node-prop-row">
+             <span class="node-prop-key">{{ key }}</span>
+@@ -240,6 +262,7 @@
+ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+ import cytoscape from 'cytoscape'
+ import { useTheme } from '../../shared/hooks/useTheme.js'
++import { useKineticApi } from '../kinetic/useKineticApi.js'
+ 
+ const { theme } = useTheme()
+ 
+@@ -268,7 +291,7 @@ const props = defineProps({
+   traversedNodeIds: { type: Array, default: () => [] },
+ })
+ 
+-const emit = defineEmits(['refresh', 'filter', 'schema-filter', 'save-class', 'delete-class', 'save-relationship', 'delete-schema-entities', 'delete-schema'])
++const emit = defineEmits(['refresh', 'filter', 'schema-filter', 'save-class', 'delete-class', 'save-relationship', 'delete-schema-entities', 'delete-schema', 'open-actions'])
+ 
+ const viewModes = [
+   { key: 'schema', label: '스키마' },
+@@ -342,6 +365,33 @@ const isOntologyClass = computed(() => {
+          selectedNode.value?.labels?.includes('_OntologyClass')
+ })
+ 
++// ── 선택한 클래스의 액션 목록 ──
++// 클래스를 고를 때마다 정의 저장소에서 다시 받는다 — 편집 창에서 고친 것이 바로 보이게.
++const kineticApi = useKineticApi(props.apiBase)
++const classActions = ref([])
++const classActionsState = ref('')
++const openActions = ref(new Set())
++function toggleActionDesc(name) {
++  const next = new Set(openActions.value)
++  if (next.has(name)) next.delete(name)
++  else next.add(name)
++  openActions.value = next
++}
++watch(() => (isOntologyClass.value ? selectedNode.value?.label : ''), async (className) => {
++  classActions.value = []
++  openActions.value = new Set()
++  classActionsState.value = className ? 'loading' : ''
++  if (!className) return
++  try {
++    const data = await kineticApi.listActions(className)
++    if (selectedNode.value?.label !== className) return // 그새 다른 노드를 골랐다
++    classActions.value = data.actions || []
++    classActionsState.value = ''
++  } catch {
++    if (selectedNode.value?.label === className) classActionsState.value = 'error'
++  }
++})
++
+ const isEntity = computed(() => {
+   // rows of a virtual class are read from the source, not stored: nothing to edit
+   if (selectedNode.value?.labels?.includes('_Virtual')) return false
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index d1cf4ef..191dbff 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -359,6 +359,7 @@
+           @save-relationship="saveRelationship"
+           @delete-schema-entities="handleDeleteSchemaEntities"
+           @delete-schema="handleDeleteSchemaFull"
++          @open-actions="openActionsEditor"
+         />
+       </div>
+       <div v-else-if="rightTab === 'release'" class="right-panel-scroll">
+@@ -382,7 +383,7 @@
+           :schemas="schemas"
+           :selected-schema="selectedSchema"
+           :class-bindings="classBindings"
+-          @open-binding="openBindingEditor"
++          @open-binding="openBindingFromSchema"
+           @toggle="panelOpen.schema = !panelOpen.schema"
+           @select-schema="handleSchemaFilter"
+           @delete-schema-entities="handleDeleteSchemaEntities"
+@@ -394,8 +395,9 @@
+         />
+         <DataSourceBindingPanel
+           v-if="bindingEditorOpen"
+-          :key="bindingEditorClass"
++          :key="`${bindingEditorClass}:${bindingEditorOpenCount}`"
+           :class-name="bindingEditorClass"
++          :initial-tab="bindingEditorTab"
+           :datasources="datasources"
+           :api="bindingApi"
+           :api-base="apiBase"
+@@ -863,6 +865,24 @@ function startResize(e) {
+  * 데이터소스 탭은 iframe 안에 사이드바 + 테이블 그리드가 들어가므로 기본 680px 로는
+  * 좁다. 처음 열 때만 최대 폭까지 넓히고, 사용자가 줄인 뒤에는 그대로 둔다.
+  */
++// 편집 창을 어느 탭으로 열지. 열 때마다 새로 만들어(:key) 그 탭에서 시작하고, 창으로 스크롤한다.
++const bindingEditorTab = ref('binding')
++const bindingEditorOpenCount = ref(0)
++
++function openBindingFromSchema(className) {
++  bindingEditorTab.value = 'binding'
++  bindingEditorOpenCount.value += 1
++  openBindingEditor(className)
++}
++
++/** 그래프에서 클래스의 「액션 편집」 — 편집 창은 「정보」 탭에 있으므로 그리로 옮겨 연다. */
++function openActionsEditor(className) {
++  bindingEditorTab.value = 'actions'
++  bindingEditorOpenCount.value += 1
++  selectRightTab('info')
++  openBindingEditor(className)
++}
++
+ function selectRightTab(tab) {
+   if (tab === 'datasources' && rightTab.value !== 'datasources') {
+     rightPanelWidth.value = Math.max(rightPanelWidth.value, MAX_PANEL_WIDTH)
+diff --git a/src/styles.css b/src/styles.css
+index ba691a9..d5575f2 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -2319,6 +2319,76 @@ body {
+   margin-top: 8px;
+ }
+ 
++.node-class-actions {
++  margin: 6px 0 8px;
++  padding-bottom: 6px;
++  border-bottom: 1px solid var(--border);
++  font-size: 0.72rem;
++}
++
++.node-class-actions-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin-bottom: 4px;
++}
++
++.btn-edit-actions {
++  background: transparent;
++  color: var(--accent);
++  border: 1px solid var(--accent);
++  padding: 2px 8px;
++  border-radius: 4px;
++  font-size: 0.7rem;
++  cursor: pointer;
++}
++
++.btn-edit-actions:hover {
++  background: var(--accent-soft, rgba(59, 130, 246, 0.14));
++}
++
++.node-class-actions-note {
++  color: var(--text-muted);
++}
++
++.node-class-actions-list {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.node-action {
++  padding: 4px 6px;
++  border: 1px solid var(--border);
++  border-radius: 4px;
++  cursor: pointer;
++}
++
++.node-action-name {
++  color: var(--text);
++  font-weight: 600;
++}
++
++.node-action-caret {
++  display: inline-block;
++  width: 10px;
++  color: var(--text-muted);
++}
++
++.node-action-desc {
++  margin: 3px 0 0 10px;
++  color: var(--text-muted);
++  line-height: 1.45;
++  white-space: pre-wrap;
++}
++
++.node-action-ver {
++  color: var(--text-muted);
++}
++
+ .btn-traverse {
+   background: var(--neo4j);
+   color: #fff;

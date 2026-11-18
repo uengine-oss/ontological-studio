@@ -1,0 +1,10 @@
+--- a/web/benchmark.html	2026-11-13 07:47:50.117913190 +0000
++++ b/web/benchmark.html	2026-11-13 07:47:50.136507670 +0000
+@@ -118,6 +118,7 @@
+ 
+ <div id="tip" class="tip hidden" role="status"></div>
+ 
++<script src="/lite/lite-i18n.js"></script>
+ <script src="/benchmark.js"></script>
+ </body>
+ </html>
