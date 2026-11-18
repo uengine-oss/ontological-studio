@@ -16,6 +16,7 @@ const { createFabricSql } = require('./fabric-sql')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
 const { createCodeApps } = require('./codeapps')
+const { createPlatformPublish } = require('./platform-publish')
 
 /** Where the runtime lives: ROOT/runtime/* (built by scripts/build-all.sh) and the resources folder. */
 function runtimePaths(ROOT, resources = path.join(ROOT, 'resources')) {
@@ -67,6 +68,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     kineticEnv: null, // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
     kineticUp: false,
     codeapps: null, // code apps (codeapps.js) — their agent runs are stopped at quit
+    platformPublish: null, // publishing to Ontologic Platform (platform-publish.js) — a running upload is stopped at quit
   }
 
   procs.init(dirs)
@@ -131,7 +133,9 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
       rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
       spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, s.kineticEnv, path.join(rt.resources, 'code_app_turn.py')),
     })
-    const started = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge, codeapps: s.codeapps,
+    // publishing this project to Ontologic Platform, by Platform's own publisher (src/main/platform-publish.js)
+    s.platformPublish = createPlatformPublish({ rt, dirs, ports, ready: () => s.phase === 'ready', log })
+    const started = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge, codeapps: s.codeapps, platformPublish: s.platformPublish,
       kineticOn: () => externalKinetic || s.kineticUp, jwks: () => kinetic.jwks(sec),
       status: () => ({ phase: s.phase, timings, ports, userData: dirs.userData, error: s.lastError, pids: procs.running() }) })
     s.server = started.server; s.handler = started.handler
@@ -255,6 +259,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     stopping = (async () => {
       log('shutdown')
       try { if (s.codeapps) s.codeapps.stopAll() } catch {}
+      try { if (s.platformPublish) s.platformPublish.stopAll() } catch {}
       // the next project's runtime listens on the same port (project switch): drop open keep-alives too
       try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
       try { if (s.driver) await s.driver.close() } catch {}

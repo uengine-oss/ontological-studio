@@ -124,6 +124,59 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
   | 시스템 | 하는 일 (operationId) | 인증 |
   |---|---|---|
   | `sample-erp` 구매 ERP | 발주 보류·해제(`holdPurchaseOrder`·`releasePurchaseOrder`), 협력사 납기 독촉·철회(`createExpediteRequest`·`withdrawExpediteRequest`) | X-API-Key |
+### Platform 으로 발행 — 이 프로젝트를 Ontologic Platform 에 올리기
+Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 제품 **Ontologic Platform** 이다. 지금 열린 프로젝트를 Platform 이 불러올 수 있게
+올리는 일을 앱이 한다(전에는 Platform 저장소의 명령줄 도구 `tools/run ogp_publish` 뿐이어서, 앱만 설치한 사람은 올릴 수 없었다).
+**로그인은 없다** — Studio 는 개인용이라 Process GPT 계정을 쓰지 않는다. 올릴 Supabase 의 주소와 그 Supabase 의 키(화면의 「토큰」)를 받아 그 키로 올린다.
+
+- **화면**: Studio 레일의 프로젝트 버튼 › 「Platform 으로 발행…」(`overlay/studio-frontend/src/lite/PlatformPublishDialog.vue`·`platform-publish.js`,
+  진입은 `ProjectSwitcher.vue`). 올리는 곳(Supabase 주소 · 토큰 · 프로젝트 키 · 발행자 — 「저장」), 올라가는 것(Studio 에서 발행한
+  온톨로지 — 체크를 끄면 빠진다), 지난 발행, 「전체 다시 올리기」, 진행 단계와 결과(순번 · 전체/바뀐 것만 · 크기 · Storage 위치) 또는 실패 사유.
+  토큰 칸은 비밀번호 입력이고, 저장한 뒤에는 「저장됨」과 「바꾸기」·「지우기」만 보인다(값은 화면으로 돌아오지 않는다).
+- **올리는 것**: 발행본 `.ogpp`(`ogp-project/3`) — 처음은 전체, 다음부터는 지난 발행과 비교해 바뀐 것만, 바뀐 것이 없으면 올리지 않는다.
+  Supabase Storage 버킷 `ontologic-projects` 의 `<프로젝트 키>/<시각>-s<순번>-<f|d>-<해시 12자>.ogpp` — 두 마디다. 조직 폴더는 두지 않는다(사용자 결정:
+  여러 조직이 나눠 쓰는 SaaS 가 아니다). 원천 데이터와 접속 비밀번호는 들어가지 않는다.
+  **Platform 쪽 조건**: Platform 이 이 두 마디 배치를 목록에 보여 주는 판이어야 하고, Platform 저장소의 버킷 정책 `supabase/002_…` 가 그 Supabase 에
+  적용돼 있어야 Platform 관리자에게 이 발행본이 보인다(Platform 쪽 작업 — 이 저장소 밖).
+- **토큰**: 그 Supabase 의 `service_role`(새 이름 secret) 키. Storage 를 부를 때마다(프로젝트 폴더 목록 · 다시 맞추기용 내려받기 · 올리기)
+  `apikey` 와 `Authorization: Bearer` 로 보낸다. `/auth/v1` 은 부르지 않는다. 이 키는 버킷 정책(RLS)을 건너뛰고 그 Supabase 전체에 넓은 권한을
+  가지므로 — 공개(anon · publishable) 키로는 정책에 막혀 올라가지 않는다 — 비밀로 다룬다: 앱 데이터 폴더의 0600 파일에만 두고(`secrets.json` 과
+  같은 방식), 발행 도구에는 환경 변수 `OGP_PUBLISH_TOKEN` 으로만 건네며(도구가 읽으면서 지워 psql·git 에게 넘어가지 않는다), 명령줄 · 로그 ·
+  API 응답에 싣지 않는다(응답은 `token_set` 뿐). 토큰은 넣을 때의 주소에 묶인다 — 주소만 바꿔 저장하면 저장된 토큰은 버린다.
+- **발행자**: manifest `published_by` 로 Platform 에 보이는 이름이다(자유 입력, 기본값은 이 PC 의 사용자 이름).
+- **발행 도구는 Platform 것**: `resources/platform-publish/ogp_*` 는 Platform `tools/` 의 사본이다(해시 규칙·정규화·delta 규칙이 Platform 의
+  검증과 같아야 하므로 JS 로 다시 쓰지 않는다). 출처와 파일별 sha256 은 그 폴더의 `SOURCE.md`, 다시 가져오기는 `scripts/fetch-platform-publish.sh`
+  (복사 + `patches/platform-publish/`). 고친 것은 둘 — `0001` manifest `studio` 에 앱 버전을 더한다(패키지 앱에는 git 이 없어 `commit` 은 null),
+  `0002` 로그인(이메일·비밀번호 · `/auth/v1/token` · `server.env` 읽기)과 조직 폴더를 걷어내고 토큰 · `--published-by` · `<키>/<이름>` 배치로 바꾼다. 발행본에 들어가는
+  것은 그대로다. `studio_publish.py` 는 이 패키지의 것으로, 도구를 부르고 앱이 읽을 한 줄 JSON(단계 · 결과 · 실패 코드와 문장)만 더한다.
+- **main**: `src/main/platform-publish.js`(`runtime.js` 가 만들고 `web.js` 가 `/platform-publish/api/*` 로 건다).
+  `settings`(GET · POST — `token` 은 문자열이면 바꾸기, `null` 이면 지우기) · `status`(올라갈 온톨로지 · 지난 발행) · `publish` · `job`(진행 단계).
+  런타임 Python 으로 도구를 띄운다(`OGP_STUDIO_RUNTIME` = psql 위치, `OGP_STUDIO_PORTS` = 지금 떠 있는 엔진 포트, `OGP_STUDIO_PROJECT_NAME`,
+  `OGP_STUDIO_VERSION`). 바꾸기·발행 요청은 Studio 화면에서 온 것만 받는다: Referer 가 Studio 화면이고(코드 앱 `/apps/*` 은 403), 브라우저가
+  출처를 말하면 same-origin 이어야 하며, 본문은 JSON(`content-type: application/json` — 다른 사이트의 페이지가 미리 묻지 않고는 보낼 수 없는 요청)이어야 한다.
+  서버 모드를 따로 다루지 않는다(예전의 `server.env` 고정 · 로그인한 사람의 이메일은 없앴다).
+
+| 위치 | 내용 |
+|---|---|
+| `<userData>/platform-publish.json` (0600) | 올리는 곳: Supabase 주소 · 발행자 |
+| `<userData>/platform-publish-secrets.json` (0600) | 토큰과 그 토큰을 넣은 주소. 화면·응답·로그로 나가지 않는다 |
+| `<프로젝트>/platform-publish/project.json` | 이 프로젝트의 키, 빼고 올릴 온톨로지, 마지막으로 올린 것(순번 · 위치 · 크기) |
+| `<프로젝트>/platform-publish/state/<키>/head.ogps` | 도구의 상태 — 다음 발행을 이것과 비교한다. Storage 의 체인과 다르면 도구가 Storage 것으로 다시 맞춘다 |
+
+- **프로젝트 키**: 보관함에서 이 프로젝트의 폴더 이름이자 Platform 이 프로젝트를 알아보는 이름. 조직 폴더가 없으므로 **그 Supabase 에 올리는 모든 프로젝트
+  가운데 하나뿐이어야 한다** — 같으면 한 체인에 섞인다. 한번 발행한 뒤에는 바꾸지 않는다. 기본값은 Studio 프로젝트 id 지만, 누구에게나 있는 기본 프로젝트
+  (`default`)에는 기본값을 주지 않는다: 첫 발행 전에 사람이 키를 넣어야 하고(「프로젝트 키를 넣으세요.」, API `no_key`), 칸에는 프로젝트 이름에서 영문·숫자·_-
+  로 옮길 수 있는 만큼을 제안으로 채운다(`key_suggestion` — 한글 이름이면 빈칸).
+- **실패 문장**(도구의 `code`): 토큰 없음 `no_token` · Supabase 가 키를 거절 401/403 `bad_token` · 공개 키라 정책에 막힘 `no_permission` ·
+  보관함 없음 `no_bucket` · 키 없음 · 올바르지 않음 `no_key`·`bad_key`·`bad_path` · 닿지 못함 `unreachable` · Supabase 가 아닌 주소 `bad_url`.
+  바뀐 것이 없으면 실패가 아니라 「바뀐 것이 없어 올리지 않았습니다」.
+- 계층 규칙의 예외: 도구는 엔진의 `og_catalog`(패브릭 정의)를 psql 읽기 전용 트랜잭션으로 직접 읽는다 — Platform 도구가 그렇게 만들어져 있고,
+  발행본이 같아야 해서 그대로 둔다. 쓰기는 없다.
+- 검증(2026-11-18, Linux — 시험용 데이터 폴더의 데스크톱 앱을 Xvfb 에서 실행, Supabase 는 Storage 를 흉내 낸 시험 서버): 같은 프로젝트를
+  Platform CLI 와 이 경로로 파일로만 만들어 파일 13개 sha256 과 `state_hash` 가 같음(manifest 는 `studio`·`published_by`·`hash` 만 다름),
+  Platform `ogp_import validate` 통과, 전체 → 바뀐 것 없음 → delta → 로컬 상태를 지운 뒤 다시 맞추기 → 전체 다시 올리기, 시험 서버에서 내려받은
+  체인 검증 통과, 요청마다 두 헤더에 토큰 · 경로 `ontologic-projects/<키>/<이름>`, 401 · 403 · 보관함 없음 · 닿지 못함의 문장, 기본 프로젝트의 키 요구.
+  **실제 Supabase 에 실제 키로 올리는 것과, Platform 이 두 마디 배치를 받아 가는 것은 해 보지 않았다.** macOS · Windows 패키지 실행도 확인하지 못했다.
   | `sample-wms` 물류 WMS | 선적 조회·우선순위 변경(`setShipmentPriority`) | Basic |
   | `sample-crm` 고객 CRM | 고객 안내 발송·철회(`createNotice`·`withdrawNotice`) | Bearer |
   
@@ -295,6 +348,7 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
   인터넷에서 받은 DMG 의 앱을 처음 열면 macOS 가 「확인할 수 없습니다」로 막는다 — 시스템 설정 › 개인정보 보호 및 보안 › 「그래도 열기」
   (macOS 14 이하는 우클릭 › 열기도 된다). 한 번 허용하면 다음부터는 그냥 열린다. 번들 서명이 깨져 있으면 이 길이 없고 「손상되었기 때문에」가 뜬다.
   앱 안의 PostgreSQL·Python·Bolt 등은 격리 표시가 붙어 있어도 막히지 않는다(실측: 런타임 실행 파일·라이브러리 전부에
+| Platform 발행 도구 (`ogp_publish` 와 그것이 쓰는 `ogp_export`·`ogp_bundle`·`ogp_import/chain`·`validate`) | Ontologic Platform 저장소 `tools/` (2026-11-18 작업 폴더 — 파일별 sha256 은 `resources/platform-publish/SOURCE.md`) + `patches/platform-publish/*.patch` | `scripts/fetch-platform-publish.sh` 가 복사 후 패치 → `resources/platform-publish/` |
   `com.apple.quarantine` 을 붙이고 띄워도 정상 기동). 그래도 막히면 `xattr -dr com.apple.quarantine "/Applications/Ontological Studio.app"`.
 - 배포용으로는 Developer ID 서명 + 공증(notarytool)을 해야 한다 — 인증서·계정이 생기면 `electron-builder.yml` 의
   `mac.identity`·`hardenedRuntime`·`notarize` 만 켜면 된다(안의 실행 파일도 모두 서명 대상).
@@ -513,3 +567,6 @@ resources/codeapp/        코드 앱 규칙(AGENTS.md)·시작 틀·런타임(og
 build/icon.png            앱 아이콘 (npm run icon 으로 생성)
 docs/                     스크린샷, e2e-result.json, measurements.json
 ```
+src/main/platform-publish.js  Platform 으로 발행: 설정(토큰은 0600 파일)·올라갈 것·발행 API(/platform-publish/api), 발행 도구 실행
+resources/platform-publish/   Platform 발행 도구 사본(ogp_* — SOURCE.md) + 앱이 부르는 진입점 studio_publish.py
+patches/platform-publish/     발행 도구 사본에 얹는 변경 (0001 manifest studio 에 앱 버전, 0002 로그인 없이 토큰으로), scripts/fetch-platform-publish.sh 가 적용

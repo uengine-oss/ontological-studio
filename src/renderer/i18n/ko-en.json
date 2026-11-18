@@ -1551,14 +1551,73 @@
   "홈 — 새 프로젝트 · 관리": "Home — new project · manage",
   "프로젝트는 접속한 사람마다 따로 고릅니다.": "Each signed-in person chooses their own project.",
   "새 프로젝트 · 이름 바꾸기 · 삭제는 관리자만 할 수 있습니다.": "Only administrators can create, rename or delete projects.",
+  "프로젝트를 시작하지 못했습니다": "Could not start the project",
+  "Platform 으로 발행": "Publish to Platform",
+  "Platform 으로 발행…": "Publish to Platform…",
+  "이 프로젝트를 Ontologic Platform 이 불러올 수 있게 올립니다. 올린 뒤에는 Platform 관리자가 목록에서 골라 불러옵니다.": "Uploads this project so that Ontologic Platform can import it. A Platform admin then picks it from the list and imports it.",
   "올리는 곳": "Destination",
   "바꾸기": "Change",
+  "보관함": "Bucket",
   "Supabase 주소": "Supabase URL",
+  "프로젝트 키": "Project key",
+  "올라가는 것": "What is uploaded",
+  "Studio 에서 아직 발행하지 않음": "Not published in Studio yet",
+  "발행된 온톨로지가 없습니다 — 구축 화면에서 먼저 온톨로지를 발행하세요.": "No published ontology — publish an ontology on the Build screen first.",
+  "체크한 온톨로지와 거기에 딸린 대시보드 · 코드 앱 · 그래프 노드가 올라갑니다. 원천 데이터와 접속 비밀번호는 올라가지 않습니다.": "The checked ontologies are uploaded with their dashboards, code apps and graph nodes. Source data and connection passwords are not.",
+  "지난 발행": "Last publish",
+  "아직 발행한 적이 없습니다. 처음에는 전체를 올리고, 다음부터는 바뀐 것만 올립니다.": "Not published yet. The first publish uploads everything; later ones upload only what changed.",
   "Process GPT 계정": "Process GPT account",
+  "전체 다시 올리기": "Upload everything again",
+  "바뀐 것만이 아니라 프로젝트 전체를 올립니다. 발행 순번은 이어집니다.": "Uploads the whole project, not only what changed. The publish sequence continues.",
+  "바뀐 것이 없어 올리지 않았습니다.": "Nothing changed — nothing was uploaded.",
+  "Platform 으로 올렸습니다.": "Uploaded to Platform.",
+  "발행 순번": "Sequence",
   "위치": "Location",
+  "Platform 관리자 화면의 올라온 프로젝트 목록에 나타납니다.": "It appears in the list of uploaded projects on Platform's admin screen.",
+  "준비하는 중…": "Preparing…",
+  "Platform 에 올라가 있는 지난 발행을 확인하는 중…": "Checking what was published to Platform before…",
+  "발행본을 만드는 중…": "Building the package…",
+  "올리는 중…": "Uploading…",
+  "바뀐 것만": "Changes only",
+  "프로젝트 키는 영문·숫자·_- 64자 이하입니다.": "The project key is up to 64 letters, digits, _ or -.",
+  "올릴 온톨로지가 없습니다.": "No ontology to upload.",
   "그래프 노드": "Graph nodes",
   "서버에 닿지 못했습니다.": "Could not reach the server.",
-  "요청 본문이 너무 큽니다.": "The request body is too large."
+  "Supabase 주소는 http:// 또는 https:// 로 시작해야 합니다.": "The Supabase URL must start with http:// or https://.",
+  "발행이 시간 안에 끝나지 않아 멈췄습니다.": "Publishing did not finish in time and was stopped.",
+  "이미 발행하는 중입니다.": "A publish is already in progress.",
+  "요청 본문이 너무 큽니다.": "The request body is too large.",
+  "Platform 발행은 Studio 화면에서만 할 수 있습니다.": "Publishing to Platform is possible from the Studio screen only.",
+  "발행된 온톨로지가 없습니다 — Studio 에서 먼저 발행하세요": "No published ontology — publish one in Studio first",
+  "Studio 엔진을 읽지 못했습니다 — 이 프로젝트가 열려 있어야 합니다.": "Could not read the Studio engine — this project must be open.",
+  "Studio 프로젝트 폴더가 없습니다.": "The Studio project folder does not exist.",
+  "이 Supabase 에 Platform 의 보관함(ontologic-projects)이 없습니다 — Platform 이 쓰는 Supabase 인지 확인하세요.": "This Supabase has no Platform bucket (ontologic-projects) — check that it is the Supabase Platform uses.",
+  "발행본이 보관함의 크기 한도를 넘습니다.": "The package is larger than the bucket's size limit.",
+  "같은 이름의 발행본이 이미 있습니다. 잠시 뒤 다시 발행하세요.": "A package with the same name already exists. Publish again in a moment.",
+  "Supabase 가 응답하지 않습니다. 잠시 뒤 다시 하세요.": "Supabase is not responding. Try again in a moment.",
+  "Studio 엔진에 로그인하지 못했습니다 — 이 프로젝트의 secrets.json 을 확인하세요.": "Could not sign in to the Studio engine — check this project's secrets.json.",
+  "Studio 엔진에 닿지 못했습니다 — 이 프로젝트가 열려 있어야 합니다.": "Could not reach the Studio engine — this project must be open.",
+  "이 프로젝트는 아직 한 번도 시작되지 않았습니다 — Studio 에서 먼저 여세요.": "This project has never been started — open it in Studio first.",
+  "그래프 관계": "Graph relationships",
+  "저장됨": "Saved",
+  "토큰": "Token",
+  "발행자": "Publisher",
+  "지우기": "Clear",
+  "Supabase 키 (service_role · secret)": "Supabase key (service_role · secret)",
+  "이 키는 그 Supabase 전체에 넓은 권한을 가집니다. 이 PC 에만 저장하고, 화면에 다시 보여 주지 않습니다.": "This key has wide rights over that whole Supabase. It is stored on this PC only and is never shown again.",
+  "저장된 토큰은 전의 주소에 넣은 것입니다 — 주소를 바꾸면 토큰을 다시 넣어야 합니다.": "The saved token was entered for the previous address — after changing the address, enter the token again.",
+  "암호화되지 않은 주소(http)입니다 — 토큰이 그대로 전송됩니다. 믿을 수 있는 내부망에서만 쓰세요.": "This address is not encrypted (http) — the token is sent as it is. Use it on a trusted internal network only.",
+  "Supabase 주소를 넣으세요.": "Enter the Supabase URL.",
+  "토큰을 넣으세요.": "Enter the token.",
+  "토큰이 올바르지 않습니다 — Supabase 키를 그대로 붙여 넣으세요.": "The token is not valid — paste the Supabase key as it is.",
+  "Supabase 주소를 먼저 넣으세요.": "Enter the Supabase URL first.",
+  "토큰이 없습니다 — Supabase 키를 넣으세요.": "No token — enter the Supabase key.",
+  "이 주소에서 Supabase Storage 를 찾지 못했습니다 — Supabase 주소를 확인하세요.": "No Supabase Storage found at this address — check the Supabase URL.",
+  "이 토큰으로는 보관함에 올릴 수 없습니다 — 공개(anon · publishable) 키가 아니라 service_role(secret) 키를 넣으세요.": "This token may not upload to the bucket — enter the service_role (secret) key, not the public (anon · publishable) one.",
+  "Supabase 가 이 토큰을 받아들이지 않았습니다 — 이 Supabase 의 키가 맞는지 확인하세요.": "Supabase did not accept this token — check that it is this Supabase's key.",
+  "프로젝트 키는 보관함에서 이 프로젝트의 폴더 이름이고, Platform 이 이 프로젝트를 알아보는 이름입니다(영문·숫자·_-). 이 Supabase 에 올리는 모든 프로젝트 가운데 하나뿐이어야 합니다 — 다른 사람의 프로젝트와 같으면 한 프로젝트로 섞입니다. 한번 발행한 뒤에는 바꾸지 마세요. 발행자는 Platform 에 보이는 이름입니다.": "The project key is this project's folder name in the bucket and the name Platform knows it by (letters, digits, _ and -). It must be unique among all projects uploaded to this Supabase — with the same key as someone else's project, the two are mixed into one. Do not change it after the first publish. The publisher is the name shown on Platform.",
+  "프로젝트 키를 넣으세요.": "Enter the project key.",
+  "Supabase 가 올릴 경로를 받아들이지 않았습니다 — 프로젝트 키를 확인하세요.": "Supabase did not accept the upload path — check the project key."
  },
  "patterns": [
   [
@@ -1574,6 +1633,26 @@
    "No published ontology — publish one in Studio first (left out: {0})"
   ],
   [
+   "엔진에 없는 데이터 소스 — Platform 에서 조회되지 않습니다: {0}",
+   "Data sources the engine does not have — Platform cannot query them: {0}"
+  ],
+  [
+   "Storage 에 있는 지난 발행본을 다시 맞추지 못했습니다 ({0})",
+   "Could not rebuild the earlier packages in Storage ({0})"
+  ],
+  [
+   "Studio 데이터(sessions.db)를 읽지 못했습니다 ({0})",
+   "Could not read Studio's data (sessions.db) ({0})"
+  ],
+  [
+   "Storage 의 체인(s{0})으로 지난 발행 상태를 다시 맞췄습니다",
+   "Rebuilt the last published state from the chain in Storage (s{0})"
+  ],
+  [
+   "Supabase 에 닿지 못했습니다 — 주소를 확인하세요 ({0})",
+   "Could not reach Supabase — check the URL ({0})"
+  ],
+  [
    "「{0}」 프로젝트를 엽니다.\n열려 있는 탭은 모두 닫힙니다.",
    "Opening the project \"{0}\".\nAll open tabs will close."
   ],
@@ -1586,8 +1665,40 @@
    "Opening the new project.\nThe {0} open tabs will close."
   ],
   [
+   "Supabase Storage 가 거절했습니다 ({0})",
+   "Supabase Storage refused the request ({0})"
+  ],
+  [
+   "발행 도구를 실행하지 못했습니다 (exit {0}).",
+   "Could not run the publisher (exit {0})."
+  ],
+  [
+   "비밀처럼 보이는 값이 있어 내보내지 않습니다:{0}",
+   "Not exported — some values look like secrets:{0}"
+  ],
+  [
+   "발행 도구가 끝나지 못했습니다 (exit {0})",
+   "The publisher did not finish (exit {0})"
+  ],
+  [
+   "코드 앱 파일이 1 MB 를 넘습니다: {0}",
+   "A code app file is larger than 1 MB: {0}"
+  ],
+  [
    "같은 이름의 프로젝트가 있습니다: {0}",
    "A project with this name already exists: {0}"
+  ],
+  [
+   "파일을 읽거나 쓰지 못했습니다 ({0})",
+   "Could not read or write a file ({0})"
+  ],
+  [
+   "코드 앱 파일이 {0}개를 넘습니다: {1}",
+   "A code app has more than {0} files: {1}"
+  ],
+  [
+   "예상하지 못한 오류입니다 ({0})",
+   "Unexpected error ({0})"
   ],
   [
    "📐 연결 규칙 위반 {0}",
@@ -4489,6 +4600,11 @@
    ".pp",
    "코드 앱",
    "Code apps"
+  ],
+  [
+   ".pp-tag",
+   "전체",
+   "Full"
   ]
  ]
 }

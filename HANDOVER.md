@@ -157,6 +157,28 @@
   가상 클래스의 **최신 행**(첫 date-time 속성, 없으면 date, 없으면 키 내림차순)을 더하고, 스키마 관계의 `join_key` 로 한 단계 이웃 행을
   읽어 선으로 잇는다(클래스 선택 시 양방향, 스키마 전체는 참조 방향만). `entity_fetch` 필터가 값 목록(OR 묶음, ≤200)을 받는다.
   화면(`patches/studio-frontend/0011-…`): 가상 노드는 점선 테두리, 범례, 편집·삭제·이웃 탐색 없음. 통신정보 전체 465노드/750선 ~1.1 s.
+- **Platform 으로 발행을 Studio 안으로 (2026-11-18)**: 사용자 결정 — Studio 는 개인 PC 의 데스크톱 앱으로만 쓰고, 서버 제품 Ontologic Platform 으로 올리는 일도
+  Studio 에서 한다("서버로 올리는걸 Studio쪽으로 구현해야지"). 전에는 Platform 저장소의 `tools/run ogp_publish` 뿐이라 앱만 설치한 사람은 올릴 수 없었다.
+  발행 도구는 다시 쓰지 않고 Platform `tools/` 의 사본을 앱에 넣었다(`resources/platform-publish/`, 출처 `SOURCE.md`, 갱신 `scripts/fetch-platform-publish.sh`,
+  변경은 `patches/platform-publish/` 의 둘 — `0001` manifest `studio.version`, `0002` 로그인·조직 폴더 없이 토큰으로). main `src/main/platform-publish.js`
+  (`/platform-publish/api/*`), 화면은 레일의 프로젝트 버튼 › 「Platform 으로 발행…」(`PlatformPublishDialog.vue`). 상세는 docs/DEVELOPMENT.ko.md 「Platform 으로 발행」.
+  - **로그인 없음 (같은 날 사용자 결정)**: 처음에는 Process GPT 이메일·비밀번호로 로그인해 올렸으나 사용자가 거절했다 — Studio 는 개인용이라 Process GPT 로그인을
+    두지 않는다("Publish할 Supabase url/Token 받도록", 발행 전용 토큰과 Supabase 키 가운데 "Supabase로 해야할듯"). 지금은 화면에서 Supabase 주소 · 토큰(그 Supabase 의
+    `service_role`/secret 키) · 프로젝트 키 · 발행자를 받아 그 키로 Storage 에 올린다. 이메일·비밀번호 · `/auth/v1` 호출 · 서버 모드 특례
+    (`server` 플래그, `server.env` 고정, 로그인한 사람의 이메일)는 코드에서 없앴다. 토큰은 `<userData>/platform-publish-secrets.json`(0600)에만 두고 도구에는
+    환경 변수로만 건넨다 — 응답 · 로그 · 명령줄에 없다. `published_by` 는 자유 입력 「발행자」(기본: OS 사용자 이름)다.
+  - **조직 폴더 없음 (같은 날 사용자 결정)**: "조직방식으로 할 필요는 없음. 어차피 외부 사용자들이 공유해서 사용 할 SaaS서비스 방식이 아님." 올리는 곳은
+    `ontologic-projects/<프로젝트 키>/<이름>.ogpp` 두 마디다(Platform CLI 는 `<조직>/<키>/…`). 그래서 프로젝트 키가 그 Supabase 에서 하나뿐이어야 하고, 기본 프로젝트
+    (`default`)는 첫 발행 전에 사람이 키를 넣어야 한다. **Platform 은 이 배치를 목록에 보여 주는 판이어야 하고, Platform 저장소의 버킷 정책 `supabase/002_…` 가
+    적용돼 있어야 관리자에게 보인다**(Platform 쪽 작업).
+  - 검증은 Linux 에서 시험용 데이터 폴더의 **데스크톱 앱(Electron, Xvfb)** 과 Storage 를 흉내 낸 시험 서버로 했다: Platform CLI 와 같은 발행본(파일 13개 sha256 ·
+    `state_hash` 일치), Platform 검증기 통과, 전체 → 바뀐 것 없음 → delta → 다시 맞추기, 두 헤더의 토큰과 경로 `<키>/<이름>`, 401 · 403 · 보관함 없음 · 닿지 못함의
+    문장, 영어 모드. **실제 Supabase 에 실제 키로 올리는 것과 Platform 이 받아 가는 것은 해 보지 않았다** — 사용자가 화면에 주소와 `service_role` 키를 넣고 한 번
+    발행해 Platform 관리자 화면의 목록에 뜨는지 봐야 한다. **운영 중인 Studio(:27080)의 `runtime/frontend` 는 다시 빌드하지 않았다 — `bash scripts/build-frontend.sh`
+    를 돌리고 서비스를 다시 시작해야 화면에 나온다.** macOS · Windows 패키지에서는 실행해 보지 못했다.
+  - 도구가 `og_catalog` 를 psql(읽기 전용)로 직접 읽는 것은 6장 계층 규칙의 예외다(Platform 도구 그대로). 정할 것: `service_role` 키를 PC 에 두는 대신 Platform 이
+    발행 전용 토큰을 내주게 할지(지금 키는 그 Supabase 전체 권한이다), 프로젝트 키가 겹치는 것을 막을 방법(지금은 사람이 지킨다), 메뉴 「프로젝트」에도 항목을 둘지,
+    Platform 쪽 CLI(여전히 이메일 로그인 · 조직 폴더)를 이 사본과 어떻게 맞춰 갈지.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 

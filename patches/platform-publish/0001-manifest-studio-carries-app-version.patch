@@ -1,0 +1,37 @@
+ogp_publish: the manifest's `studio` also carries the app version
+
+A packaged Ontological Studio has no git checkout, so `studio.commit` (git rev-parse in OGP_STUDIO_SRC)
+would always be empty there. The app passes its version (package.json) in OGP_STUDIO_VERSION and the
+manifest becomes {"commit": null, "version": "0.1.2"}; from a source checkout {"commit": "<sha>", "version": …}.
+Without OGP_STUDIO_VERSION the field is {"commit": …} as before — Platform reads only `studio.commit`
+(tools/ogp_import/__main__.py). git is asked only when the folder is a checkout (.git), not for whatever
+repository happens to sit above an install location.
+
+Applies to ontologic-platform tools/ (scripts/fetch-platform-publish.sh).
+
+--- a/ogp_publish/package.py
++++ b/ogp_publish/package.py
+@@ -27,6 +27,14 @@
+         return None
+ 
+ 
++def studio_info(root: Path) -> dict:
++    """발행한 Studio — 소스 폴더에서 돌 때는 커밋, 패키지 앱(git 없음)은 commit=None 과 앱이 넘긴 버전(OGP_STUDIO_VERSION)."""
++    out: dict = {"commit": git_commit(root) if (root / ".git").exists() else None}
++    if os.environ.get("OGP_STUDIO_VERSION"):
++        out["version"] = os.environ["OGP_STUDIO_VERSION"]
++    return out
++
++
+ def _dicts(t: dict) -> list[dict]:
+     return [dict(zip(t["columns"], r)) for r in t["rows"]]
+ 
+@@ -160,7 +168,7 @@
+         "excluded": excluded,
+         "published_by": published_by,
+         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+-        "studio": {"commit": git_commit(studio_root)},
++        "studio": studio_info(studio_root),
+         "counts": {"ontologies": len(chosen), "classes": len(classes), "relationships": len(rows["schema_relationships"]["rows"]),
+                    "actions": len(actions), "datasources": len(fabric["datasources"]),
+                    "virtual_nodes": sum(len(x["nodes"]) for x in fabric["graphs"]), "views": len(fabric["views"]),

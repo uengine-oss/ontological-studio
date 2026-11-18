@@ -23,16 +23,22 @@
       </button>
       <div v-if="error" class="lite-proj-err">{{ error }}</div>
       <div v-if="!isDesktop" class="lite-proj-note">프로젝트는 접속한 사람마다 따로 고릅니다.</div>
+      <!-- the running project → Ontologic Platform (PlatformPublishDialog, src/main/platform-publish.js) -->
+      <button class="lite-proj-publish" data-testid="platform-publish-open" @click="openPublish">
+        <LiteIcon name="upload" /><span>Platform 으로 발행…</span>
+      </button>
       <a class="lite-proj-home" href="/lite-shell/" @click="home">
         <LiteIcon name="home" /><span>홈 — 새 프로젝트 · 관리</span>
       </a>
     </div>
+    <PlatformPublishDialog v-if="publishing" @close="publishing = false" />
   </div>
 </template>
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import LiteIcon from './LiteIcon.vue'
+import PlatformPublishDialog from './PlatformPublishDialog.vue'
 import { goHome, listProjects, switchProject } from './project-nav.js'
 
 const state = ref({ projects: [], running: null })
@@ -41,6 +47,7 @@ const busy = ref(false)
 const error = ref('')
 const root = ref(null)
 const popStyle = ref({})
+const publishing = ref(false)
 const current = computed(() => state.value.projects.find((p) => p.id === state.value.running))
 const isDesktop = !!window.liteShell
 
@@ -72,6 +79,7 @@ async function pick(p) {
 }
 
 function home(e) { open.value = false; goHome(e) }
+function openPublish() { open.value = false; publishing.value = true }
 
 const outside = (e) => { if (open.value && root.value && !root.value.contains(e.target)) open.value = false }
 const esc = (e) => { if (e.key === 'Escape') open.value = false }
@@ -107,6 +115,13 @@ onUnmounted(() => { document.removeEventListener('mousedown', outside); document
 .lite-proj-text small { display: block; font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lite-proj-err { padding: 6px 8px; font-size: 12px; color: var(--danger, #e0554c); }
 .lite-proj-note { padding: 4px 8px; font-size: 11.5px; color: var(--text-muted); }
+.lite-proj-publish {
+  width: 100%; display: flex; align-items: center; gap: 8px; margin-top: 4px; padding: 8px; border: 0; border-top: 1px solid var(--border);
+  background: transparent; color: var(--text); font-size: 13px; text-align: left; cursor: pointer;
+}
+.lite-proj-publish:hover { background: var(--surface2); }
+.lite-proj-publish :deep(svg) { width: 16px; height: 16px; color: var(--accent); }
+.lite-proj-publish + .lite-proj-home { margin-top: 0; }
 .lite-proj-home {
   display: flex; align-items: center; gap: 8px; margin-top: 4px; padding: 8px; border-top: 1px solid var(--border);
   color: var(--accent); font-size: 13px; text-decoration: none;

@@ -1,0 +1,189 @@
+ogp_publish: upload with a Supabase key (token) — no sign-in, no organisation folder
+
+Ontological Studio is a personal desktop app and holds no Process GPT sign-in. The person gives the
+Supabase address and a Supabase key; the publisher takes the key from the environment only
+(OGP_PUBLISH_TOKEN, removed from the environment once read) and sends it as both `apikey` and
+`Authorization: Bearer` on every Storage call — listing the project's chain, downloading it for a
+re-sync, uploading. Gone with the sign-in: the password grant (/auth/v1/token), --email, --apikey,
+the password prompt and the server.env / SUPABASE_* fallback.
+
+Objects go to <key>/<name>.ogpp. Platform's CLI puts them one folder deeper, under the organisation
+it reads from the signed-in account; this app is not shared between organisations, so there is no
+such folder and the project key alone must be unique in the bucket. `published_by` was the e-mail;
+now --published-by, free text (default: the OS user name). The package itself — files, hash rule,
+delta rules — is built as before.
+
+Applies to ontologic-platform tools/ (scripts/fetch-platform-publish.sh).
+
+--- a/ogp_publish/__main__.py
++++ b/ogp_publish/__main__.py
+@@ -1,21 +1,21 @@
+ """ogp-publish — Studio 프로젝트의 발행본을 Ontologic Platform 이 받을 수 있게 Supabase Storage 에 올린다.
+ 
+-  tools/run ogp_publish --project default [--exclude "Process-GPT 실행 이력" …] [--key KEY] --email you@example.com [--full]
++  OGP_PUBLISH_TOKEN=… tools/run ogp_publish --project default [--exclude "Process-GPT 실행 이력" …] [--key KEY]
++                                            --supabase-url URL [--published-by NAME] [--full]
+   tools/run ogp_publish --project default -o out.ogpp          (올리지 않고 파일만)
+ 
+ 처음은 전체(full, 순번 1), 다음부터는 지난 발행과 비교해 바뀐 것만(delta) 올린다 — specs/005. 바뀐 것이 없으면 올리지 않는다.
+ 지난 발행 상태는 --state-dir(기본 ~/.local/share/ontologic-publish/<key>/)에 두고, 올릴 때 Storage 의 최신 체인과 다르면
+ Storage 의 체인을 내려받아 다시 맞춘다. --full 은 언제든 전체(체인은 이어진다).
+ 
+-Process GPT 계정으로 로그인한다(비밀번호는 묻거나 OGP_PUBLISH_PASSWORD). 받은 access_token 으로만 올리고, refresh 토큰은
+-저장하지도 쓰지도 않는다. 올리는 곳: 버킷 ontologic-projects 의 <내 테넌트>/<프로젝트 키>/<시각>-<해시>.ogpp
+-Supabase 주소·공개 키: --supabase-url/--apikey → SUPABASE_URL/SUPABASE_PUBLISHABLE_KEY → Studio server.env.
++로그인하지 않는다. Supabase 키(토큰)를 환경 변수 OGP_PUBLISH_TOKEN 으로만 받아 Storage 를 부를 때마다 apikey 와
++Authorization: Bearer 로 보낸다 — 명령줄·파일·출력에 두지 않는다.
++올리는 곳: 버킷 ontologic-projects 의 <프로젝트 키>/<시각>-<해시>.ogpp — 프로젝트 키가 그 버킷에서 하나뿐이어야 한다.
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
+-import base64
+ import datetime as dt
+ import getpass
+ import json
+@@ -37,10 +37,10 @@
+ CHAIN_NAME = re.compile(r"^(\d{8}T\d{6}Z)-s(\d{6})-([fd])-([0-9a-f]{12})\.ogpp$")
+ 
+ 
+-def object_name(tenant: str, key: str, manifest: dict) -> str:
++def object_name(key: str, manifest: dict) -> str:
+     c = manifest["chain"]
+     stamp = dt.datetime.fromisoformat(manifest["created_at"]).astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+-    return f"{tenant}/{key}/{stamp}-s{c['sequence']:06d}-{c['kind'][0]}-{manifest['hash'].split(':')[1][:12]}.ogpp"
++    return f"{key}/{stamp}-s{c['sequence']:06d}-{c['kind'][0]}-{manifest['hash'].split(':')[1][:12]}.ogpp"
+ 
+ 
+ # ── 지난 발행 상태 (로컬) ──────────────────────────────────────────────
+@@ -82,16 +82,16 @@
+ 
+ # ── Storage 의 체인 ────────────────────────────────────────────────────
+ 
+-def storage_chain(base_url: str, apikey: str, token: str, tenant: str, key: str) -> list[dict]:
+-    """내 테넌트·키 폴더의 /3 발행본 [{name, sequence, kind, hash12}] 순번 순"""
++def storage_chain(base_url: str, apikey: str, token: str, key: str) -> list[dict]:
++    """프로젝트 키 폴더의 /3 발행본 [{name, sequence, kind, hash12}] 순번 순"""
+     h = {"apikey": apikey, "authorization": f"Bearer {token}", "content-type": "application/json"}
+     items = _http("POST", f"{base_url}/storage/v1/object/list/{BUCKET}", h,
+-                  json.dumps({"prefix": f"{tenant}/{key}/", "limit": 1000, "offset": 0}).encode())
++                  json.dumps({"prefix": f"{key}/", "limit": 1000, "offset": 0}).encode())
+     out = []
+     for it in items if isinstance(items, list) else []:
+         m = CHAIN_NAME.match(it.get("name") or "")
+         if m:
+-            out.append({"name": f"{tenant}/{key}/{it['name']}", "sequence": int(m.group(2)), "kind": m.group(3), "hash12": m.group(4)})
++            out.append({"name": f"{key}/{it['name']}", "sequence": int(m.group(2)), "kind": m.group(3), "hash12": m.group(4)})
+     return sorted(out, key=lambda x: (x["sequence"], x["name"]))
+ 
+ 
+@@ -130,16 +130,6 @@
+         return head[0], state
+ 
+ 
+-def _env_file(path: Path) -> dict:
+-    out = {}
+-    if path.exists():
+-        for line in path.read_text(encoding="utf-8").splitlines():
+-            m = re.match(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$", line)
+-            if m:
+-                out[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+-    return out
+-
+-
+ def _http(method: str, url: str, headers: dict, body: bytes | None = None) -> dict:
+     req = urllib.request.Request(url, data=body, method=method, headers=headers)
+     try:
+@@ -154,18 +144,16 @@
+         raise SystemExit(f"Error: {method} {urllib.parse.urlsplit(url).path} — {e.code} {msg}")
+ 
+ 
+-def login(base: str, apikey: str, email: str, password: str) -> tuple[str, str]:
+-    """(access_token, tenant). refresh_token 은 받아도 버린다."""
+-    d = _http("POST", f"{base}/auth/v1/token?grant_type=password",
+-              {"apikey": apikey, "content-type": "application/json"}, json.dumps({"email": email, "password": password}).encode())
+-    token = d.get("access_token")
+-    if not token:
+-        raise SystemExit("Error: 로그인하지 못했습니다")
+-    payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+-    tenant = (payload.get("app_metadata") or {}).get("tenant_id") or payload.get("tenant_id")
+-    if not tenant:
+-        raise SystemExit("Error: 이 계정의 토큰에 테넌트가 없습니다 (Process GPT 에서 테넌트를 고른 계정이어야 합니다)")
+-    return token, tenant
++def publish_token() -> str:
++    """Supabase 키(토큰). 환경 변수로만 받고, 읽으면서 지운다 — 이 뒤에 도는 psql·git 에게 넘기지 않는다."""
++    return (os.environ.pop("OGP_PUBLISH_TOKEN", "") or "").strip()
++
++
++def os_user() -> str:
++    try:
++        return getpass.getuser()
++    except Exception:
++        return ""
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+@@ -174,9 +162,8 @@
+     ap.add_argument("--project", default="default", help="Studio 프로젝트 id")
+     ap.add_argument("--exclude", action="append", default=[], help="빼고 올릴 온톨로지 이름 또는 id")
+     ap.add_argument("--key", help="Platform 에서 이 프로젝트를 알아보는 키 (기본: Studio 프로젝트 id)")
+-    ap.add_argument("--email")
+     ap.add_argument("--supabase-url")
+-    ap.add_argument("--apikey")
++    ap.add_argument("--published-by", help="발행자 — Platform 에 보인다 (기본: 이 PC 의 사용자 이름)")
+     ap.add_argument("-o", "--output", help="올리지 않고 이 파일로만 쓴다")
+     ap.add_argument("--full", action="store_true", help="지난 발행과 상관없이 전체를 올린다 (체인은 이어진다)")
+     ap.add_argument("--state-dir", help="지난 발행 상태를 두는 곳 (기본 ~/.local/share/ontologic-publish)")
+@@ -185,6 +172,8 @@
+     if not KEY_RE.match(key):
+         raise SystemExit("Error: --key 는 영문·숫자·_- 64자 이하입니다")
+     sdir = state_dir(a, key)
++    token = publish_token()
++    by = a.published_by if a.published_by is not None else os_user()
+ 
+     def summary(data, manifest, state):
+         c = manifest["chain"]
+@@ -195,7 +184,7 @@
+ 
+     if a.output:
+         data, manifest, state = build_package(Path(a.studio_data), a.project, exclude=a.exclude, key=key,
+-                                              published_by=a.email or "", base=local_base(sdir), full=a.full)
++                                              published_by=by, base=local_base(sdir), full=a.full)
+         if not data:
+             print(json.dumps({"unchanged": True, "message": "바뀐 것이 없습니다"}, ensure_ascii=False))
+             return 0
+@@ -204,23 +193,21 @@
+         print(json.dumps({**summary(data, manifest, state), "output": a.output}, ensure_ascii=False))
+         return 0
+ 
+-    env = {**_env_file(Path(a.studio_data) / "server.env"), **os.environ}
+-    base = (a.supabase_url or env.get("SUPABASE_URL") or "").rstrip("/")
+-    apikey = a.apikey or env.get("SUPABASE_PUBLISHABLE_KEY") or env.get("SUPABASE_ANON_KEY") or ""
+-    if not base or not apikey:
+-        raise SystemExit("Error: Supabase 주소·공개 키가 없습니다 (--supabase-url --apikey 또는 SUPABASE_URL·SUPABASE_PUBLISHABLE_KEY)")
+-    email = a.email or input("Process GPT 이메일: ").strip()
+-    password = os.environ.get("OGP_PUBLISH_PASSWORD") or getpass.getpass("비밀번호: ")
+-    token, tenant = login(base, apikey, email, password)
+-    prev = storage_base(base, apikey, token, storage_chain(base, apikey, token, tenant, key), local_base(sdir))
++    base = (a.supabase_url or "").rstrip("/")
++    if not base:
++        raise SystemExit("Error: Supabase 주소가 없습니다 (--supabase-url)")
++    if not token:
++        raise SystemExit("Error: 토큰이 없습니다 (환경 변수 OGP_PUBLISH_TOKEN)")
++    # 토큰이 apikey 이자 Bearer 다 — 목록·내려받기·올리기 모두
++    prev = storage_base(base, token, token, storage_chain(base, token, token, key), local_base(sdir))
+     data, manifest, state = build_package(Path(a.studio_data), a.project, exclude=a.exclude, key=key,
+-                                          published_by=email, base=prev, full=a.full)
++                                          published_by=by, base=prev, full=a.full)
+     if not data:
+         print(json.dumps({"unchanged": True, "message": "바뀐 것이 없습니다 — 올리지 않았습니다"}, ensure_ascii=False))
+         return 0
+-    name = object_name(tenant, key, manifest)
++    name = object_name(key, manifest)
+     _http("POST", f"{base}/storage/v1/object/{BUCKET}/{urllib.parse.quote(name)}",
+-          {"apikey": apikey, "authorization": f"Bearer {token}", "content-type": "application/zip", "x-upsert": "false"}, data)
++          {"apikey": token, "authorization": f"Bearer {token}", "content-type": "application/zip", "x-upsert": "false"}, data)
+     save_local(sdir, manifest, state)
+     print(json.dumps({**summary(data, manifest, state), "uploaded": f"{BUCKET}/{name}"}, ensure_ascii=False))
+     return 0

@@ -43,6 +43,7 @@ const paths = {
   fabric: '<circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="18" r="2.2"/><circle cx="12" cy="12" r="2.6"/><path d="M7.7 7.7l2.4 2.4M16.3 7.7l-2.4 2.4M7.7 16.3l2.4-2.4M16.3 16.3l-2.4-2.4"/>',
   dot: '<circle cx="12" cy="12" r="2.5"/>',
   project: '<path d="M12 3.5l8.5 4.25L12 12 3.5 7.75z"/><path d="M3.5 12L12 16.25 20.5 12"/><path d="M3.5 16.25L12 20.5l8.5-4.25"/>',
+  upload: '<path d="M12 15.5V4.5M7.5 8.5L12 4l4.5 4.5"/><path d="M4.5 15v3.5a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5V15"/>',
   home: '<path d="M4 10.5L12 4l8 6.5"/><path d="M6.5 9v10.5h11V9"/><path d="M10 19.5v-5h4v5"/>',
 }
 </script>
