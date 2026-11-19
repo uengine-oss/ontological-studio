@@ -53,7 +53,7 @@ async function reapOrphans(runtimeRoot, log) {
 function start(name, command, args, { env, cwd, stopSignal = 'SIGTERM', onExit } = {}) {
   const out = fs.openSync(path.join(logDir, `${name}.log`), 'a')
   fs.writeSync(out, `\n--- ${new Date().toISOString()} start ${command} ${args.join(' ')}\n`)
-  const proc = spawn(command, args, { env, cwd, stdio: ['ignore', out, out], detached: false })
+  const proc = spawn(command, args, { env, cwd, stdio: ['ignore', out, out], detached: false, windowsHide: true })
   fs.closeSync(out)
   fs.writeFileSync(path.join(runDir, `${name}.pid`), String(proc.pid))
   children.set(name, { proc, stopSignal })
