@@ -19,6 +19,11 @@ class Surface(str, Enum):
     ARTIFACTS = "artifacts"
     #: Can be wired to an MCP server + an invokable command.
     BRIDGE = "bridge"
+    #: Runs headless: takes a prompt, emits machine-readable events, exits.
+    #: Distinct from TERMINAL because an agent can be great at one and have no
+    #: story for the other — a picker for "delegate this job" must not offer
+    #: an agent that only knows how to hold a conversation with a human.
+    EXEC = "exec"
 
 
 class ConfigScope(str, Enum):

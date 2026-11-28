@@ -1,0 +1,381 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/tests/modules/ontology/test_variant_guard.py b/backend/tests/modules/ontology/test_variant_guard.py
+--- a/backend/tests/modules/ontology/test_variant_guard.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology/test_variant_guard.py	2026-11-15 09:22:55
+@@ -0,0 +1,224 @@
++"""두 배포 구성 지키기(0단계) — Neo4j + MindsDB 구성에서 0008 이후 깨지던 것.
++
++`reports/dual-variation/DESIGN.md` §6.1 의 #1(다시 발행하면 SQL 로 묶은 클래스의 유일성 제약이 지워짐)과
++#7(초안을 만들 때 빈 스키마 묶음이 남음).
++
++그래프는 `test_from_tables.FakeEngine` 이다. Neo4j 쪽은 그것에서 패브릭 문장(`SHOW VIRTUAL …`,
++`SHOW COLUMNS`, `CREATE VIRTUAL …`)만 문법 오류로 바꾼 것 — Neo4j 5 가 그 문장을 받지 않는 그대로다.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from backend.src.modules.ontology import from_tables, ontology_draft, publish, tools
++from backend.tests.modules.ontology.test_from_tables import GRAPH, SOURCES, FakeEngine, _suggestions
++
++
++class Neo4jLikeEngine(FakeEngine):
++    """패브릭 문장이 없는 저장소. 제약·레지스트리·하위 타입 왕복은 FakeEngine 그대로."""
++
++    FABRIC = ("SHOW VIRTUAL", "SHOW COLUMNS", "SHOW DATASOURCES", "CREATE VIRTUAL", "DROP VIRTUAL", "QUERY FABRIC")
++
++    def _dispatch(self, q: str, p: dict):
++        if q.startswith(self.FABRIC):
++            raise RuntimeError(f"Neo.ClientError.Statement.SyntaxError: Invalid input '{q.split()[1]}'")
++        return super()._dispatch(q, p)
++
++
++@pytest.fixture
++def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
++    from backend.src.modules.agent_session import session_store as mod
++
++    monkeypatch.setattr(mod, "_DB_PATH", tmp_path / "sessions.db")
++    monkeypatch.setattr(mod, "_local", type(mod._local)())
++    mod.init_db()
++    yield mod
++    conn = getattr(mod._local, "conn", None)
++    if conn is not None:
++        conn.close()
++
++
++def _use(monkeypatch, eng):
++    monkeypatch.setattr(publish, "get_driver", lambda: eng)
++    monkeypatch.setattr(from_tables, "get_driver", lambda: eng)
++    monkeypatch.setattr(tools, "get_driver", lambda: eng)
++    monkeypatch.setattr(publish, "_graph_name", lambda: GRAPH)
++    from backend.src.modules.kinetic import client
++
++    monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
++    return eng
++
++
++@pytest.fixture
++def neo4j(monkeypatch):
++    return _use(monkeypatch, Neo4jLikeEngine(SOURCES))
++
++
++@pytest.fixture
++def ontological(monkeypatch):
++    return _use(monkeypatch, FakeEngine(SOURCES))
++
++
++def _sql_bound(store, schema_id: str, name: str, *, key: str | None = "cust_no", virtual_node: str = "") -> None:
++    """원천 표에 SQL 로 묶은 클래스(`binding_kind` 는 virtual). `virtual_node` 를 주면 가상 노드 위 클래스."""
++
++    store.add_class_to_schema(schema_id, name, "", '[{"name": "cust_no", "type": "string"}, '
++                                                   '{"name": "name", "type": "string"}]')
++    store.upsert_class_binding(schema_id, name, datasource="crm", table_name="customer",
++                               key_columns=[key] if key else [], virtual_node=virtual_node)
++
++
++# ---------------------------------------------------------------------------
++# #1 — 유일성 제약: 가상 노드가 있는 클래스만 건너뛴다
++# ---------------------------------------------------------------------------
++
++def test_sql_bound_class_keeps_its_constraint_across_republish_on_neo4j(store, neo4j) -> None:
++    """가상 노드 없이 SQL 로만 읽는 클래스 — 제약을 만들고, 다시 발행해도 지우지 않는다."""
++
++    s = store.create_schema("고객", "")
++    _sql_bound(store, s["id"], "Customer")
++    assert store.get_schema(s["id"])["classes"][0]["binding_kind"] == "virtual"
++
++    first = publish.publish(s["id"])
++    name = publish._constraint_name("Customer")
++    assert first["constraints_created"] == [name]
++    assert neo4j.constraints == {name: "Customer"}
++    assert first["warnings"] == []
++
++    again = publish.publish(s["id"])
++    assert again["constraints_dropped"] == []
++    assert neo4j.constraints == {name: "Customer"}
++    assert again["virtual_nodes"] == [] and again["adopted_virtual"] == []
++
++
++def test_constraint_left_by_an_earlier_publish_survives_on_neo4j(store, neo4j) -> None:
++    """0008 전의 발행이 만들어 둔 제약 — 다시 발행이 그것을 지우던 결함(#1)."""
++
++    s = store.create_schema("고객", "")
++    _sql_bound(store, s["id"], "Customer")
++    publish.publish(s["id"])
++    neo4j.calls.clear()
++    out = publish.publish(s["id"])
++    assert not [q for q in neo4j.calls if q.startswith("DROP CONSTRAINT")]
++    assert publish._constraint_name("Customer") in out["constraints_created"]
++
++
++def test_keyless_sql_bound_class_falls_back_to_its_first_property(store, neo4j) -> None:
++    """키가 없는 SQL 바인딩은 원본처럼 첫 속성에 제약을 건다 — 노드 0개인 라벨을 스키마에 등재하는 길."""
++
++    s = store.create_schema("고객", "")
++    _sql_bound(store, s["id"], "Customer", key=None)
++    out = publish.publish(s["id"])
++    entry = next(c for c in out["classes"] if c["class_name"] == "Customer")
++    assert entry["key_property"] == "cust_no"
++    assert neo4j.constraints == {publish._constraint_name("Customer"): "Customer"}
++    publish.publish(s["id"])
++    assert neo4j.constraints == {publish._constraint_name("Customer"): "Customer"}
++
++
++def test_virtual_node_class_gets_no_constraint(store, ontological) -> None:
++    """가상 노드 위 클래스(패브릭이 알리고 바인딩에도 적힘)는 저장 구조를 만들지 않는다."""
++
++    ontological.vnodes["Customer"] = {"source": "crm.customer", "key": "cust_no"}
++    ontological.types["Customer"] = {"cust_no": "STRING", "name": "STRING"}
++    s = store.create_schema("고객", "")
++    _sql_bound(store, s["id"], "Customer", virtual_node="Customer")
++    out = publish.publish(s["id"])
++    assert out["status"] == "ok" and out["warnings"] == []
++    assert out["virtual_nodes"] == ["Customer"]
++    assert out["constraints_created"] == [] and ontological.constraints == {}
++    assert not [q for q in ontological.calls if q.startswith("CREATE CONSTRAINT")]
++
++
++def test_recorded_virtual_node_without_the_node_still_gets_no_constraint(store, ontological) -> None:
++    """바인딩에 `virtual_node` 가 적혀 있으면(패브릭이 지금 알리지 않아도) 가상 노드 위 클래스로 본다."""
++
++    s = store.create_schema("고객", "")
++    store.add_class_to_schema(s["id"], "Customer", "", '[{"name": "cust_no", "type": "integer"}]')
++    store.upsert_class_binding(s["id"], "Customer", datasource="crm", table_name="customer",
++                               key_columns=["cust_no"], virtual_node="Customer")
++    out = publish.publish(s["id"])
++    assert out["constraints_created"] == [] and ontological.constraints == {}
++    # 하위 타입 선언은 키 없이(가상 노드가 될 라벨의 키 열을 미리 만들지 않는다)
++    declares = [q for q in ontological.calls if q.startswith("CREATE (n:_Entity:`Customer`")]
++    assert declares and "$sample" not in declares[0]
++    assert "cust_no" not in ontological.types.get("Customer", {})
++
++
++def test_sql_bound_and_virtual_node_classes_side_by_side_on_ontological(store, ontological) -> None:
++    """같은 스키마에 둘이 있으면 SQL 로 묶은 쪽만 제약을 받는다."""
++
++    ontological.vnodes["TradeItem"] = {"source": "wms.tradeitems", "key": "tradeitemid"}
++    ontological.types["TradeItem"] = {"tradeitemid": "INTEGER"}
++    s = store.create_schema("섞임", "")
++    _sql_bound(store, s["id"], "Customer")
++    store.add_class_to_schema(s["id"], "TradeItem", "", '[{"name": "tradeitemid", "type": "integer"}]')
++    store.upsert_class_binding(s["id"], "TradeItem", datasource="wms", table_name="tradeitems",
++                               key_columns=["tradeitemid"], virtual_node="TradeItem")
++    out = publish.publish(s["id"])
++    assert out["warnings"] == []
++    assert ontological.constraints == {publish._constraint_name("Customer"): "Customer"}
++    assert out["virtual_nodes"] == ["TradeItem"]
++
++
++def test_key_fallback_rule() -> None:
++    sql_binding = {"key_columns": [], "virtual_node": ""}
++    vn_binding = {"key_columns": [], "virtual_node": "Customer"}
++    cls = {"binding_kind": "virtual", "properties": [{"name": "label"}, {"name": "id"}]}
++    assert publish._key_property(sql_binding, cls) == "label"       # SQL 로 묶은 클래스: 원본 규칙
++    assert publish._key_property(vn_binding, cls) is None           # 가상 노드 위: 첫 속성으로 안 떨어짐
++    assert publish._key_property(vn_binding, cls, "id") == "id"
++    assert publish._key_property(None, cls) is None                 # 바인딩 없이 virtual: 모름 → 안 떨어짐
++
++
++# ---------------------------------------------------------------------------
++# #7 — 초안: 만들 수 없으면 스키마 묶음부터 만들지 않는다
++# ---------------------------------------------------------------------------
++
++def test_draft_apply_on_neo4j_refuses_before_making_a_schema(store, neo4j) -> None:
++    before = [x["id"] for x in store.list_schemas()]
++    with pytest.raises(from_tables.FromTablesError) as caught:
++        ontology_draft.draft(_suggestions(), apply=True)
++    assert str(caught.value) == from_tables.NO_FABRIC_MESSAGE
++    assert [x["id"] for x in store.list_schemas()] == before
++    assert not [q for q in neo4j.calls if q.startswith(("CREATE (n:", "CREATE CONSTRAINT", "MERGE"))]
++
++
++def test_draft_plan_still_lists_on_neo4j(store, neo4j) -> None:
++    """확인 전 목록(apply 거짓)은 그대로 — 무엇이 만들어질지는 저장소와 무관하다."""
++
++    out = ontology_draft.draft(_suggestions())
++    assert out["status"] == "planned" and out["counts"]["classes"] == 4
++    assert store.list_schemas() == []
++
++
++def test_draft_rest_endpoint_on_neo4j_is_400_and_leaves_no_group(store, neo4j) -> None:
++    import asyncio
++
++    from backend.src.modules.ontology import api
++
++    body = api.OntologyDraftBody(suggestions=_suggestions(), schema_name="빈 초안", apply=True)
++    res = asyncio.run(api.ontology_draft_endpoint(body))
++    assert res.status_code == 400
++    assert store.get_schema_by_name("빈 초안", exact=True) is None
++
++
++def test_draft_rolls_back_the_group_it_made_when_the_request_is_refused(store, ontological, monkeypatch) -> None:
++    """능력 확인을 지나서도 요청 전체가 거절되면(아무것도 만들기 전) 이 호출이 만든 묶음은 거둔다."""
++
++    def refuse(*_a, **_k):
++        raise from_tables.FromTablesError("거절")
++
++    monkeypatch.setattr(from_tables, "classes_from_tables_for_schema", refuse)
++    with pytest.raises(from_tables.FromTablesError):
++        ontology_draft.draft(_suggestions(), schema_name="새 초안", apply=True)
++    assert store.get_schema_by_name("새 초안", exact=True) is None
++
++    # 이미 있던 대상 묶음은 거두지 않는다
++    kept = store.create_schema("있던 초안", "")
++    with pytest.raises(from_tables.FromTablesError):
++        ontology_draft.draft(_suggestions(), schema_id=kept["id"], apply=True)
++    assert store.get_schema(kept["id"]) is not None
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/tests/modules/ontology_mcp/test_time_travel_guard.py b/backend/tests/modules/ontology_mcp/test_time_travel_guard.py
+--- a/backend/tests/modules/ontology_mcp/test_time_travel_guard.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology_mcp/test_time_travel_guard.py	2026-11-15 09:23:34
+@@ -0,0 +1,149 @@
++"""과거 시점 조회(`as_of` · `known_at`)를 시간 여행이 없는 그래프 저장소에서 거절한다.
++
++`reports/dual-variation/DESIGN.md` §6.1 의 시간 여행 항목: Neo4j 는 트랜잭션 메타데이터(validAt / systemAt)를
++오류 없이 무시하고 현재 상태를 돌려주는데, `graph_cypher` 는 그것을 요청한 시점의 답처럼 내보냈다.
++드라이버는 가짜다 — Bolt 서버 에이전트 문자열(`get_server_info().agent`)과 실행한 문장만 흉내 낸다.
++"""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++import pytest
++
++from backend.src.modules.ontology_mcp import runtime_adapters
++from backend.src.shared.kernel import graph_engine
++
++ONTOLOGICAL_AGENT = "Neo4j/4.4.0 (ontological-bolt)"   # ontological-fabric bolt/src/session.rs 의 HELLO 값
++NEO4J_AGENT = "Neo4j/5.26.0"
++
++QUERY = "MATCH (p:_Entity:Clause) RETURN count(p) AS c"
++
++
++class FakeDriver:
++    def __init__(self, agent: str = NEO4J_AGENT, fail: bool = False):
++        self.agent = agent
++        self.fail = fail
++        self.probes = 0
++        self.ran: list = []
++
++    def get_server_info(self):
++        self.probes += 1
++        if self.fail:
++            raise RuntimeError("Unable to retrieve routing information")
++        return SimpleNamespace(agent=self.agent)
++
++    def session(self, **_kwargs):
++        driver = self
++
++        class _Session:
++            def run(self, query, params=None, **_kw):
++                driver.ran.append(query)
++                return [{"c": 3}]
++
++            def __enter__(self):
++                return self
++
++            def __exit__(self, *_):
++                return False
++
++        return _Session()
++
++
++@pytest.fixture(autouse=True)
++def _fresh(monkeypatch):
++    graph_engine.reset()
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    monkeypatch.setattr(runtime_adapters, "_datasource_refs_by_class", lambda: {})
++    yield
++    graph_engine.reset()
++
++
++def _use(monkeypatch, driver: FakeDriver) -> FakeDriver:
++    import backend.src.modules.ontology.tools as tools_mod
++
++    monkeypatch.setattr(tools_mod, "get_driver", lambda: driver)
++    return driver
++
++
++def test_as_of_on_neo4j_is_refused_without_running_the_query(monkeypatch) -> None:
++    driver = _use(monkeypatch, FakeDriver(NEO4J_AGENT))
++    out = runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01")
++
++    assert out["status"] == "time_travel_unavailable"
++    assert out["engine"] == "neo4j"
++    assert "시간 여행" in out["error"] and NEO4J_AGENT in out["error"]
++    assert out["at"] == {"as_of": "2024-01-01", "known_at": None}
++    assert "rows" not in out
++    assert driver.ran == []
++
++
++def test_known_at_alone_is_refused_too(monkeypatch) -> None:
++    driver = _use(monkeypatch, FakeDriver(NEO4J_AGENT))
++    out = runtime_adapters.graph_cypher(QUERY, "{}", known_at="2024-01-01T00:00:00Z")
++    assert out["status"] == "time_travel_unavailable" and driver.ran == []
++
++
++def test_english_mode_says_it_in_english(monkeypatch) -> None:
++    monkeypatch.setenv("STUDIO_LANG", "en")
++    _use(monkeypatch, FakeDriver(NEO4J_AGENT))
++    out = runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01")
++    assert "time travel is not available on this graph store" in out["error"].lower()
++    assert "past values cannot be looked up" in out["next"]["hint"]
++
++
++def test_ontological_still_answers_at_a_point_in_time(monkeypatch) -> None:
++    driver = _use(monkeypatch, FakeDriver(ONTOLOGICAL_AGENT))
++    out = runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01", known_at="2024-06-01T00:00:00Z")
++
++    assert "error" not in out, out
++    assert out["rows"] == [{"c": 3}]
++    assert out["at"] == {"as_of": "2024-01-01", "known_at": "2024-06-01T00:00:00Z"}
++    sent = driver.ran[0]
++    assert sent.text == QUERY
++    assert sent.metadata == {"validAt": "2024-01-01", "systemAt": "2024-06-01T00:00:00Z"}
++
++
++def test_without_a_point_in_time_nothing_is_probed_or_refused(monkeypatch) -> None:
++    """현재 상태 질의는 그대로 — 두 저장소 모두에서 확인 없이 돈다."""
++
++    driver = _use(monkeypatch, FakeDriver(NEO4J_AGENT))
++    out = runtime_adapters.graph_cypher(QUERY)
++    assert out["rows"] == [{"c": 3}] and "at" not in out
++    assert driver.probes == 0 and driver.ran == [QUERY]
++
++
++def test_probe_is_made_once_per_driver(monkeypatch) -> None:
++    driver = _use(monkeypatch, FakeDriver(ONTOLOGICAL_AGENT))
++    for _ in range(3):
++        runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01")
++    assert driver.probes == 1
++
++    other = _use(monkeypatch, FakeDriver(NEO4J_AGENT))   # 드라이버가 바뀌면 다시 확인한다
++    assert runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01")["status"] == "time_travel_unavailable"
++    assert other.probes == 1
++
++
++def test_a_failed_probe_refuses_and_is_not_remembered(monkeypatch) -> None:
++    driver = _use(monkeypatch, FakeDriver(ONTOLOGICAL_AGENT, fail=True))
++    out = runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01")
++    assert out["status"] == "time_travel_unavailable" and out["engine"] == "unknown"
++    assert "확인하지 못했습니다" in out["error"] and driver.ran == []
++
++    driver.fail = False   # 다음 호출은 다시 묻고, 이번에는 답한다
++    out = runtime_adapters.graph_cypher(QUERY, "{}", as_of="2024-01-01")
++    assert out["rows"] == [{"c": 3}] and driver.probes == 2
++
++
++@pytest.mark.parametrize("agent, engine, travel", [
++    (ONTOLOGICAL_AGENT, "ontological", True),
++    ("Ontological/0.3", "ontological", True),
++    (NEO4J_AGENT, "neo4j", False),
++    ("Neo4j/2025.11.2", "neo4j", False),
++    ("Memgraph/2.19", "other", False),
++    ("", "unknown", None),
++    (None, "unknown", None),
++])
++def test_engine_from_the_server_agent(agent, engine, travel) -> None:
++    caps = graph_engine.capabilities_of_agent(agent)
++    assert caps["engine"] == engine and caps["time_travel"] is travel

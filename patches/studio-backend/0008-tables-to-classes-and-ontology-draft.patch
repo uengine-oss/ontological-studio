@@ -1,0 +1,2256 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-11-15 03:46:29
++++ b/backend/src/modules/agent_session/service.py	2026-11-15 03:46:29
+@@ -219,6 +219,10 @@
+     quality_checkup,
+     quality_report,
+ ]
++# 원천 표를 클래스로 한 번에(데이터 패브릭 가상 노드) — Ontological Studio 패치 0008. 내장 목록에
++# 더해야 agent-bridge MCP(cliagents)와 내장 에이전트가 같은 도구를 쓴다.
++from ..ontology.from_tables import classes_from_tables  # noqa: E402
++_BUILD_MODE_TOOLS.append(classes_from_tables)
+ 
+ # 브리프 초안 모드의 도구. **읽기 전용이고, 답변 모드보다도 좁다.**
+ #
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+--- a/backend/src/modules/agent_session/session_store.py	2026-11-15 03:46:29
++++ b/backend/src/modules/agent_session/session_store.py	2026-11-15 03:46:29
+@@ -604,6 +604,14 @@
+             conn.execute(f"SELECT {column} FROM class_actions LIMIT 1")
+         except Exception:
+             conn.execute(f"ALTER TABLE class_actions ADD COLUMN {column} {ddl}")
++    # Migrate: 바인딩이 데이터 패브릭의 가상 노드를 통해 읽히는가 (Ontological Studio).
++    # 값은 그 가상 노드의 라벨(= 클래스 이름)이다. 비어 있으면 예전 바인딩 — 원천 SQL 로 읽는다.
++    try:
++        conn.execute("SELECT virtual_node FROM class_datasource_bindings LIMIT 1")
++    except Exception:
++        conn.execute(
++            "ALTER TABLE class_datasource_bindings ADD COLUMN virtual_node TEXT NOT NULL DEFAULT ''"
++        )
+     # Migrate: behavior 판별자 (spec 014). 기존 행은 전부 SQL behavior 이므로 기본값 'sql'
+     # 이 곧 정답이다 — 소급 해석이 생기지 않는다.
+     try:
+@@ -1063,7 +1071,7 @@
+ _BINDING_COLUMNS = (
+     "schema_id, class_name, datasource, source_schema, table_name, extra_tables, "
+     "key_columns, column_map, base_conditions, label_property, default_limit, notes, "
+-    "created_at, updated_at"
++    "created_at, updated_at, virtual_node"
+ )
+ 
+ 
+@@ -1083,6 +1091,9 @@
+         "notes": row[11],
+         "created_at": row[12],
+         "updated_at": row[13],
++        # 데이터 패브릭 가상 노드의 라벨. 있으면 이 클래스의 노드는 원천 표를 그 자리에서
++        # 읽는 가상 노드다 — Cypher 로 MATCH 하면 원천을 읽는다(그래프에 복사본 없음).
++        "virtual_node": row[14] or "",
+     }
+ 
+ 
+@@ -1111,22 +1122,28 @@
+     label_property: str = "",
+     default_limit: int = 100,
+     notes: str = "",
++    virtual_node: str = "",
+ ) -> dict[str, Any]:
+-    """Create or replace a class's datasource binding and mark it virtual."""
++    """Create or replace a class's datasource binding and mark it virtual.
+ 
++    `virtual_node` names the data fabric virtual node the class reads through (its label);
++    empty for a binding that reaches the source with SQL. Rebinding replaces it like every
++    other field.
++    """
++
+     _ensure_schema_tables()
+     conn = _get_conn()
+     now = time.time()
+     conn.execute(
+         f"INSERT INTO class_datasource_bindings ({_BINDING_COLUMNS}) "
+-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
++        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+         "ON CONFLICT(schema_id, class_name) DO UPDATE SET "
+         "datasource = excluded.datasource, source_schema = excluded.source_schema, "
+         "table_name = excluded.table_name, extra_tables = excluded.extra_tables, "
+         "key_columns = excluded.key_columns, column_map = excluded.column_map, "
+         "base_conditions = excluded.base_conditions, label_property = excluded.label_property, "
+         "default_limit = excluded.default_limit, notes = excluded.notes, "
+-        "updated_at = excluded.updated_at",
++        "updated_at = excluded.updated_at, virtual_node = excluded.virtual_node",
+         (
+             schema_id, class_name, datasource, source_schema, table_name,
+             _json_dump(extra_tables, "[]"),
+@@ -1134,6 +1151,7 @@
+             _json_dump(column_map, "[]"),
+             _json_dump(base_conditions, "[]"),
+             label_property, int(default_limit or 100), notes, now, now,
++            (virtual_node or "").strip(),
+         ),
+     )
+     conn.execute(
+@@ -1692,6 +1710,30 @@
+             "WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
+             (now, schema_id, kind, key),
+         )
++    conn.execute("UPDATE ontology_schemas SET updated_at = ? WHERE id = ?", (now, schema_id))
++    conn.commit()
++    return get_glossary_entry(schema_id, kind, key) or {}
++
++
++def mark_glossary_pending(schema_id: str, kind: str, key: str, note: str) -> dict[str, Any]:
++    """요소를 **검토 대기**로 둔다 — 미인증 + 그 사유(`certification_note`).
++
++    자동으로 만든 초안(표에서 올린 클래스·관계 제안)이 쓴다. 이미 인증돼 있던 요소라도
++    초안이 정의를 다시 썼으면 인증을 거둔다 — 인증은 "사람이 이 정의를 확인했다"는 표시다.
++    """
++
++    if kind not in GLOSSARY_KINDS:
++        raise ValueError(f"알 수 없는 용어 종류입니다: {kind}")
++    _ensure_schema_tables()
++    conn = _get_conn()
++    _ensure_glossary_row(conn, schema_id, kind, key)
++    now = time.time()
++    conn.execute(
++        "UPDATE ontology_glossary SET certified = 0, certified_by = '', certified_at = NULL, "
++        "certification_note = ?, updated_at = ? "
++        "WHERE schema_id = ? AND element_kind = ? AND element_key = ?",
++        ((note or "").strip()[:300], now, schema_id, kind, key),
++    )
+     conn.execute("UPDATE ontology_schemas SET updated_at = ? WHERE id = ?", (now, schema_id))
+     conn.commit()
+     return get_glossary_entry(schema_id, kind, key) or {}
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+--- a/backend/src/modules/ontology/api.py	2026-11-15 03:46:29
++++ b/backend/src/modules/ontology/api.py	2026-11-15 03:46:29
+@@ -454,9 +454,14 @@
+         if not schema:
+             return {"error": "스키마를 찾을 수 없습니다."}
+ 
+-        class_names = [c["class_name"] for c in schema.get("classes", [])]
++        # 가상 클래스는 그래프에 인스턴스를 두지 않는다 — 데이터 패브릭 가상 노드 위 클래스의 노드는
++        # 원천 표의 행(뷰)이라 지울 수도 없다. 건너뛰고 알린다.
++        skipped = [c["class_name"] for c in schema.get("classes", [])
++                   if (c.get("binding_kind") or "materialized") == "virtual"]
++        class_names = [c["class_name"] for c in schema.get("classes", [])
++                       if c["class_name"] not in skipped]
+         if not class_names:
+-            return {"status": "ok", "deleted": 0}
++            return {"status": "ok", "deleted": 0, "skipped_virtual": skipped}
+ 
+         total_deleted = 0
+         for cls_name in class_names:
+@@ -465,7 +470,7 @@
+             )
+             total_deleted += rows[0]["cnt"] if rows else 0
+ 
+-        return {"status": "ok", "deleted": total_deleted}
++        return {"status": "ok", "deleted": total_deleted, "skipped_virtual": skipped}
+     except Exception as exc:
+         return {"error": str(exc)}
+ 
+@@ -811,3 +816,74 @@
+             return {"nodes": list(nodes.values()), "edges": edges}
+         except Exception as inner_exc:  # pragma: no cover
+             return {"nodes": [], "edges": [], "error": str(inner_exc)}
++
++
++# ---------------------------------------------------------------------------
++# 원천 표 → 클래스(데이터 패브릭 가상 노드) 한 번에, 그리고 관계 제안에서 온톨로지 초안.
++# 둘 다 Bolt·SQLite 를 여러 번 오가므로 이벤트 루프 밖에서 돈다 — 같은 프로세스의
++# agent-bridge MCP 가 그동안 막히지 않게.
++# ---------------------------------------------------------------------------
++
++class FromTablesBody(BaseModel):
++    # [{datasource_table: "ds.table", class_name?, key?, properties?, description?}]
++    tables: list[dict] = []
++    # [{from_table, from_column, to_table, to_column, name?, description?}]
++    relationships: list[dict] = []
++    publish: bool = True
++    dry_run: bool = False
++
++
++@router.post("/api/schemas/{schema_id}/classes/from-tables")
++async def classes_from_tables_endpoint(schema_id: str, body: FromTablesBody):
++    """원천 표를 클래스로 올린다 — 클래스 정의 → 가상 노드 → 가상 관계 → 발행. 멱등."""
++
++    import asyncio
++
++    from fastapi.responses import JSONResponse
++
++    from .from_tables import FromTablesError, classes_from_tables_for_schema
++
++    try:
++        return await asyncio.to_thread(
++            classes_from_tables_for_schema, schema_id, body.tables, body.relationships,
++            publish=body.publish, dry_run=body.dry_run,
++        )
++    except FromTablesError as exc:
++        status = 404 if "찾을 수 없습니다" in str(exc) else 400
++        return JSONResponse({"status": "error", "error": str(exc)}, status_code=status)
++
++
++class OntologyDraftBody(BaseModel):
++    # 데이터소스 탭 「관계 제안」의 결과 그대로 (relationships · tables · junctions · rejected …)
++    suggestions: dict
++    # 받아들인 제안의 키(`child.col>parent.col`). 없으면 min_confidence 이상 전부.
++    accepted: list[str] | None = None
++    # 화면에서 고친 관계 이름 {키: 이름}
++    names: dict[str, str] = {}
++    min_confidence: float = 0.7
++    # 대상 스키마 — id 또는 이름(없으면 만들 때 새로 만든다)
++    schema_id: str = ""
++    schema_name: str = ""
++    # false 면 무엇이 만들어질지만 돌려준다(확인 전).
++    apply: bool = False
++
++
++@router.post("/api/schemas/draft")
++async def ontology_draft_endpoint(body: OntologyDraftBody):
++    """관계 제안 → 온톨로지 초안(검토 대기). `apply` 가 거짓이면 목록만, 참이면 만든다."""
++
++    import asyncio
++
++    from fastapi.responses import JSONResponse
++
++    from .from_tables import FromTablesError
++    from .ontology_draft import draft
++
++    try:
++        return await asyncio.to_thread(
++            draft, body.suggestions, schema_id=body.schema_id, schema_name=body.schema_name,
++            accepted=body.accepted, names=body.names, min_confidence=body.min_confidence,
++            apply=body.apply,
++        )
++    except (ValueError, FromTablesError) as exc:
++        return JSONResponse({"status": "error", "error": str(exc)}, status_code=400)
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/from_tables.py b/backend/src/modules/ontology/from_tables.py
+--- a/backend/src/modules/ontology/from_tables.py	1970-01-01 09:00:00
++++ b/backend/src/modules/ontology/from_tables.py	2026-11-15 03:46:52
+@@ -0,0 +1,866 @@
++"""원천 표를 클래스로 한 번에 올린다 — 클래스 정의 → 가상 노드 → 가상 관계 → 발행.
++
++왜 필요한가
++-----------
++데이터 패브릭이 있으면 원천 표는 이미 그래프의 **가상 노드**로 읽힌다(`CREATE VIRTUAL NODE`).
++표를 온톨로지의 클래스로 올리려면 지금까지 손으로 다섯 단계를 순서대로 맞춰야 했다 —
++클래스 정의, 발행, 가상 노드, 가상 관계, 다시 발행. 순서가 틀리면 발행이 같은 이름의 가상 노드
++위에 제약을 걸다 실패하거나(`cannot create index on relation`), 발행이 먼저 만든 문자열 키 열
++때문에 정수 키 조인이 `integer = text` 로 전부 실패했다. 여기서 그 순서를 안에서 맞춘다.
++
++순서
++----
++1. **읽기만** — 표마다 `SHOW COLUMNS`, 그래프의 가상 노드·가상 관계·라벨. 요청을 검사하고
++   표마다 키·속성을 정한다. 여기서 막힌 표는 아무것도 만들지 않는다.
++2. **하위 타입 선언** — 새 가상 노드가 될 라벨을 먼저 `_Entity` 의 하위 타입으로 선언한다
++   (속성 없이). 뷰가 된 뒤에는 선언할 수 없다(`publish._declare_subtype`).
++3. **가상 노드** — `CREATE VIRTUAL NODE <클래스> FROM ds.table KEY k PROPERTIES (…)`.
++   속성 타입은 엔진이 원천 열에서 정한다(정수 열은 정수). 같은 표를 읽는 같은 이름의 노드가
++   있으면 다시 만들지 않고 쓴다.
++4. **클래스 정의** — 열 → 속성(타입 그대로, 키 표시), 가상 바인딩(`virtual_node`)으로 기록 —
++   `binding_kind` 가 virtual 이 된다(기존 경로 `upsert_class_binding`).
++5. **가상 관계** — `CREATE VIRTUAL RELATIONSHIP`, 그리고 스키마의 관계 유형(`join` 속성).
++   같은 정의의 관계가 있으면 그것을 쓰고, 이름만 같고 정의가 다르면 이름을 바꿔 만든다
++   (엔진은 같은 이름의 관계를 조용히 덮어쓴다).
++6. **발행** — 스키마 전체를 다시 발행한다. 가상 노드 위 클래스에는 저장 구조(제약·인덱스)를
++   만들지 않는다.
++
++실패와 멱등
++-----------
++표 하나·관계 하나의 실패는 그 요소만 멈추고 결과에 정확히 싣는다(`steps` 에 단계별 상태와
++실행한 문장). 가상 노드를 만들었는데 클래스 정의가 실패하면 그 노드를 지워 되돌린다.
++같은 요청을 두 번 보내면 두 번째는 아무것도 새로 만들지 않고 같은 상태로 끝난다.
++
++계층 규칙: 패브릭에는 Bolt 문장으로만 닿는다. 원천에 SQL 을 보내지 않는다.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from typing import Any
++
++from . import publish as _publish
++from .schema_ontology import humanize, map_sql_type, to_class_name
++from .tools import get_driver, session_kwargs
++
++#: 패브릭 문장에 그대로 들어가는 이름 — 엔진·브리지와 같은 규칙.
++IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
++
++#: 열 이름 끝의 키 표시 — 관계 이름을 지을 때 뗀다(`supplier_id` → `SUPPLIER`).
++_KEY_SUFFIXES = ("id", "no", "code", "key", "cd", "num", "nbr", "seq")
++
++DEFAULT_PENDING_NOTE = "자동 초안 — 사람의 검토를 기다립니다."
++DEFAULT_PENDING_NOTE_EN = "Automatic draft — waiting for a person's review."
++
++
++class FromTablesError(ValueError):
++    """요청 전체를 진행할 수 없다(스키마가 없음, 패브릭이 없음 등)."""
++
++
++# ---------------------------------------------------------------------------
++# 이름
++# ---------------------------------------------------------------------------
++
++def _words(name: str) -> list[str]:
++    """`ship_to_wh_id`·`ShipToWhId` → ['ship', 'to', 'wh', 'id']."""
++
++    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name or "")
++    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", text) if w]
++
++
++def singular(word: str) -> str:
++    """영어 복수형 하나를 단수로 — 흔한 규칙만, 결정적으로. 모르면 그대로 둔다."""
++
++    w = word
++    lower = w.lower()
++    if len(lower) <= 3 or lower.endswith(("ss", "us", "is", "ics", "news", "series", "status")):
++        return w
++    if lower.endswith("ies") and len(lower) > 4:
++        return w[:-3] + ("Y" if w[-3].isupper() else "y")
++    if lower.endswith(("sses", "shes", "ches", "xes", "zes")):
++        return w[:-2]
++    if lower.endswith("s"):
++        return w[:-1]
++    return w
++
++
++def class_name_for_table(table: str, words: list[str] | None = None) -> str:
++    """표 이름 → 단수·파스칼 클래스 이름. `purchase_orders` → `PurchaseOrder`.
++
++    `words` 를 주면(이름을 낱말로 자른 결과 — 관계 제안이 사전으로 자른 것) 그대로 잇는다:
++    `tradeitems` + ['trade', 'items'] → `TradeItem`. 없으면 구분자로만 자르므로
++    `tradeitems` → `Tradeitem`. 숫자로 시작하면 `T` 를 붙인다(라벨 규칙).
++    """
++
++    base = (table or "").split(".")[-1]
++    parts = [w for w in (words or []) if isinstance(w, str) and w.strip()]
++    if parts:
++        parts = [re.sub(r"[^A-Za-z0-9]", "", p) for p in parts]
++        parts = [p for p in parts if p]
++    if parts:
++        parts[-1] = singular(parts[-1])
++        name = "".join(p[:1].upper() + p[1:].lower() for p in parts)
++    else:
++        raw = [p for p in re.split(r"[^A-Za-z0-9]+", base) if p]
++        if raw:
++            raw[-1] = singular(raw[-1])
++        name = to_class_name("_".join(raw)) if raw else "Table"
++    if not name[:1].isalpha():
++        name = "T" + name
++    return name
++
++
++def relationship_name_for(from_column: str, to_class: str) -> str:
++    """`supplier_id` → `SUPPLIER`, `ship_to_wh_id` → `SHIP_TO_WH`; 남는 것이 없으면 대상 클래스."""
++
++    words = _words(from_column)
++    if words and words[-1] in _KEY_SUFFIXES:
++        words = words[:-1]
++    elif words and words[-1].endswith("id") and len(words[-1]) > 4:
++        # 붙여 쓴 소문자 이름(`tradeitemid`) — 끝의 `id` 만 뗀다. 다른 접미사는 낱말 일부일 수 있다.
++        words[-1] = words[-1][:-2]
++    if not words:
++        words = _words(to_class)
++    return "_".join(words).upper() or "RELATED_TO"
++
++
++# ---------------------------------------------------------------------------
++# 패브릭 — Bolt 위의 문장만
++# ---------------------------------------------------------------------------
++
++def _rows(result) -> list[dict]:
++    out = []
++    for row in result or []:
++        if isinstance(row, dict):
++            out.append(row)
++        else:
++            try:
++                out.append(row.data())
++            except AttributeError:
++                out.append(dict(row))
++    return out
++
++
++class Fabric:
++    """한 그래프에서 표·가상 노드·가상 관계를 읽고 만드는 문장들. 문장 하나 = 일 하나."""
++
++    def __init__(self, session, graph: str | None) -> None:
++        self.session = session
++        self.graph = graph
++        self.ran: list[str] = []
++
++    @property
++    def _in(self) -> str:
++        return f" IN {self.graph}" if self.graph else ""
++
++    def _read(self, statement: str, params: dict | None = None) -> list[dict]:
++        return _rows(self.session.run(statement, params or {}))
++
++    def write(self, statement: str) -> list[dict]:
++        self.ran.append(statement)
++        return _rows(self.session.run(statement, {}))
++
++    def columns(self, datasource: str, table: str) -> list[dict]:
++        rows = self._read(f"SHOW COLUMNS FROM {datasource}.{table}")
++        return [
++            {"name": str(r.get("column")), "type": str(r.get("type") or ""),
++             "nullable": bool(r.get("nullable")), "key": bool(r.get("key"))}
++            for r in rows if r.get("column")
++        ]
++
++    def virtual_nodes(self) -> dict[str, dict] | None:
++        return _publish.fabric_virtual_nodes(self.session)
++
++    def virtual_relationships(self) -> dict[str, dict]:
++        out: dict[str, dict] = {}
++        for r in self._read(f"SHOW VIRTUAL RELATIONSHIPS{self._in}"):
++            name = r.get("relationship")
++            frm, to = str(r.get("from") or ""), str(r.get("to") or "")
++            if not name or "." not in frm or "." not in to:
++                continue
++            fn, fp = frm.split(".", 1)
++            tn, tp = to.split(".", 1)
++            out[str(name)] = {"from": (fn, fp), "to": (tn, tp)}
++        return out
++
++    def labels(self) -> set[str]:
++        try:
++            return {str(r.get("label")) for r in self._read("CALL db.labels() YIELD label RETURN label")
++                    if r.get("label")}
++        except Exception:  # noqa: BLE001 - 모르면 "없다"로 읽고 가상 노드 생성이 판단한다
++            return set()
++
++    def count(self, label: str) -> int:
++        rows = self._read(f"MATCH (n:`{label}`) RETURN count(n) AS c")
++        return int((rows[0].get("c") if rows else 0) or 0)
++
++    def declared_properties(self, label: str) -> dict[str, str]:
++        """라벨에 이미 선언된 속성과 그 타입(APOC 표기: STRING·INTEGER …). 모르면 빈 dict."""
++
++        try:
++            rows = self._read("CALL apoc.meta.schema() YIELD value RETURN value")
++        except Exception:  # noqa: BLE001
++            return {}
++        value = (rows[0].get("value") if rows else None) or {}
++        entry = value.get(label) if isinstance(value, dict) else None
++        props = (entry or {}).get("properties") or {}
++        return {str(k): str((v or {}).get("type") or "") for k, v in props.items() if isinstance(v, dict)}
++
++    def create_virtual_node(self, label: str, datasource: str, table: str, key: str,
++                            picks: list[tuple[str, str]]) -> str:
++        cols = ", ".join(col if col == prop else f"{col} AS {prop}" for col, prop in picks)
++        statement = (
++            f"CREATE VIRTUAL NODE {label}{self._in} FROM {datasource}.{table} KEY {key}"
++            + (f" PROPERTIES ({cols})" if picks else "")
++        )
++        self.write(statement)
++        return statement
++
++    def drop_virtual_node(self, label: str) -> str:
++        statement = f"DROP VIRTUAL NODE {label}{self._in}"
++        self.write(statement)
++        return statement
++
++    def create_virtual_relationship(self, name: str, src: str, src_prop: str,
++                                    dst: str, dst_prop: str) -> str:
++        statement = (
++            f"CREATE VIRTUAL RELATIONSHIP {name}{self._in} "
++            f"FROM {src}({src_prop}) TO {dst}({dst_prop})"
++        )
++        self.write(statement)
++        return statement
++
++
++_NUMERIC = ("INTEGER", "FLOAT")
++
++
++def _join_breaking(declared: str, sql_type: str) -> bool:
++    """이미 선언된 속성 타입(APOC 표기)과 원천 열 타입이 **조인을 깨뜨릴 만큼** 다른가.
++
++    가상 노드는 선언된 타입으로 읽는다. 문자열로 선언된 정수 열(또는 그 반대)은 다른 노드의
++    같은 열과 `integer = text` 로 비교돼 실패한다. 날짜·시각처럼 표기만 다른 것은 보지 않는다.
++    """
++
++    source_numeric = map_sql_type(sql_type) in ("integer", "float")
++    declared = (declared or "").upper()
++    return (declared == "STRING" and source_numeric) or (declared in _NUMERIC and not source_numeric)
++
++
++# ---------------------------------------------------------------------------
++# 요청 정리
++# ---------------------------------------------------------------------------
++
++def _split_source(value: str) -> tuple[str, str]:
++    text = (value or "").strip()
++    if text.count(".") != 1:
++        raise ValueError(f"datasource_table 은 '데이터소스.표' 여야 합니다: {value!r}")
++    ds, table = text.split(".")
++    for part, what in ((ds, "데이터소스"), (table, "표")):
++        if not IDENT.match(part):
++            raise ValueError(f"{what} 이름 {part!r} 은(는) 패브릭 문장에 쓸 수 없습니다 "
++                             "(영문·숫자·밑줄, 숫자로 시작하지 않음).")
++    return ds, table
++
++
++def _normalize_properties(raw: Any) -> list[dict] | None:
++    """None(= 모든 열) 또는 [{column, property, type?, description?}]."""
++
++    if raw in (None, "", []):
++        return None
++    if isinstance(raw, str):
++        raw = json.loads(raw)
++    out = []
++    for item in raw:
++        if isinstance(item, str):
++            out.append({"column": item, "property": item})
++        elif isinstance(item, dict) and (item.get("column") or item.get("name")):
++            column = str(item.get("column") or item.get("name"))
++            out.append({
++                "column": column,
++                "property": str(item.get("as") or item.get("property") or column),
++                **({"type": str(item["type"])} if item.get("type") else {}),
++                **({"description": str(item["description"])} if item.get("description") else {}),
++            })
++        else:
++            raise ValueError(f"속성 항목을 읽을 수 없습니다: {item!r}")
++    return out
++
++
++def _normalize_tables(tables: Any) -> list[dict]:
++    if isinstance(tables, str):
++        tables = json.loads(tables or "[]")
++    out = []
++    for item in tables or []:
++        if isinstance(item, str):
++            item = {"datasource_table": item}
++        if not isinstance(item, dict):
++            raise ValueError(f"표 항목을 읽을 수 없습니다: {item!r}")
++        source = str(item.get("datasource_table") or item.get("table") or "")
++        out.append({
++            "source": source,
++            "class_name": str(item.get("class_name") or "").strip(),
++            "key": str(item.get("key") or "").strip(),
++            "properties": item.get("properties"),
++            "description": str(item.get("description") or "").strip(),
++            "words": item.get("words"),
++        })
++    return out
++
++
++def _normalize_relationships(relationships: Any) -> list[dict]:
++    if isinstance(relationships, str):
++        relationships = json.loads(relationships or "[]")
++    out = []
++    for item in relationships or []:
++        if not isinstance(item, dict):
++            raise ValueError(f"관계 항목을 읽을 수 없습니다: {item!r}")
++        out.append({
++            "from_table": str(item.get("from_table") or ""),
++            "from_column": str(item.get("from_column") or ""),
++            "to_table": str(item.get("to_table") or ""),
++            "to_column": str(item.get("to_column") or ""),
++            "name": str(item.get("name") or "").strip(),
++            "description": str(item.get("description") or "").strip(),
++            "confidence": item.get("confidence"),
++        })
++    return out
++
++
++# ---------------------------------------------------------------------------
++# 본체
++# ---------------------------------------------------------------------------
++
++def classes_from_tables_for_schema(
++    schema_id: str,
++    tables: Any,
++    relationships: Any = None,
++    *,
++    publish: bool = True,
++    dry_run: bool = False,
++    pending: bool | str = False,
++) -> dict:
++    """원천 표 → 클래스(가상 노드 위) + 가상 관계, 그리고 발행.
++
++    `tables`: `[{datasource_table: "ds.table", class_name?, key?, properties?, description?}]`.
++    `relationships`: `[{from_table, from_column, to_table, to_column, name?, description?}]` —
++    표는 이 요청의 표이거나, 이 스키마에서 이미 그 표를 읽는 클래스여야 한다.
++    `pending`: 참이면 만든 클래스·관계를 **검토 대기**(미인증 + 사유)로 둔다 — 초안 만들기가 쓴다.
++    `dry_run`: 읽기와 검사만 하고, 실행할 문장을 `steps` 에 `planned` 로 싣는다.
++    """
++
++    from ..agent_session import session_store as store
++
++    schema = store.get_schema(schema_id)
++    if not schema:
++        raise FromTablesError(f"스키마 그룹을 찾을 수 없습니다: {schema_id}")
++    try:
++        reqs = _normalize_tables(tables)
++        rels = _normalize_relationships(relationships)
++    except (ValueError, TypeError) as exc:
++        raise FromTablesError(str(exc)) from exc
++    if not reqs and not rels:
++        raise FromTablesError("tables 또는 relationships 가 필요합니다.")
++
++    graph = _publish._graph_name()
++    if pending and not (isinstance(pending, str) and pending.strip()):
++        from ..agent_session.skill_registry import english_mode
++
++        pending = DEFAULT_PENDING_NOTE_EN if english_mode() else DEFAULT_PENDING_NOTE
++    note = pending if pending else ""
++    result: dict[str, Any] = {
++        "status": "ok",
++        "schema_id": schema_id,
++        "schema_name": schema.get("name"),
++        "graph": graph or "",
++        "dry_run": bool(dry_run),
++        "classes": [],
++        "relationships": [],
++        "steps": [],
++        "warnings": [],
++        "rolled_back": [],
++        "published": None,
++    }
++    steps = result["steps"]
++
++    def step(kind: str, target: str, status: str, **extra) -> None:
++        steps.append({"step": kind, "target": target, "status": status, **extra})
++
++    existing_classes = {c["class_name"]: c for c in schema.get("classes", [])}
++    existing_rels = {(r["name"], r["from_class"], r["to_class"]) for r in schema.get("relationships", [])}
++    bindings = {b["class_name"]: b for b in store.list_bindings_for_schema(schema_id)}
++
++    driver = get_driver()
++    with driver.session(**session_kwargs()) as session:
++        fabric = Fabric(session, graph)
++        vnodes = fabric.virtual_nodes()
++        if vnodes is None:
++            raise FromTablesError(
++                "이 그래프 저장소에는 데이터 패브릭(가상 노드)이 없습니다 — Ontological DB 에서만 됩니다."
++            )
++        vrels = fabric.virtual_relationships()
++        labels = fabric.labels()
++
++        # ── 1. 읽기와 검사 ──────────────────────────────────────────────────
++        plans: list[dict] = []
++        seen_names: dict[str, str] = {}
++        join_columns: dict[str, set[str]] = {}
++        for rel in rels:
++            join_columns.setdefault(rel["from_table"], set()).add(rel["from_column"])
++            join_columns.setdefault(rel["to_table"], set()).add(rel["to_column"])
++
++        for req in reqs:
++            entry: dict[str, Any] = {"datasource_table": req["source"], "status": "pending"}
++            result["classes"].append(entry)
++            try:
++                ds, table = _split_source(req["source"])
++                source = f"{ds}.{table}"
++                name = req["class_name"] or class_name_for_table(table, req.get("words"))
++                entry["class_name"] = name
++                if not IDENT.match(name):
++                    raise ValueError(f"클래스 이름 {name!r} 은(는) 가상 노드 라벨로 쓸 수 없습니다 "
++                                     "(영문·숫자·밑줄, 숫자로 시작하지 않음).")
++                if name in seen_names and seen_names[name] != source:
++                    raise ValueError(f"클래스 이름 {name!r} 을(를) 이 요청의 다른 표({seen_names[name]})도 씁니다.")
++                seen_names[name] = source
++
++                try:
++                    columns = fabric.columns(ds, table)
++                except Exception as exc:  # noqa: BLE001
++                    raise ValueError(f"{source} 의 열을 읽지 못했습니다: {exc}") from exc
++                if not columns:
++                    raise ValueError(f"{source} 에 열이 없거나 그런 표가 없습니다.")
++                by_name = {c["name"]: c for c in columns}
++
++                node = vnodes.get(name)
++                if node and node.get("source") and node["source"] != source:
++                    raise ValueError(
++                        f"그래프에 같은 이름의 가상 노드 {name} 이(가) 다른 표({node['source']})를 읽고 "
++                        "있습니다. class_name 을 바꾸세요."
++                    )
++                key = req["key"]
++                if node:
++                    if key and node.get("key") and key != node["key"]:
++                        raise ValueError(
++                            f"가상 노드 {name} 의 키는 {node['key']} 입니다(요청: {key}). 키를 바꾸려면 "
++                            "가상 노드를 지우고 다시 만드세요."
++                        )
++                    key = node.get("key") or key
++                if not key:
++                    key = next((c["name"] for c in columns if c["key"]), "")
++                if not key:
++                    key = next((r["to_column"] for r in rels if r["to_table"] == source and r["to_column"]), "")
++                if not key:
++                    key = _key_by_name(table, list(by_name))
++                    if key:
++                        entry["key_guessed"] = True
++                        result["warnings"].append({
++                            "class": name, "code": "key_guessed",
++                            "message": f"{source} 의 키를 열 이름으로 정했습니다({key}). 유일한지는 재지 "
++                                       "않았습니다 — 다르면 key 를 주세요.",
++                        })
++                if not key:
++                    raise ValueError(f"{source} 의 키 열을 정할 수 없습니다 — key 를 주세요 "
++                                     "(가상 노드는 한 열을 키로 씁니다).")
++                if key not in by_name:
++                    raise ValueError(f"키 {key!r} 은(는) {source} 의 열이 아닙니다.")
++
++                picks = _normalize_properties(req["properties"])
++                if picks is None:
++                    picks = [{"column": c["name"], "property": c["name"]} for c in columns]
++                have = {p["column"] for p in picks}
++                for col in [key, *sorted(join_columns.get(source, ()))]:
++                    if col and col not in have and col in by_name:
++                        picks.insert(0 if col == key else len(picks), {"column": col, "property": col})
++                        have.add(col)
++                for p in picks:
++                    if p["column"] not in by_name:
++                        raise ValueError(f"{p['column']!r} 은(는) {source} 의 열이 아닙니다.")
++                    for part in (p["column"], p["property"]):
++                        if not IDENT.match(part):
++                            raise ValueError(f"열·속성 이름 {part!r} 은(는) 패브릭 문장에 쓸 수 없습니다.")
++                key_prop = next((p["property"] for p in picks if p["column"] == key), key)
++
++                existing = existing_classes.get(name)
++                bound = bindings.get(name)
++                if bound and (bound.get("datasource"), bound.get("table_name")) != (ds, table):
++                    raise ValueError(
++                        f"클래스 {name} 은(는) 이미 {bound.get('datasource')}.{bound.get('table_name')} "
++                        "에 바인딩돼 있습니다. class_name 을 바꾸세요."
++                    )
++                others = [s["name"] for s in store.find_schemas_for_class(name) if s["id"] != schema_id]
++                if others:
++                    result["warnings"].append({
++                        "class": name, "code": "class_in_other_schema",
++                        "message": f"클래스 {name} 이(가) 다른 스키마({', '.join(others)})에도 있습니다 — "
++                                   "Studio 의 클래스 이름은 스키마를 넘어 하나입니다.",
++                    })
++
++                reuse = bool(node)
++                if reuse:
++                    declared = fabric.declared_properties(name)
++                    missing = [p["property"] for p in picks
++                               if declared and p["property"] not in declared and p["column"] != key]
++                    if missing:
++                        picks = [p for p in picks if p["property"] not in missing]
++                        result["warnings"].append({
++                            "class": name, "code": "missing_on_virtual_node",
++                            "message": f"이미 있는 가상 노드 {name} 에 속성 {', '.join(missing)} 이(가) 없어 "
++                                       "클래스에서 뺐습니다. 넣으려면 가상 노드를 지우고 다시 만드세요.",
++                        })
++                if not node and name in labels:
++                    # 같은 이름의 **저장** 타입. 행이 있으면 가상 노드로 바꾸는 순간 그 행이 사라진다.
++                    try:
++                        stored = fabric.count(name)
++                    except Exception as exc:  # noqa: BLE001
++                        raise ValueError(f"그래프의 {name} 타입을 확인하지 못했습니다: {exc}") from exc
++                    if stored > 0:
++                        raise ValueError(
++                            f"그래프에 같은 이름의 저장 노드 타입 {name} 이(가) 있고 인스턴스가 있습니다. "
++                            "가상 노드로 바꾸면 그 인스턴스가 사라지므로 하지 않습니다 — class_name 을 바꾸세요."
++                        )
++                    declared = fabric.declared_properties(name)
++                    clash = sorted(
++                        p["property"] for p in picks
++                        if declared.get(p["property"])
++                        and _join_breaking(declared[p["property"]], by_name[p["column"]]["type"])
++                    )
++                    if clash:
++                        result["warnings"].append({
++                            "class": name, "code": "declared_type_mismatch",
++                            "message": f"{name} 에 이미 선언된 속성 {', '.join(clash)} 의 타입이 원천 열과 "
++                                       "다릅니다. 가상 노드는 선언된 타입으로 읽으므로 이 속성으로 하는 조인이 "
++                                       "실패할 수 있습니다(예전 발행이 문자열로 선언한 경우).",
++                            "properties": {c: declared[c] for c in clash},
++                        })
++
++                plans.append({
++                    "entry": entry, "name": name, "datasource": ds, "table": table, "source": source,
++                    "key": key, "key_prop": key_prop, "picks": picks, "columns": by_name,
++                    "reuse": reuse, "existing": existing, "description": req["description"],
++                })
++                entry.update({"key": key_prop, "properties": len(picks),
++                              "virtual_node": {"label": name, "reused": reuse}})
++            except ValueError as exc:
++                entry.update({"status": "error", "error": str(exc)})
++                step("check", req["source"] or "?", "failed", error=str(exc))
++
++        # 관계의 양 끝 → 클래스
++        by_source = {p["source"]: p for p in plans}
++        bound_sources = {
++            f"{b.get('datasource')}.{b.get('table_name')}": b["class_name"]
++            for b in bindings.values() if b.get("virtual_node") or b["class_name"] in vnodes
++        }
++        node_sources = {n["source"]: label for label, n in vnodes.items()
++                        if label in existing_classes}
++
++        def owner(src: str) -> str | None:
++            if src in by_source:
++                return by_source[src]["name"]
++            return bound_sources.get(src) or node_sources.get(src)
++
++        failed_sources = {c["datasource_table"] for c in result["classes"] if c.get("status") == "error"}
++
++        # ── 2~4. 가상 노드와 클래스 ────────────────────────────────────────
++        from . import provenance
++
++        for plan in plans:
++            entry, name = plan["entry"], plan["name"]
++            created_node = False
++            try:
++                if not plan["reuse"]:
++                    if dry_run:
++                        stmt = (f"CREATE VIRTUAL NODE {name}{fabric._in} FROM {plan['source']} KEY {plan['key']} "
++                                f"PROPERTIES ({', '.join(p['column'] if p['column'] == p['property'] else p['column'] + ' AS ' + p['property'] for p in plan['picks'])})")
++                        step("declare_subtype", name, "planned")
++                        step("virtual_node", name, "planned", statement=stmt)
++                    else:
++                        # 가상 노드보다 **먼저** — 뷰가 된 뒤에는 하위 타입으로 둘 수 없다. 비어 있는
++                        # 루트 타입(예전 발행이 제약으로 만든 것)도 이때 `_Entity` 아래로 옮겨진다.
++                        try:
++                            _publish._declare_subtype(session, name)
++                            step("declare_subtype", name, "done")
++                        except Exception as exc:  # noqa: BLE001 - 노드는 만들 수 있다
++                            result["warnings"].append({
++                                "class": name, "code": "declare_subtype_failed",
++                                "message": f"{name} 을(를) _Entity 하위 타입으로 선언하지 못했습니다 — "
++                                           "이름 찾기·그래프 통계에 이 클래스가 잡히지 않습니다.",
++                                "error": str(exc)[:300],
++                            })
++                            step("declare_subtype", name, "failed", error=str(exc)[:300])
++                        stmt = fabric.create_virtual_node(
++                            name, plan["datasource"], plan["table"], plan["key"],
++                            [(p["column"], p["property"]) for p in plan["picks"]],
++                        )
++                        created_node = True
++                        vnodes[name] = {"source": plan["source"], "key": plan["key"]}
++                        step("virtual_node", name, "done", statement=stmt)
++                else:
++                    step("virtual_node", name, "reused")
++
++                properties = []
++                for p in plan["picks"]:
++                    col = plan["columns"][p["column"]]
++                    prop = {
++                        "name": p["property"],
++                        "type": p.get("type") or map_sql_type(col["type"]),
++                        "description": p.get("description") or "",
++                        "source_column": p["column"],
++                        "source_type": col["type"],
++                        "virtual": True,
++                    }
++                    if p["column"] == plan["key"]:
++                        prop["key"] = True
++                    properties.append(prop)
++                description = plan["description"] or (
++                    f"{plan['source']} 원천 표를 읽는 클래스 — 데이터 패브릭 가상 노드 "
++                    f"({humanize(plan['table'])})"
++                )
++                if dry_run:
++                    step("define_class", name, "planned")
++                else:
++                    store.add_class_to_schema(
++                        schema_id, name, description, json.dumps(properties, ensure_ascii=False),
++                    )
++                    store.upsert_class_binding(
++                        schema_id, name, datasource=plan["datasource"], table_name=plan["table"],
++                        key_columns=[plan["key"]],
++                        column_map=[{"column": p["source_column"], "property": p["name"], "type": p["type"]}
++                                    for p in properties],
++                        notes="원천 표에서 바로 올린 클래스(데이터 패브릭 가상 노드)",
++                        virtual_node=name,
++                    )
++                    try:
++                        provenance.record_class(schema_id, name, "catalog_schema", "foreign_key", plan["source"])
++                    except Exception:  # noqa: BLE001 - 출처 기록은 부가 정보다
++                        pass
++                    if note and not plan["existing"]:
++                        # 새로 만든 것만 검토 대기로 — 다시 보낸 요청이 사람이 이미 인증한
++                        # 클래스의 인증을 거두지 않게(정의가 바뀌면 add_class_to_schema 가 거둔다).
++                        store.mark_glossary_pending(schema_id, "class", name, note)
++                    step("define_class", name, "done")
++                entry["status"] = "planned" if dry_run else ("updated" if plan["existing"] else "created")
++            except Exception as exc:  # noqa: BLE001 - 이 표만 멈춘다
++                entry.update({"status": "error", "error": str(exc)[:500]})
++                step("define_class" if created_node or plan["reuse"] else "virtual_node", name, "failed",
++                     error=str(exc)[:500])
++                failed_sources.add(plan["source"])
++                if not dry_run and not plan["existing"]:
++                    # 새로 정의하던 클래스면 정의도 거둔다(바인딩 전에 실패했을 수 있다).
++                    try:
++                        store.delete_class_binding(schema_id, name)
++                        store.remove_class_from_schema(schema_id, name)
++                        result["rolled_back"].append({"class": name})
++                    except Exception:  # noqa: BLE001
++                        pass
++                if created_node:
++                    # 만든 노드만 되돌린다. 그 사이 아무것도 이 노드를 참조하지 않는다.
++                    try:
++                        stmt = fabric.drop_virtual_node(name)
++                        vnodes.pop(name, None)
++                        result["rolled_back"].append({"virtual_node": name, "statement": stmt})
++                    except Exception as drop_exc:  # noqa: BLE001
++                        result["warnings"].append({
++                            "class": name, "code": "rollback_failed",
++                            "message": f"가상 노드 {name} 을(를) 되돌리지 못했습니다 — 데이터소스 탭에서 지우세요.",
++                            "error": str(drop_exc)[:300],
++                        })
++
++        # ── 5. 가상 관계 ───────────────────────────────────────────────────
++        taken = dict(vrels)
++        for rel in rels:
++            out: dict[str, Any] = {
++                "from_table": rel["from_table"], "from_column": rel["from_column"],
++                "to_table": rel["to_table"], "to_column": rel["to_column"], "status": "pending",
++            }
++            result["relationships"].append(out)
++            target = f"{rel['from_table']}.{rel['from_column']} → {rel['to_table']}.{rel['to_column']}"
++            try:
++                for t in (rel["from_table"], rel["to_table"]):
++                    if t in failed_sources:
++                        raise ValueError(f"{t} 표를 클래스로 올리지 못해 이 관계도 만들지 않았습니다.")
++                src, dst = owner(rel["from_table"]), owner(rel["to_table"])
++                if not src or not dst:
++                    missing = rel["from_table"] if not src else rel["to_table"]
++                    raise ValueError(f"{missing} 을(를) 읽는 클래스가 이 스키마에 없습니다 — tables 에 넣으세요.")
++                for col in (rel["from_column"], rel["to_column"]):
++                    if not IDENT.match(col):
++                        raise ValueError(f"열 이름 {col!r} 은(는) 패브릭 문장에 쓸 수 없습니다.")
++                src_prop = _property_for(by_source.get(rel["from_table"]), bindings.get(src), rel["from_column"])
++                dst_prop = _property_for(by_source.get(rel["to_table"]), bindings.get(dst), rel["to_column"])
++                out.update({"from_class": src, "from_property": src_prop,
++                            "to_class": dst, "to_property": dst_prop})
++                definition = {"from": (src, src_prop), "to": (dst, dst_prop)}
++
++                same = next((n for n, d in taken.items() if d == definition), None)
++                wanted = rel["name"] or relationship_name_for(rel["from_column"], dst)
++                if not IDENT.match(wanted):
++                    raise ValueError(f"관계 이름 {wanted!r} 은(는) 패브릭 문장에 쓸 수 없습니다.")
++                if same:
++                    name = same
++                    step("virtual_relationship", name, "reused")
++                else:
++                    name = _free_name(wanted, src, taken, labels | set(vnodes))
++                    if name != wanted:
++                        out["renamed_from"] = wanted
++                    if dry_run:
++                        step("virtual_relationship", name, "planned",
++                             statement=f"CREATE VIRTUAL RELATIONSHIP {name}{fabric._in} "
++                                       f"FROM {src}({src_prop}) TO {dst}({dst_prop})")
++                    else:
++                        stmt = fabric.create_virtual_relationship(name, src, src_prop, dst, dst_prop)
++                        step("virtual_relationship", name, "done", statement=stmt)
++                    taken[name] = definition
++                out["name"] = name
++
++                description = rel["description"] or f"{target} 값으로 잇는 관계(데이터 패브릭 가상 관계)"
++                if dry_run:
++                    out["status"] = "planned"
++                    continue
++                store.add_relationship_to_schema(
++                    schema_id, name, src, dst, description,
++                    json.dumps([{
++                        "name": "join", "type": "string",
++                        "description": f"{src}.{src_prop} = {dst}.{dst_prop}",
++                    }], ensure_ascii=False),
++                )
++                try:
++                    provenance.record_relationship(
++                        schema_id, name, src, dst, "catalog_schema",
++                        "statistical" if rel.get("confidence") is not None else "foreign_key",
++                        provenance.foreign_key_ref(rel["from_table"], rel["from_column"],
++                                                   rel["to_table"], rel["to_column"]),
++                    )
++                except Exception:  # noqa: BLE001
++                    pass
++                if note and (name, src, dst) not in existing_rels:
++                    store.mark_glossary_pending(
++                        schema_id, "relationship", store.glossary_key("relationship", src, name, dst), note,
++                    )
++                out["status"] = "reused" if same else "created"
++            except Exception as exc:  # noqa: BLE001 - 이 관계만 멈춘다
++                out.update({"status": "error", "error": str(exc)[:500]})
++                step("virtual_relationship", target, "failed", error=str(exc)[:500])
++
++    # ── 6. 발행 ───────────────────────────────────────────────────────────
++    done_anything = any(c.get("status") in ("created", "updated") for c in result["classes"]) or any(
++        r.get("status") in ("created", "reused") for r in result["relationships"]
++    )
++    if publish and not dry_run and done_anything:
++        try:
++            outcome = _publish.publish(schema_id)
++            result["published"] = {
++                "status": outcome.get("status"),
++                "classes": (outcome.get("counts") or {}).get("classes"),
++                "virtual_classes": (outcome.get("counts") or {}).get("virtual_classes"),
++                "relationships": (outcome.get("counts") or {}).get("relationships"),
++                "virtual_nodes": outcome.get("virtual_nodes") or [],
++                "warnings": outcome.get("warnings") or [],
++            }
++            step("publish", schema.get("name") or schema_id, "done")
++        except Exception as exc:  # noqa: BLE001
++            result["published"] = {"status": "error", "error": str(exc)[:500]}
++            step("publish", schema.get("name") or schema_id, "failed", error=str(exc)[:500])
++
++    errors = [c for c in result["classes"] if c.get("status") == "error"] + [
++        r for r in result["relationships"] if r.get("status") == "error"
++    ]
++    if (result["published"] or {}).get("status") == "error":
++        errors.append(result["published"])
++    if errors:
++        planned_any = dry_run and len(errors) < len(reqs) + len(rels)
++        result["status"] = "partial" if (done_anything or planned_any) else "error"
++    return result
++
++
++def _key_by_name(table: str, columns: list[str]) -> str:
++    """이름만으로 고르는 키 — `id`, 또는 표 이름(단수)에 `id`·`_id` 를 붙인 열. 없으면 ''."""
++
++    lower = {c.lower(): c for c in columns}
++    base = table.lower()
++    stems = [base, singular(base)]
++    for cand in ["id", *[f"{s}{suffix}" for s in stems for suffix in ("_id", "id")]]:
++        if cand in lower:
++            return lower[cand]
++    return ""
++
++
++def _property_for(plan: dict | None, binding: dict | None, column: str) -> str:
++    """표의 열 → 그 클래스의 속성 이름(이름을 바꿨으면 바꾼 이름). 모르면 열 이름 그대로."""
++
++    if plan:
++        for p in plan["picks"]:
++            if p["column"] == column:
++                return p["property"]
++    for mapping in (binding or {}).get("column_map") or []:
++        if isinstance(mapping, dict) and mapping.get("column") == column:
++            return str(mapping.get("property") or column)
++    return column
++
++
++def _free_name(wanted: str, src: str, taken: dict[str, dict], type_names: set[str]) -> str:
++    """정의가 다른 관계·노드 타입이 쓰지 않는 이름. 엔진은 같은 이름의 가상 관계를 덮어쓴다."""
++
++    if wanted not in taken and wanted not in type_names:
++        return wanted
++    prefixed = f"{'_'.join(_words(src)).upper()}_{wanted}"
++    if prefixed not in taken and prefixed not in type_names:
++        return prefixed
++    n = 2
++    while f"{wanted}_{n}" in taken or f"{wanted}_{n}" in type_names:
++        n += 1
++    return f"{wanted}_{n}"
++
++
++# ---------------------------------------------------------------------------
++# 구축 에이전트 도구 (agent-bridge MCP 의 build 모드)
++# ---------------------------------------------------------------------------
++
++def classes_from_tables(
++    schema_name: str,
++    tables: str,
++    relationships: str = "[]",
++    publish: bool = True,
++    dry_run: bool = False,
++) -> str:
++    """Raise data-fabric source tables to ontology classes in ONE call — class definitions, virtual
++    nodes, virtual relationships and publishing, in the right order. Use this instead of hand-ordering
++    schema_create_class / schema_publish / virtual nodes when the classes ARE source tables.
++
++    Each class reads its table in place (a data fabric virtual node): `MATCH (n:Class)` returns the
++    source rows, typed as in the source (an integer key stays an integer). Nothing is copied into the
++    graph, so never batch_ingest / entity_create these classes.
++
++    Args:
++      schema_name: target schema group (exact name; create it first with schema_group_create).
++      tables: JSON array. Each item: {"datasource_table": "erp.purchase_order", "class_name"?: "PurchaseOrder",
++              "key"?: "po_id", "properties"?: ["po_id", {"column": "amount_usd", "as": "amount"}],
++              "description"?: "..."}. Defaults: class_name = singular PascalCase of the table, key = the
++              table's existing virtual node key or a column a relationship points at, properties = all columns.
++      relationships: JSON array of {"from_table": "erp.purchase_order", "from_column": "supplier_id",
++              "to_table": "erp.supplier", "to_column": "supplier_id", "name"?: "SUPPLIER"} — child column to
++              parent key. Both tables must be in `tables` or already raised in this schema.
++      publish: publish the schema afterwards (default true).
++      dry_run: check and list the statements without changing anything.
++
++    Returns JSON: status ok|partial|error, classes[] (class_name, key, status, error?), relationships[]
++    (name, from_class, to_class, status, renamed_from?), steps[] (each statement run and its outcome),
++    warnings[], published{}. Idempotent: the same request again changes nothing.
++    """
++
++    from ..agent_session.session_store import get_schema_by_name
++
++    try:
++        schema = get_schema_by_name(schema_name, exact=True) if schema_name else None
++        if not schema:
++            return json.dumps({"status": "error",
++                               "error": f"스키마 '{schema_name}'을(를) 찾을 수 없습니다. schema_group_create 로 먼저 만드세요."},
++                              ensure_ascii=False)
++        out = classes_from_tables_for_schema(
++            schema["id"], tables, relationships, publish=bool(publish), dry_run=bool(dry_run),
++        )
++        return json.dumps(out, ensure_ascii=False, default=str)
++    except FromTablesError as exc:
++        return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
++    except Exception as exc:  # pragma: no cover - passthrough error handling
++        return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/ontology_draft.py b/backend/src/modules/ontology/ontology_draft.py
+--- a/backend/src/modules/ontology/ontology_draft.py	1970-01-01 09:00:00
++++ b/backend/src/modules/ontology/ontology_draft.py	2026-11-15 07:09:32
+@@ -0,0 +1,475 @@
++"""온톨로지 초안 — 관계 제안 결과에서 클래스·관계 초안을 한 번에 만든다.
++
++데이터소스를 연결하고 「관계 제안」을 받으면 표와 그 사이의 관계가 이미 재어져 있다. 여기서
++그것을 온톨로지의 **초안**으로 옮긴다: 이력·뷰가 아닌 표마다 클래스 하나, 받아들인 제안마다
++관계 하나. 만드는 일은 `from_tables` 가 한다(클래스 정의 → 가상 노드 → 가상 관계 → 발행).
++
++초안은 **검토 대기**다 — 클래스·관계 모두 미인증이고(`certification_note` 에 사유), 설명에
++"자동 초안(…)"과 관계 제안의 신뢰도를 남긴다. 사람이 고르기 전에 무엇이 만들어질지(`plan`)를
++먼저 보여 주고, 확인을 받은 뒤에 만든다(`apply`).
++
++관계 제안 출력의 표시(이력 표 `archive_of`, 뷰 `view_of`, 접합 표, 이름을 사전으로 자른 낱말)는
++**`table_marks` 한 곳에서만** 읽고, 제안 목록은 `suggested_relationships` 에서만 읽는다. 키 이름이
++바뀌면 그 두 함수만 고친다. 표시가 하나도 없으면 모든 표가 대상이다.
++"""
++
++from __future__ import annotations
++
++from collections import Counter
++from typing import Any
++
++from .from_tables import class_name_for_table, relationship_name_for
++
++#: 관계 제안의 기본 채택 기준 — 데이터소스 탭이 처음에 골라 두는 것과 같다.
++DEFAULT_MIN_CONFIDENCE = 0.7
++
++PENDING_NOTE = "자동 초안(관계 제안) — 사람의 검토를 기다립니다."
++PENDING_NOTE_EN = "Automatic draft (relationship suggestions) — waiting for a person's review."
++
++
++def _english() -> bool:
++    """영어 모드(`STUDIO_LANG=en`) — 초안이 온톨로지에 **써 넣는** 글(스키마 이름·설명·사유)은 그
++    언어로 쓴다. 화면 문구와 달리 데이터라 화면 번역기가 바꾸지 않는다."""
++
++    from ..agent_session.skill_registry import english_mode
++
++    return english_mode()
++
++
++def pending_note() -> str:
++    """초안의 미인증 사유 — 영어 모드면 영어."""
++
++    return PENDING_NOTE_EN if _english() else PENDING_NOTE
++
++#: 표를 클래스로 만들지 않는 이유 — 화면이 이 코드로 문구를 고른다.
++SKIP_REASONS = {
++    "archive_of": "이력·사본 표",
++    "view_of": "뷰(다른 표의 일부)",
++    "not_table": "표가 아님",
++    "no_key": "키로 쓸 열이 없음",
++    "name_conflict": "같은 이름의 클래스가 이미 있음",
++    "exists": "이미 이 표를 읽는 클래스가 있음",
++    "endpoint_skipped": "양 끝 표 중 하나를 만들지 않음",
++    "below_confidence": "신뢰도가 기준보다 낮음",
++    "not_accepted": "고르지 않은 제안",
++}
++
++
++def rel_key(rel: dict) -> str:
++    """제안 하나의 키 — 데이터소스 탭과 같은 모양(`child.col>parent.col`)."""
++
++    return f"{rel.get('child_table')}.{rel.get('child_column')}>{rel.get('parent_table')}.{rel.get('parent_column')}"
++
++
++# ---------------------------------------------------------------------------
++# 관계 제안 출력의 표시 — 여기 한 곳에서만 읽는다
++# ---------------------------------------------------------------------------
++
++#: 표 항목(`tables[t]`)에서 표시를 찾을 키들. 관계 제안(묶음 A)이 정하는 이름이 이 중 하나가
++#: 아니면 여기만 고친다.
++_ARCHIVE_KEYS = ("archive_of", "archiveOf", "history_of")
++_VIEW_KEYS = ("view_of", "viewOf")
++_JUNCTION_KEYS = ("junction", "is_junction")
++_WORD_KEYS = ("name_parts", "words", "name_words", "tokens", "segments")
++
++
++def suggested_relationships(suggestions: dict) -> list[dict]:
++    """받아들인(측정을 통과한) 제안 목록 — 지금의 relinfer 출력은 `relationships`, `accepted` 도 읽는다."""
++
++    rels = suggestions.get("relationships")
++    if rels is None:
++        rels = suggestions.get("accepted")
++    return [r for r in (rels or []) if isinstance(r, dict) and r.get("child_table") and r.get("parent_table")]
++
++
++def table_marks(suggestions: dict) -> dict[str, dict]:
++    """표마다 `{kind, archive_of, view_of, junction, words}`.
++
++    읽는 곳(어느 것이든 있으면 쓴다):
++    - `tables[<표>]` — 관계 제안(relinfer)의 표 항목: `kind`("table"|"archive"|"view", **있으면 이것이
++      권위** — "table" 이 아닌 표는 클래스로 만들지 않는다), `archive_of`·`view_of`(원천 표 또는 null),
++      `junction`, `name_parts`(클래스 이름용 낱말). `extension_of` 는 읽지 않는다 — 접합 표에도 붙고,
++      클래스를 만들지 말지 정하는 표시가 아니다.
++    - 맨 위 `junctions[]`(지금의 relinfer 출력: `{table, links, suggested_name}`)
++    - 맨 위 `archives`·`views` — 목록(`[{table, of}]`·`[표]`) 또는 사전(`{표: 본 표}`)
++    - `rejected[]` 중 사유가 `archive_of`·`view_of` 인 표 단위 행(`child_table` 이 그 표, `parent_table` 이 원천)
++    """
++
++    marks: dict[str, dict] = {}
++
++    def mark(table: Any) -> dict:
++        return marks.setdefault(str(table), {"kind": None, "archive_of": None, "view_of": None,
++                                             "junction": False, "words": None})
++
++    def first(entry: dict, keys: tuple[str, ...]) -> Any:
++        for k in keys:
++            if entry.get(k) not in (None, "", False, []):
++                return entry[k]
++        return None
++
++    for table, entry in (suggestions.get("tables") or {}).items():
++        m = mark(table)
++        if not isinstance(entry, dict):
++            continue
++        archive, view = first(entry, _ARCHIVE_KEYS), first(entry, _VIEW_KEYS)
++        if archive is not None:
++            m["archive_of"] = archive if isinstance(archive, str) else True
++        if view is not None:
++            m["view_of"] = view if isinstance(view, str) else True
++        kind = entry.get("kind")
++        if isinstance(kind, str) and kind.strip():
++            m["kind"] = kind.strip().lower()
++            # 원천을 모르는 이력 표·뷰(`*_of: null`)도 빠져야 한다
++            if m["kind"] == "archive" and not m["archive_of"]:
++                m["archive_of"] = True
++            if m["kind"] == "view" and not m["view_of"]:
++                m["view_of"] = True
++        if first(entry, _JUNCTION_KEYS):
++            m["junction"] = True
++        words = first(entry, _WORD_KEYS)
++        if isinstance(words, (list, tuple)) and all(isinstance(w, str) for w in words):
++            m["words"] = list(words)
++
++    for j in suggestions.get("junctions") or []:
++        table = j.get("table") if isinstance(j, dict) else j
++        if table:
++            mark(table)["junction"] = True
++
++    for field, slot in (("archives", "archive_of"), ("views", "view_of")):
++        value = suggestions.get(field)
++        items = value.items() if isinstance(value, dict) else (
++            ((v.get("table"), v.get("of") or v.get(slot) or True) if isinstance(v, dict) else (v, True))
++            for v in (value or [])
++        )
++        for table, base in items:
++            if table:
++                mark(table)[slot] = base if isinstance(base, str) else True
++
++    # 표 단위 거절 행(`child_column: null`, parent_table = 원천 표 또는 null) — 표 항목이 없을 때만 보탠다
++    for r in suggestions.get("rejected") or []:
++        if isinstance(r, dict) and r.get("reason") in ("archive_of", "view_of") and r.get("child_table"):
++            m = mark(r["child_table"])
++            if not m[r["reason"]]:
++                m[r["reason"]] = r.get("parent_table") or True
++
++    return marks
++
++
++# ---------------------------------------------------------------------------
++# 계획
++# ---------------------------------------------------------------------------
++
++def _pascal(word: str) -> str:
++    return "".join(p[:1].upper() + p[1:].lower() for p in str(word).replace("-", "_").split("_") if p)
++
++
++def plan_draft(
++    suggestions: dict,
++    *,
++    accepted: list[str] | None = None,
++    names: dict[str, str] | None = None,
++    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
++    context: dict | None = None,
++    target_schema: str = "",
++) -> dict:
++    """무엇이 만들어질지. 그래프·SQLite 를 건드리지 않는다(`context` 로 받은 것만 본다).
++
++    `context`: `classes` {이름: {schema, source}} — 모든 스키마의 클래스와 그 원천 표,
++    `virtual_nodes` {라벨: {source, key}}, `stored` {저장 인스턴스가 있는 라벨}.
++    """
++
++    context = context or {}
++    names = names or {}
++    known = context.get("classes") or {}
++    vnodes = context.get("virtual_nodes") or {}
++    stored = set(context.get("stored") or ())
++    marks = table_marks(suggestions)
++
++    all_rels = suggested_relationships(suggestions)
++    tables = sorted(set((suggestions.get("tables") or {}).keys())
++                    | {r.get("child_table") for r in all_rels if r.get("child_table")}
++                    | {r.get("parent_table") for r in all_rels if r.get("parent_table")})
++
++    skipped_tables: list[dict] = []
++    skipped_rels: list[dict] = []
++
++    # 받아들인 제안
++    chosen = []
++    accepted_set = set(accepted) if accepted is not None else None
++    for r in all_rels:
++        key = rel_key(r)
++        if accepted_set is not None:
++            if key not in accepted_set:
++                # 사람이 고르지 않은 제안 — 계획의 「뺀 관계」에 사유와 함께 남긴다
++                skipped_rels.append({"key": key, "reason": "not_accepted",
++                                     "detail": f"{float(r.get('confidence') or 0):.2f}"})
++                continue
++        elif float(r.get("confidence") or 0) < min_confidence:
++            skipped_rels.append({"key": key, "reason": "below_confidence",
++                                 "detail": f"{float(r.get('confidence') or 0):.2f} < {min_confidence:.2f}"})
++            continue
++        chosen.append(r)
++
++    # 이력·뷰(그리고 표가 아닌 것)는 클래스로 만들지 않는다
++    excluded: dict[str, dict] = {}
++    for t in tables:
++        m = marks.get(t) or {}
++        for reason in ("archive_of", "view_of"):
++            if m.get(reason):
++                base = m[reason]
++                excluded[t] = {"table": t, "reason": reason,
++                               "detail": base if isinstance(base, str) else ""}
++                break
++        else:
++            if m.get("kind") and m["kind"] != "table":
++                excluded[t] = {"table": t, "reason": "not_table", "detail": m["kind"]}
++
++    # 표마다 키 — 받아들인 관계가 가리키는 부모 열 → 그 표의 기존 가상 노드 키 → 키 후보
++    pointed: dict[str, Counter] = {}
++    for r in chosen:
++        pointed.setdefault(r["parent_table"], Counter())[r["parent_column"]] += 1
++    node_key_by_source = {n.get("source"): n.get("key") for n in vnodes.values() if n.get("source")}
++
++    classes: list[dict] = []
++    taken_names: dict[str, str] = {}
++    for t in tables:
++        if t in excluded:
++            skipped_tables.append(excluded[t])
++            continue
++        m = marks.get(t) or {}
++        ds = t.split(".")[0]
++        name = class_name_for_table(t, m.get("words"))
++        if name in taken_names and taken_names[name] != t:
++            name = _pascal(ds) + name
++        # 키: 같은 이름으로 이 표를 이미 읽는 가상 노드의 키 → 받아들인 관계가 가리키는 부모 열
++        # → 이 표를 읽는 다른 가상 노드의 키 → 키 후보(선언됐거나 표본에서 유일한 열)
++        key = ""
++        if (vnodes.get(name) or {}).get("source") == t:
++            key = vnodes[name].get("key") or ""
++        if not key and t in pointed:
++            key = sorted(pointed[t].items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
++        key = key or node_key_by_source.get(t) or ""
++        if not key:
++            cands = ((suggestions.get("tables") or {}).get(t) or {}).get("key_candidates") or []
++            key = cands[0] if cands else ""
++        if not key:
++            skipped_tables.append({"table": t, "reason": "no_key", "junction": bool(m.get("junction")),
++                                   "detail": "선언된 키도, 표본에서 유일한 열도 없습니다"})
++            continue
++        entry = {"table": t, "class_name": name, "key": key, "junction": bool(m.get("junction"))}
++
++        same = known.get(name)
++        node = vnodes.get(name)
++        if same:
++            if same.get("source") == t and (not target_schema or same.get("schema") == target_schema):
++                # 이미 올린 표(초안을 다시 만든 경우) — 만들지 않지만 관계의 끝으로는 쓴다.
++                skipped_tables.append({"table": t, "reason": "exists", "class_name": name,
++                                       "detail": f"스키마 {same.get('schema')} 에 있음"})
++                taken_names[name] = t
++                classes.append({**entry, "create": False})
++                continue
++            skipped_tables.append({"table": t, "reason": "name_conflict", "class_name": name,
++                                   "detail": f"스키마 {same.get('schema')} 에 있음"
++                                             + (f" · {same['source']} 를 읽음" if same.get("source") else "")})
++            continue
++        if node and node.get("source") != t:
++            skipped_tables.append({"table": t, "reason": "name_conflict", "class_name": name,
++                                   "detail": f"가상 노드 {name} 이(가) {node.get('source')} 를 읽음"})
++            continue
++        if name in stored:
++            skipped_tables.append({"table": t, "reason": "name_conflict", "class_name": name,
++                                   "detail": "같은 이름의 저장 노드가 그래프에 있음"})
++            continue
++        taken_names[name] = t
++        classes.append({**entry, "create": True})
++
++    by_table = {c["table"]: c for c in classes}
++    existing_joins = {
++        (r.get("from_class"), r.get("to_class"), r.get("join"))
++        for r in (context.get("relationships") or [])
++    }
++    relationships: list[dict] = []
++    for r in chosen:
++        key = rel_key(r)
++        child, parent = by_table.get(r["child_table"]), by_table.get(r["parent_table"])
++        if not child or not parent:
++            missing = r["child_table"] if not child else r["parent_table"]
++            skipped_rels.append({"key": key, "reason": "endpoint_skipped", "detail": missing})
++            continue
++        conf = float(r.get("confidence") or 0)
++        name = (names.get(key) or r.get("suggested_name") or
++                relationship_name_for(r["child_column"], parent["class_name"]))
++        join = f"{child['class_name']}.{r['child_column']} = {parent['class_name']}.{r['parent_column']}"
++        exists = (child["class_name"], parent["class_name"], join) in existing_joins
++        relationships.append({
++            "key": key,
++            "from_table": r["child_table"], "from_column": r["child_column"],
++            "to_table": r["parent_table"], "to_column": r["parent_column"],
++            "from_class": child["class_name"], "to_class": parent["class_name"],
++            "name": name, "confidence": round(conf, 2),
++            "cardinality": r.get("cardinality") or "",
++            "create": not exists,
++        })
++
++    to_create = [c for c in classes if c.get("create")]
++    rels_to_create = [r for r in relationships if r.get("create")]
++    return {
++        "classes": classes,
++        "relationships": relationships,
++        "skipped_tables": skipped_tables,
++        "skipped_relationships": skipped_rels,
++        "counts": {
++            "classes": len(to_create),
++            "existing_classes": len(classes) - len(to_create),
++            "relationships": len(rels_to_create),
++            "existing_relationships": len(relationships) - len(rels_to_create),
++            "skipped_tables": len([s for s in skipped_tables if s["reason"] != "exists"]),
++            "skipped_relationships": len(skipped_rels),
++        },
++        "min_confidence": min_confidence if accepted is None else None,
++        "reasons": SKIP_REASONS,
++    }
++
++
++def draft_request(plan: dict) -> tuple[list[dict], list[dict]]:
++    """계획 → `from_tables` 요청(표·관계). 설명에 "자동 초안(…)"을 남긴다."""
++
++    en = _english()
++    tables = []
++    for c in plan["classes"]:
++        if not c.get("create"):
++            continue
++        if en:
++            what = "junction table · " if c.get("junction") else ""
++            description = f"Automatic draft ({what}source table {c['table']} · key {c['key']})"
++        else:
++            what = "접합 표 · " if c.get("junction") else ""
++            description = f"자동 초안({what}원천 표 {c['table']} · 키 {c['key']})"
++        tables.append({
++            "datasource_table": c["table"],
++            "class_name": c["class_name"],
++            "key": c["key"],
++            "description": description,
++        })
++    rels = []
++    for r in plan["relationships"]:
++        if not r.get("create", True):
++            continue
++        rels.append({
++            "from_table": r["from_table"], "from_column": r["from_column"],
++            "to_table": r["to_table"], "to_column": r["to_column"],
++            "name": r["name"], "confidence": r["confidence"],
++            "description": (
++                (f"Automatic draft (relationship suggestion, confidence {r['confidence']:.2f}) — " if en
++                 else f"자동 초안(관계 제안 신뢰도 {r['confidence']:.2f}) — ")
++                + f"{r['from_table']}.{r['from_column']} → {r['to_table']}.{r['to_column']}"),
++        })
++    return tables, rels
++
++
++# ---------------------------------------------------------------------------
++# 그래프·SQLite 에서 계획의 맥락을 모으고, 만든다
++# ---------------------------------------------------------------------------
++
++def gather_context(candidate_names: list[str], target_schema_id: str = "") -> dict:
++    """모든 스키마의 클래스와 그 원천, 대상 스키마의 관계(`join`), 그래프의 가상 노드,
++    저장 인스턴스가 있는 같은 이름 라벨."""
++
++    from ..agent_session.session_store import list_bindings_for_schema, list_schemas
++    from . import publish as _publish
++    from .from_tables import Fabric
++    from .tools import get_driver, session_kwargs
++
++    classes: dict[str, dict] = {}
++    relationships: list[dict] = []
++    for s in list_schemas():
++        if s["id"] == target_schema_id:
++            for r in s.get("relationships", []):
++                join = next((p.get("description") for p in r.get("properties") or []
++                             if isinstance(p, dict) and p.get("name") == "join"), "")
++                relationships.append({"from_class": r["from_class"], "to_class": r["to_class"], "join": join})
++        bound = {b["class_name"]: f"{b.get('datasource')}.{b.get('table_name')}"
++                 for b in list_bindings_for_schema(s["id"])}
++        for c in s.get("classes", []):
++            entry = {"schema": s["name"], "schema_id": s["id"], "source": bound.get(c["class_name"])}
++            # 같은 이름이 여러 스키마에 있으면 대상 스키마의 것을 본다(다시 만든 초안을 알아보려고).
++            if s["id"] == target_schema_id:
++                classes[c["class_name"]] = entry
++            else:
++                classes.setdefault(c["class_name"], entry)
++    vnodes: dict[str, dict] = {}
++    stored: set[str] = set()
++    with get_driver().session(**session_kwargs()) as session:
++        fabric = Fabric(session, _publish._graph_name())
++        vnodes = fabric.virtual_nodes() or {}
++        labels = fabric.labels()
++        for name in candidate_names:
++            if name in labels and name not in vnodes:
++                try:
++                    if fabric.count(name) > 0:
++                        stored.add(name)
++                except Exception:  # noqa: BLE001 - 모르면 만들 때 from_tables 가 다시 본다
++                    pass
++    return {"classes": classes, "relationships": relationships, "virtual_nodes": vnodes, "stored": stored}
++
++
++def draft(
++    suggestions: dict,
++    *,
++    schema_id: str = "",
++    schema_name: str = "",
++    accepted: list[str] | None = None,
++    names: dict[str, str] | None = None,
++    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
++    apply: bool = False,
++) -> dict:
++    """계획을 세우고, `apply` 면 만든다. 대상 스키마는 id 또는 이름(없으면 만들 때 새로 만든다)."""
++
++    from ..agent_session import session_store as store
++    from .from_tables import classes_from_tables_for_schema
++
++    if not isinstance(suggestions, dict) or not (suggested_relationships(suggestions)
++                                                  or suggestions.get("tables")):
++        raise ValueError("관계 제안 결과(suggestions)가 필요합니다 — 데이터소스 탭의 「관계 제안」 결과.")
++
++    target = store.get_schema(schema_id) if schema_id else None
++    if schema_id and not target:
++        raise ValueError(f"스키마 그룹을 찾을 수 없습니다: {schema_id}")
++    if not target and schema_name.strip():
++        target = store.get_schema_by_name(schema_name.strip(), exact=True)
++    datasources = suggestions.get("datasources") or sorted(
++        {t.split(".")[0] for t in (suggestions.get("tables") or {})}
++    )
++    suggested_name = (f"{' · '.join(datasources) or 'data sources'} draft" if _english()
++                      else f"{' · '.join(datasources) or '데이터소스'} 초안")
++    name = (target or {}).get("name") or schema_name.strip() or suggested_name
++
++    # 후보 이름을 먼저 계산해 그래프에서 확인할 것만 확인한다
++    first = plan_draft(suggestions, accepted=accepted, names=names, min_confidence=min_confidence,
++                       target_schema=name)
++    context = gather_context([c["class_name"] for c in first["classes"]] +
++                             [s["class_name"] for s in first["skipped_tables"] if s.get("class_name")],
++                             (target or {}).get("id") or "")
++    plan = plan_draft(suggestions, accepted=accepted, names=names, min_confidence=min_confidence,
++                      context=context, target_schema=name)
++    out = {
++        "status": "planned",
++        "target": {"schema_id": (target or {}).get("id") or "", "schema_name": name, "exists": bool(target)},
++        "suggested_schema_name": suggested_name,
++        "schemas": [{"id": s["id"], "name": s["name"]} for s in store.list_schemas()],
++        **plan,
++    }
++    if not apply:
++        return out
++    if not plan["counts"]["classes"] and not plan["counts"]["relationships"]:
++        out["status"] = "nothing"
++        return out
++    if not target:
++        target = store.create_schema(name, "Ontology draft made from relationship suggestions — pending review"
++                                     if _english() else "관계 제안에서 만든 온톨로지 초안 — 검토 대기")
++        out["target"].update({"schema_id": target["id"], "exists": True})
++    tables, rels = draft_request(plan)
++    result = classes_from_tables_for_schema(target["id"], tables, rels, publish=True, pending=pending_note())
++    out["status"] = result["status"]
++    out["result"] = result
++    return out
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+--- a/backend/src/modules/ontology/publish.py	2026-11-15 03:46:29
++++ b/backend/src/modules/ontology/publish.py	2026-11-15 03:46:29
+@@ -70,7 +70,10 @@
+ #: (constitution — "한글 클래스명을 식별자로 변환할 때 `가-힣` 를 보존한다").
+ _LABEL_PATTERN = re.compile(r"^[A-Za-z_가-힣][A-Za-z0-9_가-힣]*$")
+ 
++#: 패브릭 문장에 그대로 들어가는 이름(그래프·가상 노드). 엔진 규칙대로 ASCII 식별자만.
++_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ 
++
+ class PublishError(RuntimeError):
+     """발행을 진행할 수 없다. 부분 적용 대신 멈춘다."""
+ 
+@@ -168,12 +171,16 @@
+     return json.dumps(value or [], ensure_ascii=False)
+ 
+ 
+-def _key_property(binding: dict | None, cls: dict) -> str | None:
++def _key_property(binding: dict | None, cls: dict, virtual_key: str | None = None) -> str | None:
+     """제약을 걸 속성 하나를 고른다.
+ 
+     복합키를 Community 에디션에서 UNIQUE 로 거는 것은 가능하지만, 목적이 '라벨을 그래프
+     스키마에 등재하는 것'이므로 대표 키 하나면 충분하다. 키가 없으면 제약을 만들지 않고
+     인덱스로 대신한다.
++
++    순서: 바인딩의 키 → 클래스의 `key_columns` → `key: true` 로 표시한 속성 → (가상 클래스면)
++    가상 노드의 키 → 첫 속성. **가상 클래스는 첫 속성으로 떨어지지 않는다** — 그 값은 원천이
++    정하는 정체성이 아니고, 가상 노드에는 어차피 제약을 걸지 않는다(원천이 키를 보장한다).
+     """
+ 
+     if binding:
+@@ -184,11 +191,27 @@
+     if keys:
+         return str(keys[0])
+     for prop in cls.get("properties") or []:
++        if isinstance(prop, dict) and prop.get("key") and prop.get("name"):
++            return str(prop["name"])
++    if virtual_key or (cls.get("binding_kind") or "materialized") == "virtual":
++        return str(virtual_key) if virtual_key else None
++    for prop in cls.get("properties") or []:
+         if isinstance(prop, dict) and prop.get("name"):
+             return str(prop["name"])
+     return None
+ 
+ 
++def _property_type(cls: dict, name: str | None) -> str:
++    """클래스 정의에 적힌 속성 타입(string|integer|float|boolean|date|list). 모르면 ''."""
++
++    if not name:
++        return ""
++    for prop in cls.get("properties") or []:
++        if isinstance(prop, dict) and prop.get("name") == name:
++            return str(prop.get("type") or "").strip().lower()
++    return ""
++
++
+ def _collect(schema_id: str) -> dict:
+     """발행 대상을 SQLite 에서 모은다.
+ 
+@@ -236,6 +259,7 @@
+     for cls in schema.get("classes", []):
+         name = _validate_label(cls["class_name"], "클래스")
+         binding = bindings.get(name)
++        key = _key_property(binding, cls)
+         classes.append({
+             "class_name": name,
+             "binding_kind": cls.get("binding_kind") or "materialized",
+@@ -245,7 +269,10 @@
+             "certified": bool(cls.get("certified")),
+             "action_count": len(actions.get(name, [])),
+             "constraint": _constraint_name(name),
+-            "key_property": _key_property(binding, cls),
++            "key_property": key,
++            # 키 속성의 선언 타입 — 엔진이 키 열을 그 타입으로 선언하게 한다(정수 키는 정수).
++            "key_type": _property_type(cls, key),
++            "virtual_node": (binding or {}).get("virtual_node") or "",
+             "source": (
+                 f"{binding['datasource']}.{binding.get('source_schema') or ''}."
+                 f"{binding.get('table_name') or ''}"
+@@ -439,7 +466,7 @@
+             "    b.table_name = $table_name, b.extra_tables = $extra_tables, "
+             "    b.key_columns = $key_columns, b.column_map = $column_map, "
+             "    b.base_conditions = $base_conditions, b.label_property = $label_property, "
+-            "    b.default_limit = $default_limit "
++            "    b.default_limit = $default_limit, b.virtual_node = $virtual_node "
+             "CREATE (c)-[:HAS_BINDING]->(b)",
+             {
+                 "schema_id": schema_id,
+@@ -453,6 +480,9 @@
+                 "base_conditions": _json(binding.get("base_conditions")),
+                 "label_property": binding.get("label_property") or "",
+                 "default_limit": int(binding.get("default_limit") or 100),
++                # 데이터 패브릭 가상 노드를 통해 읽는 바인딩이면 그 라벨 — 리더가 "원천에서
++                # 읽는다(Cypher)"를 알린다. 발행 형식 1 에 덧붙는 선택 칸이라 형식 버전은 그대로.
++                "virtual_node": binding.get("virtual_node") or "",
+             },
+         )
+ 
+@@ -510,11 +540,47 @@
+         )
+ 
+ 
+-#: 서브타입을 선언하기 위해 잠깐 만들었다 지우는 노드의 표식.
+-_DECLARE_MARKER = "__ontology_publish_declare"
++#: 임시 노드로 키 열의 타입을 정해 둘 때 쓰는 값. 실제 키와 겹치지 않을 값이고, 노드는 곧바로
++#: 지운다. 문자열·날짜 키는 값이 필요 없다(엔진이 제약을 걸 때 문자열로 선언한다).
++_KEY_TYPE_SAMPLES: dict[str, Any] = {
++    "integer": -4611686018427387863,
++    "float": -1.2345678901234567e300,
++}
+ 
+ 
+-def _declare_subtype(session, label: str) -> None:
++def _graph_name() -> str | None:
++    """Studio 가 온톨로지를 만드는 그래프(`NEO4J_DATABASE`). 비면 세션의 기본 그래프."""
++
++    from ...shared.kernel.settings import get_settings
++
++    name = (get_settings().neo4j_database or "").strip()
++    return name if _IDENT.match(name) else None
++
++
++def fabric_virtual_nodes(session) -> dict[str, dict] | None:
++    """이 그래프의 데이터 패브릭 가상 노드 — 라벨 → {source, key}.
++
++    Ontological 의 패브릭 문장(`SHOW VIRTUAL NODES`)이다. 그 문장이 없는 저장소(Neo4j)에서는
++    `None` — 호출부는 "가상 노드가 없다"로 읽는다. 원천에 SQL 을 보내지 않는다(계층 규칙).
++    """
++
++    graph = _graph_name()
++    try:
++        rows = list(session.run(f"SHOW VIRTUAL NODES IN {graph}" if graph else "SHOW VIRTUAL NODES"))
++    except Exception:  # noqa: BLE001 - 패브릭이 없는 백엔드
++        return None
++    out: dict[str, dict] = {}
++    for row in rows:
++        try:
++            label = row["node"]
++        except (KeyError, TypeError):
++            continue
++        if label:
++            out[str(label)] = {"source": str(row.get("source") or ""), "key": str(row.get("key") or "")}
++    return out
++
++
++def _declare_subtype(session, label: str, key: str | None = None, key_type: str = "") -> None:
+     """클래스를 `_Entity` 의 **하위 타입**으로 선언한다.
+ 
+     Neo4j 는 라벨을 자유로운 집합으로 보지만 ontological-db 에는 **진짜 타입 시스템**이
+@@ -530,67 +596,247 @@
+     그래서 제약보다 **먼저** 노드를 하나 만들었다 지운다. 남는 것은 타입 선언뿐이고 인스턴스
+     수는 0으로 돌아온다. Neo4j 에서는 만들었다 지우는 무해한 왕복이고(라벨은 곧이어 만드는
+     제약이 등재한다), 양쪽에서 같은 Cypher 가 돈다 — 저장소 분기가 아니다 (원칙 0).
++
++    표식 속성은 두지 않는다. 예전 표식 `__ontology_publish_declare` 는 ontological-db 의 예약어
++    (`__` 로 시작)라 이 왕복이 **늘 조용히 실패**했고, 예약어가 아닌 이름으로 바꾸면 그 이름이
++    모든 클래스의 속성으로 선언돼 스키마(apoc.meta.schema)에 드러난다. 대신 만든 노드를 그
++    `elementId` 로 정확히 지운다.
++
++    `key`·`key_type` 을 주면 임시 노드가 그 키를 그 타입의 값으로 지닌다 — 엔진이 키 열을
++    **선언 타입대로** 만들게 하려는 것이다. 제약이 먼저 키 열을 만들면 문자열 열이 되고, 정수
++    키를 가진 가상 노드와의 조인이 `integer = text` 로 실패한다. 실패하면 예외를 올린다 —
++    삼키지 않고 호출부가 발행 결과에 경고로 싣는다.
+     """
+ 
+-    session.run(f"CREATE (n:_Entity:`{label}` {{{_DECLARE_MARKER}: true}})")
+-    session.run(f"MATCH (n:_Entity:`{label}` {{{_DECLARE_MARKER}: true}}) DELETE n")
++    sample = _KEY_TYPE_SAMPLES.get((key_type or "").lower()) if key else None
++    if sample is not None and not _LABEL_PATTERN.match(str(key)):
++        sample = None
++    props = f" {{`{key}`: $sample}}" if sample is not None else ""
++    rows = list(session.run(
++        f"CREATE (n:_Entity:`{label}`{props}) RETURN elementId(n) AS eid",
++        {"sample": sample} if sample is not None else {},
++    ))
++    eid = None
++    if rows:
++        try:
++            eid = rows[0]["eid"]
++        except (KeyError, TypeError, IndexError):
++            eid = None
++    if eid is None:
++        raise PublishError(f"'{label}' 의 하위 타입 선언에서 임시 노드의 id 를 받지 못했습니다.")
++    list(session.run(f"MATCH (n:_Entity:`{label}`) WHERE elementId(n) = $eid DELETE n", {"eid": eid}))
+ 
+ 
+-def _project_native_schema(session, planned: list[dict]) -> list[str]:
++def _project_native_schema(
++    session, planned: list[dict], virtual: dict[str, dict] | None = None,
++    warnings: list[dict] | None = None,
++) -> list[str]:
+     """클래스를 그래프 자체의 스키마에 등재한다.
+ 
+-    가상 클래스는 인스턴스가 0건이라 데이터에서 유추되지 않는다. 제약을 선언하면 노드 없이도
+-    `db.labels()` 에 나타난다 — `docs/graph-schema-contract.md` 의 실측.
++    materialized 클래스: `_Entity` 하위 타입 선언(키 타입 포함) → 키 제약.
++    가상 바인딩 클래스: 하위 타입 선언만 한다 — **엔진 제약·인덱스를 만들지 않는다.** 원천이
++    키를 보장하고, 가상 노드는 원천 표 위의 뷰라 그 위에 인덱스를 만들 수 없다(같은 이름의
++    가상 노드가 있을 때 발행이 `cannot create index on relation` 으로 실패하던 원인).
++    이미 가상 노드인 라벨은 선언도 건너뛴다 — 뷰에는 임시 노드를 쓸 수 없다. 가상 노드를
++    만들기 **전에** 선언해 두면(`from_tables` 가 그렇게 한다) 그 노드가 `_Entity` 하위 타입이 된다.
++
++    실패는 삼키지 않는다 — `warnings` 에 클래스·사유·원문을 싣고 다음 클래스로 넘어간다.
+     """
+ 
++    virtual = virtual or {}
++    warnings = warnings if warnings is not None else []
+     created: list[str] = []
+     for entry in planned:
+         label = entry["class_name"]
++        is_virtual = (entry.get("binding_kind") or "materialized") == "virtual"
++        if label in virtual:
++            continue
+ 
+         # 제약보다 먼저. 순서가 뒤집히면 ontological-db 에서 이 클래스는 인스턴스를
+         # 영원히 갖지 못한다 (위 `_declare_subtype` 참조).
++        key = entry.get("key_property")
+         try:
+-            _declare_subtype(session, label)
+-        except Exception:  # noqa: BLE001 - 선언이 안 돼도 제약은 걸어 본다
+-            pass
++            if is_virtual:
++                _declare_subtype(session, label)
++            else:
++                _declare_subtype(session, label, key, entry.get("key_type") or "")
++        except Exception as exc:  # noqa: BLE001 - 선언이 안 돼도 제약은 걸어 본다
++            warnings.append({
++                "class": label,
++                "code": "declare_subtype_failed",
++                "message": f"'{label}' 을(를) _Entity 하위 타입으로 선언하지 못했습니다 — "
++                           "이 클래스의 노드는 _Entity 로 찾는 조회(이름 찾기·그래프 통계)에 잡히지 않습니다.",
++                "error": str(exc)[:400],
++            })
+ 
+-        key = entry.get("key_property")
++        if is_virtual:
++            continue
+         if not key or not _LABEL_PATTERN.match(str(key)):
+             # 키로 쓸 속성이 없으면 제약을 건너뛴다. materialized 클래스는 인스턴스가
+             # 있으면 어차피 라벨이 보이고, 없으면 보일 것도 없다.
+             continue
+         name = entry["constraint"]
+-        session.run(
+-            f"CREATE CONSTRAINT {name} IF NOT EXISTS "
+-            f"FOR (n:`{label}`) REQUIRE n.`{key}` IS UNIQUE"
+-        )
++        try:
++            # 결과를 여기서 다 읽는다 — 드라이버가 오류를 다음 문장에서야 올리면 엉뚱한
++            # 클래스의 실패로 보인다.
++            list(session.run(
++                f"CREATE CONSTRAINT {name} IF NOT EXISTS "
++                f"FOR (n:`{label}`) REQUIRE n.`{key}` IS UNIQUE"
++            ))
++        except Exception as exc:  # noqa: BLE001 - 한 클래스의 제약 실패로 발행 전체를 멈추지 않는다
++            warnings.append({
++                "class": label,
++                "code": "constraint_failed",
++                "message": f"'{label}.{key}' 에 유일 제약을 걸지 못했습니다.",
++                "error": str(exc)[:400],
++            })
++            continue
+         created.append(name)
+     return created
+ 
+ 
+-def _drop_stale_constraints(session, keep: set[str]) -> list[str]:
+-    """이전 발행이 남긴, 이번에 쓰이지 않는 제약을 지운다.
++def _drop_stale_constraints(
++    session, keep: set[str], owned: set[str] | frozenset = frozenset(),
++    shared: set[str] | frozenset | None = frozenset(),
++) -> list[str]:
++    """이전 발행이 남긴, 이번에 쓰이지 않는 제약을 지운다 — **이 스키마의 것만.**
+ 
+-    목록을 읽을 수 없는 백엔드에서는 아무것도 지우지 않는다. 남는 것이 있을 수는 있어도,
+-    무엇을 지우는지 모르는 채 지우는 것보다 낫다 (constitution IV).
++    `owned` 는 이 스키마가 발행했던 클래스와 지금 가진 클래스, `shared` 는 다른 스키마가
++    발행해 둔 클래스다. 제약 이름은 클래스 이름에서만 나오므로(`_constraint_name`) 같은
++    클래스를 다른 스키마도 쓰고 있으면 그 제약은 남긴다. 예전에는 접두 `ont_pub_` 만 보고
++    지워서, 한 스키마를 발행하면 다른 스키마의 제약이 모두 사라졌다.
++
++    목록을 읽을 수 없는 백엔드에서는 아무것도 지우지 않는다. 다른 스키마의 클래스를 읽지
++    못했을 때(`shared is None`)도 마찬가지다. 남는 것이 있을 수는 있어도, 무엇을 지우는지
++    모르는 채 지우는 것보다 낫다 (constitution IV).
+     """
+ 
+     existing = _existing_constraints(session)
+-    if existing is None:
++    if existing is None or shared is None:
+         return []
+ 
+     dropped = []
+-    for name in existing:
+-        if name not in keep:
+-            session.run(f"DROP CONSTRAINT {name} IF EXISTS")
+-            dropped.append(name)
++    for name, label in existing.items():
++        if name in keep or label not in owned or label in shared:
++            continue
++        session.run(f"DROP CONSTRAINT {name} IF EXISTS")
++        dropped.append(name)
+     return dropped
+ 
+ 
++def _class_names_in_registry(session, schema_id: str, own: bool) -> set[str] | None:
++    """발행 레지스트리에 있는 클래스 이름 — 이 스키마(`own`) 또는 다른 스키마들. 못 읽으면 None."""
++
++    where = "m.schema_id = $schema_id" if own else "m.schema_id <> $schema_id"
++    try:
++        rows = list(session.run(
++            f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL}) WHERE {where} "
++            "RETURN DISTINCT c.class_name AS class_name",
++            {"schema_id": schema_id},
++        ))
++    except Exception:  # noqa: BLE001
++        return None
++    names = set()
++    for row in rows:
++        try:
++            value = row["class_name"]
++        except (KeyError, TypeError):
++            continue
++        if value:
++            names.add(str(value))
++    return names
++
++
++def _adopt_virtual_nodes(schema_id: str, collected: dict, planned: dict,
++                         virtual: dict[str, dict], warnings: list[dict]) -> list[str]:
++    """그래프에 **같은 이름의 가상 노드**가 있는 클래스를 가상 클래스로 기록한다.
++
++    그런 클래스의 노드는 원천 표를 그 자리에서 읽는다. materialized 로 남겨 두면 에이전트가
++    "원천을 조회하지 않았다"고 잘못 설명한다. 기록은 기존 경로 그대로다 — 바인딩이 없으면
++    가상 노드의 원천·키로 바인딩을 만들고(`upsert_class_binding` 이 `binding_kind` 를
++    virtual 로 바꾼다), 바인딩이 있으면 `set_class_binding_kind`. 돌려주는 것은 바꾼 클래스.
++    """
++
++    from ..agent_session.session_store import (
++        get_class_binding,
++        set_class_binding_kind,
++        upsert_class_binding,
++    )
++
++    adopted: list[str] = []
++    planned_by_name = {c["class_name"]: c for c in planned.get("classes", [])}
++    for cls in collected["schema"].get("classes", []):
++        name = cls["class_name"]
++        node = virtual.get(name)
++        if not node:
++            continue
++        binding = collected["bindings"].get(name)
++        source = node.get("source") or ""
++        ds, _, table = source.partition(".")
++        changed = False
++        if binding is None:
++            binding = upsert_class_binding(
++                schema_id, name, datasource=ds, table_name=table,
++                key_columns=[node["key"]] if node.get("key") else [],
++                notes="발행이 그래프에서 같은 이름의 가상 노드를 찾아 기록한 바인딩",
++                virtual_node=name,
++            )
++            changed = True
++        elif not binding.get("virtual_node"):
++            if (binding.get("datasource"), binding.get("table_name")) == (ds, table):
++                binding = upsert_class_binding(
++                    schema_id, name, datasource=binding["datasource"],
++                    table_name=binding["table_name"],
++                    source_schema=binding.get("source_schema") or "",
++                    extra_tables=binding.get("extra_tables"),
++                    key_columns=binding.get("key_columns") or ([node["key"]] if node.get("key") else []),
++                    column_map=binding.get("column_map"),
++                    base_conditions=binding.get("base_conditions"),
++                    label_property=binding.get("label_property") or "",
++                    default_limit=binding.get("default_limit") or 100,
++                    notes=binding.get("notes") or "",
++                    virtual_node=name,
++                )
++                changed = True
++            else:
++                warnings.append({
++                    "class": name,
++                    "code": "virtual_node_source_mismatch",
++                    "message": f"그래프의 가상 노드 '{name}' 은(는) {source} 를 읽는데, 클래스 바인딩은 "
++                               f"{binding.get('datasource')}.{binding.get('table_name')} 입니다. "
++                               "질의는 가상 노드(원천 표 " + source + ")를 읽습니다.",
++                })
++        if (cls.get("binding_kind") or "materialized") != "virtual":
++            set_class_binding_kind(schema_id, name, "virtual")
++            changed = True
++        binding = get_class_binding(schema_id, name) or binding
++        collected["bindings"][name] = binding
++        cls["binding_kind"] = "virtual"
++        entry = planned_by_name.get(name)
++        if entry is not None:
++            entry.update({
++                "binding_kind": "virtual",
++                "has_binding": True,
++                "virtual_node": name,
++                "key_property": _key_property(binding, cls, node.get("key")),
++                "source": f"{binding.get('datasource')}.{binding.get('source_schema') or ''}."
++                          f"{binding.get('table_name') or ''}",
++            })
++        if changed:
++            adopted.append(name)
++    if adopted:
++        counts = planned.get("counts") or {}
++        counts["virtual_classes"] = sum(
++            1 for c in planned.get("classes", []) if c.get("binding_kind") == "virtual"
++        )
++    return adopted
++
++
+ def publish(schema_id: str, dry_run: bool = False) -> dict:
+     """스키마 그룹을 그래프에 발행한다.
+ 
+     멱등이다 — 같은 그룹을 다시 발행하면 결과 상태가 같다 (spec 009 FR-018).
++    결과의 `warnings` 는 발행은 됐지만 한 클래스에서 막힌 것(하위 타입 선언·제약)이다.
+     """
+ 
+     planned = plan(schema_id)
+@@ -599,7 +845,14 @@
+ 
+     collected = _collect(schema_id)
+     driver = get_driver()
++    warnings: list[dict] = []
+     with driver.session(**session_kwargs()) as session:
++        virtual = fabric_virtual_nodes(session) or {}
++        adopted = _adopt_virtual_nodes(schema_id, collected, planned, virtual, warnings)
++        # 레지스트리를 다시 쓰기 **전에** — 이 스키마가 예전에 발행한 클래스를 알아야
++        # 그 클래스의 제약만 정리할 수 있다.
++        previous = _class_names_in_registry(session, schema_id, own=True) or set()
++        shared = _class_names_in_registry(session, schema_id, own=False)
+         _write_registry(
+             session,
+             collected["schema"],
+@@ -607,8 +860,9 @@
+             collected["behaviors"],
+             collected.get("actions"),
+         )
+-        created = _project_native_schema(session, planned["classes"])
+-        dropped = _drop_stale_constraints(session, set(created))
++        created = _project_native_schema(session, planned["classes"], virtual, warnings)
++        owned = previous | {c["class_name"] for c in planned["classes"]}
++        dropped = _drop_stale_constraints(session, set(created), owned, shared)
+ 
+     # kinetic-action 에 카탈로그를 다시 읽으라고 알린다. **실패해도 발행은 성공이다** —
+     # 실행기는 주기적으로도 다시 읽는다. 액션이 0개가 된 경우도 알려야 지운 것이 반영된다.
+@@ -620,6 +874,10 @@
+         **planned,
+         "constraints_created": created,
+         "constraints_dropped": dropped,
++        # 같은 이름의 가상 노드가 있어 원천에서 읽는 클래스 — 저장 구조를 만들지 않았다.
++        "virtual_nodes": sorted(c["class_name"] for c in planned["classes"] if c["class_name"] in virtual),
++        "adopted_virtual": adopted,
++        "warnings": warnings,
+         "kinetic_refresh": refresh_catalog_quietly(),
+     }
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+--- a/backend/src/modules/ontology/tools.py	2026-11-15 03:46:29
++++ b/backend/src/modules/ontology/tools.py	2026-11-15 03:46:29
+@@ -325,12 +325,39 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++def _is_virtual_node_class(name: str) -> bool:
++    """클래스가 데이터 패브릭 가상 노드로 읽히는가 — 바인딩의 `virtual_node`, 아니면 그래프의 가상 노드."""
++
++    from ..agent_session.session_store import find_binding_for_class
++
++    binding = find_binding_for_class(name)
++    if binding and binding.get("virtual_node"):
++        return True
++    try:
++        from .publish import fabric_virtual_nodes
++
++        with get_driver().session(**session_kwargs()) as session:
++            return name in (fabric_virtual_nodes(session) or {})
++    except Exception:  # noqa: BLE001 - 모르면 예전처럼 인스턴스를 지운다
++        return False
++
++
+ def schema_delete_class(name: str) -> str:
+     """Delete an ontology class from SQLite and its entity instances from Neo4j."""
+ 
+     from ..agent_session.session_store import remove_class_from_all_schemas
+ 
+     try:
++        # 데이터 패브릭 가상 노드 위 클래스: 그 "인스턴스"는 원천 표의 행이라 지우지 않는다(지울 수도
++        # 없다 — 뷰다). 가상 노드는 데이터소스 탭에서 따로 지운다.
++        if _is_virtual_node_class(name):
++            remove_class_from_all_schemas(name)
++            return json.dumps(
++                {"status": "ok", "deleted": name, "entities_deleted": 0, "virtual_node_kept": name,
++                 "note": "가상 노드 위 클래스입니다 — 원천 행은 그대로이고, 가상 노드는 데이터소스 탭에서 지웁니다."},
++                ensure_ascii=False,
++            )
++
+         # Delete entity instances from Neo4j
+         count_rows = _run_readonly_query(
+             f"MATCH (n:_Entity:{name}) RETURN count(n) AS cnt",
+@@ -371,7 +398,7 @@
+     the SQL template never travels with the schema.
+     """
+ 
+-    return {
++    out = {
+         "datasource": binding.get("datasource", ""),
+         "schema": binding.get("source_schema", ""),
+         "table": binding.get("table_name", ""),
+@@ -379,8 +406,30 @@
+         "base_conditions": binding.get("base_conditions", []),
+         "label_property": binding.get("label_property", ""),
+     }
++    if binding.get("virtual_node"):
++        out["virtual_node"] = binding["virtual_node"]
++    return out
+ 
+ 
++#: 데이터 패브릭 가상 노드 위 클래스를 에이전트에게 설명하는 한 줄. 스키마(`schema_get`)와
++#: 발행된 스키마 지도(`graph://schema`)가 같은 말을 한다.
++VIRTUAL_NODE_READS = (
++    "원천에서 읽는다: 이 클래스의 노드는 데이터 패브릭 가상 노드라, Cypher 로 MATCH 하면 "
++    "원천 표({source})를 그 자리에서 읽는다. 그래프에 복사본(적재된 인스턴스)은 없고, 결과는 "
++    "조회하는 순간의 원천 값이다."
++)
++
++
++def virtual_node_reads(binding: dict) -> str:
++    """가상 노드 바인딩의 설명 — `VIRTUAL_NODE_READS` 에 원천 표 이름을 채운다."""
++
++    source = ".".join(
++        part for part in (binding.get("datasource") or "", binding.get("table_name") or binding.get("table") or "")
++        if part
++    )
++    return VIRTUAL_NODE_READS.format(source=source or "?")
++
++
+ def _public_behavior(behavior: dict) -> dict:
+     """Summarize a behavior WITHOUT its SQL/Cypher template.
+ 
+@@ -460,6 +509,8 @@
+                 if binding:
+                     entry["binding_kind"] = "virtual"
+                     entry["binding"] = _public_binding(binding)
++                    if binding.get("virtual_node"):
++                        entry["reads"] = virtual_node_reads(binding)
+                     entry["behaviors"] = [
+                         _public_behavior(behavior) for behavior in behaviors.get(name, [])
+                     ]
+@@ -830,19 +881,38 @@
+     return {row["id"] for row in rows}
+ 
+ 
++def _virtual_node_labels() -> list[str]:
++    """데이터 패브릭 가상 노드로 읽는 클래스 이름(바인딩의 `virtual_node`). 못 읽으면 빈 목록."""
++
++    try:
++        from ..agent_session.session_store import list_all_bindings
++
++        return sorted({b["virtual_node"] for b in list_all_bindings() if b.get("virtual_node")})
++    except Exception:  # pragma: no cover - 임베딩을 막지 않는다
++        return []
++
++
+ def _embed_entity_nodes(batch_size: int = 20) -> int:
+     """Embed all _Entity nodes that don't have an embedding yet."""
+ 
+     from .embedding import embed_texts, node_text_for_embedding
+ 
+-    # Get nodes without embeddings
+-    rows = _run_query("""
++    # Get nodes without embeddings. 데이터 패브릭 가상 노드 위 클래스도 `_Entity` 하위 타입이지만
++    # 원천 표를 읽는 뷰라 임베딩을 쓸 수 없다 — 빼지 않으면 매번 원천 행을 임베딩하고 쓰기에 실패한다.
++    virtual_labels = _virtual_node_labels()
++    rows = _run_query(
++        """
+         MATCH (n:_Entity) WHERE n.embedding IS NULL
++        """
++        + ("AND NOT any(l IN labels(n) WHERE l IN $virtual) " if virtual_labels else "")
++        + """
+         RETURN elementId(n) AS eid,
+                n.name AS name, n.title AS title,
+                substring(toString(n.content), 0, 1500) AS content
+         LIMIT 500
+-    """)
++    """,
++        {"virtual": virtual_labels} if virtual_labels else None,
++    )
+     if not rows:
+         return 0
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-15 03:46:29
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-15 03:46:29
+@@ -153,7 +153,9 @@
+             "relationships": len(relationships),
+         },
+         "usage": "데이터성 질문은 ontology_get_datasource_schema(class_name) 로 그 클래스의 "
+-                 "컬럼을 먼저 확인한 뒤 ontology_query_datasource_sql 로 집계하세요.",
++                 "컬럼을 먼저 확인한 뒤 ontology_query_datasource_sql 로 집계하세요. "
++                 "`reads` 가 있는 클래스(데이터 패브릭 가상 노드)는 ontology_graph_cypher 로 "
++                 "MATCH 하면 원천을 그 자리에서 읽습니다.",
+     }
+ 
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+--- a/backend/src/modules/ontology_runtime/answerability.py	2026-11-15 03:46:29
++++ b/backend/src/modules/ontology_runtime/answerability.py	2026-11-15 03:46:29
+@@ -644,6 +644,9 @@
+         classes[name] = {
+             "schema": schema,
+             "binding_kind": str(cls.get("binding_kind") or "materialized"),
++            # 데이터 패브릭 가상 노드 위 클래스는 가상이어도 그래프 조회가 원천 행을 읽는다 —
++            # 빈 결과는 "확인 못 함"이 아니라 "없다"이다.
++            "reads_source": bool(cls.get("virtual_node")),
+             "identity": identity,
+             "probe_props": [p for p in probe_props if _NAME_PATTERN.match(p)][:12],
+             "key": next((p["name"] for p in props if p["key"]), identity[0] if identity else ""),
+@@ -1118,7 +1121,7 @@
+             if not done or not isinstance(rows, list):
+                 conclusive = False
+                 continue
+-            if not rows and info["binding_kind"] == "virtual":
++            if not rows and info["binding_kind"] == "virtual" and not info.get("reads_source"):
+                 conclusive = False
+             for row in rows:
+                 if isinstance(row, dict):
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+--- a/backend/src/modules/ontology_runtime/graph_schema.py	2026-11-15 03:46:29
++++ b/backend/src/modules/ontology_runtime/graph_schema.py	2026-11-15 03:46:29
+@@ -25,7 +25,7 @@
+     MODEL_LABEL,
+     RELATIONSHIP_LABEL,
+ )
+-from ..ontology.tools import get_driver, session_kwargs
++from ..ontology.tools import get_driver, session_kwargs, virtual_node_reads
+ 
+ # `publish` 에서 가져오는 것은 **라벨 상수와 형식 버전뿐**이다. 그 모듈이 SQLite 를 읽는
+ # 함수를 갖고 있지만 여기서는 부르지 않는다 — 이름을 두 벌로 만들면 발행과 조회가 조용히
+@@ -323,7 +323,7 @@
+         "       c.properties AS properties, c.synonyms AS synonyms, c.certified AS certified, "
+         "       b.datasource AS datasource, b.source_schema AS source_schema, "
+         "       b.table_name AS table_name, b.key_columns AS key_columns, "
+-        "       count(h) AS behavior_count "
++        "       b.virtual_node AS virtual_node, count(h) AS behavior_count "
+         "ORDER BY c.class_name",
+         {"schema_name": schema_name},
+     )
+@@ -368,6 +368,14 @@
+                 "table": row.get("table_name") or "",
+             }
+             entry["key_columns"] = _loads(row.get("key_columns"), [])
++            if row.get("virtual_node"):
++                # 데이터 패브릭 가상 노드 위 클래스 — 노드가 0건인 예전 가상 클래스와 달리
++                # Cypher 로 MATCH 하면 원천을 그 자리에서 읽는다. 에이전트가 "원천을 조회하지
++                # 않았다"고 잘못 설명하지 않도록 그 사실을 지도에 싣는다.
++                entry["source"]["virtual_node"] = row.get("virtual_node")
++                entry["reads"] = virtual_node_reads(
++                    {"datasource": row.get("datasource"), "table_name": row.get("table_name")}
++                )
+         classes.append(entry)
+ 
+     # 스키마 API 에는 있는데 레지스트리에 없는 클래스 — 발행이 반쯤 적용됐거나 레지스트리가
+@@ -727,6 +735,7 @@
+         "       c.description AS description, c.binding_kind AS binding_kind, "
+         "       c.properties AS properties, b.column_map AS column_map, "
+         "       b.key_columns AS key_columns, b.label_property AS label_property, "
++        "       b.virtual_node AS virtual_node, "
+         "       c.synonyms AS synonyms, c.certified AS certified, c.certified_by AS certified_by",
+         params,
+     )
+@@ -786,6 +795,8 @@
+                 "column_map": _loads(row.get("column_map"), []),
+                 "key_columns": _loads(row.get("key_columns"), []),
+                 "label_property": row.get("label_property") or "",
++                # 데이터 패브릭 가상 노드로 읽는 클래스 — 그래프 조회가 원천을 그대로 읽는다.
++                "virtual_node": row.get("virtual_node") or "",
+                 "behaviors": by_class.get((row.get("schema_name"), row.get("class_name")), []),
+             }, row)
+             for row in classes

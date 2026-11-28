@@ -83,7 +83,40 @@ async function initdb(rt, dataDir, password, log) {
   return true
 }
 
-function start(rt, dataDir, port, credDir) {
+/**
+ * Whether a datasource may keep a source password inline (`password: …` — in clear in pg_user_mapping) or must carry a
+ * credentials reference (`credentials: 'keychain:ds/<name>'`, `'vault:…'`) whose secret this app keeps
+ * (patches/ontological/0014, `ontological.fabric_inline_passwords`). 'refuse' wherever the credentials keeper can hold
+ * every password — then every path that makes a datasource (the datasource tab through the fabric bridge, the sample
+ * seed, the move of an older inline datasource to the keychain) sends a reference, and an inline password typed into the
+ * portal or sent over Bolt is refused (42501, Bolt Neo.ClientError.Security.Forbidden). 'allow' only where the keeper
+ * cannot encrypt (no OS keychain): those paths then fall back to an inline password, as before.
+ */
+const INLINE_PASSWORDS = ['allow', 'refuse']
+function inlinePasswordsFor(keeper) {
+  return keeper && keeper.encrypted() ? 'refuse' : 'allow'
+}
+
+/** The server settings this app passes at every start, as `-c name=value` pairs (Windows: inside pg_ctl's -o). */
+function serverSettings({ credDir = null, inlinePasswords = 'allow' } = {}) {
+  if (!INLINE_PASSWORDS.includes(inlinePasswords)) throw new Error(`ontological.fabric_inline_passwords: ${inlinePasswords} (allow | refuse)`)
+  return [
+    ['listen_addresses', '127.0.0.1'],
+    // where the credentials keeper writes the connectors' password files (src/main/credentials.js)
+    ...(credDir ? [['ontological.fabric_credentials_dir', credDir]] : []),
+    // superuser-only (PGC_SUSET): no other role can turn the refusal off with a SET of its own
+    ['ontological.fabric_inline_passwords', inlinePasswords],
+  ]
+}
+
+/** postgres' argv (macOS · Linux): TCP on 127.0.0.1 only, no Unix socket, and the settings above. */
+function serverArgs(dataDir, port, opts = {}) {
+  return ['-D', dataDir, '-p', String(port), '-c', 'unix_socket_directories=',
+    ...serverSettings(opts).flatMap(([k, v]) => ['-c', `${k}=${v}`])]
+}
+
+function start(rt, dataDir, port, credDir, { inlinePasswords = 'allow' } = {}) {
+  const settings = serverSettings({ credDir, inlinePasswords })
   // A server killed hard leaves postmaster.pid behind; nothing listens on our port, so it is stale.
   const pidFile = path.join(dataDir, 'postmaster.pid')
   if (fs.existsSync(pidFile)) {
@@ -103,16 +136,12 @@ function start(rt, dataDir, port, credDir) {
     // pg_ctl starts it with a restricted token. It is then not our child process: stopFast() stops
     // it with pg_ctl, and waitReady() watches the port instead of the process.
     const logFile = path.join(path.dirname(dataDir), 'logs', 'postgres.log')
-    const creds = credDir ? ` -c "ontological.fabric_credentials_dir=${credDir}"` : ''
-    execFile(bin(rt, 'pg_ctl'), ['start', '-W', '-D', dataDir, '-l', logFile, '-o', `-p ${port} -c listen_addresses=127.0.0.1${creds}`],
+    const opts = settings.map(([k, v]) => (k === 'ontological.fabric_credentials_dir' ? ` -c "${k}=${v}"` : ` -c ${k}=${v}`)).join('')
+    execFile(bin(rt, 'pg_ctl'), ['start', '-W', '-D', dataDir, '-l', logFile, '-o', `-p ${port}${opts}`],
       { env, windowsHide: true }, () => {})
     return null
   }
-  return procs.start('postgres', bin(rt, 'postgres'), [
-    '-D', dataDir, '-p', String(port), '-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories=',
-    // where the credentials keeper writes the connectors' password files (src/main/credentials.js)
-    ...(credDir ? ['-c', `ontological.fabric_credentials_dir=${credDir}`] : []),
-  ], { env, stopSignal: 'SIGINT' })
+  return procs.start('postgres', bin(rt, 'postgres'), serverArgs(dataDir, port, { credDir, inlinePasswords }), { env, stopSignal: 'SIGINT' })
 }
 
 async function waitReady(rt, port) {
@@ -198,4 +227,4 @@ async function stopFast(rt, dataDir) {
   await run(bin(rt, 'pg_ctl'), ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '20']).catch(() => {})
 }
 
-module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, initdb, start, waitReady, bootstrap, migrateServices, stopFast, inlineMappings, scrubMappings }
+module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, initdb, start, waitReady, bootstrap, migrateServices, stopFast, inlineMappings, scrubMappings, serverSettings, serverArgs, inlinePasswordsFor }

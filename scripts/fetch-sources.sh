@@ -17,8 +17,14 @@ fi
 # patch, not git apply: vendor/ is inside this repository, where git apply takes the paths as
 # relative to the repository root and silently skips them (no compat fix, later patches fail)
 ( cd "$ROOT/vendor/ontological" && patch -p1 --forward --quiet < ../neo4j-compat-fixes.patch )
+# That commit comes from another branch and lands with offsets; BSD patch then keeps *.orig copies,
+# which are not part of the tree (snapshot-sources.sh would carry them into sources/).
+find "$ROOT/vendor/ontological" \( -name '*.orig' -o -name '*.rej' \) -delete
 # This package's own additions to Ontological (e.g. SHOW COLUMNS for the datasource tab).
 for p in "$ROOT"/patches/ontological/*.patch; do
   ( cd "$ROOT/vendor/ontological" && patch -p1 --forward --quiet < "$p" )
 done
+# They are kept applying exactly: a *.orig means one needed an offset or fuzz — regenerate it.
+left=$(find "$ROOT/vendor/ontological" \( -name '*.orig' -o -name '*.rej' \) | sed "s|$ROOT/||")
+[ -z "$left" ] || { echo "patches/ontological applied inexactly:" >&2; echo "$left" >&2; exit 1; }
 echo "vendor/ontological <- $(cd "$FABRIC" && git rev-parse --short HEAD) + 9b88b3a + $(ls "$ROOT"/patches/ontological | wc -l | tr -d ' ') local patch(es)"

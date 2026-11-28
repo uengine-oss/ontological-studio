@@ -16,6 +16,7 @@ import posixpath
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .artifacts import (
     Artifact,
@@ -28,7 +29,11 @@ from .artifacts import (
 from .detection import AgentAvailability, DetectionCache, default_cache
 from .errors import AgentNotInstalledError, SurfaceNotSupportedError
 from .sinks import ArtifactSink
+from .steering import LiveSignals, SteerDirective, Steering
 from .surfaces import ConfigScope, Surface
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle guard
+    from .execution import ExecParser, ExecRequest
 
 __all__ = [
     "ArtifactLayout",
@@ -109,6 +114,11 @@ class AgentProvider(ABC):
         """True when the agent has a CLI that can be launched."""
         return bool(self.executable) and Surface.TERMINAL in self.surfaces
 
+    @property
+    def delegatable(self) -> bool:
+        """True when the agent can be handed a job without a human present."""
+        return bool(self.executable) and Surface.EXEC in self.surfaces
+
     # -- detection -------------------------------------------------------
 
     @abstractmethod
@@ -127,10 +137,100 @@ class AgentProvider(ABC):
 
     def launch_env(self, base: dict[str, str] | None = None) -> dict[str, str]:
         """Environment for the session. Terminal-friendly defaults."""
-        env = dict(base if base is not None else os.environ)
+        env = dict(os.environ)
+        env.update(base or {})
         env.setdefault("TERM", "xterm-256color")
-        env.setdefault("COLORTERM", "truecolor")
+        if not env.get("COLORTERM"):
+            env["COLORTERM"] = "truecolor"
         return env
+
+    # -- exec ------------------------------------------------------------
+
+    def exec_argv(self, request: "ExecRequest") -> list[str]:
+        """Argv for one headless run.
+
+        Providers that declare :attr:`Surface.EXEC` must override this. The
+        default exists so the abstract base stays implementable by agents that
+        only do artifacts.
+        """
+        self.require(Surface.EXEC)
+        raise NotImplementedError(f"{self.id} declares EXEC but has no exec_argv")
+
+    def exec_env(self, base: dict[str, str] | None = None) -> dict[str, str]:
+        """Environment for a headless run.
+
+        The mirror image of :meth:`launch_env`: no TTY is attached, so the
+        terminal hints are wrong here. Agents that colourise on ``TERM`` would
+        otherwise write ANSI escapes into a log nobody renders.
+        """
+        env = dict(os.environ)
+        env.update(base or {})
+        env.setdefault("NO_COLOR", "1")
+        env.setdefault("TERM", "dumb")
+        return env
+
+    def exec_parser(self) -> "ExecParser":
+        """A fresh parser for one run's stdout.
+
+        One per run, never shared: parsers carry run state (which tool call an
+        id refers to, what the last message said), and a shared one would
+        attribute one job's tool names to another's results.
+
+        The base implementation passes everything through as
+        :attr:`ExecEventKind.UNKNOWN`, which is the correct degradation for a
+        provider that has not modelled its dialect yet — output is uncategorised
+        but never lost.
+        """
+        from .execution import ExecParser
+
+        self.require(Surface.EXEC)
+        return ExecParser()
+
+    # -- steering --------------------------------------------------------
+
+    #: How a running turn of this agent can take a message mid-flight. The
+    #: default claims nothing: defining the behaviour is not the same as
+    #: every agent being able to do it, and ``steer()`` on a provider that
+    #: leaves this alone is refused as ``unsupported``.
+    steering: Steering = Steering.NONE
+
+    def live_argv(self, request: "ExecRequest") -> list[str]:
+        """Argv for a run that keeps reading messages from stdin.
+
+        Required for :attr:`Steering.LIVE`. The prompt is *not* in the argv:
+        the runner writes it as the first input message.
+        """
+        raise NotImplementedError(f"{self.id} declares live steering but has no live_argv")
+
+    def live_message(self, text: str, message_id: str) -> str:
+        """One stdin line carrying a user message. Required for LIVE.
+
+        ``message_id`` should travel with the message when the CLI can echo
+        it back, which is how the runner learns the message was taken in.
+        """
+        raise NotImplementedError(f"{self.id} declares live steering but has no live_message")
+
+    def live_interrupt(self, request_id: str) -> str:
+        """One stdin line asking the CLI to stop the step in flight."""
+        raise NotImplementedError(f"{self.id} declares live steering but has no live_interrupt")
+
+    def live_signals(self, payload: dict) -> LiveSignals:
+        """Read one decoded stdout object for input-queue bookkeeping.
+
+        The default reports nothing, which makes the runner fall back to its
+        most conservative rules (applied on write; close input after every
+        answer and let the CLI drain what it holds).
+        """
+        return LiveSignals()
+
+    def steer_prompt(self, directives: list[SteerDirective]) -> str:
+        """The prompt that carries queued steers into a resumed session.
+
+        For :attr:`Steering.RESUME`. Several steers queued during one run go
+        in together, oldest first, so their order survives. Override to add
+        framing ("the user changed the instructions while you worked...").
+        """
+        return "\n\n".join(d.text for d in directives)
 
     # -- artifacts -------------------------------------------------------
 
@@ -210,6 +310,8 @@ class AgentProvider(ABC):
         project_home: str,
         command: Artifact,
         mcp_servers: list[McpServer] | None = None,
+        *,
+        env: dict[str, str] | None = None,
     ) -> BridgeInstallResult:
         """Install an invokable command and register MCP servers.
 
@@ -243,7 +345,10 @@ class ConventionProvider(AgentProvider):
         )
 
     def resolve_executable(self, *, refresh: bool = False) -> str:
-        self.require(Surface.TERMINAL)
+        # Either running surface justifies needing the binary; an agent that
+        # only takes delegated jobs still has to be installed to take them.
+        if not (self.supports(Surface.TERMINAL) or self.supports(Surface.EXEC)):
+            raise SurfaceNotSupportedError(self.id, Surface.EXEC.value)
         resolved = self._cache.which(self.executable, refresh=refresh)
         if not resolved:
             raise AgentNotInstalledError(self.id, self.executable, self.install_hint)

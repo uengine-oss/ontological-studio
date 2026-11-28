@@ -4,6 +4,7 @@
 |---|---|---|
 | 앱 E2E (S7) | `ONTOLOGY_LITE_USER_DATA=<새 폴더> node scripts/e2e-graph-editing.js --dev` — 실제 마우스로 노드를 끌고, 앱을 한 번 다시 켠다 | `results/e2e-graph-editing.txt`, `results/graph-editing-result.json` — 18/18, 그림 `results/0*.png` |
 | 영어 모드 | `ONTOLOGY_LITE_USER_DATA=<새 폴더> node scripts/e2e-graph-editing.js --dev --en` | `results/graph-editing-en-result.json` — 3/3, 그림 `results/en-0*.png` |
+| 4회차 통합 (2026-11-15) | 위 두 명령, 이 폴더의 `runtime/`(엔진 0011 · 백엔드 0014 · SPA 0014) | 18/18 · 영어 3/3 — 결과 파일·그림은 이 실행의 것으로 바뀌었다. 영어 모드는 첫 실행이 4초 만에 `Target page … has been closed` 로 끝났고(작업 세션이 그 순간 다시 시작됨), 다시 돌려 3/3 |
 | 백엔드 단위 시험 (REST) | 백엔드 시험 패치 0001~0007 을 얹은 사본에서 `pytest backend/tests/modules/ontology/test_glossary_store.py -k rest` | 3 통과 (전체 1209 통과 — 실패 2·오류 10 은 시험 사본에 마켓플레이스 파일이 없어 나는 기존 것) |
 | 회귀 | `node scripts/e2e-parity.js --dev` (S6) | 10/10 |
 

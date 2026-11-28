@@ -3,7 +3,10 @@
 // Three runs of the app on one data folder:
 //   1  sample datasources by keychain reference · no password in the user mapping or logs · the
 //      connectors' files 0600 · a new source connected, its password changed at the source, then
-//      「암호 바꾸기」 — the virtual node reads again, not dropped · a datasource made the old way (inline)
+//      「암호 바꾸기」 — the virtual node reads again, not dropped · PostgreSQL started with
+//      ontological.fabric_inline_passwords = refuse: an inline password over Bolt (CREATE DATASOURCE, SET CREDENTIALS)
+//      is refused (Neo.ClientError.Security.Forbidden, SQLSTATE 42501) and makes nothing · a datasource made the old
+//      way (inline — as an older version did, in a superuser session that allows it)
 //   2  restart: files written again from the keychain · the inline one moved to the keychain
 //   3  a keychain item lost: that datasource fails with an error, the others work
 // Results: docs/benchmark/e2e/credentials-result.json. The test keychain entry
@@ -56,8 +59,11 @@ async function launch() {
   }
   const psql = (db, sql) => execFileSync(PSQL, ['-h', '127.0.0.1', '-p', String(status.ports.pg), '-U', 'og', '-d', db, '-X', '-q', '-t', '-A', '-c', sql],
     { env: { ...process.env, PGPASSWORD: sec.pgPassword } }).toString().trim()
+  // a psql script on stdin, values from the environment (\getenv) and \bind — never in the command line or the SQL text
+  const psqlScript = (db, script, env = {}) => execFileSync(PSQL, ['-h', '127.0.0.1', '-p', String(status.ports.pg), '-U', 'og', '-d', db, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1'],
+    { env: { ...process.env, PGPASSWORD: sec.pgPassword, ...env }, input: script }).toString().trim()
   const close = async () => { await driver.close().catch(() => {}); await app.close() }
-  return { app, shell, status, sec, api, cypher, psql, close }
+  return { app, shell, status, sec, api, cypher, psql, psqlScript, close }
 }
 
 const mode = (f) => fs.statSync(f).mode & 0o777
@@ -71,6 +77,8 @@ async function main() {
   result.bootMs = Date.now() - t0
   const ov = await a.api('GET', '/credentials')
   check('keeper encrypts with the OS keychain', ov.keeper.encrypted && ov.keeper.backend === 'macOS 키체인', ov.keeper.backend)
+  check('PostgreSQL started with ontological.fabric_inline_passwords = refuse', ov.inline_passwords === 'refuse' &&
+    a.psql('ogstudio', 'SHOW ontological.fabric_inline_passwords') === 'refuse', ov.inline_passwords)
   const refs = Object.fromEntries(ov.datasources.map((d) => [d.name, d.credentials]))
   check('sample datasources by keychain reference', ['erp', 'wms', 'crm'].every((n) => refs[n] === `keychain:ds/${n}`), refs)
   check('no secrets.json in clear', !fs.existsSync(path.join(UD, 'secrets.json')))
@@ -102,12 +110,43 @@ async function main() {
   const nodes = await a.cypher('SHOW VIRTUAL NODES IN sample')
   check('the same virtual node reads again — not dropped', n2 === supp && nodes.some((x) => x.node === 'Erp2Supplier'), { rows: n2 })
 
-  // a datasource made the old way: password in the user mapping
-  await a.cypher(`CREATE DATASOURCE legacy WITH ENGINE = 'postgres', PARAMETERS = {host: '127.0.0.1', port: $port, database: 'sample', schema: 'crm', user: 'fabric_ro', password: $pw}`,
-    { port: neo4j.int(a.status.ports.pg), pw: a.sec.fabricPassword })
+  // an inline password is refused — the run takes datasource passwords by reference only — and nothing is made
+  const INLINE_PW = 'inline-pw-' + Date.now()
+  let refused = null
+  try {
+    await a.cypher(`CREATE DATASOURCE inlinepw WITH ENGINE = 'postgres', PARAMETERS = {host: '127.0.0.1', port: $port, database: 'sample', schema: 'crm', user: 'fabric_ro', password: $pw}`,
+      { port: neo4j.int(a.status.ports.pg), pw: INLINE_PW })
+  } catch (e) { refused = e }
+  check('an inline-password CREATE DATASOURCE is refused (42501 → Neo.ClientError.Security.Forbidden)',
+    refused && refused.code === 'Neo.ClientError.Security.Forbidden' && /fabric_inline_passwords = refuse/.test(refused.message),
+    refused ? { code: refused.code, message: refused.message.slice(0, 120) } : 'stored')
+  check('… and nothing was made', !(await a.api('GET', '/credentials')).datasources.some((d) => d.name === 'inlinepw') &&
+    a.psql('ogstudio', "SELECT count(*) FROM pg_foreign_server WHERE srvname = 'og_ds_inlinepw'") === '0')
+  check('… SQLSTATE 42501 for a SQL caller too', a.psqlScript('ogstudio', `DO $$ BEGIN
+      PERFORM og_fabric('CREATE DATASOURCE inlinepw WITH ENGINE = ''postgres'', PARAMETERS = {host: ''127.0.0.1'', port: ${a.status.ports.pg}, database: ''sample'', user: ''fabric_ro'', password: ''placeholder''}');
+      RAISE EXCEPTION 'not refused';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END $$;
+    SELECT 'refused';`) === 'refused')
+  refused = null
+  try { await a.cypher("ALTER DATASOURCE erp2 SET CREDENTIALS = {user: 'erp2_ro', password: $pw}", { pw: 'second-pw' }) } catch (e) { refused = e }
+  check('ALTER DATASOURCE … SET CREDENTIALS with an inline password is refused too', refused && refused.code === 'Neo.ClientError.Security.Forbidden',
+    refused ? refused.code : 'changed')
+  check('… and erp2 still reads by its reference', count(await a.cypher('MATCH (s:Erp2Supplier) RETURN count(s) AS n')) === supp &&
+    (await a.api('GET', '/credentials')).datasources.find((d) => d.name === 'erp2').credentials === 'keychain:ds/erp2')
+
+  // a datasource made the old way (an older version of the app): password in the user mapping. This run refuses that,
+  // so it is made in a superuser session that allows it — the password as a \bind parameter, from the environment
+  a.psqlScript('ogstudio', [
+    '\\getenv pw OG_E2E_LEGACY_PW',
+    'SET ontological.fabric_inline_passwords = allow;',
+    "SELECT count(*) FROM og_fabric($1, jsonb_build_object('port', $2::int, 'pw', $3::text)) \\bind " +
+      "'CREATE DATASOURCE legacy WITH ENGINE = ''postgres'', PARAMETERS = {host: ''127.0.0.1'', port: $port, database: ''sample'', schema: ''crm'', user: ''fabric_ro'', password: $pw}' " +
+      `${a.status.ports.pg} :pw \\g`, // :pw — the value as it is (base64url); :'pw' would keep the quotes in a \bind value
+  ].join('\n') + '\n', { OG_E2E_LEGACY_PW: a.sec.fabricPassword })
   check('an inline datasource shows as DB 평문', (await a.api('GET', '/credentials')).datasources.find((d) => d.name === 'legacy').kind === 'inline')
   const log = fs.readFileSync(path.join(UD, 'logs', 'postgres.log'), 'utf8')
-  check('no password in the PostgreSQL log', !log.includes('first-pw') && !log.includes('second-pw') && !log.includes(a.sec.fabricPassword))
+  check('no password in the PostgreSQL log', !log.includes('first-pw') && !log.includes('second-pw') && !log.includes(a.sec.fabricPassword) && !log.includes(INLINE_PW))
   await a.close()
   check('quit removes the connectors\' files', !fs.existsSync(path.join(UD, 'run', 'creds')))
 

@@ -3,6 +3,7 @@
 // Boot order: PostgreSQL → (first run: bootstrap) → Bolt gateway → portal →
 // (first run: fabric seed over Bolt) → Studio backend + MCP → local origin → UI.
 const { app, BrowserWindow, Menu, shell, ipcMain, safeStorage } = require('electron')
+const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const neo4j = require('neo4j-driver')
@@ -12,6 +13,7 @@ const pg = require('./postgres')
 const services = require('./services')
 const web = require('./web')
 const { createBridge } = require('./fabric-bridge')
+const { createSourceSql } = require('./source-sql')
 const tabs = require('./tabs')
 const tray = require('./tray')
 const kinetic = require('./kinetic')
@@ -94,11 +96,13 @@ let ports = null
 let driver = null
 let server = null
 let sec = null
+let inlinePasswords = 'allow' // ontological.fabric_inline_passwords this run's PostgreSQL started with
 let keeper = null // credentials keeper: source passwords and the app's own secrets (credentials.js)
 let agent = null // who runs Studio's agent turns — services.resolveAgent
 let kineticEnv = null // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
 let kineticUp = false
 let codeapps = null // code apps (codeapps.js) — their agent runs are stopped at quit
+let sourceSql = null // text2sql direct-sql: read-only SELECT over the datasources' foreign tables (QUERY FABRIC, source-sql.js)
 let phase = 'starting'
 let lastError = null
 
@@ -143,7 +147,11 @@ async function boot() {
   progress('postgres', 'PostgreSQL 시작')
   const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)
   keeper.clear() // a hard-killed run leaves its files; write them afresh below
-  pg.start(rt, dirs.dataDir, ports.pg, keeper.dir)
+  // every datasource this app makes carries a reference when the keeper can encrypt — then the engine refuses an
+  // inline password from anywhere else too (the portal, a Bolt client): ontological.fabric_inline_passwords
+  inlinePasswords = pg.inlinePasswordsFor(keeper)
+  log(`credentials: 데이터소스 암호 직접 넣기 ${inlinePasswords === 'refuse' ? '거절(참조만)' : '허용 — 키체인을 쓸 수 없어 암호가 DB 에 평문으로 남습니다'} (ontological.fabric_inline_passwords=${inlinePasswords})`)
+  pg.start(rt, dirs.dataDir, ports.pg, keeper.dir, { inlinePasswords })
   await pg.waitReady(rt, ports.pg); mark('postgres')
   if (fresh || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-bootstrap'))) {
     progress('bootstrap', '첫 실행 — Ontological 확장과 예제 DB 준비')
@@ -152,8 +160,10 @@ async function boot() {
   const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
 
   progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
-  await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
-  driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
+  await Promise.all([services.startBolt(rt, ports, services.readUserEnv(dirs.userEnv)), services.startPortal(rt, ports, sec)]); mark('ontological')
+  // 8: up to 4 of them may be source queries waiting on a source (source-sql.js), and the rest of the app's
+  // Bolt work (catalog reads, the datasource tab, code apps) must not queue behind those
+  driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 8, disableLosslessIntegers: false })
   await credentialsAtStart()
   await services.repointFabric(ports, sec, driver, log, dirs)
   // the services added columns (wms.shipment.priority) the existing foreign tables do not have
@@ -161,8 +171,19 @@ async function boot() {
   if (await services.seedFabric(rt, dirs, ports, sec, driver, log, keeper)) mark('fabricSeed')
 
   progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
+  // Studio's SQL tools read the datasources' foreign tables through the engine: QUERY FABRIC over Bolt, run
+  // there as a read-only role (studio.env: SOURCE_SQL_TIMEOUT_SECONDS, default 60 · SOURCE_SQL_MAX_ROWS, default 1000)
+  const sqlEnv = services.readUserEnv(dirs.userEnv)
+  sourceSql = createSourceSql({
+    getDriver: () => driver, log,
+    timeoutSec: Number(sqlEnv.SOURCE_SQL_TIMEOUT_SECONDS) > 0 ? Number(sqlEnv.SOURCE_SQL_TIMEOUT_SECONDS) : undefined,
+    maxRows: Number(sqlEnv.SOURCE_SQL_MAX_ROWS) > 0 ? Math.floor(Number(sqlEnv.SOURCE_SQL_MAX_ROWS)) : undefined,
+  })
+  // the SQL path answers only under this run's token, which only Studio's backend is given (TEXT2SQL_BASE_URL)
+  const directSqlToken = crypto.randomBytes(24).toString('base64url')
+  services.setBridgeToken(directSqlToken)
   const bridge = createBridge(() => driver, pg.GRAPH, {
-    sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), keeper, log,
+    sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), keeper, inlinePasswords, log, sourceSql, directSqlToken,
     suggest: async (body) => JSON.parse(await services.runStudioScript(rt, dirs, ports, sec, kineticEnv,
       path.join(rt.resources, 'relinfer', 'suggest.py'), log, JSON.stringify(body))),
   })
@@ -419,6 +440,7 @@ async function shutdown() {
     try { if (codeapps) codeapps.stopAll() } catch {}
     try { if (server) server.close() } catch {}
     try { if (driver) await driver.close() } catch {}
+    try { if (sourceSql) await sourceSql.close() } catch {}
     // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
     await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
       ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])

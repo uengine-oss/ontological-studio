@@ -1,0 +1,113 @@
+{
+ "say": {
+  "커넥션 스트링스": "CONNECTION_STRINGS",
+  "커넥션스": "Connections",
+  "크리에이트 뉴 커넥션": "Create New Connection",
+  "테스트 커넥션": "Test Connection",
+  "커넥션 석세스풀": "Connection successful",
+  "크리에이트": "Create",
+  "더블유더블유아이 알오": "wwi_ro",
+  "인보이스라인즈": "invoicelines",
+  "이십이만 팔천이백육십오": "228,265",
+  "볼트": "Vault",
+  "올 데이터": "All Data",
+  "텀즈": "Terms",
+  "허용 목록과 제외 목록": "허용·제외 목록(Allowlist·Denylist)"
+ },
+ "scenes": [
+  {
+   "show": [
+    "@title"
+   ],
+   "text": "제 이 장, 데이터베이스 연결입니다. 원천 데이터베이스에 읽기 전용 계정을 만들고, 설정 화면에서 와이드 월드 임포터스를 연결합니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "연결하는 두 가지 방법",
+      "md": "| 방법 | 넣는 곳 | 특징 |\n|---|---|---|\n| 환경 변수 | `.env` 의 `CONNECTION_STRINGS` | 공식 Quickstart. 표 거르기 없음. 적재는 이 값이 있으면 **이것만** 씀 |\n| 화면·API | Settings → Connections, `POST /api/connections` | 스키마·표 허용/제외 정규식. 관리자 권한 |\n\n> 공식 문서: \"Use one per deployment\" — 한 배포에서 한 가지만\n\n커넥터 10종: PostgreSQL · MySQL · Databricks · Snowflake · ClickHouse · Trino · Kyuubi · HeavyDB · DuckDB · SQLite"
+     }
+    }
+   ],
+   "text": "오토 온톨로지가 원천을 파악하는 방법은 두 가지입니다. 공식 퀵스타트처럼 닷 이엔브이의 커넥션 스트링스에 적거나, 설정 화면에서 연결을 만드는 것입니다. 공식 문서는 한 배포에서 한 가지 방법만 쓰라고 합니다. 적재할 때는 커넥션 스트링스가 있으면 그것만 읽습니다. 질문할 때는 화면 연결을 먼저 쓰기 때문입니다. 이 교재는 화면으로 연결하려고 그 값을 비워 두었습니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "1. 읽기 전용 계정",
+      "md": "```sql\nCREATE ROLE wwi_ro LOGIN PASSWORD '<새 비밀번호>';\nGRANT CONNECT ON DATABASE wideworldimporters TO wwi_ro;\nGRANT USAGE ON SCHEMA application, purchasing, sales, warehouse, website TO wwi_ro;\nGRANT SELECT ON ALL TABLES IN SCHEMA application, purchasing, sales, warehouse, website TO wwi_ro;\n```\n- `SELECT count(*) FROM sales.invoicelines` → **228,265**\n- `DELETE …` → `permission denied for table invoicelines`"
+     }
+    }
+   ],
+   "text": "오토 온톨로지는 원천에서 읽기만 합니다. 관리자 계정 대신 셀렉트 권한만 가진 계정을 주면, 모델이 짠 에스큐엘이 실수로 데이터를 바꾸는 일을 처음부터 막을 수 있습니다. 이 계정으로 인보이스라인즈를 세면 이십이만 팔천이백육십오 줄이 나오고, 지우기는 권한 오류로 거절됩니다."
+  },
+  {
+   "show": [
+    "nv:conn#1",
+    "nv:conn#2"
+   ],
+   "text": "설정의 커넥션스를 열면 아직 연결이 없습니다. 크리에이트 뉴 커넥션을 누르고, 화면에서 만들 수 있는 여덟 가지 커넥터 가운데 포스트그레스큐엘을 고릅니다."
+  },
+  {
+   "show": [
+    "nv:conn#4@0.24,0.03,0.76,0.92"
+   ],
+   "text": "호스트, 포트, 사용자, 비밀번호, 데이터베이스를 넣습니다. 공식 도커 컴포즈라면 호스트는 포스트그레스, 포트는 오천사백삼십이입니다. 이 교재는 직접 띄운 데이터베이스라 포트가 다릅니다. 비밀번호는 점으로 가려집니다."
+  },
+  {
+   "show": [
+    "nv:conn#6@0.6,0.03,0.88,0.97"
+   ],
+   "text": "아래쪽 허용 목록과 제외 목록은 표 이름을 지정하는 정규식입니다. 비워 두면 모든 표를 읽고, 제외 목록이 허용 목록보다 우선합니다. 이 장에서는 공식 예제와 같게 비워 둡니다. 테스트 커넥션을 누르니 1초쯤 뒤 커넥션 석세스풀이 떴습니다. 크리에이트를 누릅니다."
+  },
+  {
+   "show": [
+    "nv:conn#11",
+    {
+     "slide": {
+      "title": "적재 결과",
+      "md": "```text\nData ingestion finished successfully for database wideworldimporters\n— 51 table(s), 589 column(s), 640 embedding row(s) in 6.0s\n```\n| 스키마 | 표 |\n|---|---|\n| application | 15 |\n| purchasing | 7 |\n| sales | 12 |\n| warehouse | 14 |\n| website | 3 (뷰) |"
+     }
+    }
+   ],
+   "text": "목록에 와이드 월드 임포터스 카드가 생기고, 적재 서비스가 바로 스키마를 읽습니다. 표 오십일 개, 열 오백팔십구 개의 표본을 조사해 임베딩까지 만드는 데 6초가 걸렸습니다.",
+   "say": {}
+  },
+  {
+   "show": [
+    "nv:precompile#2"
+   ],
+   "text": "여기서 만든 것은 카탈로그입니다. 표와 열의 이름, 자료형, 표본 값과 그 임베딩입니다. 업무 용어는 아직 없어서 텀즈 화면은 비어 있습니다. 용어와 조인은 다음 장의 의미 계층 컴파일에서 생깁니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "연결 비밀번호는 어디에",
+      "md": "- **Vault 없이** — 비밀번호를 포함한 연결 정보가 JSON 으로 Postgres 카탈로그 행에 **암호화 없이** 저장 (공식 문서)\n- **Vault 있음** — `VAULT_ADDR` · `VAULT_NAMESPACE` · `VAULT_ROLE_ID` · `VAULT_SECRET_ID` 넷을 모두 주면 비밀번호는 Vault 에만\n\n운영에서는 Vault 를 쓰고, 어느 쪽이든 **읽기 전용 계정**을 줍니다"
+     }
+    }
+   ],
+   "text": "연결 비밀번호도 짚어 둡니다. 공식 문서에 따르면 볼트를 설정하지 않으면 비밀번호를 포함한 연결 정보가 데이터베이스에 암호화 없이 저장됩니다. 볼트 설정값 네 개를 모두 입력하면 비밀번호는 볼트에만 둡니다. 운영에서는 볼트를 쓰고, 어느 쪽이든 읽기 전용 계정을 주세요."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "막히면",
+      "md": "| 증상 | 원인 → 조치 |\n|---|---|\n| 화면에서 만든 연결이 적재되지 않음 | `.env` 에 `CONNECTION_STRINGS` 가 남아 있음 → 비우고 다시 띄움 |\n| Compose 에서 Test Connection 실패 | 컨테이너 안의 `localhost` 는 자기 자신 → Host `postgres` · Port `5432` |"
+     }
+    }
+   ],
+   "text": "문제가 생길 때의 대처법입니다. 화면에서 만든 연결이 적재되지 않으면 닷 이엔브이에 커넥션 스트링스가 남아 있는지 보세요. 도커 컴포즈에서 연결 시험이 실패하면 호스트를 로컬호스트가 아니라 포스트그레스로 넣습니다."
+  },
+  {
+   "show": [
+    "@next"
+   ],
+   "text": "다음 장에서는 의미 계층 컴파일을 켜고, 용어와 조인이 자동으로 생기는 과정을 봅니다."
+  }
+ ]
+}

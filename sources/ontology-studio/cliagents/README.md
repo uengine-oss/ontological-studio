@@ -162,6 +162,132 @@ to `codex mcp add`, which writes the user-global `$CODEX_HOME/config.toml`
 (`ConfigScope.USER_GLOBAL`) — report `result.scope` so users know how far the
 wiring reaches.
 
+## Delegating work: the exec surface
+
+The terminal surface hands a human a PTY. The exec surface hands a *program* a
+task — a prompt in, a normalised event stream and a final answer out — which is
+what a job runner, a queue worker or a chat backend actually needs.
+
+```python
+from cliagents import ExecRequest, Permission, registry, run_exec, stream_exec
+
+agent = registry.resolve("claude-code", surface=Surface.EXEC)
+request = ExecRequest(
+    prompt="Summarise the open issues in REPORT.md",
+    workdir="/work/run-42",
+    permission=Permission.WORKSPACE_WRITE,   # read_only / workspace_write / command_exec
+)
+
+for event in stream_exec(agent, request):     # live progress
+    print(event.kind, event.text or event.tool or "")
+
+result = run_exec(agent, request)             # or just the outcome
+print(result.text, result.session_id, result.usage)
+```
+
+Every agent's dialect (`claude --print --output-format stream-json`,
+`codex exec --json`) is translated into the same `ExecEvent` vocabulary:
+`run_start`, `assistant_text`, `thinking`, `tool_start`, `tool_end`, `plan`,
+`permission_request`, `file_change`, `usage`, `result`, `error`.
+
+Two rules the translation keeps:
+
+* **Never drop.** An event a provider does not recognise arrives as `unknown`
+  with its payload intact, so a CLI upgrade degrades to "uncategorised", never
+  to "invisible".
+* **Never invent.** A field the CLI did not report stays `None`, so "no cost
+  reported" is distinguishable from "cost was zero".
+
+`result.session_id` is what `ExecRequest(resume_session=...)` takes to continue
+the same conversation later — the basis for pausing a run for a human and
+picking it up where it stopped.
+
+An async host runs `stream_exec` on a thread and terminates the child through
+the `on_start` handle; closing the generator only stops a run *between* events,
+and the case that matters is an agent that has gone silent.
+
+### Steering a running turn
+
+`stream_exec` takes nothing after launch. `open_turn` runs the same request as
+a turn that also takes **steers**: further user messages delivered into the
+work in progress, so the user can say "not that table, the archived one"
+without throwing the run away.
+
+```python
+from cliagents import ExecRequest, open_turn, registry
+
+agent = registry.get("claude-code")
+with open_turn(agent, ExecRequest(prompt="Clean up REPORT.md", workdir=ws)) as turn:
+    # from a request handler, any thread, while the turn runs:
+    r = turn.steer("keep the appendix", client_id=msg_id)   # -> SteerResult
+    r.accepted, r.directive_id, r.duplicate, r.reason
+
+    for event in turn.events():          # one stream, as before, plus steer events
+        ...
+    result = turn.result()               # ExecResult, like run_exec
+```
+
+`steer(text, *, client_id=None, interrupt=False)` returns at once. By default
+the step in flight finishes first and the steer lands at the next safe point;
+`interrupt=True` stops the step instead. `turn.interrupt()` stops without a
+new instruction (the turn then ends as interrupted, its session resumable) and
+`turn.close()` ends it outright.
+
+What a host can rely on, whichever agent runs:
+
+* **Received is not applied.** `steer_accepted` means queued; `steer_applied`
+  follows only when the instruction reaches the agent's next decision.
+* **Late is refused, never dropped.** Once a turn starts wrapping up its inbox
+  closes *before* its input does, so a steer either gets `no_active_turn` or is
+  delivered and answered. A steer accepted and then undeliverable (the agent
+  exited, refused it) arrives as `steer_rejected` — never as silence.
+* **Order is kept**, and a repeated `client_id` returns the original
+  `directive_id` with `duplicate=True` instead of queueing twice.
+* **One terminal outcome.** A turn ends with `result`, or with `interrupted`
+  when a stop ended it. An answer that a steer then carried on from arrives as
+  `partial_result`, so "result means done" stays true.
+
+Each provider declares how it can be steered (`provider.steering`):
+
+| | `steering` | how a steer gets in | default | `interrupt=True` |
+|---|---|---|---|---|
+| Claude Code | `live` | written to the running CLI's stdin (`--input-format stream-json`) the moment it is accepted | folded into the running turn at the next tool boundary | `control_request` interrupt, then the message |
+| Codex | `resume` | `codex exec resume <session> <steer>` — `codex exec` has no streaming input | waits for the current run to finish | SIGINT, then resume |
+| anything else | `none` | — | refused: `unsupported` | — |
+
+Codex has no way to hear from a run once it started (`codex exec --help`: the
+prompt is an argument or stdin, read once), but `codex exec resume
+[SESSION_ID] [PROMPT]` continues a session with a new prompt — so a steer
+waits for the run to end, or stops it on request, and the same session goes on
+with it. Steers queued during one run go in together, in order.
+
+Recent Claude Code builds report what they did with each input message
+(`command_lifecycle` frames, `user_message_uuids` and `queued_turn_count` on
+results), and `steer_applied` is then exact. Builds that report nothing are
+handled conservatively: a steer counts as applied once written, and input
+closes after the first answer so the CLI drains what it holds — late steers
+are refused rather than risking a hang.
+
+Event kinds added for steerable turns:
+
+| kind | meaning |
+|---|---|
+| `steer_accepted` | queued; carries `directive_id` and the text |
+| `steer_applied` | reached the agent's next decision |
+| `steer_rejected` | was accepted, will not be applied; `raw["reason"]`, `raw["detail"]` |
+| `partial_result` | answer to the work before a steer; the turn goes on |
+| `interrupted` | the step in flight was stopped on request |
+
+Refusal reasons (`SteerReason`): `empty_message`, `unsupported`,
+`no_active_turn`, `steer_failed`, and `awaiting_human_input` for hosts that
+park a run on a question (the CLI adapters never produce it).
+
+A host that keeps one inbox per conversation passes it in —
+`open_turn(agent, request, inbox=inboxes[conversation_id])`. Each turn opens
+it with its own token, so a late close from a finished turn cannot close the
+next one, and leftovers from a previous turn are discarded rather than applied
+to work they were not about.
+
 ## Adding an agent
 
 One class, one registration. Every surface that filters the registry picks it

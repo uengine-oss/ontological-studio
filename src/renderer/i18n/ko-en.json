@@ -1418,6 +1418,7 @@
   "테이블 이름": "Table name",
   "그래프 이름": "Graph name",
   "포트는 1~65535 사이 정수여야 합니다.": "Port must be an integer between 1 and 65535.",
+  "키체인을 쓸 수 없어 암호를 보관하지 못했습니다. 이 실행은 데이터소스 암호를 참조로만 받습니다 — Vault 참조를 쓰거나 앱을 다시 시작하세요.": "The keychain is unavailable, so the password could not be kept. This run takes datasource passwords by reference only — use a Vault reference or restart the app.",
   "컬럼 이름": "Column name",
   "속성 이름": "Property name",
   "도착 속성": "End property",
@@ -1617,12 +1618,74 @@
   "저장했습니다 — 기본값 없는 매개변수가 있어 시험 실행은 건너뛰었습니다. 정의가 바뀌어 인증이 풀렸습니다. 다음 발행부터 질의에 쓰입니다.": "Saved — a parameter has no default, so the test run was skipped. The definition changed, so the certification was revoked. Queries use it from the next publish.",
   "배치 방식 — 고르면 지금 방식으로 다시 놓습니다": "Layout — choosing one lays the graph out again",
   "다시 배치 — 끌어 놓은 자리를 버리고 지금 방식으로 새로 놓습니다": "Lay out again — drops the places you dragged nodes to",
-  "매개변수": "Parameters"
+  "매개변수": "Parameters",
+  "온톨로지 초안 만들기": "Make an ontology draft",
+  "이력·뷰가 아닌 표마다 클래스 하나, 고른 관계마다 관계 하나 — 검토 대기로 만듭니다": "One class per table that is not a history copy or a view, one relationship per chosen suggestion — made pending review",
+  "온톨로지 초안": "Ontology draft",
+  "이력·뷰가 아닌 표마다 클래스 하나, 고른 관계마다 관계 하나를 만듭니다. 모두 검토 대기(미인증)로 두고 발행합니다.": "Makes one class per table that is not a history copy or a view, and one relationship per chosen suggestion. Everything is left pending review (uncertified) and published.",
+  "클래스는 원천을 가상 노드로 읽습니다 — Studio 그래프": "Classes read their source through virtual nodes — Studio graph",
+  "만들 것의 목록을 정리하는 중…": "Listing what will be made…",
+  "표": "Table",
+  "잇는 열": "Joined columns",
+  "접합 표 — 클래스로 둠": "Junction table — kept as a class",
+  "이미 있음": "Already there",
+  "새로 만들 것이 없습니다 — 이미 모두 있습니다.": "Nothing new to make — everything is already there.",
+  "발행함": "published",
+  "발행 안 됨": "not published",
+  "만든 클래스·관계는 검토 대기(미인증)입니다. 「온톨로지 구축」의 정보·그래프에서 확인하고 인증하세요.": "The classes and relationships made here are pending review (uncertified). Check and certify them in Build Ontology (Info · Graph).",
+  "이력·사본 표": "History or copy table",
+  "뷰(다른 표의 일부)": "View (part of another table)",
+  "키로 쓸 열이 없음": "No column to use as the key",
+  "같은 이름의 클래스가 이미 있음": "A class of the same name already exists",
+  "양 끝 표 중 하나를 만들지 않음": "One of its two tables is not made",
+  "신뢰도가 기준보다 낮음": "Confidence below the threshold",
+  "고르지 않은 제안": "Not chosen",
+  "감사 열(만든·고친 사람)": "Audit column (who created or changed the row)",
+  "1:1 확장 표 — 본 표를 고름": "1:1 extension table — the main table was chosen",
+  "선언된 키도, 표본에서 유일한 열도 없습니다": "Neither a declared key nor a column unique in the sample",
+  "같은 이름의 저장 노드가 그래프에 있음": "Stored nodes of the same name are in the graph",
+  "표가 아님": "Not a table",
+  "자식 열이 비어 있어(또는 표에 행이 없어) 값을 맞춰 보지 못했습니다. 이름이 부모 키를 가리킬 뿐이니 맞는 것만 고르세요 — 고른 것은 위의 관계와 함께 만들어집니다.": "The child column is empty (or its table has no rows), so its values could not be checked. Only the name points at the parent key — tick just the ones that are right; ticked ones are created along with the relationships above.",
+  "확인 못 함": "unverified",
+  "· 확인 못 함": "· unverified",
+  "— 원본을 모릅니다.": "— source unknown.",
+  "뷰": "View",
+  "사본": "Mirror",
+  "이력 표": "History table",
+  "값 없음(이름만 근거)": "no values (name only)",
+  "· AI 사용": "· AI used",
+  "· 접합 표": "· junction table",
+  "「검토」라고 적힌 것은 값을 재 봤지만 근거가 약한 후보입니다 — 값 종류가 적은 코드 열이 작은 참조 표에 모두 들어 있거나, 행이 서너 개뿐인 표의 값 하나가 맞았습니다. 「다른 후보」가 있으면 그 표들에도 값이 모두 들어 있습니다.": "Rows marked “review” were measured, but the evidence is weak — a code column with few distinct values that all sit in a small lookup table, or a single value matched in a table of three or four rows. Where “other candidates” are listed, those tables hold every value too.",
+  "측정값 열 — 1, 2, 3… 으로 매긴 키에 우연히 들어감": "Measure column — falls inside a key numbered 1, 2, 3… by chance",
+  "검토: 값 종류가 적은 코드 열": "review: a code column with few distinct values",
+  "검토: 행이 3개 이하인 표": "review: a table of three rows or fewer",
+  "검토: 1, 2, 3… 으로 매긴 작은 참조 표 여럿에 맞음(재지 않음)": "review: fits several small lookup tables numbered 1, 2, 3… (not measured)",
+  "작업 메모": "Working note",
+  "값 종류가 적은 코드 열": "a code column with few distinct values",
+  "행이 3개 이하인 표": "a table of three rows or fewer",
+  "보내는 중": "Sending",
+  "받음": "Received",
+  "전달됨": "Delivered",
+  "다음 단계에 반영": "Applies at the next step",
+  "반영됨": "Applied",
+  "반영되지 못함": "Not applied",
+  "이 에이전트는 진행 중 지시를 받지 못함": "This agent can't take instructions while it works",
+  "받을 단계가 없음 — 끝난 뒤 다시 보내세요": "No step is running to take it — send it again when this ends",
+  "질문에 먼저 답하세요": "Answer the question first",
+  "전달 실패": "Couldn't send",
+  "적용 완료 — 아래 계획대로 만들었습니다": "Applied — made as planned below",
+  "만듦": "Made",
+  "고침": "Updated",
+  "질문하거나 지시하세요.": "Ask a question or give an instruction."
  },
  "patterns": [
   [
    "DB 에는 참조({0})만 있습니다. 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.",
    "The database has only a reference ({0}). The source connector reads the password from a file that exists only while the app runs."
+  ],
+  [
+   "뷰·이력 표 {0}개 — 관계의 끝으로 쓰지 않고, 초안에서도 클래스로 만들지 않습니다",
+   "Views and history tables: {0} — never an end of a relationship, and the draft makes no class for them"
   ],
   [
    "행위 '{0}' 을(를) 지울까요? 다음 발행에서 그래프에서도 사라집니다.",
@@ -1637,12 +1700,32 @@
    "Measured {0} tables and checked value overlap {1} times · {2}s · AI used"
   ],
   [
+   "{0} 에 키로 쓸 열이 없어 가상 노드를 만들 수 없습니다",
+   "{0} has no column to use as a key, so no virtual node can be made for it"
+  ],
+  [
+   "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초{3}",
+   "Measured {0} tables and checked value overlap {1} times · {2}s{3}"
+  ],
+  [
    "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초",
    "Measured {0} tables and checked value overlap {1} times · {2}s"
   ],
   [
+   "일부만 만들었습니다 — 클래스 {0}개 · 관계 {1}개 · {2}",
+   "Made only part of it — {0} classes · {1} relationships · {2}"
+  ],
+  [
+   "뺀 표 {0}개 — 왜 클래스로 만들지 않는지",
+   "Tables left out: {0} — why they are not classes"
+  ],
+  [
    "DB 에 평문으로 남은 데이터소스 {0}개",
    "Datasources with a password in the database: {0}"
+  ],
+  [
+   "클래스 {0}개 · 관계 {1}개 · 뺀 표 {2}개",
+   "{0} classes · {1} relationships · {2} tables left out"
   ],
   [
    "거른 후보 {0}개 — 왜 관계가 아닌지",
@@ -1653,12 +1736,36 @@
    "Create the {0} selected relationships in graph {1}"
   ],
   [
+   "클래스 {0}개 · 관계 {1}개를 만들고 {2}",
+   "Made {0} classes · {1} relationships, {2}"
+  ],
+  [
    "행위 '{0}' 을(를) 지웠습니다.",
    "Deleted behavior '{0}'."
   ],
   [
    "액션 '{0}' 을(를) 지웠습니다.",
    "Deleted action '{0}'."
+  ],
+  [
+   "가상 노드 {0} 이(가) {1} 를 읽음",
+   "virtual node {0} reads {1}"
+  ],
+  [
+   "스키마 {0} 에 있음 · {1} 를 읽음",
+   "in schema {0} · reads {1}"
+  ],
+  [
+   "클래스 {0}개 · 관계 {1}개 만들기",
+   "Make {0} classes · {1} relationships"
+  ],
+  [
+   "— {0} 와 같은 행을 담습니다.",
+   "— holds the same rows as {0}."
+  ],
+  [
+   "— {0} 의 이력·사본입니다.",
+   "— a history or copy of {0}."
   ],
   [
    "불러오지 못했습니다 — {0}",
@@ -1673,8 +1780,28 @@
    "Could not delete — {0}"
   ],
   [
+   "확인 못 한 후보 {0}개",
+   "Unverified candidates: {0}"
+  ],
+  [
    "— {0} 를 잇습니다.",
    "— links {0}."
+  ],
+  [
+   "— {0} 를 비춥니다.",
+   "— a view over {0}."
+  ],
+  [
+   "다른 후보 {0} 외 {1}개",
+   "other candidates: {0} and {1} more"
+  ],
+  [
+   "스키마 {0} 에 있음",
+   "in schema {0}"
+  ],
+  [
+   "— 고른 것 {0}개",
+   "— {0} chosen"
   ],
   [
    "{0} 암호 바꾸기",
@@ -1687,6 +1814,18 @@
   [
    "표본 {0}/{1} 일치",
    "{0}/{1} sampled values match"
+  ],
+  [
+   "{0} · 접합 표",
+   "{0} · junction table"
+  ],
+  [
+   "뺀 관계 {0}개",
+   "Relationships left out: {0}"
+  ],
+  [
+   "다른 후보 {0}",
+   "other candidates: {0}"
   ],
   [
    "대상 {0}건:",
@@ -1707,6 +1846,10 @@
   [
    "{0} (⌘{1})",
    "{0} (⌘{1})"
+  ],
+  [
+   "검토: {0}",
+   "review: {0}"
   ],
   [
    "오늘 {0}",

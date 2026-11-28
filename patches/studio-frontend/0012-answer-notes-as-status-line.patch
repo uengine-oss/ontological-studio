@@ -1,0 +1,48 @@
+diff -ruN a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+--- a/src/features/chat/ChatPanel.vue	2026-11-15 03:49:21
++++ b/src/features/chat/ChatPanel.vue	2026-11-15 03:49:39
+@@ -144,6 +144,14 @@
+               </div>
+             </div>
+ 
++            <!-- 답변 모드: 에이전트가 도구를 부르기 전에 쓴 작업 메모(SSE status) — 진행 줄로만 보이고 답에는 들어가지 않는다 -->
++            <div
++              v-if="showStatusLine(msg, index)"
++              class="agent-status-line"
++              data-testid="agent-status-line"
++              title="작업 메모"
++            >{{ msg.statusMessage }}</div>
++
+             <MarkdownContent
+               v-if="getTextContent(msg)"
+               :content="getTextContent(msg)"
+@@ -537,6 +545,12 @@
+   )
+ }
+ 
++// Answering modes: the agent's working note (text it wrote before a tool call, sent as `status`)
++// is a progress line of the running turn — never part of the answer, gone when the turn ends.
++function showStatusLine(msg, msgIndex) {
++  return Boolean(msg.mode !== 'build' && msg.statusMessage && props.isStreaming && isLastAssistantMessage(msgIndex))
++}
++
+ function hasRunningTools(msg) {
+   return msg.steps.some((s) => s.type === 'tool_start' && !s.done)
+ }
+@@ -617,6 +631,16 @@
+ </script>
+ 
+ <style scoped>
++.agent-status-line {
++  margin: 2px 0 8px;
++  font-size: 12.5px;
++  font-style: italic;
++  opacity: 0.7;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++
+ .preprocess-card {
+   margin-bottom: 12px;
+   padding: 12px 14px;

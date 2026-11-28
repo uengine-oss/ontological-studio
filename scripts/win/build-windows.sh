@@ -20,6 +20,8 @@ W() { cygpath -m "$1"; }                               # C:/… form, which ever
 CACHE="$ROOT/.cache"; DL="$CACHE/dl"; SRC="$ROOT/sources"; RT="$ROOT/runtime"
 PG_VERSION="${PG_VERSION:-16.15}"; PGVECTOR_VERSION="${PGVECTOR_VERSION:-0.8.7}"; PGRX_VERSION="${PGRX_VERSION:-0.19.2}"
 mkdir -p "$DL" "$RT/bin"
+# resources/relinfer must be the robo-data-catalog commit it says it is (no catalog checkout here: hashes only)
+node "$ROOT/scripts/check-relinfer.js"
 # Git Bash's /usr/bin/link (coreutils) would shadow MSVC's link.exe for cargo: MSVC's tools first
 if [ -n "${VCToolsInstallDir:-}" ]; then export PATH="$(cygpath -u "$VCToolsInstallDir")bin/HostX64/x64:$PATH"; fi
 command -v link | grep -qi msvc || { echo "MSVC link.exe is not first on PATH ($(command -v link))" >&2; exit 1; }

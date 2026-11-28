@@ -16,7 +16,7 @@
         ],
         "certified": true,
         "certified_by": "sample seed",
-        "certified_at": 1794181419.679893
+        "certified_at": 1794754460.84161
       }
     },
     {
@@ -166,6 +166,6 @@
     "의미 모델 가져오기",
     "가져왔습니다"
   ],
-  "totalMs": 12512,
+  "totalMs": 5818,
   "ok": true
 }

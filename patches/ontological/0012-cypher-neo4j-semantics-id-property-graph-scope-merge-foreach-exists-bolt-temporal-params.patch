@@ -1,0 +1,2927 @@
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/bolt/src/session.rs b/bolt/src/session.rs
+--- a/bolt/src/session.rs	2026-11-15 15:06:12
++++ b/bolt/src/session.rs	2026-11-15 16:22:59
+@@ -39,6 +39,8 @@
+ // graph structures
+ const NODE: u8 = 0x4E;
+ const RELATIONSHIP: u8 = 0x52;
++const UNBOUND_RELATIONSHIP: u8 = 0x72;
++const PATH: u8 = 0x50;
+ 
+ #[derive(PartialEq)]
+ enum State {
+@@ -116,8 +118,9 @@
+             Value::String(s) => s.clone(),
+             Value::Null => continue,
+             other => match to_json(other) {
+-                serde_json::Value::String(s) => s,
+-                j => j.to_string(),
++                Ok(serde_json::Value::String(s)) => s,
++                Ok(j) => j.to_string(),
++                Err(_) => continue,
+             },
+         };
+         if !out.iter().any(|(s, _): &(String, String)| s == setting) {
+@@ -379,7 +382,11 @@
+             .to_string();
+         self.select_graph(&extra);
+ 
+-        let params_json = to_json(&params).to_string();
++        // A parameter the engine has no JSON form for (a point) is refused
++        // here, by name, rather than stored as a placeholder string.
++        let params_json = to_json(&params)
++            .map_err(|e| Failure::client("Neo.ClientError.Statement.TypeError", e))?
++            .to_string();
+ 
+         // `EXPLAIN` / `PROFILE` prefix a query to ask what it *would* do. Neo4j
+         // answers with a plan and no records; the one field of that answer that
+@@ -702,6 +709,11 @@
+                         .collect(),
+                 )
+             };
++            if m.get("_path").and_then(serde_json::Value::as_bool) == Some(true) {
++                if let Some(p) = path(m) {
++                    return p;
++                }
++            }
+             match (id, ty, src, dst) {
+                 (Some(id), Some(ty), Some(src), Some(dst)) => Value::Struct(
+                     RELATIONSHIP,
+@@ -723,25 +735,213 @@
+     }
+ }
+ 
++/// A path — `{"_path": true, "nodes": […], "relationships": […]}` from the
++/// engine — as Bolt's Path structure: the distinct nodes, the distinct
++/// relationships (unbound), and the walk as indices into both (a relationship
++/// index is negative when the walk crosses it against its direction).
++/// `None` when the value is not shaped like one; it then goes out as a map.
++fn path(m: &serde_json::Map<String, serde_json::Value>) -> Option<Value> {
++    let nodes = m.get("nodes")?.as_array()?;
++    let rels = m.get("relationships")?.as_array()?;
++    if nodes.len() != rels.len() + 1 {
++        return None;
++    }
++    let id = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_i64);
++    let mut node_ids: Vec<i64> = Vec::new();
++    let mut node_vals: Vec<Value> = Vec::new();
++    let mut walk: Vec<i64> = Vec::new();
++    let mut node_index = |n: &serde_json::Value| -> Option<i64> {
++        let nid = id(n, "_id")?;
++        Some(match node_ids.iter().position(|x| *x == nid) {
++            Some(i) => i as i64,
++            None => {
++                node_ids.push(nid);
++                node_vals.push(to_bolt(n));
++                (node_ids.len() - 1) as i64
++            }
++        })
++    };
++    node_index(&nodes[0])?;
++    let mut rel_ids: Vec<i64> = Vec::new();
++    let mut rel_vals: Vec<Value> = Vec::new();
++    for (i, r) in rels.iter().enumerate() {
++        let (rid, src) = (id(r, "_id")?, id(r, "_src")?);
++        let ty = r.get("_type").and_then(serde_json::Value::as_str)?;
++        let at = match rel_ids.iter().position(|x| *x == rid) {
++            Some(k) => k,
++            None => {
++                rel_ids.push(rid);
++                let props = r
++                    .as_object()?
++                    .iter()
++                    .filter(|(k, _)| !k.starts_with('_'))
++                    .map(|(k, v)| (k.clone(), to_bolt(v)))
++                    .collect();
++                rel_vals.push(Value::Struct(UNBOUND_RELATIONSHIP, vec![Value::Int(rid), string(ty), Value::Map(props)]));
++                rel_ids.len() - 1
++            }
++        } as i64
++            + 1;
++        let forward = id(&nodes[i], "_id")? == src;
++        walk.push(if forward { at } else { -at });
++        walk.push(node_index(&nodes[i + 1])?);
++    }
++    Some(Value::Struct(
++        PATH,
++        vec![
++            Value::List(node_vals),
++            Value::List(rel_vals),
++            Value::List(walk.into_iter().map(Value::Int).collect()),
++        ],
++    ))
++}
++
+ /// Parameters travel to `og_cypher()` as jsonb, never interpolated into the
+ /// query text — the injection guarantee is spec 003's FR-026, unchanged here.
+-fn to_json(v: &Value) -> serde_json::Value {
+-    match v {
++///
++/// Temporal values arrive as Bolt structures. They become the ISO 8601 text
++/// the engine reads dates and times from (`date($d)`, `datetime($t)`, a
++/// comparison with a date column) and that Neo4j prints them as. They used to
++/// become the string `"<unsupported struct 0x64>"` and were stored like that.
++/// Points have no form here and are refused.
++fn to_json(v: &Value) -> Result<serde_json::Value, String> {
++    Ok(match v {
+         Value::Null => serde_json::Value::Null,
+         Value::Bool(b) => serde_json::Value::Bool(*b),
+         Value::Int(i) => serde_json::Value::from(*i),
+         Value::Float(f) => serde_json::Value::from(*f),
+         Value::String(s) => serde_json::Value::String(s.clone()),
+-        Value::List(xs) => serde_json::Value::Array(xs.iter().map(to_json).collect()),
+-        Value::Map(m) => {
+-            serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
++        Value::List(xs) => serde_json::Value::Array(xs.iter().map(to_json).collect::<Result<_, _>>()?),
++        Value::Map(m) => serde_json::Value::Object(
++            m.iter().map(|(k, v)| Ok((k.clone(), to_json(v)?))).collect::<Result<_, String>>()?,
++        ),
++        Value::Struct(sig, fields) => serde_json::Value::String(temporal_text(*sig, fields)?),
++    })
++}
++
++/// A Bolt 4.4 temporal structure as ISO 8601 text.
++fn temporal_text(sig: u8, f: &[Value]) -> Result<String, String> {
++    let int = |i: usize| f.get(i).and_then(Value::as_i64).ok_or_else(|| format!("malformed structure 0x{sig:02X}"));
++    Ok(match sig {
++        // Date: days since 1970-01-01.
++        0x44 => civil_date(int(0)?),
++        // LocalTime: nanoseconds since midnight.
++        0x74 => clock(int(0)?),
++        // Time: nanoseconds since midnight, offset in seconds.
++        0x54 => format!("{}{}", clock(int(0)?), offset(int(1)?)),
++        // LocalDateTime: seconds since the epoch (as if UTC) and nanoseconds.
++        0x64 => date_time(int(0)?, int(1)?),
++        // DateTime (4.4): local seconds and nanoseconds, offset in seconds.
++        0x46 => format!("{}{}", date_time(int(0)?, int(1)?), offset(int(2)?)),
++        // DateTime (4.4): local seconds and nanoseconds, zone id. Written the
++        // way Neo4j prints it, less the offset, which needs the zone database
++        // to know — PostgreSQL reads this form as that local time in the zone.
++        0x66 => {
++            let zone = f.get(2).and_then(Value::as_str).ok_or("malformed DateTime structure")?;
++            format!("{}[{zone}]", date_time(int(0)?, int(1)?))
+         }
+-        // Drivers can send temporal/spatial structures; 4.4 support for those is
+-        // out of scope (spec 011), and silently mangling them would be worse.
+-        Value::Struct(sig, _) => serde_json::Value::String(format!("<unsupported struct 0x{sig:02X}>")),
++        // DateTime (5.x / utc patch): UTC seconds, nanoseconds, offset or zone.
++        0x49 => format!("{}{}", date_time(int(0)? + int(2)?, int(1)?), offset(int(2)?)),
++        // … with a zone id: the instant, in UTC (the local time needs the
++        // zone database).
++        0x69 => format!("{}Z", date_time(int(0)?, int(1)?)),
++        // Duration: months, days, seconds, nanoseconds.
++        0x45 => duration(int(0)?, int(1)?, int(2)?, int(3)?),
++        0x58 | 0x59 => return Err("point parameters are not supported".into()),
++        other => return Err(format!("parameters of Bolt structure 0x{other:02X} are not supported")),
++    })
++}
++
++/// Days since 1970-01-01 → `YYYY-MM-DD` (proleptic Gregorian).
++fn civil_date(days: i64) -> String {
++    // Howard Hinnant's days_from_civil, inverted.
++    let z = days + 719_468;
++    let era = z.div_euclid(146_097);
++    let doe = z.rem_euclid(146_097);
++    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let d = doy - (153 * mp + 2) / 5 + 1;
++    let m = if mp < 10 { mp + 3 } else { mp - 9 };
++    let y = yoe + era * 400 + i64::from(m <= 2);
++    if (0..=9999).contains(&y) {
++        format!("{y:04}-{m:02}-{d:02}")
++    } else {
++        format!("{y:+05}-{m:02}-{d:02}")
+     }
+ }
+ 
++/// Nanoseconds since midnight → `HH:MM:SS[.fraction]`.
++fn clock(nanos: i64) -> String {
++    let secs = nanos.div_euclid(1_000_000_000);
++    let frac = nanos.rem_euclid(1_000_000_000);
++    format!("{:02}:{:02}:{:02}{}", secs / 3600, (secs / 60) % 60, secs % 60, fraction(frac))
++}
++
++fn date_time(seconds: i64, nanos: i64) -> String {
++    let day = seconds.div_euclid(86_400);
++    let tod = seconds.rem_euclid(86_400);
++    format!("{}T{}", civil_date(day), clock(tod * 1_000_000_000 + nanos))
++}
++
++/// `.123`, `.000000001`; nothing for whole seconds.
++fn fraction(nanos: i64) -> String {
++    if nanos == 0 {
++        return String::new();
++    }
++    let s = format!(".{nanos:09}");
++    s.trim_end_matches('0').to_string()
++}
++
++/// Seconds east of UTC → `Z` or `+HH:MM[:SS]`.
++fn offset(secs: i64) -> String {
++    if secs == 0 {
++        return "Z".into();
++    }
++    let sign = if secs < 0 { '-' } else { '+' };
++    let a = secs.abs();
++    if a % 60 == 0 {
++        format!("{sign}{:02}:{:02}", a / 3600, (a / 60) % 60)
++    } else {
++        format!("{sign}{:02}:{:02}:{:02}", a / 3600, (a / 60) % 60, a % 60)
++    }
++}
++
++/// An ISO 8601 duration, the way Neo4j prints one (`P1Y2M3DT4H5M6.5S`).
++fn duration(months: i64, days: i64, seconds: i64, nanos: i64) -> String {
++    let mut out = String::from("P");
++    let (y, m) = (months / 12, months % 12);
++    if y != 0 {
++        out.push_str(&format!("{y}Y"));
++    }
++    if m != 0 {
++        out.push_str(&format!("{m}M"));
++    }
++    if days != 0 {
++        out.push_str(&format!("{days}D"));
++    }
++    let total = seconds as i128 * 1_000_000_000 + nanos as i128;
++    if total != 0 || out == "P" {
++        out.push('T');
++        let neg = total < 0;
++        let a = total.abs();
++        let secs = (a / 1_000_000_000) as i64;
++        let frac = (a % 1_000_000_000) as i64;
++        let (h, mi, s) = (secs / 3600, (secs / 60) % 60, secs % 60);
++        let sign = if neg { "-" } else { "" };
++        if h != 0 {
++            out.push_str(&format!("{sign}{h}H"));
++        }
++        if mi != 0 {
++            out.push_str(&format!("{sign}{mi}M"));
++        }
++        if s != 0 || frac != 0 || (h == 0 && mi == 0) {
++            out.push_str(&format!("{sign}{s}{}S", fraction(frac)));
++        }
++    }
++    out
++}
++
+ // ------------------------------------------------------------ watching
+ 
+ /// Why a running query was cancelled from this side.
+@@ -1144,5 +1344,59 @@
+         assert_eq!(split_plan_prefix("EXPLAIN //소스\nMATCH (n) RETURN n"), ("//소스\nMATCH (n) RETURN n", true));
+         assert_eq!(split_plan_prefix("PROFILE 🙂🙂"), ("🙂🙂", true));
+         assert_eq!(split_plan_prefix("EXPLAIN fabri🙂 x"), ("fabri🙂 x", true));
++    }
++}
++
++#[cfg(test)]
++mod parameter_tests {
++    use super::*;
++
++    #[test]
++    fn temporal_parameters_become_iso_text() {
++        // 2024-03-05 = 19787 days after the epoch.
++        assert_eq!(temporal_text(0x44, &[Value::Int(19_787)]).unwrap(), "2024-03-05");
++        assert_eq!(temporal_text(0x44, &[Value::Int(-1)]).unwrap(), "1969-12-31");
++        let t = 19_787 * 86_400 + 3_600 * 13 + 60 * 4 + 5;
++        assert_eq!(temporal_text(0x64, &[Value::Int(t), Value::Int(120_000_000)]).unwrap(), "2024-03-05T13:04:05.12");
++        assert_eq!(
++            temporal_text(0x46, &[Value::Int(t), Value::Int(0), Value::Int(9 * 3600)]).unwrap(),
++            "2024-03-05T13:04:05+09:00"
++        );
++        assert_eq!(
++            temporal_text(0x66, &[Value::Int(t), Value::Int(0), Value::String("Asia/Seoul".into())]).unwrap(),
++            "2024-03-05T13:04:05[Asia/Seoul]"
++        );
++        // UTC seconds plus an offset (Bolt 5): the local time is shown.
++        assert_eq!(
++            temporal_text(0x49, &[Value::Int(t), Value::Int(0), Value::Int(-3600)]).unwrap(),
++            "2024-03-05T12:04:05-01:00"
++        );
++        assert_eq!(temporal_text(0x74, &[Value::Int(1_000_000_001)]).unwrap(), "00:00:01.000000001");
++        assert_eq!(temporal_text(0x54, &[Value::Int(0), Value::Int(0)]).unwrap(), "00:00:00Z");
++        assert_eq!(
++            temporal_text(0x45, &[Value::Int(14), Value::Int(3), Value::Int(3_725), Value::Int(500_000_000)]).unwrap(),
++            "P1Y2M3DT1H2M5.5S"
++        );
++        assert_eq!(temporal_text(0x45, &[Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)]).unwrap(), "PT0S");
++        assert!(temporal_text(0x58, &[Value::Int(4326), Value::Float(1.0), Value::Float(2.0)]).is_err());
++        let p = Value::Map([("d".to_string(), Value::Struct(0x44, vec![Value::Int(0)]))].into_iter().collect());
++        assert_eq!(to_json(&p).unwrap(), serde_json::json!({"d": "1970-01-01"}));
++    }
++
++    #[test]
++    fn a_path_becomes_a_path_structure() {
++        let v = serde_json::json!({
++            "_path": true,
++            "nodes": [{"_id": 1, "_type": "A", "k": 1}, {"_id": 2, "_type": "A"}, {"_id": 1, "_type": "A", "k": 1}],
++            "relationships": [{"_id": 10, "_type": "R", "_src": 1, "_dst": 2}, {"_id": 10, "_type": "R", "_src": 1, "_dst": 2}]
++        });
++        let Value::Struct(sig, f) = to_bolt(&v) else { panic!("not a structure") };
++        assert_eq!(sig, PATH);
++        let (Value::List(nodes), Value::List(rels), Value::List(walk)) = (&f[0], &f[1], &f[2]) else { panic!() };
++        assert_eq!((nodes.len(), rels.len()), (2, 1));
++        // out along 10 to node 1 (index 1), back against it to node 0.
++        assert_eq!(walk, &vec![Value::Int(1), Value::Int(1), Value::Int(-1), Value::Int(0)]);
++        // Not shaped like a path: a map.
++        assert!(matches!(to_bolt(&serde_json::json!({"_path": true, "nodes": []})), Value::Map(_)));
+     }
+ }
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/docs/cypher.md b/docs/cypher.md
+--- a/docs/cypher.md	2026-11-15 15:06:12
++++ b/docs/cypher.md	2026-11-15 16:22:59
+@@ -119,18 +119,47 @@
+ node it folds to a constant. An umbrella label beside a virtual type
+ (`n:_Entity` on a virtual `Customer`) holds, as it does in `MATCH`.
+ 
++**`id` is an ordinary property**, as in Neo4j: `CREATE (n:Lamp {id: 'singleton'})`
++then `MATCH (n:Lamp {id: $id})` and `n.id` read the property you stored (null where
++there is none). The node's identifier is `id(n)`, `elementId(n)` and `n._id`. (Before
++this, `n.id` on a stored type was the identifier, and `{id: 'x'}` failed with
++"invalid input syntax for type bigint".)
++
++**Unlabelled patterns stay in the session's graph.** `MATCH (n)` and
++`MATCH (a)-[r]->(b)` read the graph the session is on, not every graph in the
++database; so `MATCH (n) DETACH DELETE n` empties one graph.
++
++**Pattern predicates and subqueries** (Neo4j 5): `WHERE EXISTS { (a)-[:R]->(:B) }`,
++`EXISTS { MATCH … WHERE … }`, `exists((a)-[:R]->())`, a bare `WHERE NOT (a)-[:R]->()`,
++`COUNT { pattern }`, `COLLECT { MATCH … RETURN x }` and pattern comprehensions
++`[(a)-[:R]->(b) WHERE … | b.name]` are compiled to correlated sub-selects, so they
++neither add rows nor leak bindings. They are values for a read; in `SET`/`CREATE` they
++are refused ("cannot be evaluated in a write clause") — compute them in a `WITH` first.
++`FOREACH (x IN list | SET … / CREATE … / MERGE … / nested FOREACH)` runs its write
++clauses once per element (a read inside it is refused). `ORDER BY alias.prop` sorts
++by a property of a projected map or node.
++
++**Writes.** `UNWIND $rows AS item MERGE (n:L {k: item.k})` matches existing nodes
++(a null key is refused, as Neo4j refuses it); `WITH x AS alias`, or any expression,
++may precede a write clause, and a reading clause after a write runs for each row.
++
++**Parameters over Bolt.** A date, time, datetime or duration parameter is the ISO 8601
++text Neo4j prints it as (`date($d)` and comparisons with a date column work); a point
++parameter is refused by name. A path result is a Bolt `Path`. A map parameter's
++properties read: `$row.name`, `WITH $row AS r RETURN r.name`.
++
+ ### Functions
+ 
+ | Group | Functions |
+ |---|---|
+ | aggregate | `count` (incl. `DISTINCT` and `count(*)`), `sum`, `avg`, `min`, `max`, `collect`, `stdev` |
+ | list | `head`, `last`, `tail`, slices `xs[a..b]` (from inclusive, to exclusive, negative from the end) |
+-| graph | `id`, `labels`, `type`, `nodes`, `relationships`, `length`, `size` |
++| graph | `id`, `elementId`, `labels`, `type`, `nodes`, `relationships`, `length`, `size` (a string's characters, a list's items, `null` for `null`; a map has none and is refused), `startNode`, `endNode` |
+ | string | `toUpper`, `toLower`, `trim`, `substring`, `replace`, `split` |
+ | numeric | `abs`, `ceil`, `floor`, `round`, `sqrt`, `rand` |
+ | conversion | `toString`, `toInteger`, `toFloat` — a number truncates toward zero, a string that is not a number gives `null` |
+ | temporal | `date()`, `date('2016-01-31')`, `date({year, month, day})`, `datetime()`, `datetime('…')`, `localdatetime(…)`, `duration('P30D')`, `duration({days: 30})`, `timestamp()`; fields `.year` `.quarter` `.month` `.week` `.day` `.ordinalDay` `.dayOfWeek` `.hour` `.minute` `.second` `.millisecond` `.epochSeconds` `.epochMillis` |
+-| other | `coalesce`, `keys`, `exists` |
++| list / other | `reduce(acc = init, x IN xs \| e)`, `coalesce` (keeps a list a list), `keys`, `exists` (a property, or a pattern: `exists((a)-[:R]->())`), `randomUUID()`, `vector.similarity.cosine(a, b)` |
+ | **vector** | `vector.similarity(a, b)`, `vector.distance(a, b)`, `vector.l2(a, b)`, `genai.vector.encode(text, provider, config)` |
+ 
+ `vector.similarity` compiles to `1 - (a <=> b)` on a pgvector column, so it uses
+@@ -329,9 +358,8 @@
+ | Construct | What happens | Alternative |
+ |---|---|---|
+ | `UNION` | parsed, not compiled | `UNION` the two `og_cypher()` calls in SQL |
+-| `FOREACH` | rejected at parse time | `UNWIND` + write clause |
++| `CALL { … }` subqueries | rejected at parse time | `WITH` + the clauses inline; `UNWIND` for a per-row loop |
+ | `SET a:Label` adding a *new* label | rejected with the reason | a node's type is part of its identifier here. To rename a class write `REMOVE n:Old SET n:New`; to move a node between types, create it under the target type |
+-| pattern comprehensions | not parsed | `collect()` with a sub-query |
+ | `shortestPath` | not implemented | `og_vlp()` ordered by depth |
+ | user-defined procedures | no mechanism | the `og_*` SQL function surface |
+ 
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/src/cypher/ast.rs b/engine/src/cypher/ast.rs
+--- a/engine/src/cypher/ast.rs	2026-11-15 15:06:12
++++ b/engine/src/cypher/ast.rs	2026-11-15 16:22:59
+@@ -103,10 +103,25 @@
+     /// `n:A` used as a predicate — `WHERE n:A`, `NOT n:A`, `n:A:B`, `n:A|B`.
+     /// Any one of `alts` holds when the element carries every label in it.
+     HasLabels { var: String, alts: Vec<Vec<String>> },
++    /// `reduce(acc = init, x IN list | expr)`.
++    Reduce { acc: String, init: Box<Expr>, var: String, list: Box<Expr>, expr: Box<Expr> },
++    /// A pattern as a value: `EXISTS { MATCH? pattern [WHERE …] }`, a bare
++    /// pattern predicate `WHERE (a)-[:R]->(:B)`, `exists((a)-[:R]->())` — a
++    /// boolean; `COUNT { … }` — the number of matches; `[(a)-[:R]->(b) WHERE …
++    /// | b.name]` — a list with one element per match.
++    Subquery { kind: SubqueryKind, patterns: Vec<Pattern>, where_: Option<Box<Expr>>, project: Option<Box<Expr>> },
+     /// `labels(n)` style pseudo-property used by RETURN projection
+     Star,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SubqueryKind {
++    Exists,
++    Count,
++    /// A pattern comprehension.
++    Collect,
++}
++
+ #[derive(Debug, Clone)]
+ pub enum MapProjItem {
+     /// `.name` — that property of the projected element.
+@@ -171,6 +186,8 @@
+     /// Procedures are resolved by their Neo4j name against a fixed registry;
+     /// there is no user-defined procedure mechanism (see `compat::procs`).
+     Call { name: String, args: Vec<Expr>, yields: Vec<(String, String)> },
++    /// `FOREACH (x IN list | <write clauses>)`.
++    Foreach { var: String, list: Expr, body: Vec<Clause> },
+     /// Index and constraint DDL. Cypher applications send these at startup, so
+     /// accepting them is part of speaking Cypher, not an extra.
+     Ddl(Ddl),
+@@ -250,6 +267,7 @@
+                 .iter()
+                 .any(|i| matches!(i, MapProjItem::Entry(_, e) if e.is_aggregate())),
+             Expr::Prop(b, _) => b.is_aggregate(),
++            Expr::Reduce { init, list, .. } => init.is_aggregate() || list.is_aggregate(),
+             // `collect(x)[..3]`: the projection still groups.
+             Expr::Slice { list, from, to } => {
+                 list.is_aggregate()
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+--- a/engine/src/cypher/compile.rs	2026-11-15 15:06:12
++++ b/engine/src/cypher/compile.rs	2026-11-15 16:22:59
+@@ -103,6 +103,9 @@
+ pub enum Bind {
+     Node { alias: String, tid: Option<i32> },
+     Rel { alias: Option<String>, tid: Option<i32>, id_expr: String },
++    /// A path variable: `hops_expr` is the path's value — jsonb
++    /// `{"_path": true, "nodes": [...], "relationships": [...]}`, or null when an
++    /// OPTIONAL MATCH found none.
+     Path { hops_expr: String },
+     Scalar { sql: String },
+ }
+@@ -136,6 +139,15 @@
+     /// numbers and `WITH c MATCH (c)<-[:R]-(o)` still knows what `c` is.
+     carried_tid: HashMap<String, i32>,
+     scalar_types: HashMap<String, String>,
++    /// The `og_vlp` alias of the variable-length hop `join_rel` just joined —
++    /// a path over it needs the nodes along the way, not only its ends.
++    last_var_hop: Option<String>,
++    /// Names carried through WITH whose value is a list (`collect(x) AS xs`),
++    /// so that `xs + ys` concatenates rather than adds.
++    carried_lists: std::collections::HashSet<String>,
++    /// The names the last `CALL … [YIELD …]` brought into scope: what a query
++    /// that is only a CALL returns.
++    last_yields: Vec<String>,
+ }
+ 
+ /// The joins and predicates of one OPTIONAL MATCH.
+@@ -177,6 +189,9 @@
+             unmatchable: std::collections::HashSet::new(),
+             carried_tid: HashMap::new(),
+             scalar_types: HashMap::new(),
++            last_var_hop: None,
++            carried_lists: std::collections::HashSet::new(),
++            last_yields: Vec::new(),
+         }
+     }
+ 
+@@ -184,6 +199,7 @@
+     /// comprehension binder) no longer carries what an earlier `WITH` said
+     /// about it. Returns what was there, for a binder to restore.
+     fn forget_carried(&mut self, name: &str) -> (Option<i32>, Option<String>) {
++        self.carried_lists.remove(name);
+         (self.carried_tid.remove(name), self.scalar_types.remove(name))
+     }
+ 
+@@ -208,6 +224,15 @@
+     ) -> CResult<()> {
+         self.begin_match_clause();
+         if optional {
++            // An OPTIONAL MATCH that opens the query still yields one row — of
++            // nulls when nothing matches. With nothing before it to join onto,
++            // its first relation was the plain FROM and its predicates were
++            // appended to it as `v_1 n1 AND (…)` — a syntax error. One row to
++            // LEFT JOIN onto gives it the shape every later OPTIONAL MATCH has.
++            if self.from.is_empty() {
++                let a = self.fresh("om");
++                self.from.push(format!("(SELECT 1) AS {a}"));
++            }
+             self.optional = Some(OptionalScope::default());
+         }
+         let result = (|slf: &mut Self| -> CResult<()> {
+@@ -242,6 +267,23 @@
+         Ok(())
+     }
+ 
++    /// Start from rows a write query has already produced.
++    ///
++    /// `MERGE (a:A {k: 1}) WITH a MATCH (b:B {k: 2}) MERGE (a)-[:R]->(b)` reads
++    /// after it writes. The rows so far travel as the jsonb list `param_key` of
++    /// the parameters; each one's variables become bindings here, and a node
++    /// whose type every row agrees on (`types`) anchors a pattern on its view.
++    pub fn seed_rows(&mut self, param_key: &str, names: &[String], types: &HashMap<String, i32>) {
++        let a = self.fresh("rw");
++        self.from.push(format!("jsonb_array_elements({PARAM} -> {}) AS {a}(v)", sql_str(param_key)));
++        for n in names {
++            self.binds.insert(n.clone(), Bind::Scalar { sql: format!("({a}.v -> {})", sql_str(n)) });
++            if let Some(t) = types.get(n) {
++                self.carried_tid.insert(n.clone(), *t);
++            }
++        }
++    }
++
+     /// Add a predicate, to wherever it belongs: the `ON` of an optional join
+     /// while one is open, the query's `WHERE` otherwise.
+     fn constrain(&mut self, sql: String) {
+@@ -437,6 +479,16 @@
+             }
+         }
+ 
++        // `CALL db.awaitIndexes()` alone is a complete query in Cypher: it
++        // returns what the procedure yields.
++        if projection.is_none() && matches!(q.clauses.last(), Some(Clause::Call { .. })) {
++            let items = self
++                .last_yields
++                .iter()
++                .map(|n| ReturnItem { expr: Expr::Var(n.clone()), alias: Some(n.clone()) })
++                .collect();
++            return self.build_select(&Projection { items, ..Default::default() });
++        }
+         let proj = projection.ok_or("a read query must end with RETURN")?;
+         self.build_select(proj)
+     }
+@@ -451,13 +503,15 @@
+     ///
+     /// Aggregation works for free — `WITH a, count(*) AS n` is a grouped SELECT,
+     /// and the `WHERE` after it filters the grouped rows, which is `HAVING`.
+-    fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
++    pub(crate) fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
+         // What each projected name is, decided while the names it is computed
+         // from are still bound.
+         let mut carried_tid: HashMap<String, i32> = HashMap::new();
+         let mut scalar_types: HashMap<String, String> = HashMap::new();
++        let mut carried_lists = std::collections::HashSet::new();
+         for item in &proj.items {
+             if matches!(item.expr, Expr::Star) {
++                carried_lists.extend(self.carried_lists.iter().cloned());
+                 for (v, b) in &self.binds {
+                     if let Bind::Node { tid: Some(t), .. } = b {
+                         carried_tid.insert(v.clone(), *t);
+@@ -468,6 +522,9 @@
+                 continue;
+             }
+             let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
++            if self.is_list_value(&item.expr) {
++                carried_lists.insert(name.clone());
++            }
+             if let Expr::Var(v) = &item.expr {
+                 match self.binds.get(v) {
+                     Some(Bind::Node { tid: Some(t), .. }) => {
+@@ -506,6 +563,7 @@
+             .collect();
+         self.carried_tid = carried_tid;
+         self.scalar_types = scalar_types;
++        self.carried_lists = carried_lists;
+ 
+         // `WITH … WHERE` filters what the horizon produced, so it is compiled
+         // against the new bindings, not the old ones.
+@@ -521,7 +579,7 @@
+     /// The procedure becomes a relation in the FROM list and its yielded
+     /// columns become ordinary bindings, so everything after it — WHERE,
+     /// another MATCH, RETURN — treats them like any other bound value.
+-    fn compile_call(
++    pub(crate) fn compile_call(
+         &mut self,
+         name: &str,
+         args: &[Expr],
+@@ -562,6 +620,7 @@
+         } else {
+             yields.to_vec()
+         };
++        self.last_yields = wanted.iter().map(|(_, a)| a.clone()).collect();
+         for (col, as_name) in wanted {
+             let found = plan
+                 .columns
+@@ -604,6 +663,15 @@
+             let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+             if has_agg && !item.expr.is_aggregate() {
+                 group_by.push(sql.clone());
++            } else if has_agg {
++                // `a + collect(m.key)`: the `a` outside the aggregate is a
++                // grouping key, as in Cypher — SQL wants it said.
++                for r in bare_references(&item.expr) {
++                    let g = self.expr(&r, None)?;
++                    if !group_by.contains(&g) {
++                        group_by.push(g);
++                    }
++                }
+             }
+             cols.push(format!("{sql} AS c{i}"));
+             names.push(name);
+@@ -649,6 +717,15 @@
+                         .cloned()
+                         .ok_or_else(|| format!("ORDER BY refers to unknown name '{v}'"))?
+                 }
++                // `RETURN x {.name, .age} AS a ORDER BY a.age`: a key of a
++                // projected value, read from the projection.
++                Expr::Prop(base, p)
++                    if matches!(&**base, Expr::Var(v) if !self.binds.contains_key(v) && alias_sql.contains_key(v)) =>
++                {
++                    let Expr::Var(v) = &**base else { unreachable!() };
++                    names_an_aggregate = alias_is_agg.get(v).copied().unwrap_or(false);
++                    format!("(to_jsonb({}) -> {})", alias_sql[v], sql_str(p))
++                }
+                 _ => self.expr(&o.expr, None)?,
+             };
+             if has_agg && !o.expr.is_aggregate() && !names_an_aggregate && !group_by.contains(&sql) {
+@@ -779,7 +856,10 @@
+         }
+         let mut prev_node: Option<String> = None;
+         let mut pending_rel: Option<&RelPat> = None;
+-        let mut hop_exprs: Vec<String> = Vec::new();
++        // For a path variable: the relationships of each hop and the nodes
++        // reached by it, as jsonb arrays concatenated in order.
++        let mut path_rels: Vec<String> = Vec::new();
++        let mut path_nodes: Vec<String> = Vec::new();
+ 
+         // `MATCH p = (a)-[*1..3]->(b)` binds the paths themselves, so this
+         // pattern must enumerate them however multiplicity-blind the RETURN is.
+@@ -797,8 +877,15 @@
+                     let alias = self.bind_node(np, optional)?;
+                     let node_join_added = self.from.len() > mark;
+                     if let (Some(prev), Some(rel)) = (prev_node.clone(), pending_rel.take()) {
++                        self.last_var_hop = None;
+                         let hop = self.join_rel(&prev, rel, &alias, optional)?;
+-                        hop_exprs.push(hop);
++                        if p.path_var.is_some() {
++                            path_rels.push(hop);
++                            path_nodes.push(match self.last_var_hop.take() {
++                                Some(w) => var_hop_nodes(&prev, &w),
++                                None => format!("jsonb_build_array({})", self.alias_json(&alias)),
++                            });
++                        }
+                         // The node is constrained by the hop that reaches it, so
+                         // its join has to come *after* the hop's — otherwise the
+                         // predicate cannot be an ON condition and the node joins
+@@ -808,18 +895,22 @@
+                             self.move_join_to_end(mark);
+                         }
+                     }
++                    if p.path_var.is_some() && prev_node.is_none() {
++                        path_nodes.push(format!("jsonb_build_array({})", self.alias_json(&alias)));
++                    }
+                     prev_node = Some(alias);
+                 }
+                 PatElem::Rel(rp) => pending_rel = Some(rp),
+             }
+         }
+ 
+-        if let Some(pv) = &p.path_var {
+-            let expr = if hop_exprs.is_empty() {
+-                "'[]'::jsonb".to_string()
+-            } else {
+-                format!("jsonb_build_array({})", hop_exprs.join(", "))
+-            };
++        if let (Some(pv), Some(last)) = (&p.path_var, &prev_node) {
++            let rels = if path_rels.is_empty() { "'[]'::jsonb".to_string() } else { path_rels.join(" || ") };
++            let expr = format!(
++                "(CASE WHEN {last}.id IS NULL THEN NULL ELSE jsonb_build_object('_path', true, \
++                 'nodes', {}, 'relationships', {rels}) END)",
++                path_nodes.join(" || ")
++            );
+             self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr });
+         }
+         self.reachability_only = outer_reachability;
+@@ -964,7 +1055,7 @@
+             Some(t) => views::ensure_view(t, false),
+             None => {
+                 self.guard_untyped_nodes();
+-                "og_data.og_node".to_string()
++                self.graph_nodes()
+             }
+         };
+ 
+@@ -1210,7 +1301,7 @@
+         if let Some(var) = &rel.var {
+             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
+         }
+-        Ok(rel_json)
++        Ok(format!("jsonb_build_array({rel_json})"))
+     }
+ 
+     fn push_prop_filters(
+@@ -1221,12 +1312,39 @@
+     ) -> CResult<()> {
+         for (k, v) in props {
+             let (lhs, ty) = self.prop_sql(alias, tid, k);
++            // A property with no declared type (an unlabelled node, a key only
++            // the extension payload holds) is compared as JSON: read as text it
++            // met a jsonb value (`UNWIND $ids AS x MATCH (n {k: x})`) or a
++            // number as `text = jsonb` / `text = integer`, which do not exist.
++            if ty.is_none() {
++                let lj = self.prop_sql_json(alias, tid, k);
++                let rj = self.jsonb_of(v)?;
++                self.constrain(format!("{lj} = {rj}"));
++                continue;
++            }
+             let rhs = self.expr(v, ty.as_deref())?;
+             self.constrain(format!("{lhs} = {rhs}"));
+         }
+         Ok(())
+     }
+ 
++    /// The node registry, narrowed to this query's graph.
++    ///
++    /// `og_node` is shared by every graph in the database — a node's graph is
++    /// its type's — so an unlabelled `MATCH (n)` or `(a)-[r]->(b)` read the
++    /// nodes of every graph (project), and `MATCH (n) DETACH DELETE n` emptied
++    /// all of them. A labelled match was always confined by its label. The
++    /// graph's types are looked up when the query runs, not when it is
++    /// compiled: a compiled plan is cached, and a type another session creates
++    /// meanwhile must not be missed.
++    fn graph_nodes(&self) -> String {
++        format!(
++            "(SELECT gn.* FROM og_data.og_node gn WHERE gn.type_id IN \
++             (SELECT gt.type_id FROM og_catalog.type gt WHERE gt.graph_id = {}))",
++            self.gid
++        )
++    }
++
+     /// An unlabelled node pattern scans the node registry, which holds only
+     /// what exists now. In a graph with temporal node types that cannot answer
+     /// a point-in-time query, so it refuses to (spec 013 FR-010).
+@@ -1335,13 +1453,16 @@
+             ));
+             self.note_optional_join(&w);
+             self.constrain(format!("{to_alias}.id = {w}.node"));
++            // A relationship variable on a variable-length hop is the list of
++            // relationships walked, as in Cypher (it used to be their ids).
++            let rels = var_hop_rels(&w);
+             if let Some(v) = &rel.var {
+-                self.binds.insert(
+-                    v.clone(),
+-                    Bind::Path { hops_expr: format!("to_jsonb({w}.path)") },
+-                );
++                self.forget_carried(v);
++                self.binds.insert(v.clone(), Bind::Scalar { sql: rels.clone() });
++                self.carried_lists.insert(v.clone());
+             }
+-            return Ok(format!("to_jsonb({w}.path)"));
++            self.last_var_hop = Some(w);
++            return Ok(rels);
+         }
+ 
+         let a = self.fresh("adj");
+@@ -1423,7 +1544,7 @@
+                         Bind::Rel { alias: Some(ea.clone()), tid: Some(t), id_expr: format!("{u}.eid") },
+                     );
+                     self.push_rel_prop_filters(&ea, Some(t), &rel.props)?;
+-                    return Ok(format!("to_jsonb({u}.eid)"));
++                    return Ok(format!("jsonb_build_array({})", self.rel_json(&ea, t)));
+                 }
+             }
+             self.binds
+@@ -1443,7 +1564,7 @@
+                 self.push_rel_prop_filters(&ea, Some(t), &rel.props)?;
+             }
+         }
+-        Ok(format!("to_jsonb({u}.eid)"))
++        Ok(format!("jsonb_build_array(og_edge_json({u}.eid))"))
+     }
+ 
+     fn push_rel_prop_filters(
+@@ -1465,8 +1586,15 @@
+     // ----------------------------------------------------------------------
+ 
+     /// SQL for a property access, plus the column's SQL type when known.
++    ///
++    /// `_id` is the element's identifier. `id` is an ordinary property, as in
++    /// Neo4j — whose identifier is `id(n)` / `elementId(n)`, never `n.id`.
++    /// Stored types used to read `n.id` as the identifier: a node created with
++    /// `{id: 'singleton'}` came back with a number, and `MATCH (n:L {id: $id})`
++    /// failed with "invalid input syntax for type bigint". Virtual types already
++    /// read it as their source column; now every type does.
+     pub fn prop_sql(&self, alias: &str, tid: Option<i32>, prop: &str) -> (String, Option<String>) {
+-        if prop == "_id" || (prop == "id" && !declares_source_id(tid)) {
++        if prop == "_id" {
+             return (format!("{alias}.id"), Some("int8".into()));
+         }
+         if let Some(t) = tid {
+@@ -1493,7 +1621,7 @@
+     /// written. Declared properties are real columns and already carry their
+     /// type, so they only need wrapping.
+     pub fn prop_sql_json(&self, alias: &str, tid: Option<i32>, prop: &str) -> String {
+-        if prop == "_id" || (prop == "id" && !declares_source_id(tid)) {
++        if prop == "_id" {
+             return format!("to_jsonb({alias}.id)");
+         }
+         if let Some(t) = tid {
+@@ -1510,10 +1638,25 @@
+     /// Only property reads differ from `expr`: everything else already has a
+     /// SQL type that `jsonb_build_object` renders faithfully.
+     fn expr_for_output(&mut self, e: &Expr) -> CResult<String> {
++        match e {
++            // A parameter keeps its JSON type: `RETURN $n` is a number and
++            // `WITH $row AS r` a map (it was the map's text, so `r.name` was null).
++            Expr::Param(p) => return Ok(format!("({PARAM} -> {})", sql_str(p))),
++            Expr::Func { name, args, .. }
++                if name.eq_ignore_ascii_case("coalesce") && self.coalesce_as_jsonb(args, true) =>
++            {
++                return self.coalesce_jsonb(args);
++            }
++            _ => {}
++        }
+         if let Expr::Prop(base, prop) = e {
+             if let Some(sql) = self.temporal_field(base, prop, true)? {
+                 return Ok(sql);
+             }
++            if !matches!(&**base, Expr::Var(_)) {
++                let j = self.jsonb_of(base)?;
++                return Ok(format!("(({j}) -> {})", sql_str(prop)));
++            }
+             if let Expr::Var(v) = &**base {
+                 match self.binds.get(v).cloned() {
+                     Some(Bind::Node { alias, tid }) => {
+@@ -1612,6 +1755,12 @@
+         }
+     }
+ 
++    /// The node a pattern alias stands for, as jsonb.
++    fn alias_json(&self, alias: &str) -> String {
++        let tid = self.alias_tid.get(alias).copied().flatten();
++        self.node_json(alias, tid)
++    }
++
+     fn rel_json(&self, alias: &str, tid: i32) -> String {
+         let props = views::view_layout(tid).columns;
+         let mut pairs = vec![
+@@ -1636,12 +1785,11 @@
+     /// `unknown` type until something resolves them — and `to_jsonb()` is
+     /// polymorphic, so it cannot. `['Neo']` would fail to compile without the
+     /// explicit type here.
++    ///
++    /// A property or a parameter keeps its JSON type (`jsonb_of`): `[x IN
++    /// nodes(p) | x.i]` gave `["1", "2"]` where Neo4j gives `[1, 2]`.
+     fn jsonb_arg(&mut self, e: &Expr) -> CResult<String> {
+-        Ok(match e {
+-            Expr::Lit(Lit::Null) => "'null'::jsonb".into(),
+-            Expr::Lit(Lit::Str(s)) => format!("to_jsonb({}::text)", sql_str(s)),
+-            _ => format!("to_jsonb({})", self.expr(e, None)?),
+-        })
++        self.jsonb_of(e)
+     }
+ 
+     pub fn expr(&mut self, e: &Expr, hint: Option<&str>) -> CResult<String> {
+@@ -1689,10 +1837,17 @@
+                         }
+                     }
+                 }
++                // A property of any other value — a map parameter (`$row.name`),
++                // a map, `coalesce(x1, x2).name` over OPTIONAL MATCH results,
++                // `head(list).name` — is a key of its jsonb form.
+                 let Expr::Var(v) = &**base else {
+-                    return Err("property access is only supported on pattern variables \
+-                                and on dates and times (.year, .month, .day …)"
+-                        .into());
++                    let j = self.jsonb_of(base)?;
++                    let key = sql_str(p);
++                    return Ok(match hint {
++                        Some("jsonb") => format!("(({j}) -> {key})"),
++                        Some(t) if t != "text" && is_scalar_type(t) => format!("((({j}) ->> {key})::{t})"),
++                        _ => format!("(({j}) ->> {key})"),
++                    });
+                 };
+                 match self.binds.get(v).cloned() {
+                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
+@@ -1837,19 +1992,23 @@
+                 }
+             }
+             Expr::Case { operand, whens, else_ } => {
++                // Results SQL cannot give one type — a list beside a parameter
++                // (`CASE WHEN $x IS NULL THEN [null] ELSE $x END`), a node
++                // beside a string — are all taken as jsonb.
++                let results: Vec<Expr> =
++                    whens.iter().map(|(_, v)| v.clone()).chain(else_.iter().map(|e| (**e).clone())).collect();
++                let as_jsonb = self.coalesce_as_jsonb(&results, false);
+                 let head = match operand {
+                     Some(o) => format!("CASE {} ", self.expr_own(o)?),
+                     None => "CASE ".into(),
+                 };
+                 let mut body = String::new();
+                 for (c, v) in whens {
+-                    body.push_str(&format!(
+-                        "WHEN {} THEN {} ",
+-                        self.expr_own(c)?,
+-                        self.expr_own(v)?
+-                    ));
++                    let value = if as_jsonb { self.jsonb_of(v)? } else { self.expr_own(v)? };
++                    body.push_str(&format!("WHEN {} THEN {} ", self.expr_own(c)?, value));
+                 }
+                 let tail = match else_ {
++                    Some(e) if as_jsonb => format!("ELSE {} ", self.jsonb_of(e)?),
+                     Some(e) => format!("ELSE {} ", self.expr_own(e)?),
+                     None => String::new(),
+                 };
+@@ -1862,7 +2021,7 @@
+                 let element = matches!(
+                     name.to_ascii_lowercase().as_str(),
+                     "head" | "last" | "element_at"
+-                );
++                ) || (name.eq_ignore_ascii_case("coalesce") && self.coalesce_as_jsonb(args, false));
+                 match hint {
+                     Some(t) if element && is_scalar_type(t) => format!("(({sql}) #>> '{{}}')::{t}"),
+                     _ => sql,
+@@ -1870,6 +2029,10 @@
+             }
+             Expr::Slice { list, from, to } => self.slice(list, from.as_deref(), to.as_deref())?,
+             Expr::HasLabels { var, alts } => self.has_labels(var, alts)?,
++            Expr::Reduce { acc, init, var, list, expr } => self.reduce(acc, init, var, list, expr)?,
++            Expr::Subquery { kind, patterns, where_, project } => {
++                self.pattern_subquery(*kind, patterns, where_.as_deref(), project.as_deref())?
++            }
+             Expr::Star => "*".into(),
+         })
+     }
+@@ -1989,6 +2152,121 @@
+         Ok(format!("(CASE WHEN {tid_sql} IS NULL THEN NULL ELSE ({}) END)", any.join(" OR ")))
+     }
+ 
++    /// `reduce(acc = init, x IN list | step)`: a fold, as a recursive query
++    /// over the list's positions. The accumulator and the element are jsonb
++    /// bindings while `step` compiles; the accumulator is read at the type its
++    /// initial value has (a number as numeric, a string as text), so `acc + x`
++    /// adds or concatenates as Cypher would.
++    fn reduce(&mut self, acc: &str, init: &Expr, var: &str, list: &Expr, step: &Expr) -> CResult<String> {
++        if acc == var {
++            return Err("reduce(): the accumulator and the element need different names".into());
++        }
++        let l = self.jsonb_of(list)?;
++        let start = self.jsonb_of(init)?;
++        let r = self.fresh("rd");
++        let acc_type = match self.type_of(init).as_deref() {
++            Some(t) if is_numeric_type(t) => Some("numeric".to_string()),
++            Some(t) if is_scalar_type(t) => Some(t.to_string()),
++            _ => None,
++        };
++        let acc_carried = self.forget_carried(acc);
++        let acc_shadowed = self.binds.insert(acc.to_string(), Bind::Scalar { sql: format!("{r}.acc") });
++        let var_carried = self.forget_carried(var);
++        let var_shadowed = self.binds.insert(var.to_string(), Bind::Scalar { sql: format!("(({l}) -> {r}.i)") });
++        if let Some(t) = &acc_type {
++            self.scalar_types.insert(acc.to_string(), t.clone());
++        }
++        let body = self.jsonb_of(step);
++        self.scalar_types.remove(acc);
++        self.restore_bind(var, var_shadowed);
++        self.restore_carried(var, var_carried);
++        self.restore_bind(acc, acc_shadowed);
++        self.restore_carried(acc, acc_carried);
++        let body = body?;
++        Ok(format!(
++            "(CASE WHEN jsonb_typeof(({l})::jsonb) = 'array' THEN (WITH RECURSIVE {r}(i, acc) AS (\
++             SELECT 0, ({start})::jsonb UNION ALL \
++             SELECT {r}.i + 1, ({body})::jsonb FROM {r} WHERE {r}.i < jsonb_array_length(({l})::jsonb)) \
++             SELECT {r}.acc FROM {r} ORDER BY {r}.i DESC LIMIT 1) END)"
++        ))
++    }
++
++    /// A pattern as a value — `EXISTS { … }`, a pattern predicate, `COUNT { … }`,
++    /// a pattern comprehension: a correlated subquery. The pattern is compiled
++    /// by a compiler that sees this one's bindings, so a variable bound outside
++    /// is the same alias inside (that is the correlation), and nothing the
++    /// pattern binds leaks out.
++    fn pattern_subquery(
++        &mut self,
++        kind: SubqueryKind,
++        patterns: &[Pattern],
++        where_: Option<&Expr>,
++        project: Option<&Expr>,
++    ) -> CResult<String> {
++        let mut child = Compiler {
++            graph: self.graph.clone(),
++            gid: self.gid,
++            binds: self.binds.clone(),
++            from: Vec::new(),
++            wheres: Vec::new(),
++            ctes: Vec::new(),
++            n: self.n,
++            rel_ids: Vec::new(),
++            notes: Vec::new(),
++            optional: None,
++            reachability_only: false,
++            alias_tid: self.alias_tid.clone(),
++            unmatchable: self.unmatchable.clone(),
++            carried_tid: self.carried_tid.clone(),
++            scalar_types: self.scalar_types.clone(),
++            last_var_hop: None,
++            carried_lists: self.carried_lists.clone(),
++            last_yields: Vec::new(),
++        };
++        let compiled = (|c: &mut Compiler| -> CResult<String> {
++            c.compile_match(patterns, false, where_)?;
++            Ok(match kind {
++                SubqueryKind::Exists => "1".into(),
++                SubqueryKind::Count => "count(*)".into(),
++                SubqueryKind::Collect => {
++                    let value = match project {
++                        Some(e) => c.jsonb_of(e)?,
++                        None => {
++                            let last = patterns.last().and_then(|p| match p.elems.last() {
++                                Some(PatElem::Node(NodePat { var: Some(v), .. })) => Some(v.clone()),
++                                _ => None,
++                            });
++                            let Some(v) = last else {
++                                return Err("a pattern comprehension needs `| expression`".into());
++                            };
++                            format!("to_jsonb({})", c.var_value(&v)?)
++                        }
++                    };
++                    format!("coalesce(jsonb_agg({value}), '[]'::jsonb)")
++                }
++            })
++        })(&mut child);
++        self.n = child.n;
++        self.notes.append(&mut child.notes);
++        let select = compiled?;
++        if !child.ctes.is_empty() {
++            self.ctes.append(&mut child.ctes);
++        }
++        // The first relation of the subquery's FROM may be the hop out of an
++        // outer node, written as a join onto what came before it.
++        if let Some(first) = child.from.first_mut() {
++            if let Some(rest) = first.strip_prefix("CROSS JOIN ") {
++                *first = rest.to_string();
++            }
++        }
++        let from = if child.from.is_empty() { String::new() } else { format!(" FROM {}", child.from.join("\n  ")) };
++        let wheres = if child.wheres.is_empty() { String::new() } else { format!(" WHERE {}", child.wheres.join(" AND ")) };
++        Ok(match kind {
++            SubqueryKind::Exists => format!("(EXISTS (SELECT 1{from}{wheres}))"),
++            _ => format!("(SELECT {select}{from}{wheres})"),
++        })
++    }
++
+     /// The declared type of `p` on the node a carried name stands for.
+     fn carried_prop_type(&self, v: &str, p: &str) -> Option<String> {
+         let t = *self.carried_tid.get(v)?;
+@@ -2038,9 +2316,13 @@
+                     return Ok(format!("({ls} IN ({}))", vs.join(", ")));
+                 }
+             }
+-            let ls = self.expr(l, None)?;
++            // The left side as jsonb, as written: a bare string literal has no
++            // SQL type for `to_jsonb()` to take (`'X' IN labels(n)` failed with
++            // "could not determine polymorphic type"), and a parameter read as
++            // text made `$n IN [1, 2]` look for the string "1".
++            let ls = self.jsonb_of(l)?;
+             let rs = self.expr(r, Some("jsonb"))?;
+-            return Ok(format!("(({rs}) @> to_jsonb({ls}))"));
++            return Ok(format!("(({rs}) @> {ls})"));
+         }
+ 
+         // String predicates work on text, so both sides are compiled *as* text
+@@ -2081,6 +2363,25 @@
+                 return Ok(sql);
+             }
+         }
++        // A value carried as jsonb (a WITH or YIELD column, an UNWIND element)
++        // against a parameter or another such value, neither with a known
++        // type: compared as JSON. As text against jsonb it was "operator does
++        // not exist: jsonb = text" (`SHOW INDEXES YIELD name WHERE name = $n`).
++        if lt.is_none()
++            && rt.is_none()
++            && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
++            && (self.jsonb_valued(l) || self.jsonb_valued(r))
++        {
++            let (a, b) = (self.jsonb_of(l)?, self.jsonb_of(r)?);
++            return Ok(match op {
++                BinOp::Eq => format!("({a} = {b})"),
++                BinOp::Ne => format!("({a} <> {b})"),
++                BinOp::Lt => format!("({a} < {b})"),
++                BinOp::Le => format!("({a} <= {b})"),
++                BinOp::Gt => format!("({a} > {b})"),
++                _ => format!("({a} >= {b})"),
++            });
++        }
+         let mut ls = self.expr(l, rt.as_deref().or(lt.as_deref()))?;
+         let mut rs = self.expr(r, lt.as_deref().or(rt.as_deref()))?;
+         let (lhint, rhint) = (rt.clone(), lt.clone());
+@@ -2185,7 +2486,7 @@
+             return Ok(None);
+         }
+         if op == BinOp::Add {
+-            if is_list_expr(l) || is_list_expr(r) {
++            if self.is_list_value(l) || self.is_list_value(r) {
+                 let (a, b) = (self.jsonb_of(l)?, self.jsonb_of(r)?);
+                 return Ok(Some(format!("({a} || {b})")));
+             }
+@@ -2339,9 +2640,11 @@
+             Expr::Not(_) | Expr::IsNull(..) | Expr::HasLabels { .. } | Expr::ListPred { .. } => {
+                 Some("bool".into())
+             }
++            Expr::Subquery { kind: SubqueryKind::Exists, .. } => Some("bool".into()),
++            Expr::Subquery { kind: SubqueryKind::Count, .. } => Some("int8".into()),
+             Expr::Binary(op, l, r) => match op {
+                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+-                    if *op == BinOp::Add && (is_list_expr(l) || is_list_expr(r)) {
++                    if *op == BinOp::Add && (self.is_list_value(l) || self.is_list_value(r)) {
+                         return None;
+                     }
+                     arithmetic_type(*op, self.type_of(l).as_deref(), self.type_of(r).as_deref())
+@@ -2362,7 +2665,7 @@
+                     "duration" => Some("interval".into()),
+                     "tointeger" => Some("int8".into()),
+                     "tofloat" => Some("float8".into()),
+-                    "tostring" => Some("text".into()),
++                    "tostring" | "randomuuid" => Some("text".into()),
+                     "count" => Some("int8".into()),
+                     "size" | "length" => Some("int4".into()),
+                     "stdev" | "ceil" | "floor" | "sqrt" => Some("float8".into()),
+@@ -2586,6 +2889,73 @@
+         })
+     }
+ 
++    /// Is this value a list — as written, or a name carried through WITH that
++    /// holds one, or a sum of lists?
++    fn is_list_value(&self, e: &Expr) -> bool {
++        match e {
++            Expr::Var(v) => self.carried_lists.contains(v),
++            Expr::Binary(BinOp::Add, a, b) => self.is_list_value(a) || self.is_list_value(b),
++            Expr::Reduce { init, .. } => self.is_list_value(init),
++            Expr::Case { whens, else_, .. } => {
++                whens.iter().any(|(_, v)| self.is_list_value(v)) || else_.as_ref().is_some_and(|x| self.is_list_value(x))
++            }
++            Expr::Func { name, .. } if name.eq_ignore_ascii_case("coalesce") => {
++                matches!(e, Expr::Func { args, .. } if args.iter().any(|a| self.is_list_value(a)))
++            }
++            _ => is_list_expr(e),
++        }
++    }
++
++    /// Is this value jsonb that has no text form — a list, a map, an element,
++    /// a value carried through WITH or UNWIND whose type was not kept?
++    fn jsonb_valued(&self, e: &Expr) -> bool {
++        match e {
++            Expr::List(_) | Expr::Map(_) | Expr::MapProjection { .. } | Expr::ListComp { .. } | Expr::Slice { .. } => true,
++            Expr::Reduce { .. } => true,
++            Expr::Binary(BinOp::Add, ..) if self.is_list_value(e) => true,
++            Expr::Func { name, .. } => {
++                is_list_expr(e)
++                    || matches!(
++                        name.to_ascii_lowercase().as_str(),
++                        "properties" | "head" | "last" | "element_at" | "startnode" | "endnode" | "coalesce"
++                    ) && self.type_of(e).is_none()
++            }
++            Expr::Var(v) => match self.binds.get(v) {
++                Some(Bind::Node { .. } | Bind::Rel { .. } | Bind::Path { .. }) => true,
++                Some(Bind::Scalar { .. }) => !self.scalar_types.contains_key(v),
++                None => false,
++            },
++            _ => false,
++        }
++    }
++
++    /// Should `coalesce(…)` be computed over jsonb rather than SQL scalars?
++    ///
++    /// SQL wants one type for every branch. A branch whose type is a known
++    /// number, date or boolean sets it (`coalesce(n.qty, 0)`), as before. When
++    /// none does, a branch that only jsonb can hold — a list, a map, a node —
++    /// makes it jsonb (`coalesce(n.tags, [])` failed with "COALESCE types text
++    /// and jsonb cannot be matched"). In a result, where the value ends up as
++    /// JSON anyway, a branch of unknown type does too: `coalesce(n.tags, $list)`
++    /// returned the list as a JSON *string* when both were read as text.
++    fn coalesce_as_jsonb(&self, args: &[Expr], for_output: bool) -> bool {
++        let typed = |e: &Expr| self.type_of(e).filter(|t| t != "text" && t != "jsonb");
++        if args.iter().any(|x| typed(x).is_some()) {
++            return false;
++        }
++        args.iter().any(|x| self.jsonb_valued(x))
++            || (for_output && args.iter().any(|x| self.type_of(x).is_none() && !matches!(x, Expr::Lit(Lit::Null))))
++    }
++
++    /// `coalesce` over jsonb: a JSON null is skipped like an SQL one.
++    fn coalesce_jsonb(&mut self, args: &[Expr]) -> CResult<String> {
++        let mut parts = Vec::new();
++        for x in args {
++            parts.push(format!("NULLIF({}, 'null'::jsonb)", self.jsonb_of(x)?));
++        }
++        Ok(format!("coalesce({})", parts.join(", ")))
++    }
++
+     fn func(&mut self, name: &str, args: &[Expr], distinct: bool) -> CResult<String> {
+         let lname = name.to_ascii_lowercase();
+         let d = if distinct { "DISTINCT " } else { "" };
+@@ -2718,7 +3088,33 @@
+                 let tid = self.type_id_sql(v, "type")?;
+                 format!("og_type_name({tid})")
+             }
+-            "length" | "size" => format!("jsonb_array_length({})", a[0]),
++            // `size(list)`, `size(string)`; `length(path)` (and, leniently,
++            // `length` of a list or string). Decided by the type where it is
++            // known and by the value where it is not — a parameter, an
++            // undeclared property, a value carried through WITH. Null for null,
++            // as everywhere in Cypher: it used to be `jsonb_array_length(text)`,
++            // which does not exist, for any property that was not declared.
++            "length" | "size" => {
++                let [x] = args else { return Err(format!("{name}() takes one argument")) };
++                if matches!(x, Expr::Map(_) | Expr::MapProjection { .. }) {
++                    return Err(format!("{name}() takes a string or a list; a map has no size in Cypher"));
++                }
++                match self.type_of(x).as_deref() {
++                    Some("text") => format!("char_length(({})::text)", self.expr(x, Some("text"))?),
++                    Some(t) if is_scalar_type(t) => {
++                        return Err(format!("{name}() takes a string or a list, not a {t}"))
++                    }
++                    _ => {
++                        let j = self.jsonb_of(x)?;
++                        format!(
++                            "(CASE jsonb_typeof({j}) WHEN 'array' THEN jsonb_array_length({j}) \
++                             WHEN 'string' THEN char_length({j} #>> '{{}}') \
++                             WHEN 'object' THEN CASE WHEN {j} ? '_path' \
++                               THEN jsonb_array_length({j} -> 'relationships') END END)"
++                        )
++                    }
++                }
++            }
+             "toupper" | "upper" => format!("upper(({})::text)", a[0]),
+             "tolower" | "lower" => format!("lower(({})::text)", a[0]),
+             "trim" => format!("btrim(({})::text)", a[0]),
+@@ -2735,6 +3131,7 @@
+             // every branch have one type — and an undeclared property reads out
+             // as text. Pick the first branch whose type is known and read the
+             // untyped ones at that type.
++            "coalesce" if self.coalesce_as_jsonb(args, false) => self.coalesce_jsonb(args)?,
+             "coalesce" => {
+                 let want = args.iter().find_map(|x| self.type_of(x));
+                 let branches: Vec<String> = match &want {
+@@ -2793,12 +3190,34 @@
+                     ),
+                 }
+             }
+-            "nodes" | "relationships" => a[0].clone(),
++            // A path is `{"_path": true, "nodes": […], "relationships": […]}`.
++            "nodes" => format!("(({}) -> 'nodes')", self.jsonb_of(&args[0])?),
++            "relationships" | "rels" => {
++                let j = self.jsonb_of(&args[0])?;
++                // `[r*1..3]` binds the list of relationships itself.
++                format!("(CASE WHEN jsonb_typeof({j}) = 'array' THEN {j} ELSE {j} -> 'relationships' END)")
++            }
++            "startnode" | "endnode" => {
++                let end = if lname == "startnode" { "_src" } else { "_dst" };
++                let r = self.jsonb_of(&args[0])?;
++                format!("og_node_json((({r}) ->> '{end}')::int8)")
++            }
++            // Neo4j's randomUUID(): a version-4 UUID as a string.
++            "randomuuid" => "gen_random_uuid()::text".into(),
+             // spec 004 — vector surface
+             "vector.similarity" | "similarity" => {
+                 format!("(1 - (({})::vector <=> ({})::vector))", a[0], a[1])
+             }
+             "vector.distance" => format!("(({})::vector <=> ({})::vector)", a[0], a[1]),
++            // Neo4j 5's similarity functions, both normalised to [0, 1] as
++            // Neo4j defines them: (1 + cos) / 2, and 1 / (1 + d²). A list
++            // property or parameter reads as a vector through its text form.
++            "vector.similarity.cosine" => {
++                format!("((2 - (({})::text::vector <=> ({})::text::vector)) / 2)", a[0], a[1])
++            }
++            "vector.similarity.euclidean" => {
++                format!("(1 / (1 + (({})::text::vector <-> ({})::text::vector) ^ 2))", a[0], a[1])
++            }
+             "vector.l2" => format!("(({})::vector <-> ({})::vector)", a[0], a[1]),
+             // Neo4j's `genai.vector.encode(resource, provider, configuration)`.
+             // Off by default, and the endpoint is configuration rather than an
+@@ -2841,6 +3260,51 @@
+         || matches!(t, "text" | "bool" | "date" | "timestamptz" | "timestamp" | "interval" | "uuid")
+ }
+ 
++/// The variables and properties an aggregate expression reads outside its
++/// aggregates — what the rows are grouped by.
++fn bare_references(e: &Expr) -> Vec<Expr> {
++    let mut out = Vec::new();
++    fn walk(e: &Expr, out: &mut Vec<Expr>) {
++        match e {
++            Expr::Func { .. } if e.is_aggregate() && !matches!(e, Expr::Func { args, .. } if args.iter().any(|a| a.is_aggregate())) => {}
++            Expr::Var(_) => out.push(e.clone()),
++            Expr::Prop(b, _) if matches!(&**b, Expr::Var(_)) => out.push(e.clone()),
++            Expr::Func { args, .. } => args.iter().for_each(|a| walk(a, out)),
++            Expr::Binary(_, a, b) => {
++                walk(a, out);
++                walk(b, out);
++            }
++            Expr::Not(a) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::Prop(a, _) => walk(a, out),
++            Expr::List(xs) => xs.iter().for_each(|x| walk(x, out)),
++            Expr::Map(kv) => kv.iter().for_each(|(_, v)| walk(v, out)),
++            Expr::Case { operand, whens, else_ } => {
++                if let Some(o) = operand {
++                    walk(o, out);
++                }
++                for (c, v) in whens {
++                    walk(c, out);
++                    walk(v, out);
++                }
++                if let Some(x) = else_ {
++                    walk(x, out);
++                }
++            }
++            Expr::Slice { list, from, to } => {
++                walk(list, out);
++                if let Some(f) = from {
++                    walk(f, out);
++                }
++                if let Some(t) = to {
++                    walk(t, out);
++                }
++            }
++            _ => {}
++        }
++    }
++    walk(e, &mut out);
++    out
++}
++
+ /// Is this, as written, a list? `+` concatenates lists.
+ fn is_list_expr(e: &Expr) -> bool {
+     match e {
+@@ -2897,17 +3361,29 @@
+     }
+ }
+ 
+-/// Does `n.id` name a column of the source rather than the node identifier?
+-///
+-/// It does on a virtual type that maps a source column to a property called
+-/// `id` — the most common key name there is. Read as the identifier, which a
+-/// virtual node derives from its key, `n.id` returned 68719476737 for the row
+-/// whose `id` is 1, `{id: 1}` matched nothing, and every virtual relationship
+-/// joining on that key was silently empty. Stored types keep `n.id` as the
+-/// identifier, as before; `_id` is the identifier everywhere.
+-fn declares_source_id(tid: Option<i32>) -> bool {
+-    let Some(t) = tid else { return false };
+-    views::view_properties(t).contains_key("id") && crate::fabric::virtual_source(t).is_some()
++/// The relationships a variable-length hop walked (`og_vlp`'s `path`, edge ids
++/// in order), as a jsonb list of relationships; null where an OPTIONAL MATCH
++/// found no walk.
++fn var_hop_rels(w: &str) -> String {
++    format!(
++        "(CASE WHEN {w}.path IS NULL THEN NULL ELSE (SELECT coalesce(jsonb_agg(og_edge_json(vx.e) \
++         ORDER BY vx.o), '[]'::jsonb) FROM unnest({w}.path) WITH ORDINALITY AS vx(e, o)) END)"
++    )
++}
++
++/// The nodes a variable-length hop from `start` reached, in order and ending at
++/// its far end (the start itself not included): each edge's other end, walked
++/// from the start — the only reading that is right for undirected hops too.
++fn var_hop_nodes(start: &str, w: &str) -> String {
++    format!(
++        "(CASE WHEN {w}.path IS NULL THEN NULL ELSE (WITH RECURSIVE pn(i, node) AS (\
++         SELECT 0, {start}.id UNION ALL \
++         SELECT pn.i + 1, CASE WHEN pe.src = pn.node THEN pe.dst ELSE pe.src END \
++           FROM pn JOIN og_data.og_edge pe ON pe.id = ({w}.path)[pn.i + 1] \
++          WHERE pn.i < cardinality({w}.path)) \
++         SELECT coalesce(jsonb_agg(og_node_json(pn.node) ORDER BY pn.i), '[]'::jsonb) \
++           FROM pn WHERE pn.i > 0) END)"
++    )
+ }
+ 
+ /// The key property of a virtual type: the property mapped from its key column.
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/src/cypher/eval.rs b/engine/src/cypher/eval.rs
+--- a/engine/src/cypher/eval.rs	2026-11-15 15:06:12
++++ b/engine/src/cypher/eval.rs	2026-11-15 16:22:59
+@@ -169,6 +169,26 @@
+             Some(Value::String(t)) => json!(alts.iter().any(|alt| alt.iter().all(|l| l == t))),
+             _ => Value::Null,
+         },
++        Expr::Reduce { acc, init, var, list, expr } => {
++            let mut value = eval(init, env, params)?;
++            let items = match eval(list, env, params)? {
++                Value::Array(xs) => xs,
++                Value::Null => return Ok(Value::Null),
++                other => return Err(format!("reduce() needs a list, got {other}")),
++            };
++            let mut local = env.clone();
++            for item in items {
++                local.insert(acc.clone(), value);
++                local.insert(var.clone(), item);
++                value = eval(expr, &local, params)?;
++            }
++            value
++        }
++        Expr::Subquery { .. } => {
++            return Err("a pattern (EXISTS { … }, COUNT { … }, a pattern predicate or comprehension) \
++                        cannot be evaluated in a write clause — compute it in a WITH before the write"
++                .into())
++        }
+         Expr::Star => Value::Null,
+     })
+ }
+@@ -195,8 +215,13 @@
+ fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
+     use BinOp::*;
+     match op {
+-        Add => match (num(a), num(b)) {
+-            (Some(x), Some(y)) => json!(x + y),
++        Add => match (a, b) {
++            // Lists concatenate (a single value is appended or prepended).
++            (Value::Array(x), Value::Array(y)) => Value::Array(x.iter().chain(y).cloned().collect()),
++            (Value::Array(x), y) => Value::Array(x.iter().cloned().chain(std::iter::once(y.clone())).collect()),
++            (x, Value::Array(y)) => Value::Array(std::iter::once(x.clone()).chain(y.iter().cloned()).collect()),
++            (Value::Null, _) | (_, Value::Null) => Value::Null,
++            (Value::Number(_), Value::Number(_)) => arith_add(a, b),
+             _ => json!(format!("{}{}", as_str(a), as_str(b))),
+         },
+         Sub | Mul | Div | Mod | Pow => match (num(a), num(b)) {
+@@ -255,6 +280,14 @@
+     }
+ }
+ 
++/// `+` over two numbers: an integer while both are.
++fn arith_add(a: &Value, b: &Value) -> Value {
++    match (a.as_i64(), b.as_i64()) {
++        (Some(x), Some(y)) => x.checked_add(y).map(|v| json!(v)).unwrap_or_else(|| json!(x as f64 + y as f64)),
++        _ => json!(num(a).unwrap_or(0.0) + num(b).unwrap_or(0.0)),
++    }
++}
++
+ fn as_str(v: &Value) -> String {
+     match v {
+         Value::String(s) => s.clone(),
+@@ -266,7 +299,9 @@
+ /// Transaction time as ISO-8601, read from PostgreSQL rather than the wall
+ /// clock so a write clause and the surrounding SQL agree on "now".
+ fn now_iso() -> String {
+-    crate::spiu::one::<String>("SELECT now()::text", &[])
++    // ISO 8601, as `datetime()` in a read gives it (`now()::text` has a space
++    // where the T goes).
++    crate::spiu::one::<String>("SELECT to_jsonb(now()) #>> '{}'", &[])
+         .ok()
+         .flatten()
+         .unwrap_or_default()
+@@ -291,6 +326,34 @@
+         "size" | "length" => match &a[0] {
+             Value::Array(xs) => json!(xs.len()),
+             Value::String(s) => json!(s.chars().count()),
++            Value::Object(o) if o.contains_key("_path") => {
++                json!(o.get("relationships").and_then(Value::as_array).map_or(0, |r| r.len()))
++            }
++            Value::Null => Value::Null,
++            other => return Err(format!("{name}() takes a string or a list, got {other}")),
++        },
++        "nodes" => a[0].get("nodes").cloned().unwrap_or(Value::Null),
++        "relationships" | "rels" => match &a[0] {
++            Value::Array(_) => a[0].clone(),
++            v => v.get("relationships").cloned().unwrap_or(Value::Null),
++        },
++        "startnode" | "endnode" => {
++            let end = if name.eq_ignore_ascii_case("startnode") { "_src" } else { "_dst" };
++            match a[0].get(end).and_then(Value::as_i64) {
++                Some(id) => crate::spiu::one::<pgrx::JsonB>("SELECT og_node_json($1)", &[id.into()])
++                    .ok()
++                    .flatten()
++                    .map(|j| j.0)
++                    .unwrap_or(Value::Null),
++                None => Value::Null,
++            }
++        }
++        "randomuuid" => crate::spiu::one::<String>("SELECT gen_random_uuid()::text", &[])
++            .map_err(|e| format!("randomUUID(): {e}"))?
++            .map(Value::String)
++            .unwrap_or(Value::Null),
++        "properties" => match &a[0] {
++            Value::Object(o) => Value::Object(o.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect()),
+             _ => Value::Null,
+         },
+         "abs" => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
+@@ -331,16 +394,17 @@
+         // `SET o.due = date('2024-03-05')`, `date()`: PostgreSQL reads the value
+         // (and refuses one that is not a date), so a write stores what a read
+         // of `date(…)` would compare against.
+-        "date" | "datetime" => {
+-            let (ty, now) = if name.eq_ignore_ascii_case("date") {
+-                ("date", "current_date")
+-            } else {
+-                ("timestamptz", "now()")
++        "date" | "datetime" | "localdatetime" => {
++            let (ty, now) = match name.to_ascii_lowercase().as_str() {
++                "date" => ("date", "current_date"),
++                "datetime" => ("timestamptz", "now()"),
++                _ => ("timestamp", "localtimestamp"),
+             };
++            // ISO 8601, the form a read of the same function returns.
+             let sql = match a.first() {
+-                None => format!("SELECT {now}::text"),
++                None => format!("SELECT to_jsonb({now}) #>> '{{}}'"),
+                 Some(Value::Null) => return Ok(Value::Null),
+-                Some(_) => format!("SELECT ($1::text)::{ty}::text"),
++                Some(_) => format!("SELECT to_jsonb(($1::text)::{ty}) #>> '{{}}'"),
+             };
+             let arg = a.first().map(|v| as_str(v).to_string());
+             let got = match &arg {
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/src/cypher/mod.rs b/engine/src/cypher/mod.rs
+--- a/engine/src/cypher/mod.rs	2026-11-15 15:06:12
++++ b/engine/src/cypher/mod.rs	2026-11-15 16:22:59
+@@ -67,6 +67,7 @@
+                 | Clause::Set(_)
+                 | Clause::Remove(_)
+                 | Clause::Delete { .. }
++                | Clause::Foreach { .. }
+                 | Clause::Ddl(_)
+         )
+     })
+@@ -213,6 +214,14 @@
+ // Write execution
+ // --------------------------------------------------------------------------
+ 
++/// Clauses that only read: they turn rows of bindings into rows of bindings.
++fn is_read_clause(c: &Clause) -> bool {
++    matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::With { .. } | Clause::Call { .. })
++}
++
++/// The parameter a read segment after a write receives the rows so far in.
++const ROWS_PARAM: &str = "__og_rows";
++
+ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
+     // Schema commands stand alone — Cypher does not let them share a statement
+     // with a pattern, so they are handled before any binding work.
+@@ -229,291 +238,268 @@
+ 
+     let gid = crate::catalog::types::graph_id(graph);
+ 
+-    // 1. Evaluate the read part (if any) to produce bindings.
+-    //
+-    // `WITH` belongs here. It used to stop the `take_while` and then fall
+-    // through the write loop's catch-all, which meant `MATCH (n) WITH n LIMIT 1
+-    // DELETE n` dropped the `LIMIT` and deleted the whole label. A clause that
+-    // changes which rows are written cannot be ignored — either it is honoured
+-    // or the query is refused.
+-    let read_clauses: Vec<Clause> = q
+-        .clauses
+-        .iter()
+-        .take_while(|c| {
+-            matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::With { .. })
+-        })
+-        .cloned()
+-        .collect();
++    // `REMOVE n:Old SET n:New` — renaming a class. Recognised across the two
++    // clauses and applied once to the catalog — after the rows are matched
++    // (by the old name), before the first one is written — because it is a
++    // schema change and not a per-node one. See `rename_label`.
++    let write_clauses: Vec<&Clause> =
++        q.clauses.iter().filter(|c| !is_read_clause(c) && !matches!(c, Clause::Return(_))).collect();
++    let mut renamed: Option<bool> = None;
+ 
+-    let mut envs: Vec<eval::Env> = Vec::new();
+-    let mut with_proj: Option<Projection> = None;
+-    if read_clauses.is_empty() {
+-        envs.push(HashMap::new());
+-    } else {
+-        let mut c = compile::Compiler::new(graph);
+-        for clause in &read_clauses {
+-            match clause {
+-                Clause::Match { patterns, optional, where_ } => {
+-                    c.begin_match_clause();
+-                    for p in patterns {
+-                        if let Err(e) = c.compile_pattern(p, *optional) {
+-                            error!("cypher error: {e}");
+-                        }
++    // The query runs as a pipeline of rows, clause by clause, as Cypher reads.
++    //
++    // A run of reading clauses (MATCH, UNWIND, WITH, CALL … YIELD) is compiled
++    // to one SQL statement and turns the rows so far into new rows; a writing
++    // clause is applied to each row. The reading part used to be allowed only
++    // in front: `WITH` before a write could only pass plain variables through,
++    // and a reading clause *after* a write — `MERGE (a:A {k: 1}) WITH a MATCH
++    // (b:B {k: 2}) MERGE (a)-[:R]->(b)`, the ordinary way to link two nodes —
++    // was skipped without a word, so `b` was a new, empty node. Now each run of
++    // reading clauses after the first starts from the rows written so far.
++    let mut envs: Vec<eval::Env> = vec![HashMap::new()];
++    // The variables in scope: the rows may be too few (none) to tell.
++    let mut names: Vec<String> = Vec::new();
++    let clauses = &q.clauses;
++    let mut i = 0;
++    while i < clauses.len() {
++        if is_read_clause(&clauses[i]) {
++            let end = clauses[i..].iter().position(|c| !is_read_clause(c)).map_or(clauses.len(), |k| i + k);
++            let seed = if i == 0 { None } else { Some((envs.as_slice(), names.as_slice())) };
++            let (rows, bound) = read_segment(graph, &clauses[i..end], None, seed, params);
++            names = bound;
++            envs = rows
++                .into_iter()
++                .map(|row| match row {
++                    Value::Object(m) => {
++                        let mut env: eval::Env = m.into_iter().collect();
++                        env.remove(ROW_MARK);
++                        env
+                     }
+-                    if let Some(w) = where_ {
+-                        match c.expr(w, None) {
+-                            Ok(s) => c.push_where(s),
+-                            Err(e) => error!("cypher error: {e}"),
+-                        }
+-                    }
+-                }
+-                Clause::Unwind { expr, alias } => {
+-                    // `UNWIND $rows AS row MATCH (n) WHERE … SET …` is the
+-                    // standard way a Neo4j application writes a batch. The
+-                    // compiler has always been able to produce the rows; only
+-                    // this path refused them.
+-                    if let Err(e) = c.compile_unwind(expr, alias) {
+-                        error!("cypher error: {e}");
+-                    }
+-                }
+-                Clause::With { proj, where_ } => {
+-                    // What is honoured here is the part of `WITH` that decides
+-                    // *which rows* reach the write: DISTINCT, ORDER BY, SKIP,
+-                    // LIMIT, and a trailing WHERE. What is refused is the part
+-                    // that would re-shape the bindings — expressions, aliases
+-                    // and aggregates — because the write clauses that follow
+-                    // address pattern variables, and a projection that renames
+-                    // or computes them leaves nothing for `DELETE n` to mean.
+-                    //
+-                    // Refusing is the point. Every one of these used to be
+-                    // dropped on the floor along with the LIMIT beside it.
+-                    if with_proj.is_some() {
+-                        error!("only one WITH is supported before a write clause");
+-                    }
+-                    if !proj.items.iter().all(|i| {
+-                        matches!(&i.expr, Expr::Var(v) if i.alias.as_deref().unwrap_or(v) == v)
+-                    }) {
+-                        error!(
+-                            "WITH before a write clause may only carry plain variables —                              expressions, aliases and aggregates are not supported here"
+-                        );
+-                    }
+-                    if let Some(w) = where_ {
+-                        match c.expr(w, None) {
+-                            Ok(sql) => c.push_where(sql),
+-                            Err(e) => error!("cypher error: {e}"),
+-                        }
+-                    }
+-                    with_proj = Some(proj.clone());
+-                }
+-                _ => {}
+-            }
++                    _ => HashMap::new(),
++                })
++                .collect();
++            i = end;
++            continue;
+         }
+-        // A WITH that is not last would mean a second scoping horizon, and the
+-        // clauses after it were compiled against the first. Refuse rather than
+-        // compile something that means neither.
+-        if with_proj.is_some()
+-            && !matches!(read_clauses.last(), Some(Clause::With { .. }))
+-        {
+-            error!("WITH must be the last read clause before a write clause");
++        if let Clause::Return(proj) = &clauses[i] {
++            // The result is projected by SQL over the rows the writes produced,
++            // so RETURN after a write has everything RETURN has elsewhere —
++            // ORDER BY, SKIP, LIMIT, DISTINCT, aggregates, every function.
++            return read_segment(graph, &[], Some(proj), Some((&envs, &names)), params).0;
+         }
+-        let proj = match &with_proj {
+-            Some(p) => p.clone(),
+-            None => Projection {
+-                items: c
+-                    .bound_vars()
+-                    .into_iter()
+-                    .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v) })
+-                    .collect(),
+-                ..Default::default()
+-            },
++        let renamed = *renamed.get_or_insert_with(|| rename_label(gid, &write_clauses));
++        for env in envs.iter_mut() {
++            // One binding's writes are a handful of SPI calls; a MATCH that bound a
++            // million rows makes this loop long, and a cancel has to reach it.
++            pgrx::check_for_interrupts!();
++            apply_write(graph, gid, &clauses[i], env, params, renamed);
++        }
++        let introduced: Vec<&Pattern> = match &clauses[i] {
++            Clause::Create(pats) => pats.iter().collect(),
++            Clause::Merge { pattern, .. } => vec![pattern],
++            _ => Vec::new(),
+         };
+-        if proj.items.is_empty() {
+-            envs.push(HashMap::new());
+-        } else {
+-            let compiled = match c.build_select_pub(&proj) {
+-                Ok(v) => v,
+-                Err(e) => error!("cypher error: {e}"),
+-            };
+-            for row in exec_json(&compiled.sql, params) {
+-                let mut env = HashMap::new();
+-                if let Value::Object(m) = row {
+-                    for (k, v) in m {
+-                        env.insert(k, v);
+-                    }
+-                }
+-                envs.push(env);
++        for p in introduced {
++            names.extend(p.path_var.iter().cloned());
++            for e in &p.elems {
++                let v = match e {
++                    PatElem::Node(n) => &n.var,
++                    PatElem::Rel(r) => &r.var,
++                };
++                names.extend(v.iter().cloned());
+             }
+         }
++        names.sort();
++        names.dedup();
++        i += 1;
+     }
++    Vec::new()
++}
+ 
+-    // 2. Apply write clauses per binding row.
+-    let write_clauses: Vec<&Clause> = q
+-        .clauses
+-        .iter()
+-        .skip(read_clauses.len())
+-        .collect();
++/// A column every read segment projects, so that a segment binding no
++/// variables still yields one row per match (`MATCH (:A) CREATE (:B)` creates
++/// a B for every A — it used to create one).
++const ROW_MARK: &str = "__og_row";
+ 
+-    // `REMOVE n:Old SET n:New` — renaming a class. Recognised across the two
+-    // clauses and applied once to the catalog, before the per-row loop, because
+-    // it is a schema change and not a per-node one. See `rename_label`.
+-    let renamed = rename_label(gid, &write_clauses);
+-
+-    let mut out = Vec::new();
+-    for env in envs.iter_mut() {
+-        // One binding's writes are a handful of SPI calls; a MATCH that bound a
+-        // million rows makes this loop long, and a cancel has to reach it.
+-        pgrx::check_for_interrupts!();
+-        for clause in &write_clauses {
+-            if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
+-                if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
+-            {
+-                continue;
+-            }
+-            match clause {
+-                Clause::Create(pats) => {
+-                    for p in pats {
+-                        create_pattern(graph, gid, p, env, params);
++/// Compile and run a run of reading clauses, starting from `seed` (the rows a
++/// write produced, and the variables in scope) when given, and project either
++/// every bound variable or `ret`. Returns one object per row, and the
++/// variables bound at the end.
++fn read_segment(
++    graph: &str,
++    clauses: &[Clause],
++    ret: Option<&Projection>,
++    seed: Option<(&[eval::Env], &[String])>,
++    params: &Value,
++) -> (Vec<Value>, Vec<String>) {
++    let mut c = compile::Compiler::new(graph);
++    let mut p = params.clone();
++    if let Some((rows, known)) = seed {
++        let mut names: Vec<String> = rows.iter().flat_map(|e| e.keys().cloned()).collect();
++        names.extend(known.iter().cloned());
++        names.sort();
++        names.dedup();
++        // A variable that is a stored node of the same type in every row can
++        // anchor a pattern on that type's view.
++        let mut types = HashMap::new();
++        for n in &names {
++            let mut tid: Option<i32> = None;
++            let mut same = true;
++            for e in rows {
++                let t = e
++                    .get(n)
++                    .filter(|v| v.get("_src").is_none())
++                    .and_then(|v| v.get("_id"))
++                    .and_then(Value::as_i64)
++                    .map(crate::id::id_type);
++                match (t, tid) {
++                    (Some(t), None) => tid = Some(t),
++                    (Some(t), Some(have)) if t == have => {}
++                    _ => {
++                        same = false;
++                        break;
+                     }
+                 }
+-                Clause::Merge { pattern, on_create, on_match } => {
+-                    merge_pattern(graph, gid, pattern, on_create, on_match, env, params);
+-                }
+-                Clause::Set(items) => apply_set(items, env, params),
+-                Clause::Remove(items) => apply_set(items, env, params),
+-                Clause::Delete { exprs, detach } => {
+-                    for e in exprs {
+-                        let v = eval::eval(e, env, params).unwrap_or(Value::Null);
+-                        if let Some(id) = v.get("_id").and_then(|x| x.as_i64()) {
+-                            let is_edge = v.get("_src").is_some();
+-                            if is_edge {
+-                                crate::storage::delete_edge_inner(id);
+-                            } else {
+-                                if !*detach {
+-                                    let deg = crate::spiu::one::<i64>(
+-                                        "SELECT COALESCE(sum(n),0)::int8 FROM og_data.og_adj WHERE src = $1",
+-                                        &[id.into()],
+-                                    )
+-                                    .ok()
+-                                    .flatten()
+-                                    .unwrap_or(0);
+-                                    if deg > 0 {
+-                                        error!(
+-                                            "cannot delete node {id}: it still has {deg} \
+-                                             relationship(s). use DETACH DELETE"
+-                                        );
+-                                    }
+-                                }
+-                                crate::storage::delete_node_inner(id);
+-                            }
+-                        }
+-                    }
+-                }
+-                Clause::Return(proj) => {
+-                    let mut obj = Map::new();
+-                    for item in &proj.items {
+-                        let name =
+-                            item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+-                        // An aggregate cannot be evaluated one row at a time.
+-                        // Keep its *argument* per row; `fold_aggregates` folds
+-                        // the column once every row has been produced.
+-                        let value = match &item.expr {
+-                            Expr::Func { args, .. } if item.expr.is_aggregate() => {
+-                                match args.first() {
+-                                    None | Some(Expr::Star) => json!(true),
+-                                    Some(a) => eval::eval(a, env, params).unwrap_or(Value::Null),
+-                                }
+-                            }
+-                            e => eval::eval(e, env, params).unwrap_or(Value::Null),
+-                        };
+-                        obj.insert(name, value);
+-                    }
+-                    out.push(Value::Object(obj));
+-                }
+-                _ => {}
+             }
++            if let (true, Some(t)) = (same, tid) {
++                types.insert(n.clone(), t);
++            }
+         }
++        let list: Vec<Value> =
++            rows.iter().map(|e| Value::Object(e.iter().map(|(k, v)| (k.clone(), v.clone())).collect())).collect();
++        if let Value::Object(m) = &mut p {
++            m.insert(ROWS_PARAM.into(), Value::Array(list));
++        } else {
++            p = json!({ ROWS_PARAM: list });
++        }
++        c.seed_rows(ROWS_PARAM, &names, &types);
+     }
+-    // `… RETURN count(n)` after a write is how an application asks how much it
+-    // changed. The write path walks bindings one row at a time and cannot see
+-    // across them, so the aggregate is folded here, over the rows it produced.
+-    if let Some(Clause::Return(proj)) = write_clauses.iter().find_map(|c| match c {
+-        Clause::Return(_) => Some(*c),
+-        _ => None,
+-    }) {
+-        if proj.items.iter().any(|i| i.expr.is_aggregate()) {
+-            return vec![fold_aggregates(proj, &out)];
++    for clause in clauses {
++        let r = match clause {
++            Clause::Match { patterns, optional, where_ } => c.compile_match(patterns, *optional, where_.as_ref()),
++            Clause::Unwind { expr, alias } => c.compile_unwind(expr, alias),
++            Clause::With { proj, where_ } => c.compile_with(proj, where_.as_ref()),
++            Clause::Call { name, args, yields } => c.compile_call(name, args, yields),
++            _ => Err("this clause cannot be part of a read".into()),
++        };
++        if let Err(e) = r {
++            error!("cypher error: {e}");
+         }
+     }
+-    out
++    let proj = match ret {
++        Some(p) => p.clone(),
++        None => {
++            let mut items: Vec<ReturnItem> = c
++                .bound_vars()
++                .into_iter()
++                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v) })
++                .collect();
++            items.push(ReturnItem { expr: Expr::Lit(Lit::Int(1)), alias: Some(ROW_MARK.into()) });
++            Projection { items, ..Default::default() }
++        }
++    };
++    let bound = c.bound_vars();
++    let compiled = c.build_select_pub(&proj).unwrap_or_else(|e| error!("cypher error: {e}"));
++    (exec_json(&compiled.sql, &p), bound)
+ }
+ 
+-/// Fold a projection containing aggregates over the rows a write produced.
+-///
+-/// Only the aggregates Cypher's write path realistically ends with are folded —
+-/// counting and collecting what changed. A non-aggregate item takes its value
+-/// from the first row, which is what grouping by nothing means.
+-fn fold_aggregates(proj: &Projection, rows: &[Value]) -> Value {
+-    let mut obj = Map::new();
+-    for item in &proj.items {
+-        let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+-        let value = match &item.expr {
+-            Expr::Func { name: f, args, distinct } => {
+-                let f = f.to_ascii_lowercase();
+-                let mut values: Vec<Value> = rows
+-                    .iter()
+-                    .filter_map(|r| r.get(&name).cloned())
+-                    .filter(|v| !v.is_null())
+-                    .collect();
+-                if *distinct {
+-                    // `Vec::dedup` removes *consecutive* duplicates, and these
+-                    // rows arrive in whatever order the plan produced — so
+-                    // `count(DISTINCT x)` counted runs, not values. serde_json's
+-                    // map is a BTreeMap unless `preserve_order` is on, so a
+-                    // value's serialisation is canonical and usable as identity;
+-                    // `Value` implements neither `Hash` nor `Ord`, which is why
+-                    // this goes through the text form rather than a set of
+-                    // values. Order of first appearance is preserved, which is
+-                    // what `collect(DISTINCT x)` should return.
+-                    let mut seen = std::collections::HashSet::new();
+-                    values.retain(|v| seen.insert(v.to_string()));
+-                }
+-                match f.as_str() {
+-                    // `count(*)` counts rows; `count(x)` counts non-null x. The
+-                    // per-row pass already evaluated x into this column.
+-                    "count" if matches!(args.first(), Some(Expr::Star)) => json!(rows.len()),
+-                    "count" => json!(values.len()),
+-                    "collect" => Value::Array(values),
+-                    "sum" | "avg" => {
+-                        let nums: Vec<f64> =
+-                            values.iter().filter_map(serde_json::Value::as_f64).collect();
+-                        let total: f64 = nums.iter().sum();
+-                        if f == "sum" {
+-                            json!(total)
+-                        } else if nums.is_empty() {
+-                            Value::Null
+-                        } else {
+-                            json!(total / nums.len() as f64)
++/// Apply one writing clause to one row.
++fn apply_write(graph: &str, gid: i32, clause: &Clause, env: &mut eval::Env, params: &Value, renamed: bool) {
++    if renamed
++        && matches!(clause, Clause::Set(items) | Clause::Remove(items)
++            if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
++    {
++        return;
++    }
++    match clause {
++        Clause::Create(pats) => {
++            for p in pats {
++                create_pattern(graph, gid, p, env, params);
++            }
++        }
++        Clause::Merge { pattern, on_create, on_match } => {
++            merge_pattern(graph, gid, pattern, on_create, on_match, env, params);
++        }
++        Clause::Set(items) => apply_set(items, env, params),
++        Clause::Remove(items) => apply_set(items, env, params),
++        Clause::Delete { exprs, detach } => {
++            for e in exprs {
++                let v = eval_or_fail(e, env, params);
++                if let Some(id) = v.get("_id").and_then(|x| x.as_i64()) {
++                    let is_edge = v.get("_src").is_some();
++                    if is_edge {
++                        crate::storage::delete_edge_inner(id);
++                    } else {
++                        if !*detach {
++                            let deg = crate::spiu::one::<i64>(
++                                "SELECT COALESCE(sum(n),0)::int8 FROM og_data.og_adj WHERE src = $1",
++                                &[id.into()],
++                            )
++                            .ok()
++                            .flatten()
++                            .unwrap_or(0);
++                            if deg > 0 {
++                                error!(
++                                    "cannot delete node {id}: it still has {deg} \
++                                     relationship(s). use DETACH DELETE"
++                                );
++                            }
+                         }
++                        crate::storage::delete_node_inner(id);
+                     }
+-                    "min" => values.into_iter().min_by(cmp_json).unwrap_or(Value::Null),
+-                    "max" => values.into_iter().max_by(cmp_json).unwrap_or(Value::Null),
+-                    _ => Value::Null,
+                 }
+             }
+-            _ => rows.first().and_then(|r| r.get(&name).cloned()).unwrap_or(Value::Null),
+-        };
+-        obj.insert(name, value);
++        }
++        // `FOREACH (x IN list | <writes>)`: the writes once per element, with
++        // `x` bound. Variables the body introduces stay inside it, as in
++        // Cypher; what it does to the row's own variables (SET n.x) stays.
++        Clause::Foreach { var, list, body } => {
++            let items = match eval_or_fail(list, env, params) {
++                Value::Array(xs) => xs,
++                Value::Null => Vec::new(),
++                other => error!("FOREACH needs a list, got {other}"),
++            };
++            for item in items {
++                let mut local = env.clone();
++                local.insert(var.clone(), item);
++                for c in body {
++                    apply_write(graph, gid, c, &mut local, params, renamed);
++                }
++                for (k, v) in local {
++                    if k != *var && env.contains_key(&k) {
++                        env.insert(k, v);
++                    }
++                }
++            }
++        }
++        other => error!("this clause cannot be used here: {}", clause_name(other)),
+     }
+-    Value::Object(obj)
+ }
+ 
+-fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
+-    match (a.as_f64(), b.as_f64()) {
+-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+-        _ => a.to_string().cmp(&b.to_string()),
++fn clause_name(c: &Clause) -> &'static str {
++    match c {
++        Clause::Match { .. } => "MATCH",
++        Clause::Unwind { .. } => "UNWIND",
++        Clause::With { .. } => "WITH",
++        Clause::Return(_) => "RETURN",
++        Clause::Create(_) => "CREATE",
++        Clause::Merge { .. } => "MERGE",
++        Clause::Set(_) => "SET",
++        Clause::Remove(_) => "REMOVE",
++        Clause::Delete { .. } => "DELETE",
++        Clause::Call { .. } => "CALL",
++        Clause::Foreach { .. } => "FOREACH",
++        Clause::Ddl(_) => "a schema command",
+     }
+ }
+ 
++/// A value for a write. An expression the write path cannot evaluate used to
++/// become null without a word — `SET n.id = randomUUID()` made the node and
++/// left the property empty — so it is an error now.
++fn eval_or_fail(e: &Expr, env: &eval::Env, params: &Value) -> Value {
++    eval::eval(e, env, params).unwrap_or_else(|err| error!("cypher error: {err}"))
++}
++
+ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, params: &Value) {
+     let mut prev: Option<i64> = None;
+     let mut pending: Option<&RelPat> = None;
+@@ -581,49 +567,85 @@
+     env: &mut eval::Env,
+     params: &Value,
+ ) {
+-    // Try to find it first, with the pattern's inline properties as the key.
+-    let mut c = compile::Compiler::new(graph);
+-    if c.compile_pattern(p, false).is_ok() {
+-        let vars = c.bound_vars();
+-        // Variables an earlier clause already bound are fixed points, not free
+-        // ones to match again: `MERGE (a)-[:DIRECTED]->(m)` must look for an
+-        // edge between *these* two nodes. Without pinning, the pattern matches
+-        // any DIRECTED edge in the graph and MERGE never creates a second one.
+-        for v in &vars {
+-            let Some(id) = env.get(v).and_then(|e| e.get("_id")).and_then(Value::as_i64) else {
+-                continue;
+-            };
+-            match c.binding(v) {
+-                Some(compile::Bind::Node { alias, .. })
+-                | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
+-                    let w = format!("{alias}.id = {id}");
+-                    c.push_where(w);
+-                }
+-                _ => {}
++    // The pattern's inline properties are the key it is looked up by. Their
++    // values are fixed here, from the row, and handed to the lookup as
++    // parameters: the lookup is compiled on its own, where a row variable —
++    // `UNWIND $rows AS item MERGE (n:L {product_id: item.node_id})` — is not
++    // bound. It used to fail to compile there, and the failure fell through to
++    // CREATE: every MERGE under UNWIND made a new node (or broke a unique
++    // constraint). Evaluated once, the same values serve the lookup and the
++    // create.
++    let mut pat = p.clone();
++    let mut bound = match params {
++        Value::Object(m) => m.clone(),
++        _ => Map::new(),
++    };
++    let mut k = 0usize;
++    for elem in pat.elems.iter_mut() {
++        let (props, what) = match elem {
++            PatElem::Node(n) => (&mut n.props, "node"),
++            PatElem::Rel(r) => (&mut r.props, "relationship"),
++        };
++        for (key, e) in props.iter_mut() {
++            let v = eval_or_fail(e, env, params);
++            if v.is_null() {
++                // Neo4j refuses this too: a null key matches nothing, so every
++                // run would create another.
++                error!(
++                    "cannot MERGE a {what} on a null property value for '{key}' — \
++                     leave the rows without it out first (WHERE … IS NOT NULL)"
++                );
+             }
++            let name = format!("__og_merge_{k}");
++            k += 1;
++            bound.insert(name.clone(), v);
++            *e = Expr::Param(name);
+         }
+-        let proj = Projection {
+-            items: vars
+-                .iter()
+-                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()) })
+-                .collect(),
+-            limit: Some(Expr::Lit(Lit::Int(1))),
+-            ..Default::default()
++    }
++    let params = &Value::Object(bound);
++
++    // Try to find it first.
++    let mut c = compile::Compiler::new(graph);
++    if let Err(e) = c.compile_pattern(&pat, false) {
++        error!("cypher error: {e}");
++    }
++    let vars = c.bound_vars();
++    // Variables an earlier clause already bound are fixed points, not free
++    // ones to match again: `MERGE (a)-[:DIRECTED]->(m)` must look for an
++    // edge between *these* two nodes. Without pinning, the pattern matches
++    // any DIRECTED edge in the graph and MERGE never creates a second one.
++    for v in &vars {
++        let Some(id) = env.get(v).and_then(|e| e.get("_id")).and_then(Value::as_i64) else {
++            continue;
+         };
+-        if !proj.items.is_empty() {
+-            if let Ok(compiled) = c.build_select_pub(&proj) {
+-                let rows = exec_json(&compiled.sql, params);
+-                if let Some(Value::Object(m)) = rows.into_iter().next() {
+-                    for (k, v) in m {
+-                        env.insert(k, v);
+-                    }
+-                    apply_set(on_match, env, params);
+-                    return;
+-                }
++        match c.binding(v) {
++            Some(compile::Bind::Node { alias, .. })
++            | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
++                let w = format!("{alias}.id = {id}");
++                c.push_where(w);
+             }
++            _ => {}
+         }
+     }
+-    create_pattern(graph, gid, p, env, params);
++    let mut items: Vec<ReturnItem> = vars
++        .iter()
++        .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()) })
++        .collect();
++    // A pattern with no variable (`MERGE (:Tag {name: 'x'})`) still has to be
++    // looked up — it used to be created every time.
++    items.push(ReturnItem { expr: Expr::Lit(Lit::Int(1)), alias: Some(ROW_MARK.into()) });
++    let proj = Projection { items, limit: Some(Expr::Lit(Lit::Int(1))), ..Default::default() };
++    let compiled = c.build_select_pub(&proj).unwrap_or_else(|e| error!("cypher error: {e}"));
++    if let Some(Value::Object(m)) = exec_json(&compiled.sql, params).into_iter().next() {
++        for (k, v) in m {
++            if k != ROW_MARK {
++                env.insert(k, v);
++            }
++        }
++        apply_set(on_match, env, params);
++        return;
++    }
++    create_pattern(graph, gid, &pat, env, params);
+     apply_set(on_create, env, params);
+ }
+ 
+@@ -705,12 +727,17 @@
+                     error!("SET refers to unbound variable '{var}'");
+                 };
+                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
+-                let v = eval::eval(value, env, params).unwrap_or(Value::Null);
++                let v = eval_or_fail(value, env, params);
+                 let mut m = Map::new();
+                 m.insert(prop.clone(), v.clone());
+                 write_props(id, entity.get("_src").is_some(), Value::Object(m));
+                 if let Some(Value::Object(e)) = env.get_mut(var) {
+-                    e.insert(prop.clone(), v);
++                    // A property set to null is gone, as in Cypher.
++                    if v.is_null() {
++                        e.remove(prop);
++                    } else {
++                        e.insert(prop.clone(), v);
++                    }
+                 }
+             }
+             SetOp::Map { var, value, merge } => {
+@@ -718,12 +745,16 @@
+                     error!("SET refers to unbound variable '{var}'");
+                 };
+                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
+-                let v = eval::eval(value, env, params).unwrap_or(Value::Null);
++                let v = eval_or_fail(value, env, params);
++                let is_edge = entity.get("_src").is_some();
+                 if !*merge {
+                     // `SET a = {..}` replaces: clear existing extension payload.
+-                    write_props(id, entity.get("_src").is_some(), json!({}));
++                    write_props(id, is_edge, json!({}));
+                 }
+-                write_props(id, entity.get("_src").is_some(), v);
++                write_props(id, is_edge, v);
++                // The row carries the element as it is now, for what follows
++                // (a RETURN, a later clause).
++                env.insert(var.clone(), if is_edge { edge_json(id) } else { node_json(id) });
+             }
+             SetOp::Label { var, labels } => {
+                 // Adding a label the node already carries — its own type or one
+@@ -771,7 +802,7 @@
+ fn props_json(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Value {
+     let mut m = Map::new();
+     for (k, v) in props {
+-        m.insert(k.clone(), eval::eval(v, env, params).unwrap_or(Value::Null));
++        m.insert(k.clone(), eval_or_fail(v, env, params));
+     }
+     Value::Object(m)
+ }
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/src/cypher/parser.rs b/engine/src/cypher/parser.rs
+--- a/engine/src/cypher/parser.rs	2026-11-15 15:06:12
++++ b/engine/src/cypher/parser.rs	2026-11-15 16:22:59
+@@ -161,6 +161,9 @@
+                 Tok::Ident(s) if s.eq_ignore_ascii_case("show") => {
+                     clauses.extend(self.parse_show()?)
+                 }
++                Tok::Ident(s) if s.eq_ignore_ascii_case("foreach") && self.peek_at(1) == &Tok::Punct("(".into()) => {
++                    clauses.push(self.parse_foreach()?)
++                }
+                 Tok::Eof => break,
+                 _ => return Err(self.err("expected a clause keyword")),
+             }
+@@ -677,6 +680,45 @@
+         Ok(items)
+     }
+ 
++    /// `FOREACH (x IN list | clause …)` — the clauses are writes.
++    fn parse_foreach(&mut self) -> PResult<Clause> {
++        self.bump(); // FOREACH — an identifier, not a reserved word
++        self.expect_punct("(")?;
++        let var = self.name()?;
++        self.expect_kw("in")?;
++        let list = self.parse_expr()?;
++        self.expect_punct("|")?;
++        let mut body = Vec::new();
++        while !self.at_punct(")") {
++            let c = match self.peek().clone() {
++                Tok::Keyword(k) => match k.as_str() {
++                    "create" => self.parse_create()?,
++                    "merge" => self.parse_merge()?,
++                    "set" => self.parse_set()?,
++                    "remove" => self.parse_remove()?,
++                    "delete" | "detach" => self.parse_delete()?,
++                    other => {
++                        return Err(self.err(&format!(
++                            "FOREACH may only hold writes (CREATE, MERGE, SET, REMOVE, DELETE, FOREACH), not {}",
++                            other.to_uppercase()
++                        )))
++                    }
++                },
++                Tok::Ident(s) if s.eq_ignore_ascii_case("foreach") => self.parse_foreach()?,
++                _ => return Err(self.err("expected a write clause or ')' in FOREACH")),
++            };
++            if matches!(c, Clause::Ddl(_)) {
++                return Err(self.err("a schema command cannot be part of FOREACH"));
++            }
++            body.push(c);
++        }
++        self.expect_punct(")")?;
++        if body.is_empty() {
++            return Err(self.err("FOREACH needs at least one clause after '|'"));
++        }
++        Ok(Clause::Foreach { var, list, body })
++    }
++
+     fn parse_delete(&mut self) -> PResult<Clause> {
+         let detach = self.eat_kw("detach");
+         self.expect_kw("delete")?;
+@@ -1061,6 +1103,26 @@
+             Tok::Keyword(k) if (k == "count" || k == "exists") => {
+                 let name = k.clone();
+                 self.bump();
++                if self.at_punct("{") {
++                    let kind = if name == "count" { SubqueryKind::Count } else { SubqueryKind::Exists };
++                    return self.parse_pattern_subquery(kind);
++                }
++                if name == "exists" && self.at_punct("(") {
++                    // `exists((a)-[:R]->())`: the Neo4j 4 spelling of a pattern predicate.
++                    let save = self.i;
++                    self.bump();
++                    if let Some(pat) = self.try_relationship_pattern() {
++                        if self.eat_punct(")") {
++                            return Ok(Expr::Subquery {
++                                kind: SubqueryKind::Exists,
++                                patterns: vec![pat],
++                                where_: None,
++                                project: None,
++                            });
++                        }
++                    }
++                    self.i = save;
++                }
+                 if self.at_punct("(") {
+                     self.parse_call_args(&name)
+                 } else {
+@@ -1068,6 +1130,16 @@
+                 }
+             }
+             Tok::Punct(p) if p == "(" => {
++                // `(a)-[:R]->(:B)` in an expression is a pattern predicate; a
++                // parenthesised expression otherwise.
++                if let Some(pat) = self.try_relationship_pattern() {
++                    return Ok(Expr::Subquery {
++                        kind: SubqueryKind::Exists,
++                        patterns: vec![pat],
++                        where_: None,
++                        project: None,
++                    });
++                }
+                 self.bump();
+                 let e = self.parse_expr()?;
+                 self.expect_punct(")")?;
+@@ -1075,6 +1147,31 @@
+             }
+             Tok::Punct(p) if p == "[" => {
+                 self.bump();
++                // `[(a)-[:R]->(b) WHERE … | b.name]` — a pattern comprehension.
++                if self.at_punct("(") {
++                    let save = self.i;
++                    if let Some(pat) = self.try_relationship_pattern() {
++                        if self.at_kw("where") || self.at_punct("|") {
++                            let where_ = if self.eat_kw("where") {
++                                self.in_comprehension_filter += 1;
++                                let f = self.parse_expr();
++                                self.in_comprehension_filter -= 1;
++                                Some(Box::new(f?))
++                            } else {
++                                None
++                            };
++                            let project = if self.eat_punct("|") { Some(Box::new(self.parse_expr()?)) } else { None };
++                            self.expect_punct("]")?;
++                            return Ok(Expr::Subquery {
++                                kind: SubqueryKind::Collect,
++                                patterns: vec![pat],
++                                where_,
++                                project,
++                            });
++                        }
++                    }
++                    self.i = save;
++                }
+                 // `[x IN xs …]` is a comprehension, `[a, b, c]` a literal list.
+                 // One token of lookahead separates them: a bare name followed by
+                 // IN can only be the comprehension's binder.
+@@ -1121,7 +1218,28 @@
+                 self.bump();
+                 self.parse_list_pred(ListPredKind::All)
+             }
++            // `reduce(acc = init, x IN list | expr)`.
+             Tok::Ident(name)
++                if name.eq_ignore_ascii_case("reduce")
++                    && self.peek_at(1) == &Tok::Punct("(".into())
++                    && matches!(self.peek_at(2), Tok::Ident(_))
++                    && self.peek_at(3) == &Tok::Punct("=".into()) =>
++            {
++                self.bump();
++                self.expect_punct("(")?;
++                let acc = self.name()?;
++                self.expect_punct("=")?;
++                let init = Box::new(self.parse_expr()?);
++                self.expect_punct(",")?;
++                let var = self.name()?;
++                self.expect_kw("in")?;
++                let list = Box::new(self.parse_expr()?);
++                self.expect_punct("|")?;
++                let expr = Box::new(self.parse_expr()?);
++                self.expect_punct(")")?;
++                Ok(Expr::Reduce { acc, init, var, list, expr })
++            }
++            Tok::Ident(name)
+                 if matches!(name.to_ascii_lowercase().as_str(), "any" | "none" | "single")
+                     && self.list_pred_ahead() =>
+             {
+@@ -1133,6 +1251,10 @@
+                 self.bump();
+                 self.parse_list_pred(kind)
+             }
++            Tok::Ident(name) if name.eq_ignore_ascii_case("collect") && self.peek_at(1) == &Tok::Punct("{".into()) => {
++                self.bump();
++                self.parse_pattern_subquery(SubqueryKind::Collect)
++            }
+             Tok::Ident(name) => {
+                 self.bump();
+                 // Namespaced function: `vector.similarity(…)` — and namespaces
+@@ -1179,6 +1301,45 @@
+         }
+     }
+ 
++    /// A pattern with at least one relationship, if one starts here; the
++    /// position is left where it was when none does.
++    fn try_relationship_pattern(&mut self) -> Option<Pattern> {
++        let save = self.i;
++        match self.parse_pattern() {
++            Ok(p) if p.path_var.is_none() && p.elems.len() > 1 => Some(p),
++            _ => {
++                self.i = save;
++                None
++            }
++        }
++    }
++
++    /// `{ [MATCH] pattern, … [WHERE …] }` after EXISTS or COUNT.
++    fn parse_pattern_subquery(&mut self, kind: SubqueryKind) -> PResult<Expr> {
++        self.expect_punct("{")?;
++        self.eat_kw("match");
++        let mut patterns = vec![self.parse_pattern()?];
++        while self.eat_punct(",") {
++            patterns.push(self.parse_pattern()?);
++        }
++        let where_ = if self.eat_kw("where") { Some(Box::new(self.parse_expr()?)) } else { None };
++        // A RETURN is what COLLECT { … } collects; in EXISTS / COUNT it does
++        // not change the answer.
++        let project = if self.eat_kw("return") { Some(Box::new(self.parse_expr()?)) } else { None };
++        if !self.at_punct("}") {
++            return Err(self.err(
++                "only `{ [MATCH] pattern [WHERE …] [RETURN expr] }` is supported inside \
++                 EXISTS / COUNT / COLLECT — not WITH, UNION or further clauses",
++            ));
++        }
++        self.bump();
++        if kind == SubqueryKind::Collect && project.is_none() {
++            return Err(self.err("COLLECT { … } needs a RETURN"));
++        }
++        let project = if kind == SubqueryKind::Collect { project } else { None };
++        Ok(Expr::Subquery { kind, patterns, where_, project })
++    }
++
+     /// Does the call ahead look like `f(x IN …)` rather than `f(expr, …)`?
+     fn list_pred_ahead(&self) -> bool {
+         self.peek_at(1) == &Tok::Punct("(".into())
+@@ -1320,8 +1481,11 @@
+ 
+     #[test]
+     fn rejects_unknown_clause_loudly() {
+-        let e = parse("FOREACH (x IN [1] | SET x.y = 1)").unwrap_err();
++        let e = parse("FROBNICATE (x)").unwrap_err();
+         assert!(e.contains("unexpected") || e.contains("expected"));
++        let q = parse("MATCH (n) FOREACH (x IN [1, 2] | SET n.y = x CREATE (:T {v: x}))").unwrap();
++        assert!(matches!(&q.clauses[1], Clause::Foreach { body, .. } if body.len() == 2));
++        assert!(parse("FOREACH (x IN [1] | MATCH (n) SET n.y = 1)").is_err());
+     }
+ 
+     #[test]
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/tests/sql/24_cypher_neo4j_semantics.sql b/engine/tests/sql/24_cypher_neo4j_semantics.sql
+--- a/engine/tests/sql/24_cypher_neo4j_semantics.sql	1970-01-01 09:00:00
++++ b/engine/tests/sql/24_cypher_neo4j_semantics.sql	2026-11-15 16:22:59
+@@ -0,0 +1,208 @@
++-- Neo4j semantics the engine used to differ on, most of them without an error.
++--
++--   1. `id` is an ordinary property, as in Neo4j: `CREATE (n:L {id: 'singleton'})`
++--      then `MATCH (n:L {id: $id})` / `n.id`. Stored types read `n.id` as the
++--      internal identifier (a number), and `{id: 'singleton'}` failed with
++--      "invalid input syntax for type bigint". id(n), elementId(n), n._id stay
++--      the identifier.
++--   2. An unlabelled MATCH — `(n)`, `(a)-[r]->(b)` — read every graph in the
++--      database; `MATCH (n) DETACH DELETE n` emptied all of them.
++--   3. `UNWIND $rows AS item MERGE (n:L {k: item.k})` never matched, so every
++--      run created duplicates (or broke a unique constraint).
++--   4. `WITH x AS alias` (and any expression) before a write was refused; a
++--      reading clause after a write was skipped without a word.
++--   5. size() of a missing property / null — "function jsonb_array_length(text)
++--      does not exist"; size() of a string.
++--   6. `WITH $row AS r RETURN r.name` was null; `$row.name` refused;
++--      coalesce(n.list, $list) returned the list as a JSON string; nodes(p)
++--      gave nulls.
++-- No expected errors: any error fails the file.
++\set ON_ERROR_STOP on
++
++SELECT og_create_graph('sem');
++SELECT og_create_graph('sem_other');
++
++DO $$
++DECLARE got jsonb; n int; failed bool;
++BEGIN
++    ------------------------------------------------------------- 1. id is a property
++    PERFORM og_cypher('sem', $q$CREATE (n:Lamp {id: 'singleton', watts: 40})$q$);
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp) RETURN n.id AS id$q$) INTO got;
++    IF got <> '{"id": "singleton"}' THEN RAISE EXCEPTION 'n.id on a stored type: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {id: $id}) RETURN n.watts AS w$q$, '{"id": "singleton"}') INTO got;
++    IF got <> '{"w": 40}' THEN RAISE EXCEPTION '{id: $id} on a stored type: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp) WHERE n.id = 'singleton' RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 1}' THEN RAISE EXCEPTION 'WHERE n.id = …: %', got; END IF;
++    -- The identifier is still there, three ways, and is not the property.
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp) RETURN id(n) = n._id AS same, elementId(n) = toString(id(n)) AS eid,
++                                id(n) > 0 AS positive$q$) INTO got;
++    IF got <> '{"same": true, "eid": true, "positive": true}' THEN RAISE EXCEPTION 'id() / _id: %', got; END IF;
++    -- A node without an `id` property has a null n.id, as in Neo4j.
++    PERFORM og_cypher('sem', $q$CREATE (:Lamp {watts: 60})$q$);
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {watts: 60}) RETURN n.id AS id$q$) INTO got;
++    IF got <> '{"id": null}' THEN RAISE EXCEPTION 'n.id where none was set: %', got; END IF;
++    -- MERGE on it finds the node rather than failing or duplicating.
++    PERFORM og_cypher('sem', $q$MERGE (n:Lamp {id: 'singleton'}) ON MATCH SET n.seen = true$q$);
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {id: 'singleton'}) RETURN count(n) AS c, collect(n.seen) AS s$q$) INTO got;
++    IF got <> '{"c": 1, "s": [true]}' THEN RAISE EXCEPTION 'MERGE on {id: …}: %', got; END IF;
++    -- A number in it is a number, an unlabelled pattern reads it too.
++    PERFORM og_cypher('sem', $q$CREATE (:Socket {id: 7})$q$);
++    SELECT og_cypher('sem', $q$MATCH (n {id: 7}) RETURN labels(n) AS l, n.id + 1 AS next$q$) INTO got;
++    IF got <> '{"l": ["Socket"], "next": 8}' THEN RAISE EXCEPTION 'numeric id property: %', got; END IF;
++
++    ------------------------------------------------------------- 2. unlabelled MATCH stays in its graph
++    PERFORM og_cypher('sem_other', $q$CREATE (:Far {name: 'x'})-[:LINK]->(:Far {name: 'y'})$q$);
++    SELECT og_cypher('sem', $q$MATCH (n) RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'MATCH (n) saw another graph: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (a)-[r]->(b) RETURN count(r) AS c$q$) INTO got;
++    IF got <> '{"c": 0}' THEN RAISE EXCEPTION '(a)-[r]->(b) saw another graph: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n) WHERE n.name = 'x' RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 0}' THEN RAISE EXCEPTION 'unlabelled WHERE saw another graph: %', got; END IF;
++    SELECT og_cypher('sem_other', $q$MATCH (a)-[r]->(b) RETURN a.name AS a, b.name AS b$q$) INTO got;
++    IF got <> '{"a": "x", "b": "y"}' THEN RAISE EXCEPTION 'the other graph lost its own: %', got; END IF;
++    -- The one that matters most: deleting everything deletes this graph's everything.
++    PERFORM og_cypher('sem_other', $q$CREATE (:Scratch)$q$);
++    PERFORM og_cypher('sem_other', $q$MATCH (n:Scratch) DETACH DELETE n$q$);
++    PERFORM og_create_graph('sem_tmp');
++    PERFORM og_cypher('sem_tmp', $q$CREATE (:Tmp)-[:T]->(:Tmp)$q$);
++    PERFORM og_cypher('sem_tmp', $q$MATCH (n) DETACH DELETE n$q$);
++    SELECT og_cypher('sem_other', $q$MATCH (n) RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 2}' THEN RAISE EXCEPTION 'MATCH (n) DETACH DELETE n reached another graph: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n) RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'MATCH (n) DETACH DELETE n reached this graph: %', got; END IF;
++
++    ------------------------------------------------------------- 3. UNWIND … MERGE matches
++    PERFORM og_cypher('sem', $q$CREATE (:Part {product_id: 'p1', qty: 1})$q$);
++    PERFORM og_cypher('sem', $q$UNWIND $rows AS item MERGE (n:Part {product_id: item.node_id})
++                              ON CREATE SET n.qty = item.qty ON MATCH SET n.qty = n.qty + item.qty$q$,
++                      '{"rows": [{"node_id": "p1", "qty": 5}, {"node_id": "p2", "qty": 6}]}');
++    PERFORM og_cypher('sem', $q$UNWIND $rows AS item MERGE (n:Part {product_id: item.node_id})$q$,
++                      '{"rows": [{"node_id": "p1"}, {"node_id": "p2"}]}');
++    SELECT jsonb_agg(r ORDER BY r->>'p') FROM og_cypher('sem', $q$MATCH (n:Part) RETURN n.product_id AS p, n.qty AS q$q$) r INTO got;
++    IF got <> '[{"p": "p1", "q": 6}, {"p": "p2", "q": 6}]' THEN RAISE EXCEPTION 'UNWIND MERGE: %', got; END IF;
++    -- Under a unique constraint it must not fail either.
++    PERFORM og_cypher('sem', $q$CREATE CONSTRAINT part_pid IF NOT EXISTS FOR (n:Part) REQUIRE n.product_id IS UNIQUE$q$);
++    PERFORM og_cypher('sem', $q$UNWIND $ids AS k MERGE (n:Part {product_id: k}) RETURN count(n) AS c$q$, '{"ids": ["p1", "p2", "p3"]}');
++    SELECT og_cypher('sem', $q$MATCH (n:Part) RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'UNWIND MERGE under a constraint: %', got; END IF;
++    -- A relationship merged between rows' nodes, once.
++    PERFORM og_cypher('sem', $q$UNWIND $pairs AS pr MATCH (a:Part {product_id: pr.a}), (b:Part {product_id: pr.b})
++                              MERGE (a)-[:FITS {via: pr.via}]->(b)$q$,
++                      '{"pairs": [{"a": "p1", "b": "p2", "via": "x"}, {"a": "p1", "b": "p2", "via": "x"}]}');
++    SELECT og_cypher('sem', $q$MATCH (:Part)-[f:FITS]->(:Part) RETURN count(f) AS c$q$) INTO got;
++    IF got <> '{"c": 1}' THEN RAISE EXCEPTION 'UNWIND MERGE of a relationship: %', got; END IF;
++    -- A pattern with no variable is looked up too.
++    PERFORM og_cypher('sem', $q$MERGE (:Tag {name: 'only'})$q$);
++    PERFORM og_cypher('sem', $q$MERGE (:Tag {name: 'only'})$q$);
++    SELECT og_cypher('sem', $q$MATCH (t:Tag) RETURN count(t) AS c$q$) INTO got;
++    IF got <> '{"c": 1}' THEN RAISE EXCEPTION 'MERGE without a variable: %', got; END IF;
++    -- A null key is refused, as Neo4j refuses it (it would create a node per run).
++    failed := false;
++    BEGIN
++        PERFORM og_cypher('sem', $q$UNWIND $rows AS item MERGE (n:Part {product_id: item.missing})$q$, '{"rows": [{"x": 1}]}');
++    EXCEPTION WHEN OTHERS THEN
++        failed := SQLERRM LIKE '%null property value for ''product_id''%';
++    END;
++    IF NOT failed THEN RAISE EXCEPTION 'MERGE on a null key was not refused'; END IF;
++
++    ------------------------------------------------------------- 4. WITH before (and after) a write
++    SELECT jsonb_agg(r ORDER BY r->>'p') FROM og_cypher('sem', $q$MATCH (n:Part) WITH n AS m SET m.checked = true RETURN m.product_id AS p$q$) r INTO got;
++    IF got <> '[{"p": "p1"}, {"p": "p2"}, {"p": "p3"}]' THEN RAISE EXCEPTION 'WITH n AS m SET: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n:Part) WHERE n.checked RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'WITH n AS m SET did not write: %', got; END IF;
++    -- Expressions and aggregates before a write.
++    PERFORM og_cypher('sem', $q$MATCH (n:Part {product_id: 'p1'}) WITH n, n.qty * 2 AS twice SET n.twice = twice$q$);
++    PERFORM og_cypher('sem', $q$MATCH (n:Part) WITH count(n) AS total MERGE (s:Summary {name: 'parts'}) SET s.total = total$q$);
++    SELECT og_cypher('sem', $q$MATCH (n:Part {product_id: 'p1'}), (s:Summary) RETURN n.twice AS t, s.total AS total$q$) INTO got;
++    IF got <> '{"t": 12, "total": 3}' THEN RAISE EXCEPTION 'computed WITH before a write: %', got; END IF;
++    -- A reading clause after a write is run, not skipped.
++    PERFORM og_cypher('sem', $q$MERGE (a:Kit {name: 'k1'}) WITH a MATCH (p:Part {product_id: 'p2'}) MERGE (a)-[:HOLDS]->(p)$q$);
++    SELECT og_cypher('sem', $q$MATCH (k:Kit)-[:HOLDS]->(p) RETURN k.name AS k, p.product_id AS p, labels(p) AS l$q$) INTO got;
++    IF got <> '{"k": "k1", "p": "p2", "l": ["Part"]}' THEN RAISE EXCEPTION 'MATCH after MERGE: %', got; END IF;
++    -- A write runs once per row, even when the row binds no variable.
++    PERFORM og_cypher('sem', $q$MATCH (:Part) CREATE (:Receipt)$q$);
++    SELECT og_cypher('sem', $q$MATCH (r:Receipt) RETURN count(r) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'CREATE per matched row: %', got; END IF;
++    -- RETURN after a write has ORDER BY, LIMIT and aggregates.
++    SELECT jsonb_agg(r) FROM og_cypher('sem', $q$MATCH (n:Part) SET n.seen = 1 RETURN n.product_id AS p ORDER BY p DESC LIMIT 2$q$) r INTO got;
++    IF got <> '[{"p": "p3"}, {"p": "p2"}]' THEN RAISE EXCEPTION 'RETURN … ORDER BY LIMIT after a write: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n:Part) SET n.seen = 2 RETURN count(n) AS c, sum(n.seen) AS s$q$) INTO got;
++    IF got <> '{"c": 3, "s": 6}' THEN RAISE EXCEPTION 'aggregates after a write: %', got; END IF;
++    -- A rename still happens on the matched rows (and only once).
++    PERFORM og_cypher('sem', $q$CREATE (:OldName {k: 1}), (:OldName {k: 2})$q$);
++    SELECT og_cypher('sem', $q$MATCH (n:OldName) REMOVE n:OldName SET n:NewName RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 2}' THEN RAISE EXCEPTION 'rename by REMOVE/SET: %', got; END IF;
++
++    ------------------------------------------------------------- 5. size()
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {id: 'singleton'}) RETURN size(n.missing) AS a, size(null) AS b,
++                                size(n.id) AS c, size('héllo') AS d, size([1, 2, 3]) AS e, size($l) AS f, size($s) AS g$q$,
++                      '{"l": [1, 2], "s": "abc"}') INTO got;
++    IF got <> '{"a": null, "b": null, "c": 9, "d": 5, "e": 3, "f": 2, "g": 3}' THEN RAISE EXCEPTION 'size(): %', got; END IF;
++    PERFORM og_cypher('sem', $q$MATCH (n:Lamp {id: 'singleton'}) SET n.tags = ['a', 'b']$q$);
++END $$;
++
++DO $$
++DECLARE got jsonb; failed bool;
++BEGIN
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {id: 'singleton'}) WITH n.tags AS t RETURN size(t) AS s$q$) INTO got;
++    IF got <> '{"s": 2}' THEN RAISE EXCEPTION 'size() of a list carried through WITH: %', got; END IF;
++    failed := false;
++    BEGIN
++        PERFORM og_cypher('sem', $q$RETURN size({a: 1}) AS s$q$);
++    EXCEPTION WHEN OTHERS THEN failed := SQLERRM LIKE '%a map has no size%';
++    END;
++    IF NOT failed THEN RAISE EXCEPTION 'size() of a map literal was not refused'; END IF;
++
++    ------------------------------------------------------------- 6. parameters, coalesce, paths
++    SELECT og_cypher('sem', $q$WITH $row AS r RETURN r.name AS n, r.qty + 1 AS q$q$, '{"row": {"name": "zz", "qty": 2}}') INTO got;
++    IF got <> '{"n": "zz", "q": 3}' THEN RAISE EXCEPTION 'WITH $row AS r: %', got; END IF;
++    SELECT og_cypher('sem', $q$RETURN $row.name AS n, $row.inner.k AS k, $n AS num, $l AS list$q$,
++                      '{"row": {"name": "zz", "inner": {"k": true}}, "n": 5, "l": [1, "a"]}') INTO got;
++    IF got <> '{"n": "zz", "k": true, "num": 5, "list": [1, "a"]}' THEN RAISE EXCEPTION '$row.name / typed parameters: %', got; END IF;
++    SELECT og_cypher('sem', $q$UNWIND $rows AS r WITH r WHERE r.v > 1 RETURN collect(r.k) AS ks$q$,
++                      '{"rows": [{"k": "a", "v": 1}, {"k": "b", "v": 2}]}') INTO got;
++    IF got <> '{"ks": ["b"]}' THEN RAISE EXCEPTION 'UNWIND of maps: %', got; END IF;
++    -- coalesce keeps a list a list.
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {watts: 60}) RETURN coalesce(n.tags, $l) AS a, coalesce(n.tags, []) AS b,
++                                coalesce(n.nothing, n.watts) AS c, coalesce(n.id, 'none') AS d$q$, '{"l": ["x", "y"]}') INTO got;
++    IF got <> '{"a": ["x", "y"], "b": [], "c": 60, "d": "none"}' THEN RAISE EXCEPTION 'coalesce: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n:Lamp {id: 'singleton'}) RETURN coalesce(n.tags, $l) AS a$q$, '{"l": ["x"]}') INTO got;
++    IF got <> '{"a": ["a", "b"]}' THEN RAISE EXCEPTION 'coalesce with a value present: %', got; END IF;
++    -- A property of any value: coalesce(…).name over OPTIONAL MATCH results.
++    PERFORM og_cypher('sem', $q$CREATE (:Story {name: 's1'})-[:IN]->(:Ctx {name: 'c1'}), (:Story {name: 's2'})$q$);
++    SELECT jsonb_agg(r ORDER BY r->>'s') FROM og_cypher('sem', $q$MATCH (s:Story) OPTIONAL MATCH (s)-[:IN]->(c:Ctx)
++                                OPTIONAL MATCH (s)-[:IN]->(d:Nowhere) RETURN s.name AS s, coalesce(d, c).name AS ctx$q$) r INTO got;
++    IF got <> '[{"s": "s1", "ctx": "c1"}, {"s": "s2", "ctx": null}]' THEN RAISE EXCEPTION 'coalesce(x, y).name: %', got; END IF;
++    -- An OPTIONAL MATCH that opens the query and matches nothing is one row of nulls.
++    SELECT jsonb_agg(r) FROM og_cypher('sem', $q$OPTIONAL MATCH (n:Story {name: 'nope'}) OPTIONAL MATCH (n)-[:IN]->(m) RETURN n, m$q$) r INTO got;
++    IF got <> '[{"n": null, "m": null}]' THEN RAISE EXCEPTION 'leading OPTIONAL MATCH with no match: %', got; END IF;
++    -- nodes(p), relationships(p), length(p), on fixed and variable-length paths.
++    PERFORM og_cypher('sem', $q$CREATE (:Hop {i: 1})-[:NEXT {w: 1}]->(:Hop {i: 2})-[:NEXT {w: 2}]->(:Hop {i: 3})$q$);
++    SELECT og_cypher('sem', $q$MATCH p = (a:Hop {i: 1})-[:NEXT]->(b)-[:NEXT]->(c)
++                                RETURN [x IN nodes(p) | x.i] AS ns, [r IN relationships(p) | r.w] AS ws, length(p) AS l$q$) INTO got;
++    IF got <> '{"ns": [1, 2, 3], "ws": [1, 2], "l": 2}' THEN RAISE EXCEPTION 'nodes(p) on a fixed path: %', got; END IF;
++    SELECT jsonb_agg(r ORDER BY (r->>'l')::int) FROM og_cypher('sem', $q$MATCH p = (a:Hop {i: 1})-[:NEXT*1..3]->(b)
++                                RETURN [x IN nodes(p) | x.i] AS ns, length(p) AS l, size(relationships(p)) AS r$q$) r INTO got;
++    IF got <> '[{"ns": [1, 2], "l": 1, "r": 1}, {"ns": [1, 2, 3], "l": 2, "r": 2}]' THEN RAISE EXCEPTION 'nodes(p) on a variable-length path: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH p = (c:Hop {i: 3})<-[:NEXT*2]-(a) RETURN [x IN nodes(p) | x.i] AS ns$q$) INTO got;
++    IF got <> '{"ns": [3, 2, 1]}' THEN RAISE EXCEPTION 'nodes(p) walked against the arrows: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (a:Hop {i: 1})-[rs:NEXT*2]->(c) RETURN [r IN rs | r.w] AS ws, size(rs) AS n$q$) INTO got;
++    IF got <> '{"ws": [1, 2], "n": 2}' THEN RAISE EXCEPTION 'a variable-length relationship variable: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH p = (a:Hop {i: 1})-[:NEXT]->(b) RETURN p$q$) INTO got;
++    IF got->'p'->>'_path' <> 'true' OR jsonb_array_length(got->'p'->'nodes') <> 2 THEN RAISE EXCEPTION 'a path value: %', got; END IF;
++    -- CASE over a list and a parameter, a string literal IN a list.
++    SELECT jsonb_agg(r) FROM og_cypher('sem', $q$UNWIND (CASE WHEN $x IS NULL THEN [null] ELSE $x END) AS v RETURN v$q$, '{"x": null}') r INTO got;
++    IF got <> '[{"v": null}]' THEN RAISE EXCEPTION 'CASE of a list and a parameter: %', got; END IF;
++    SELECT og_cypher('sem', $q$MATCH (n:Hop) WHERE 'Hop' IN labels(n) AND $i IN [1, 2] RETURN count(n) AS c$q$, '{"i": 2}') INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION '''X'' IN labels(n), $i IN [1, 2]: %', got; END IF;
++    -- An unwound value against an untyped property of an unlabelled node.
++    SELECT og_cypher('sem', $q$UNWIND $ids AS x MATCH (n {name: x}) RETURN count(n) AS c$q$, '{"ids": ["s1", "c1"]}') INTO got;
++    IF got <> '{"c": 2}' THEN RAISE EXCEPTION 'UNWIND x MATCH (n {k: x}): %', got; END IF;
++    -- A write path evaluator error is an error, not a null.
++    failed := false;
++    BEGIN
++        PERFORM og_cypher('sem', $q$MATCH (n:Hop {i: 1}) SET n.x = noSuchFunction(1)$q$);
++    EXCEPTION WHEN OTHERS THEN failed := SQLERRM LIKE '%nosuchfunction%';
++    END;
++    IF NOT failed THEN RAISE EXCEPTION 'an unknown function in SET was not refused'; END IF;
++END $$;
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/engine/tests/sql/25_cypher_neo4j5_syntax.sql b/engine/tests/sql/25_cypher_neo4j5_syntax.sql
+--- a/engine/tests/sql/25_cypher_neo4j5_syntax.sql	1970-01-01 09:00:00
++++ b/engine/tests/sql/25_cypher_neo4j5_syntax.sql	2026-11-15 16:22:59
+@@ -0,0 +1,107 @@
++-- Neo4j 5 syntax that applications (an analyzer, Robo Architect) send and that
++-- used to be refused at parse time or to fail in SQL:
++--   EXISTS { … } / exists((a)-[:R]->()) / a bare pattern predicate, COUNT { … },
++--   COLLECT { … RETURN x }, pattern comprehensions, FOREACH, reduce(),
++--   startNode() / endNode(), randomUUID(), ORDER BY alias.prop,
++--   `collect(a) + collect(b)` over a carried list, a CALL with no RETURN,
++--   vector.similarity.cosine(), a YIELDed column against a parameter.
++-- No expected errors: any error fails the file.
++\set ON_ERROR_STOP on
++
++SELECT og_create_graph('n5');
++
++DO $$
++DECLARE got jsonb; failed bool;
++BEGIN
++    PERFORM og_cypher('n5', $q$CREATE (u1:Story {name: 'u1'})-[:IMPLEMENTS]->(:Context {name: 'b1'}),
++                                     (u2:Story {name: 'u2'}),
++                                     (u3:Story {name: 'u3'})-[:IMPLEMENTS]->(:Aggregate {name: 'g1'})$q$);
++
++    ------------------------------------------------------------- pattern predicates
++    SELECT jsonb_agg(r->'n' ORDER BY r->>'n') FROM og_cypher('n5', $q$MATCH (u:Story) WHERE EXISTS { (u)-[:IMPLEMENTS]->(:Context) } RETURN u.name AS n$q$) r INTO got;
++    IF got <> '["u1"]' THEN RAISE EXCEPTION 'EXISTS { pattern }: %', got; END IF;
++    SELECT jsonb_agg(r->'n' ORDER BY r->>'n') FROM og_cypher('n5', $q$MATCH (u:Story) WHERE EXISTS { MATCH (u)-[:IMPLEMENTS]->(t) WHERE t.name STARTS WITH 'g' } RETURN u.name AS n$q$) r INTO got;
++    IF got <> '["u3"]' THEN RAISE EXCEPTION 'EXISTS { MATCH … WHERE … }: %', got; END IF;
++    SELECT jsonb_agg(r->'n' ORDER BY r->>'n') FROM og_cypher('n5', $q$MATCH (u:Story) WHERE NOT (u)-[:IMPLEMENTS]->(:Context) RETURN u.name AS n$q$) r INTO got;
++    IF got <> '["u2", "u3"]' THEN RAISE EXCEPTION 'NOT (a)-[:R]->(:B): %', got; END IF;
++    SELECT jsonb_agg(r->'n' ORDER BY r->>'n') FROM og_cypher('n5', $q$MATCH (u:Story) WHERE exists((u)-[:IMPLEMENTS]->()) RETURN u.name AS n$q$) r INTO got;
++    IF got <> '["u1", "u3"]' THEN RAISE EXCEPTION 'exists((a)-[:R]->()): %', got; END IF;
++    -- exists(n.prop) is still the property test.
++    SELECT og_cypher('n5', $q$MATCH (u:Story) WHERE exists(u.name) RETURN count(u) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'exists(n.prop): %', got; END IF;
++    -- The subquery's pattern does not leak bindings or rows into the query.
++    SELECT og_cypher('n5', $q$MATCH (u:Story) WHERE (u)-[:IMPLEMENTS]->() RETURN count(*) AS c$q$) INTO got;
++    IF got <> '{"c": 2}' THEN RAISE EXCEPTION 'a pattern predicate multiplied rows: %', got; END IF;
++
++    ------------------------------------------------------------- COUNT { }, COLLECT { }, comprehensions
++    SELECT jsonb_agg(r ORDER BY r->>'n') FROM og_cypher('n5', $q$MATCH (u:Story) RETURN u.name AS n, COUNT { (u)-[:IMPLEMENTS]->() } AS c,
++                                COLLECT { MATCH (u)-[:IMPLEMENTS]->(t) RETURN t.name } AS ts,
++                                [(u)-[:IMPLEMENTS]->(t) WHERE t.name <> 'zz' | t.name] AS pc$q$) r INTO got;
++    IF got <> '[{"n": "u1", "c": 1, "ts": ["b1"], "pc": ["b1"]}, {"n": "u2", "c": 0, "ts": [], "pc": []},
++                {"n": "u3", "c": 1, "ts": ["g1"], "pc": ["g1"]}]' THEN RAISE EXCEPTION 'COUNT / COLLECT / comprehension: %', got; END IF;
++    -- A list literal starting with a parenthesis is still a list.
++    SELECT og_cypher('n5', $q$RETURN [(1 + 2), 4] AS l, (1 + 2) * 2 AS x$q$) INTO got;
++    IF got <> '{"l": [3, 4], "x": 6}' THEN RAISE EXCEPTION 'parenthesised list items: %', got; END IF;
++
++    ------------------------------------------------------------- reduce
++    SELECT og_cypher('n5', $q$RETURN reduce(t = 0, x IN [1, 2, 3] | t + x) AS s, reduce(s = '', x IN ['a', 'b'] | s + x) AS c,
++                                reduce(l = [], x IN [1, 2] | l + [x * 10]) AS l, reduce(t = 0, x IN [] | t + x) AS e$q$) INTO got;
++    IF got <> '{"s": 6, "c": "ab", "l": [10, 20], "e": 0}' THEN RAISE EXCEPTION 'reduce(): %', got; END IF;
++    SELECT og_cypher('n5', $q$MATCH (u:Story) WITH collect(u.name) AS ns RETURN reduce(acc = '', n IN ns | acc + n) AS joined$q$) INTO got;
++    IF length(got->>'joined') <> 6 THEN RAISE EXCEPTION 'reduce() over a collected list: %', got; END IF;
++
++    ------------------------------------------------------------- functions
++    SELECT og_cypher('n5', $q$MATCH (:Story)-[r:IMPLEMENTS]->(:Context) RETURN startNode(r).name AS s, endNode(r).name AS e$q$) INTO got;
++    IF got <> '{"s": "u1", "e": "b1"}' THEN RAISE EXCEPTION 'startNode / endNode: %', got; END IF;
++    SELECT og_cypher('n5', $q$RETURN size(randomUUID()) AS l, randomUUID() <> randomUUID() AS differ$q$) INTO got;
++    IF got <> '{"l": 36, "differ": true}' THEN RAISE EXCEPTION 'randomUUID() in a read: %', got; END IF;
++    SELECT og_cypher('n5', $q$MERGE (b:Bounded {key: 'k1'}) ON CREATE SET b.uid = randomUUID() RETURN b.uid =~ '[0-9a-f-]{36}' AS ok$q$) INTO got;
++    IF got <> '{"ok": true}' THEN RAISE EXCEPTION 'randomUUID() in a write: %', got; END IF;
++    SELECT jsonb_agg(r->'a'->'name') FROM og_cypher('n5', $q$MATCH (u:Story) RETURN u {.name, len: size(u.name)} AS a ORDER BY a.name DESC$q$) r INTO got;
++    IF got <> '["u3", "u2", "u1"]' THEN RAISE EXCEPTION 'ORDER BY alias.prop: %', got; END IF;
++    SELECT og_cypher('n5', $q$MATCH (u:Story) WITH collect(u.name) AS a MATCH (c:Context) RETURN size(a + collect(c.name)) AS n$q$) INTO got;
++    IF got <> '{"n": 4}' THEN RAISE EXCEPTION 'collect() + carried list: %', got; END IF;
++    SELECT og_cypher('n5', $q$MATCH (u:Story) WITH collect(u.name) AS a, collect(u.name) AS b RETURN a + b AS ab$q$) INTO got;
++    IF jsonb_array_length(got->'ab') <> 6 THEN RAISE EXCEPTION 'carried list + carried list: %', got; END IF;
++    SELECT og_cypher('n5', $q$RETURN vector.similarity.cosine([1, 0], [1, 0]) AS same, vector.similarity.cosine([1, 0], [-1, 0]) AS opposite$q$) INTO got;
++    IF got <> '{"same": 1, "opposite": 0}' THEN RAISE EXCEPTION 'vector.similarity.cosine: %', got; END IF;
++
++    ------------------------------------------------------------- CALL with no RETURN, YIELD against a parameter
++    PERFORM og_cypher('n5', $q$CALL db.awaitIndexes(30)$q$);
++    PERFORM og_cypher('n5', $q$CREATE INDEX story_name IF NOT EXISTS FOR (s:Story) ON (s.name)$q$);
++    SELECT og_cypher('n5', $q$SHOW INDEXES YIELD name, state WHERE name = $n RETURN name, state$q$, '{"n": "story_name"}') INTO got;
++    IF got <> '{"name": "story_name", "state": "ONLINE"}' THEN RAISE EXCEPTION 'SHOW INDEXES … WHERE name = $n: %', got; END IF;
++
++    ------------------------------------------------------------- FOREACH
++    PERFORM og_cypher('n5', $q$MATCH (u:Story {name: 'u1'})
++                              FOREACH (x IN CASE WHEN u.name = 'u1' THEN [1] ELSE [] END | SET u.flag = true)
++                              FOREACH (k IN ['t1', 't2'] | MERGE (:Label {name: k}))
++                              FOREACH (k IN ['t1'] | MERGE (:Label {name: k}))$q$);
++    SELECT og_cypher('n5', $q$MATCH (u:Story {name: 'u1'}), (l:Label) RETURN u.flag AS f, count(l) AS labels$q$) INTO got;
++    IF got <> '{"f": true, "labels": 2}' THEN RAISE EXCEPTION 'FOREACH: %', got; END IF;
++    PERFORM og_cypher('n5', $q$MATCH (u:Story {name: 'u2'}) FOREACH (x IN CASE WHEN false THEN [1] ELSE [] END | SET u.flag = true)$q$);
++    SELECT og_cypher('n5', $q$MATCH (u:Story {name: 'u2'}) RETURN u.flag AS f$q$) INTO got;
++    IF got <> '{"f": null}' THEN RAISE EXCEPTION 'FOREACH over an empty list wrote: %', got; END IF;
++    -- Nested, with a relationship to the row's node, and the row's variable visible.
++    PERFORM og_cypher('n5', $q$MATCH (u:Story {name: 'u3'})
++                              FOREACH (g IN [['a', 'b'], ['c']] | FOREACH (n IN g | CREATE (u)-[:NOTE]->(:Note {text: n})))$q$);
++    SELECT og_cypher('n5', $q$MATCH (:Story {name: 'u3'})-[:NOTE]->(n:Note) RETURN count(n) AS c$q$) INTO got;
++    IF got <> '{"c": 3}' THEN RAISE EXCEPTION 'nested FOREACH: %', got; END IF;
++    failed := false;
++    BEGIN
++        PERFORM og_cypher('n5', $q$FOREACH (x IN [1] | MATCH (n) SET n.y = 1)$q$);
++    EXCEPTION WHEN OTHERS THEN failed := SQLERRM LIKE '%FOREACH may only hold writes%';
++    END;
++    IF NOT failed THEN RAISE EXCEPTION 'a read inside FOREACH was not refused'; END IF;
++    -- A pattern predicate has no meaning in a write clause's value; said so.
++    failed := false;
++    BEGIN
++        PERFORM og_cypher('n5', $q$MATCH (u:Story) SET u.has = exists((u)-->())$q$);
++    EXCEPTION WHEN OTHERS THEN failed := SQLERRM LIKE '%cannot be evaluated in a write clause%';
++    END;
++    IF NOT failed THEN RAISE EXCEPTION 'a pattern in SET was not refused'; END IF;
++    -- … but computed in a WITH before the write, it is fine.
++    PERFORM og_cypher('n5', $q$MATCH (u:Story) WITH u, exists((u)-[:IMPLEMENTS]->()) AS has SET u.has = has$q$);
++    SELECT og_cypher('n5', $q$MATCH (u:Story) WHERE u.has RETURN count(u) AS c$q$) INTO got;
++    IF got <> '{"c": 2}' THEN RAISE EXCEPTION 'a pattern predicate through WITH into SET: %', got; END IF;
++END $$;
+diff -ruN -x target -x Cargo.lock -x __pycache__ a/tests/bolt-params/run.py b/tests/bolt-params/run.py
+--- a/tests/bolt-params/run.py	1970-01-01 09:00:00
++++ b/tests/bolt-params/run.py	2026-11-15 16:22:59
+@@ -0,0 +1,133 @@
++#!/usr/bin/env python3
++"""Typed parameters and path results, through the Bolt gateway, as a driver sends them.
++
++A date, time, datetime or duration parameter reaches the gateway as a Bolt
++structure. It used to be stored as the text `<unsupported struct 0x64>` — a
++silent wrong answer. Now it is the ISO 8601 text Neo4j prints it as, which the
++engine reads back as a date; a point (no form here) is refused by name. A path
++returned to a driver is a Path, with its nodes and relationships.
++
++    python3 tests/bolt-params/run.py   # needs psql, cargo, the neo4j driver
++
++OG_BOLT_BIN runs a gateway binary that is already built instead of `cargo run`.
++Exit status is non-zero on the first failed check.
++"""
++
++import os
++import socket
++import subprocess
++import sys
++import time
++
++import datetime
++
++from neo4j import GraphDatabase
++from neo4j.spatial import CartesianPoint
++from neo4j.time import Date, DateTime, Duration, Time
++
++HOST = os.environ.get("PGHOST", "localhost")
++PORT = os.environ.get("PGPORT", "28816")
++USER = os.environ.get("PGUSER")
++DB = "og_bolt_params"
++LISTEN = os.environ.get("OG_BOLT_TEST_LISTEN", "127.0.0.1:27694")
++ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++
++def psql(sql, db=DB):
++    cmd = ["psql", "-h", HOST, "-p", PORT, "-d", db, "-tAqX", "-v", "ON_ERROR_STOP=1", "-c", sql]
++    if USER:
++        cmd[1:1] = ["-U", USER]
++    out = subprocess.run(cmd, capture_output=True, text=True)
++    if out.returncode != 0:
++        sys.exit(f"psql failed: {sql}\n{out.stderr}")
++    return out.stdout.strip()
++
++
++def check(what, ok, detail=""):
++    if not ok:
++        sys.exit(f"FAIL {what} {detail}")
++    print(f"ok   {what}")
++
++
++def gateway():
++    env = dict(os.environ, OG_BOLT_LISTEN=LISTEN, OG_BOLT_PGHOST=HOST, OG_BOLT_PGPORT=PORT,
++               OG_BOLT_PGDATABASE=DB, OG_BOLT_GRAPH="pr")
++    cmd = [os.environ["OG_BOLT_BIN"]] if os.environ.get("OG_BOLT_BIN") else \
++        ["cargo", "run", "-q", "--release", "--manifest-path", os.path.join(ROOT, "bolt", "Cargo.toml")]
++    gw = subprocess.Popen(cmd, env=env)
++    host, port = LISTEN.split(":")
++    for _ in range(600):
++        try:
++            socket.create_connection((host, int(port)), 0.5).close()
++            return gw
++        except OSError:
++            time.sleep(0.5)
++    gw.kill()
++    sys.exit("the gateway did not start")
++
++
++def answer(s, q, **params):
++    """(rows, None) or (None, error code) — anything else (a dropped connection) is raised."""
++    try:
++        return [r.data() for r in s.run(q, **params)], None
++    except Exception as e:  # noqa: BLE001
++        code = getattr(e, "code", None)
++        if not code or not str(code).startswith("Neo.ClientError"):
++            raise
++        return None, code
++
++
++def main():
++    psql(f"DROP DATABASE IF EXISTS {DB}", db="postgres")
++    psql(f"CREATE DATABASE {DB}", db="postgres")
++    psql("CREATE EXTENSION ontological CASCADE")
++    psql("SELECT og_create_graph('pr')")
++    user = psql("SELECT current_user")
++    gw = gateway()
++    try:
++        driver = GraphDatabase.driver(f"bolt://{LISTEN}", auth=(user, ""))
++        with driver.session() as s:
++            rows, err = answer(s, "RETURN $d AS d, $dt AS dt, $t AS t, $du AS du",
++                               d=Date(2024, 3, 5), dt=DateTime(2024, 3, 5, 13, 4, 5), t=Time(13, 4, 5),
++                               du=Duration(years=1, months=2, days=3, hours=4))
++            check("1  date / datetime / time / duration parameters are not placeholders",
++                  rows is not None and not any("unsupported" in str(v) for v in rows[0].values()), (rows, err))
++            check("2  a date parameter is its ISO text", rows is not None and rows[0]["d"] == "2024-03-05", (rows, err))
++            check("3  a datetime parameter is its ISO text", rows is not None and rows[0]["dt"] == "2024-03-05T13:04:05", (rows, err))
++            check("4  a duration parameter is its ISO text", rows is not None and rows[0]["du"] == "P1Y2M3DT4H", (rows, err))
++            rows, err = answer(s, "CREATE (:Event {on: $d, at: $dt})", d=Date(2024, 3, 5),
++                               dt=datetime.datetime(2024, 3, 5, 9, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=9))))
++            check("5  an event is stored with them", rows == [], (rows, err))
++            rows, err = answer(s, "MATCH (e:Event) WHERE date(e.on) = date($d) RETURN toString(e.at) AS at", d=Date(2024, 3, 5))
++            check("6  a stored date parameter is found by a date comparison",
++                  rows is not None and len(rows) == 1 and "2024-03-05T09:30:00" in rows[0]["at"], (rows, err))
++            rows, err = answer(s, "MATCH (e:Event) RETURN e.on AS on")
++            check("7  and reads back as the date", rows == [{"on": "2024-03-05"}], (rows, err))
++            try:
++                s.run("RETURN $p AS p", p=CartesianPoint((1.0, 2.0))).consume()
++                refused = None
++            except Exception as e:  # noqa: BLE001
++                refused = (getattr(e, "code", None), str(e))
++            check("8  a point parameter is refused, by name, not stored as a placeholder",
++                  refused is not None and refused[0] == "Neo.ClientError.Statement.TypeError" and "point" in refused[1], refused)
++            rows, err = answer(s, "RETURN 1 AS x")
++            check("9  the session goes on after the refusal", rows == [{"x": 1}], (rows, err))
++            answer(s, "CREATE (:Hop {i: 1})-[:NEXT {w: 1}]->(:Hop {i: 2})-[:NEXT {w: 2}]->(:Hop {i: 3})")
++            res = s.run("MATCH p = (:Hop {i: 1})-[:NEXT*2]->(:Hop {i: 3}) RETURN p")
++            p = res.single()["p"]
++            check("10 a path comes back as a Path of three nodes and two relationships",
++                  [n["i"] for n in p.nodes] == [1, 2, 3] and [r["w"] for r in p.relationships] == [1, 2], p)
++            rows, err = answer(s, "UNWIND $rows AS r MERGE (n:Part {k: r.k}) SET n.at = r.at RETURN count(n) AS c",
++                               rows=[{"k": "a", "at": Date(2024, 1, 2)}, {"k": "a", "at": Date(2024, 1, 3)}])
++            check("11 dates inside a list of maps reach UNWIND MERGE", rows == [{"c": 2}] , (rows, err))
++            rows, err = answer(s, "MATCH (n:Part) RETURN count(n) AS c, collect(n.at) AS at")
++            check("12 and the merge found its node the second time", rows == [{"c": 1, "at": ["2024-01-03"]}], (rows, err))
++        driver.close()
++    finally:
++        gw.terminate()
++        gw.wait(10)
++    print("bolt params: all checks passed")
++
++
++if __name__ == "__main__":
++    main()

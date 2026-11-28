@@ -1111,9 +1111,9 @@ diff -ruN -x node_modules -x dist* a/src/host/AppShell.vue b/src/host/AppShell.v
  
  // Bundled so the binding editor takes one prop instead of fifteen.
 diff -ruN -x node_modules -x dist* a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
---- a/src/shared/hooks/useOntologyStudio.js	2026-11-09 08:29:02
-+++ b/src/shared/hooks/useOntologyStudio.js	2026-11-09 08:34:41
-@@ -2001,6 +2001,7 @@
+--- a/src/shared/hooks/useOntologyStudio.js	2026-11-15 07:15:31
++++ b/src/shared/hooks/useOntologyStudio.js	2026-11-15 07:15:49
+@@ -2028,6 +2028,7 @@
      panelOpen,
      refFiles,
      refreshAll,

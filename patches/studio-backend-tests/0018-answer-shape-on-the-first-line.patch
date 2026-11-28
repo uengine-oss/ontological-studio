@@ -1,0 +1,210 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/tests/modules/agent_session/test_answer_shape_first_line.py b/backend/tests/modules/agent_session/test_answer_shape_first_line.py
+--- a/backend/tests/modules/agent_session/test_answer_shape_first_line.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/agent_session/test_answer_shape_first_line.py	2026-11-15 18:05:14
+@@ -0,0 +1,206 @@
++"""6회차(2026-11-15) — 답의 모양 확인을 첫 줄에서.
++
++판정의 `answer_shape` 에서 단계마다(`each_stage`)·두 순위 기준(`both_bases`)은 「첫 줄:」 줄이다. 5회차 확인은 답
++전체에서 찾아, 머리말 한 문장 뒤 둘째 줄에 둔 답도 통과시켰다(통합 실측에서 「첫 줄에 두 기준」을 요구하는 판정기가
++틀렸다고 본 두 답). 이제 첫 줄(글자나 숫자가 있는 첫 줄)에서 보고, 답에는 있지만 첫 줄이 아니면 고쳐 쓸 때 첫 줄로
++옮기라고 한다. 날짜 쌍은 근거 줄이라 어느 줄이든 된다.
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from backend.src.modules.agent_session import answer_shape
++from backend.src.modules.agent_session import cliagents_backend as mod
++from backend.src.modules.ontology_runtime import answerability as A
++from backend.src.shared.kernel import settings as settings_mod
++
++EACH = {"kind": "each_stage", "mention": "units", "stages": ["OrderPart.quantity", "InvoicePart.quantity"]}
++BASES = {"kind": "both_bases", "bases": ["amount", "quantity", "count"]}
++PAIR = {"kind": "date_pair", "pair": ["Order.promiseddeliverydate", "Consignment.deliveredat"]}
++
++BOTH = "**By amount: Bramble Tools (1,155) · by orders: Aster Foods (4)**"
++STAGES = "**Ordered: Belt XS 60 · Invoiced: Belt XS 56**"
++
++
++def kinds(answer: str, *required: dict) -> list[str]:
++    return [g["kind"] for g in answer_shape.missing(answer, list(required))]
++
++
++# ---------------------------------------------------------------------------
++# 1. 첫 줄 — 머리말 뒤에 둔 답은 모자라다
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("answer", [
++    "Biggest depends on the basis:\n" + BOTH,
++    "## Biggest client\n\n" + BOTH,
++    "**Two readings of “biggest”.**\n" + BOTH + "\nEvidence: Order × OrderPart, 9 orders.",
++    "가장 큰 고객은 기준에 따라 다릅니다.\n**금액 기준 1위 Bramble Tools · 건수 기준 1위 Aster Foods(4건)**",
++])
++def test_both_bases_after_a_preamble_are_not_on_the_first_line(answer) -> None:
++    (gap,) = answer_shape.missing(answer, [BASES])
++    assert gap["kind"] == "both_bases" and gap["where"] == "first_line"
++
++
++def test_one_basis_per_line_is_not_both_on_the_first_line() -> None:
++    answer = "**Bramble Tools** leads by amount (1,155).\nBy number of orders: Aster Foods (4)."
++    (gap,) = answer_shape.missing(answer, [BASES])
++    assert gap["where"] == "first_line"
++    assert answer_shape.missing("**Bramble Tools** (1,155 revenue).", [BASES])[0]["where"] == "answer"
++
++
++@pytest.mark.parametrize("answer", [
++    "Units sold depend on the stage:\n" + STAGES,
++    "### Units per product\n" + STAGES,
++    "단계마다 다릅니다.\n**주문 기준 60 · 송장 기준 56**",
++])
++def test_every_stage_after_a_preamble_is_not_on_the_first_line(answer) -> None:
++    (gap,) = answer_shape.missing(answer, [EACH])
++    assert gap["kind"] == "each_stage" and gap["where"] == "first_line"
++    assert gap["absent"]                                        # 첫 줄에서 빠진 단계
++
++
++def test_a_stage_named_only_below_the_first_line_counts_as_absent_there() -> None:
++    (gap,) = answer_shape.missing("**Ordered: Belt XS 60**\nInvoiced: Belt XS 56", [EACH])
++    assert gap["absent"] == ["InvoicePart.quantity"] and gap["where"] == "first_line"
++    assert answer_shape.missing("**Ordered: Belt XS 60**", [EACH])[0]["where"] == "answer"
++
++
++@pytest.mark.parametrize("answer", [
++    BOTH,
++    "\n\n" + BOTH + "\nEvidence: …",
++    "---\n" + BOTH,                                              # 장식 줄은 건너뛴다
++    "|---|---|\n" + BOTH,
++])
++def test_the_shape_on_the_first_line_passes(answer) -> None:
++    assert kinds(answer, BASES) == []
++
++
++def test_stages_on_the_first_line_pass() -> None:
++    assert kinds(STAGES + "\n| product | ordered | invoiced |", EACH) == []
++    assert kinds("**OrderPart 60 · InvoicePart 56**", EACH) == []
++
++
++def test_the_date_pair_may_stay_on_the_evidence_line() -> None:
++    answer = "**4 orders were late (1002 · 1003 · 1006 · 1008)**\nEvidence: Order.promiseddeliverydate → Consignment.deliveredat"
++    assert kinds(answer, PAIR) == []
++    assert kinds(answer, PAIR, BASES) == ["both_bases"]
++
++
++def test_first_line_skips_blank_and_decoration_lines() -> None:
++    assert answer_shape.first_line("\n  \n---\n```\n**답**\n둘째") == "**답**"
++    assert answer_shape.first_line("") == ""
++
++
++# ---------------------------------------------------------------------------
++# 2. 고쳐 쓰게 하는 말 — 첫 줄로 옮기기, 머리말 없이
++# ---------------------------------------------------------------------------
++
++def test_the_corrective_prompt_asks_to_move_it_to_the_first_line() -> None:
++    gaps = answer_shape.missing("Biggest depends on the basis:\n" + BOTH, [BASES])
++    ko = answer_shape.corrective_prompt(gaps)
++    en = answer_shape.corrective_prompt(gaps, english=True)
++    assert "첫 줄로 옮기기" in ko and "제목·머리말·도입 문장" in ko
++    assert "move it there" in en and "no heading, title or lead-in sentence" in en
++
++
++def test_the_corrective_prompt_for_an_absent_date_pair_says_nothing_about_the_first_line() -> None:
++    ko = answer_shape.corrective_prompt(answer_shape.missing("4 orders were late.", [PAIR]))
++    assert "근거 줄에 날짜 쌍과 조인" in ko and "첫 줄" not in ko
++
++
++def test_the_verdict_says_the_first_line_comes_first() -> None:
++    shape = A._answer_shape(None, [{"answer_each": True, "stages": ["OrderPart.quantity", "InvoicePart.quantity"],
++                                    "mention": "units"}], None)
++    assert shape["lines"][0].startswith("첫 줄:") and "맨 첫 줄" in shape["rule"]
++    assert "머리말" in shape["rule"]
++
++
++# ---------------------------------------------------------------------------
++# 3. 어댑터 — 머리말 붙은 답은 한 번 고쳐 쓰고, 첫 줄에 있으면 그대로
++# ---------------------------------------------------------------------------
++
++class _Provider:
++    id = "claude-code"
++
++    class layout:
++        skill_path = ".claude/skills/{name}/SKILL.md"
++
++    def resolve_executable(self, **_kw):
++        return "/usr/bin/true"
++
++    def emit(self, bundle, _sink):
++        class _R:
++            paths: list[str] = []
++
++        return _R()
++
++    def launch_env(self, base=None):
++        return dict(base or {})
++
++
++def _adapter(monkeypatch, tmp_path):
++    monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++    monkeypatch.setenv("EXTERNAL_AGENT_ID", "claude-code")
++    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    monkeypatch.delenv(mod.ANSWER_SHAPE_CHECK_ENV, raising=False)
++    settings_mod.get_settings.cache_clear()
++    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: _Provider())
++    adapter = mod.CliAgentAdapter("act")
++    monkeypatch.setattr(adapter, "_system_prompt", lambda _ws: "SKILL")
++    monkeypatch.setattr(adapter, "_mcp_url", lambda: "http://127.0.0.1:1/mcp/")
++    monkeypatch.setattr(adapter, "_answer_options", lambda: {})
++    return adapter
++
++
++def _verdict_result(*required) -> str:
++    return json.dumps({"answerability": {"status": "answerable", "reason": "…",
++                                         "answer_shape": {"lines": ["…"], "required": list(required)}},
++                       "classes": []}, ensure_ascii=False)
++
++
++def _turns(*scripts):
++    seen = []
++
++    def runner(ctx):
++        seen.append(ctx)
++        yield from scripts[min(len(seen) - 1, len(scripts) - 1)]
++
++    return runner, seen
++
++
++def _config(thread_id):
++    return {"configurable": {"thread_id": thread_id}}
++
++
++def test_a_preamble_answer_is_rewritten_once_with_the_shape_first(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path)
++    runner, seen = _turns(
++        [mod.TurnEvent("session", {"session_id": "cli-7"}),
++         mod.TurnEvent("tool_result", {"tool_call_id": "t1", "name": "mcp__ontology-studio__ontology_graph_schema",
++                                       "content": _verdict_result(BASES)}),
++         mod.TurnEvent("final", {"text": "Biggest depends on the basis:\n" + BOTH})],
++        [mod.TurnEvent("final", {"text": BOTH + "\nEvidence: Order, 9 rows."})],
++    )
++    monkeypatch.setattr(adapter, "_runner", runner)
++    events = [p for _m, p in adapter.stream({"messages": [{"content": "Who is our biggest client?"}]},
++                                            _config("s1:act"))]
++    assert len(seen) == 2 and seen[1].session_id == "cli-7"
++    assert "move it there" in seen[1].prompt and "lead-in sentence" in seen[1].prompt
++    finals = [p["text"] for p in events if p.get("final")]
++    assert finals[-1].startswith(BOTH)
++
++
++def test_the_shape_on_the_first_line_needs_no_rewrite(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path)
++    runner, seen = _turns(
++        [mod.TurnEvent("tool_result", {"tool_call_id": "t1", "name": "ontology_graph_schema",
++                                       "content": _verdict_result(BASES, PAIR)}),
++         mod.TurnEvent("final", {"text": BOTH + "\nEvidence: Order.promiseddeliverydate → Consignment.deliveredat"})],
++    )
++    monkeypatch.setattr(adapter, "_runner", runner)
++    list(adapter.stream({"messages": [{"content": "Who is our biggest client?"}]}, _config("s2:act")))
++    assert len(seen) == 1

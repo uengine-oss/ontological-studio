@@ -22,6 +22,16 @@
       "detail": []
     },
     {
+      "name": "S2 every table entry lists its key candidates (possibly none)",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "S2 the expected relationships could be created (both ends have a key)",
+      "ok": true,
+      "detail": []
+    },
+    {
       "name": "S2 three hops over suggested relationships, across two databases",
       "ok": true,
       "detail": [
@@ -129,7 +139,15 @@
           "matched": 3,
           "ratio": 1,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "so",
+            "no"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "crm.claim.so_no>crm.sales_order.so_no"
       },
@@ -149,9 +167,45 @@
           "matched": 3,
           "ratio": 1,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "cust",
+            "no"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "crm.sales_order.cust_no>crm.customer.cust_no"
+      },
+      {
+        "child_table": "crm.sales_order",
+        "child_column": "sku_code",
+        "parent_table": "erp.item",
+        "parent_column": "item_id",
+        "cardinality": "N:1",
+        "confidence": 0.415,
+        "suggested_name": "SKU",
+        "primary": true,
+        "evidence": {
+          "name_rule": "code_values",
+          "name_score": 0,
+          "sampled": 3,
+          "matched": 3,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false,
+          "name_parts": [
+            "sku",
+            "code"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
+        },
+        "key": "crm.sales_order.sku_code>erp.item.item_id"
       },
       {
         "child_table": "erp.po_line",
@@ -169,7 +223,15 @@
           "matched": 3,
           "ratio": 1,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "item",
+            "id"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "erp.po_line.item_id>erp.item.item_id"
       },
@@ -189,7 +251,15 @@
           "matched": 8,
           "ratio": 1,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "po",
+            "id"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "erp.po_line.po_id>erp.purchase_order.po_id"
       },
@@ -209,7 +279,15 @@
           "matched": 5,
           "ratio": 1,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "supplier",
+            "id"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "erp.purchase_order.supplier_id>erp.supplier.supplier_id"
       },
@@ -229,7 +307,16 @@
           "matched": 6,
           "ratio": 0.8571,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "ref",
+            "po",
+            "no"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "wms.shipment.ref_po_no>erp.purchase_order.po_id"
       },
@@ -249,12 +336,55 @@
           "matched": 5,
           "ratio": 0.8333,
           "parent_unique": true,
-          "llm": false
+          "llm": false,
+          "name_parts": [
+            "vendor",
+            "code"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
         },
         "key": "wms.shipment.vendor_code>erp.supplier.supplier_id"
+      },
+      {
+        "child_table": "wms.stock_daily",
+        "child_column": "sku_code",
+        "parent_table": "erp.item",
+        "parent_column": "item_id",
+        "cardinality": "N:1",
+        "confidence": 0.42,
+        "suggested_name": "SKU",
+        "primary": true,
+        "evidence": {
+          "name_rule": "code_values",
+          "name_score": 0,
+          "sampled": 4,
+          "matched": 4,
+          "ratio": 1,
+          "parent_unique": true,
+          "llm": false,
+          "name_parts": [
+            "sku",
+            "code"
+          ],
+          "role": null,
+          "unverified": false,
+          "sparse": false,
+          "non_null_share": 1
+        },
+        "key": "wms.stock_daily.sku_code>erp.item.item_id"
       }
     ],
-    "rejected": 56,
+    "unverified": [
+      "crm.notice.cust_no>crm.customer.cust_no",
+      "erp.expedite_request.po_id>erp.purchase_order.po_id",
+      "erp.expedite_request.supplier_id>erp.supplier.supplier_id",
+      "erp.po_hold.po_id>erp.purchase_order.po_id",
+      "wms.priority_change.shipment_no>wms.shipment.shipment_no"
+    ],
+    "rejected": 5,
     "junctions": [
       {
         "table": "erp.po_line",
@@ -273,13 +403,22 @@
         "suggested_name": "PO_LINE"
       }
     ],
-    "checks": 57,
-    "elapsed_ms": 831,
+    "checks": 10,
+    "elapsed_ms": 56,
+    "no_key": [
+      {
+        "relationship": "wms.stock_daily.sku_code>erp.item.item_id",
+        "tables": [
+          "wms.stock_daily"
+        ]
+      }
+    ],
     "created": [
       "CUST SalesOrder.cust_no → Customer.cust_no",
       "ITEM PoLine.item_id → Item.item_id",
       "PO PoLine.po_id → PurchaseOrder.po_id",
       "REF_PO Shipment.ref_po_no → PurchaseOrder.po_id",
+      "SKU SalesOrder.sku_code → Item.item_id",
       "SO Claim.so_no → SalesOrder.so_no",
       "SUPPLIER PurchaseOrder.supplier_id → Supplier.supplier_id",
       "VENDOR Shipment.vendor_code → Supplier.supplier_id"
@@ -309,6 +448,7 @@
           "nearest": []
         }
       ],
+      "query_candidates": [],
       "golden_match": null,
       "path": null,
       "path_relationships": [],
@@ -337,7 +477,7 @@
       },
       "mentions_source": "caller",
       "certified_only": false,
-      "elapsed_ms": 264
+      "elapsed_ms": 121
     },
     "golden": {
       "status": "answerable",
@@ -416,6 +556,7 @@
         }
       ],
       "uncovered": [],
+      "query_candidates": [],
       "golden_match": {
         "question": "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?",
         "class": "Shipment",
@@ -439,7 +580,32 @@
       "unchecked": [],
       "uncertified": [],
       "literals": [],
-      "reason": "발행된 골든 퀘스천과 같은 질문입니다.",
+      "durations": {
+        "date_properties": [
+          {
+            "class": "Shipment",
+            "property": "eta",
+            "description": "도착 예정일"
+          },
+          {
+            "class": "PurchaseOrder",
+            "property": "order_date",
+            "description": "발주일",
+            "related_class": true
+          }
+        ],
+        "rule": "기간은 질문의 사건 말과 이름이 맞는 두 날짜로, 질문에 나온 순서대로 잰다 — 예정·요청·약속 같은 한정어가 붙은 날짜(qualifier)는 질문이 그 말을 쓸 때만(늦었나 질문은 예정 → 실제), 기록 시각(created·updated)은 쓰지 않는다. 두 날짜가 다른 클래스면 pair_join 의 관계로 잇는다. 근거 줄에 evidence(쓴 쌍과 조인)를 밝힌다."
+      },
+      "direct_measures": [
+        {
+          "class": "PurchaseOrder",
+          "property": "PurchaseOrder.amount_usd",
+          "role": "amount",
+          "mention": "입고 선적",
+          "via": "관계 한 번(Shipment)"
+        }
+      ],
+      "reason": "발행된 골든 퀘스천과 같은 질문입니다. 기간을 잴 날짜가 여럿입니다(date_properties) — 질문의 사건 말과 맞는 쌍을 고르고 답에 밝히세요. 질문이 묻는 측정값이 그 기록에 바로 있습니다(PurchaseOrder.amount_usd) — 그 열을 그대로 쓰고, 다른 클래스의 줄을 더해 다시 만들지 않습니다.",
       "scorer": {
         "embedding": false,
         "thresholds": {
@@ -460,7 +626,7 @@
       },
       "mentions_source": "caller",
       "certified_only": false,
-      "elapsed_ms": 7
+      "elapsed_ms": 8
     },
     "constant": {
       "status": "answerable",
@@ -548,6 +714,7 @@
         }
       ],
       "uncovered": [],
+      "query_candidates": [],
       "golden_match": null,
       "path": [
         "Supplier",
@@ -585,7 +752,7 @@
       },
       "mentions_source": "caller",
       "certified_only": false,
-      "elapsed_ms": 60
+      "elapsed_ms": 17
     },
     "unpublished": {
       "status": "not_published",
@@ -634,16 +801,16 @@
       },
       "mentions_source": "caller",
       "certified_only": false,
-      "elapsed_ms": 22
+      "elapsed_ms": 3
     },
     "elapsed": [
-      264,
-      7,
-      60,
-      22
+      121,
+      8,
+      17,
+      3
     ]
   },
-  "bootMs": 7431,
-  "totalMs": 10788,
+  "bootMs": 4613,
+  "totalMs": 5498,
   "ok": true
 }

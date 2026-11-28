@@ -1,0 +1,2278 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/host/app.py b/backend/src/host/app.py
+--- a/backend/src/host/app.py	2026-10-21 22:44:06
++++ b/backend/src/host/app.py	2026-11-15 09:50:08
+@@ -18,7 +18,9 @@
+ from ..modules.ontology.datasource_api import router as datasource_router
+ from ..modules.quality.api import router as quality_router
+ from ..modules.release.api import router as release_router
++from ..shared.kernel import capabilities
+ from ..shared.logging import SmartLogger
++from .system_api import router as system_router
+ 
+ 
+ @asynccontextmanager
+@@ -27,6 +29,7 @@
+ 
+     del app
+     SmartLogger.instance().log_startup_status()
++    await _check_deploy_variant()
+     warm_up_agent()
+     try:
+         async with agent_bridge_mcp.lifespan():
+@@ -45,6 +48,31 @@
+             )
+ 
+ 
++async def _check_deploy_variant() -> None:
++    """기동 때 한 번 — `DEPLOY_VARIANT` 와 그래프 저장소의 실제 능력을 대조하고 능력 표를 고정한다.
++
++    다르면(또는 확인하지 못하면) 기동을 멈춘다. 지시문·도구 설명이 그 표를 보고 글을 고르므로 에이전트를
++    데우기(`warm_up_agent`) 전에 한다. 확인은 읽기만 하고 그래프가 늦게 뜨면 잠시 기다린다 — 스레드에서.
++    """
++
++    import anyio
++
++    try:
++        caps = await anyio.to_thread.run_sync(capabilities.startup)
++    except capabilities.VariantMismatch as exc:
++        SmartLogger.log("ERROR", str(exc), category="startup", params={"deploy_variant": "refused"})
++        print(f"[ontology-studio] 기동 중단: {exc}", flush=True)
++        raise
++    SmartLogger.log(
++        "INFO",
++        "배포 구성 확인",
++        category="startup",
++        params={"variant": caps["variant"], "configured": caps["configured"],
++                "engine": caps["graph"].get("engine"), "agent": caps["graph"].get("agent"),
++                "warnings": caps.get("warnings") or []},
++    )
++
++
+ def create_app() -> FastAPI:
+     """Create the FastAPI application."""
+ 
+@@ -69,6 +97,7 @@
+     app.include_router(quality_router)
+     app.include_router(files_router)
+     app.include_router(agent_session_router)
++    app.include_router(system_router)
+     agent_bridge_mcp.mount(app)
+     return app
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/host/system_api.py b/backend/src/host/system_api.py
+--- a/backend/src/host/system_api.py	1970-01-01 09:00:00
++++ b/backend/src/host/system_api.py	2026-11-15 09:49:58
+@@ -0,0 +1,31 @@
++"""`GET /api/system/capabilities` — 기동 때 확인한 능력 표 (reports/dual-variation/DESIGN.md §4.4).
++
++프런트와 다른 서비스가 "지금 어느 구성인지"를 이것으로 안다(빌드 때 값은 기본값일 뿐이다). 표는 기동 때
++한 번 만들어 고정한 것이고(`capabilities.startup`), 요청마다 그래프에 다시 묻지 않는다.
++"""
++
++from __future__ import annotations
++
++from fastapi import APIRouter
++from fastapi.responses import JSONResponse
++
++from ..shared.kernel import capabilities
++
++router = APIRouter(prefix="/api/system", tags=["system"])
++
++
++@router.get("/capabilities")
++def get_capabilities():
++    caps = capabilities.current()
++    if caps is None:
++        # 기동 확인을 거치지 않은 프로세스 — 설정만으로 추측한 표를 내놓지 않는다.
++        try:
++            configured = capabilities.configured_variant()
++        except capabilities.VariantMismatch as exc:
++            configured = str(exc)
++        return JSONResponse(status_code=503, content={
++            "error": "기동 때 능력 확인을 아직 하지 않았습니다.",
++            "configured": configured,
++            "probed": False,
++        })
++    return caps
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/agent_bridge_mcp/router.py b/backend/src/modules/agent_bridge_mcp/router.py
+--- a/backend/src/modules/agent_bridge_mcp/router.py	2026-10-21 22:44:35
++++ b/backend/src/modules/agent_bridge_mcp/router.py	2026-11-15 09:52:55
+@@ -11,8 +11,10 @@
+ 
+ from .server import MOUNT_PREFIX, build_server
+ 
+-#: Modes an external agent can be driven in, each on its own endpoint.
+-_MODES = ("build", "answer", "answer_nods", "brief_draft", "dashboard", "act")
++#: Modes an external agent can be driven in, each on its own endpoint. `answer_n4m` / `act_n4m`
++#: are the answer / act surfaces of the Neo4j + MindsDB deployment (other names for the two data
++#: tools — reports/dual-variation/DESIGN.md §5); the agent session uses the one its capabilities name.
++_MODES = ("build", "answer", "answer_nods", "brief_draft", "dashboard", "act", "answer_n4m", "act_n4m")
+ 
+ _servers: dict[str, object] = {}
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules/agent_bridge_mcp/server.py
+--- a/backend/src/modules/agent_bridge_mcp/server.py	2026-11-15 09:41:50
++++ b/backend/src/modules/agent_bridge_mcp/server.py	2026-11-15 09:52:55
+@@ -13,6 +13,14 @@
+ One server per agent mode, because the modes differ in exactly the way that
+ matters: build mode may mutate the graph, answer mode may not. Serving one
+ combined tool set would hand answer mode write access it does not have today.
++
++The modes that hold the data tools (answer, act) have one endpoint per
++deployment (reports/dual-variation/DESIGN.md §5): `answer` / `act` carry the
++Ontological DB surface (`ontology_graph_cypher` · `ontology_query_datasource_sql`,
++unchanged), `answer_n4m` / `act_n4m` the Neo4j + MindsDB one
++(`neo4j_graph_cypher` · `mindsdb_query_sql`). The common tools are the same
++objects on both. The agent session picks the endpoint from the capabilities
++(`cliagents_backend`), and with `--strict-mcp-config` only that one is visible.
+ """
+ 
+ from __future__ import annotations
+@@ -20,6 +28,7 @@
+ import functools
+ import inspect
+ 
++from ...shared.kernel import engine_text
+ from ..agent_session.service import (
+     AgentMode,
+     _BRIEF_DRAFT_TOOLS,
+@@ -33,9 +42,14 @@
+ MOUNT_PREFIX = "/mcp/agent-bridge"
+ 
+ 
+-def tools_for(mode: AgentMode) -> list:
+-    """Return the tool callables an external agent gets for ``mode``."""
++def tools_for(mode: str) -> list:
++    """Return the tool callables an external agent gets for bridge ``mode``.
+ 
++    ``answer_n4m`` / ``act_n4m`` are ``answer`` / ``act`` with the Neo4j + MindsDB
++    data tools; ``answer`` / ``act`` always carry the Ontological DB ones.
++    """
++
++    mode, text = engine_text.for_bridge_mode(mode)
+     if mode == "build":
+         return list(_BUILD_MODE_TOOLS)
+     # 브리프 초안은 답변 모드보다도 좁다. 내장 에이전트가 이 모드에서 갖는 권한과
+@@ -50,8 +64,8 @@
+     # 액션 모드 (spec 014). 내장 에이전트와 **같은 목록** — 답변 읽기 도구 + 키네틱 MCP 도구.
+     # 승인 도구는 어느 쪽에도 없다 (계약 §3).
+     if mode == "act":
+-        return act_mode_tools()
+-    return answer_mode_tools(include_datasource=mode != "answer_nods")
++        return act_mode_tools(text)
++    return answer_mode_tools(include_datasource=mode != "answer_nods", text=text)
+ 
+ 
+ def _off_the_loop(tool):
+@@ -76,7 +90,7 @@
+     return threaded
+ 
+ 
+-def build_server(mode: AgentMode = "build"):
++def build_server(mode: str = "build"):
+     """Construct a FastMCP server carrying ``mode``'s tools."""
+ 
+     from mcp.server.fastmcp import FastMCP
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+--- a/backend/src/modules/agent_session/cliagents_backend.py	2026-11-15 09:41:50
++++ b/backend/src/modules/agent_session/cliagents_backend.py	2026-11-15 09:53:21
+@@ -39,6 +39,7 @@
+     registry,
+ )
+ 
++from ...shared.kernel import engine_text
+ from ...shared.kernel.settings import get_settings
+ from ...shared.logging import SmartLogger
+ from . import steering as _steering
+@@ -46,8 +47,11 @@
+ from .skill_registry import environment_binding_block, load_skill
+ 
+ #: Name the MCP server is registered under; the agent sees its tools prefixed
+-#: with this, so it appears in transcripts and allow-lists.
+-MCP_SERVER_NAME = "ontology-studio"
++#: with this, so it appears in transcripts and allow-lists. That is the
++#: Ontological DB deployment's name; in the Neo4j + MindsDB deployment the
++#: answering modes get `ontology-studio-n4m` instead (`engine_text`, chosen per
++#: turn from the capabilities — `CliAgentAdapter._bridge`).
++MCP_SERVER_NAME = engine_text.ONTOLOGICAL.mcp_server_name
+ 
+ #: How long to wait for the CLI to exit once its output has ended. The turn as
+ #: a whole is bounded separately (`deadlines.turn_timeout_seconds`).
+@@ -217,9 +221,12 @@
+     return args, env
+ 
+ 
+-def confinement_from_env() -> Confinement | None:
+-    """The confinement every CLI turn runs under, or None when switched off."""
++def confinement_from_env(server_name: str = MCP_SERVER_NAME) -> Confinement | None:
++    """The confinement every CLI turn runs under, or None when switched off.
+ 
++    `server_name` is the MCP server the turn is given — its tools are the pre-approved ones.
++    """
++
+     if os.environ.get(CONFINE_ENV, "").strip().lower() in ("0", "false", "off", "no"):
+         return None
+     add_dirs = tuple(
+@@ -229,7 +236,7 @@
+     )
+     sources = os.environ.get(SETTING_SOURCES_ENV)
+     return Confinement(
+-        allowed_tools=(f"mcp__{MCP_SERVER_NAME}",),
++        allowed_tools=(f"mcp__{server_name}",),
+         disallowed_tools=(*DENIED_BUILTIN_TOOLS, *DENIED_PATHS),
+         add_dirs=add_dirs,
+         setting_sources=DEFAULT_SETTING_SOURCES if sources is None else sources.strip(),
+@@ -297,8 +304,9 @@
+ 
+     if raw.startswith("mcp__"):
+         return raw.rsplit("__", 1)[-1]
+-    if raw.startswith(f"{_CODEX_SERVER_KEY}/"):
+-        return raw.split("/", 1)[1]
++    head, sep, rest = raw.partition("/")
++    if sep and head in _CODEX_SERVER_KEYS:
++        return rest
+     return raw
+ 
+ 
+@@ -425,7 +433,7 @@
+     """
+ 
+     mcp_config = json.dumps(
+-        {"mcpServers": {MCP_SERVER_NAME: {"type": "http", "url": ctx.mcp_url}}}
++        {"mcpServers": {ctx.mcp_server: {"type": "http", "url": ctx.mcp_url}}}
+     )
+     argv = [
+         ctx.executable,
+@@ -476,6 +484,7 @@
+     """
+ 
+     last_message_file = Path(ctx.workspace) / ".ontology-studio-last-message.txt"
++    server_key = _codex_server_key(ctx.mcp_server)
+     # `codex exec resume` accepts a narrower flag set than `codex exec` — no
+     # `--cd`, no `--sandbox`. Expressing both as `-c` overrides keeps one option
+     # list valid for either form; the working root comes from the child's cwd.
+@@ -489,8 +498,8 @@
+         # actually clears every prompt. Consistent with running on the host
+         # filesystem by design — the studio is the sandbox boundary here.
+         "--dangerously-bypass-approvals-and-sandbox",
+-        "-c", f'mcp_servers.{_CODEX_SERVER_KEY}.url="{ctx.mcp_url}"',
+-        "-c", f'mcp_servers.{_CODEX_SERVER_KEY}.tool_timeout_sec=180',
++        "-c", f'mcp_servers.{server_key}.url="{ctx.mcp_url}"',
++        "-c", f'mcp_servers.{server_key}.tool_timeout_sec=180',
+     ]
+ 
+     def argv_for(request: ExecRequest) -> list[str]:
+@@ -654,10 +663,17 @@
+     "codex": _codex_turn,
+ }
+ 
+-#: Codex config keys are dotted TOML paths, so the server name cannot carry a
+-#: hyphen the way it does for Claude Code's JSON config.
+-_CODEX_SERVER_KEY = MCP_SERVER_NAME.replace("-", "_")
++def _codex_server_key(server_name: str) -> str:
++    """Codex config keys are dotted TOML paths, so the server name cannot carry a
++    hyphen the way it does for Claude Code's JSON config."""
+ 
++    return server_name.replace("-", "_")
++
++
++_CODEX_SERVER_KEY = _codex_server_key(MCP_SERVER_NAME)
++#: Every server key a Codex turn may report tool names under (one per deployment).
++_CODEX_SERVER_KEYS = frozenset(_codex_server_key(t.mcp_server_name) for t in engine_text.ALL)
++
+ #: How long a steer waits for a turn that is still starting (its CLI launching).
+ _STEER_WAIT_SECONDS = 5.0
+ 
+@@ -747,6 +763,9 @@
+     #: More argv and environment for this turn (Claude Code answering modes — `answer_turn_options`).
+     cli_args: tuple[str, ...] = ()
+     cli_env: dict = field(default_factory=dict)
++    #: Name the turn's MCP server is registered under (`MCP_SERVER_NAME`, or the
++    #: Neo4j + MindsDB deployment's answering server — `CliAgentAdapter._bridge`).
++    mcp_server: str = MCP_SERVER_NAME
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -841,13 +860,24 @@
+         args, env = answer_turn_options(self.executable)
+         return {"cli_args": tuple(args), "cli_env": env}
+ 
++    def _bridge(self) -> tuple[str, str]:
++        """(agent-bridge 모드, MCP 서버 이름) — 데이터 도구를 쥐는 모드는 배포 구성을 따른다.
++
++        능력 표(기동 때 확인한 것)가 정한다. 구성 1 은 예전 그대로 `answer`·`act` / `ontology-studio`,
++        구성 2 는 `answer_n4m`·`act_n4m` / `ontology-studio-n4m` — `--strict-mcp-config` 라 그 하나만 보인다.
++        """
++
++        text = engine_text.current()
++        return text.bridge_mode(self.mode), text.server_name_for(self.mode)
++
+     def _mcp_url(self) -> str:
+         settings = get_settings()
+         host = settings.backend_host
+         # 0.0.0.0 is a bind address, not something a client can connect to.
+         if host in ("0.0.0.0", "::", ""):
+             host = "127.0.0.1"
+-        return f"http://{host}:{settings.backend_port}/mcp/agent-bridge/{self.mode}/"
++        bridge, _ = self._bridge()
++        return f"http://{host}:{settings.backend_port}/mcp/agent-bridge/{bridge}/"
+ 
+     def _workspace(self, thread_id: str) -> str:
+         """The real host directory holding `uploads/` and `output/`.
+@@ -924,6 +954,7 @@
+         thread_id = _thread_id(config)
+         workspace = self._workspace(thread_id)
+         self._prepare(thread_id, workspace)
++        _, server_name = self._bridge()
+ 
+         ctx = _TurnContext(
+             agent_id=self.agent_id,
+@@ -937,7 +968,8 @@
+             inbox=self._inboxes.setdefault(thread_id, SteerInbox()),
+             provider=self.provider,
+             # Confinement is Claude Code's flags; Codex keeps its own runner.
+-            confinement=confinement_from_env() if self.agent_id == "claude-code" else None,
++            confinement=confinement_from_env(server_name) if self.agent_id == "claude-code" else None,
++            mcp_server=server_name,
+             # 답변 모드에서만 도구 앞의 글을 작업 메모로 뗀다 — 구축은 진행 설명이 곧 기록이다.
+             notes_apart=self.mode in ANSWER_MODES,
+             **self._answer_options(),
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py	2026-11-15 09:41:50
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py	2026-11-15 09:52:29
+@@ -13,6 +13,12 @@
+ **독스트링이 곧 도구 설명이다.** 여기 적힌 문장은 MCP 서버가 같은 도구에 붙여 둔 설명을
+ 줄인 것이고, "어떤 순서로 무엇을 쓸지" 의 원천은 `skills/ontologic-agentic-rag/SKILL.md`
+ 하나다 (constitution — 지시문은 SKILL.md 하나가 원천). 여기에 방법론을 적지 않는다.
++
++**두 배포 구성** (reports/dual-variation/DESIGN.md §5): 공통 도구는 두 구성에서 이름·설명이 같다. 데이터에
++닿는 두 도구만 구성마다 이름과 설명이 다르다 — Ontological DB 는 `ontology_graph_cypher` ·
++`ontology_query_datasource_sql`(예전 이름 그대로), Neo4j + MindsDB 는 `neo4j_graph_cypher` ·
++`mindsdb_query_sql`. 그 두 도구의 설명은 `shared/kernel/engine_text.py` 에 있고, 여기서는 독스트링 자리에
++되돌려 붙인다(구성 1 은 예전 독스트링과 글자까지 같다).
+ """
+ 
+ from __future__ import annotations
+@@ -21,6 +27,7 @@
+ import re
+ from typing import Any
+ 
++from ...shared.kernel import engine_text
+ from ...shared.kernel.mcp_client import (
+     McpClient,
+     McpUnavailable,
+@@ -49,6 +56,13 @@
+     "ontology_get_datasource_schema",
+     "ontology_query_datasource_sql",
+ )
++#: Neo4j + MindsDB 구성의 같은 목록 — `ontology_mcp.server.DATASOURCE_TOOL_NAMES_N4M` 와 같아야 한다.
++DATASOURCE_TOOL_NAMES_N4M = (
++    "ontology_resolve_entity",
++    "neo4j_graph_cypher",
++    "ontology_get_datasource_schema",
++    "mindsdb_query_sql",
++)
+ 
+ #: 답변 모드가 **절대 등록하지 않는** MCP 도구. 이 도구가 답변 에이전트를 구동하므로,
+ #: 등록하면 에이전트가 자기 자신을 부른다 (spec 012 FR-004).
+@@ -153,7 +167,7 @@
+     끊어 버리고, 사용자는 "왜" 를 못 본다 — 에이전트가 읽고 사용자에게 옮길 수 있는 값이
+     돼야 한다 (spec 012 US3).
+ 
+-    도구 마감(`AGENT_TOOL_TIMEOUT_SECONDS`)을 넘기면 시간 초과 결과를 돌려준다 — 가상 노드
++    도구 마감(`AGENT_TOOL_TIMEOUT_SECONDS`)을 넘기면 시간 초과 결과를 돌려준다 — 느린
+     Cypher 가 끝나지 않아도 턴은 그 결과를 읽고 이어 간다.
+     """
+ 
+@@ -568,23 +582,16 @@
+     return _call("ontology_resolve_entity", text=text, class_name=class_name, limit=limit)
+ 
+ 
++# 데이터에 닿는 두 도구 — 구성마다 이름이 다르고, 설명은 `engine_text` 에서 붙인다(이 블록 끝).
++
+ def ontology_graph_cypher(query: str, params: str = "{}") -> str:
+-    """읽기 전용 Cypher 로 온톨로지 그래프를 탐색한다.
++    return _call("ontology_graph_cypher", query=query, params=params)
+ 
+-    결과 노드에는 `_datasource_refs` 가 붙는다 — 그 클래스에서 갈 수 있는 가상 클래스와
+-    조인할 컬럼이다. 다음 단계의 손잡이가 그것이다.
+ 
+-    데이터 패브릭 카탈로그 라벨(DataSource·Schema·Table·Column)과 발행 레지스트리는
+-    조회할 수 없다.
++def neo4j_graph_cypher(query: str, params: str = "{}") -> str:
++    return _call("neo4j_graph_cypher", query=query, params=params)
+ 
+-    이 엔진의 방언: 날짜 차이는 `date(b) - date(a)`(일수, 정수) — `duration.*` 함수는 없다. 집계 안
+-    산술(`sum(a * b)`)·`toInteger`·`toFloat`·`CASE`·`OPTIONAL MATCH` 는 된다. 관계가 없는 행까지 세려면
+-    같은 질의에서 `OPTIONAL MATCH` 로 함께 센다(확인용 질의를 따로 보내지 않는다).
+-    """
+ 
+-    return _call("ontology_graph_cypher", query=query, params=params)
+-
+-
+ def ontology_get_datasource_schema(class_name: str, schema_name: str = "") -> str:
+     """**클래스 하나**의 데이터소스 스키마 — 열 설명·behavior 매개변수가 **지도에 없을 때만**.
+ 
+@@ -598,31 +605,52 @@
+ 
+ 
+ def ontology_query_datasource_sql(sql: str, limit: int = 0) -> str:
+-    """집계·순위·그룹핑을 위한 읽기 전용 SELECT(PostgreSQL 문법).
++    return _call("ontology_query_datasource_sql", sql=sql, limit=limit)
+ 
+-    FROM 에는 지도 클래스 줄의 `sql` 표 이름, 열은 그 줄의 props·state·dates 이름(`속성=열` 이면 열)을 쓴다.
+-    발행된 클래스에 바인딩된 테이블만 참조할 수 있다. `LIMIT` 은 직접 쓰지 말고 `limit` 인자로 넘긴다.
+-    **집계는 DB 가 하게 한다.** 실패하면 결과의 `fix`(가까운 열·표, 형 변환)와 `columns`(그 표의 실제 열)를
+-    보고 한 번 고쳐 다시 부른다.
+-    """
+ 
+-    return _call("ontology_query_datasource_sql", sql=sql, limit=limit)
++def mindsdb_query_sql(sql: str, limit: int = 0) -> str:
++    return _call("mindsdb_query_sql", sql=sql, limit=limit)
+ 
+ 
+-#: MCP 표면 전체. 순서는 SKILL.md 의 단계 순서를 따른다.
+-ALL_TOOLS = (
+-    ontology_graph_schema,
+-    ontology_check_answerable,
+-    ontology_run_behavior,
+-    ontology_list_schemas,
+-    ontology_get_schema,
+-    ontology_list_entities,
+-    ontology_resolve_entity,
+-    ontology_graph_cypher,
+-    ontology_get_datasource_schema,
+-    ontology_query_datasource_sql,
+-)
++for _text, _cypher, _sql in ((engine_text.ONTOLOGICAL, ontology_graph_cypher, ontology_query_datasource_sql),
++                             (engine_text.NEO4J_MINDSDB, neo4j_graph_cypher, mindsdb_query_sql)):
++    assert (_cypher.__name__, _sql.__name__) == (_text.cypher_tool, _text.sql_tool)
++    _cypher.__doc__ = engine_text.docstring(_text.cypher_doc)
++    _sql.__doc__ = engine_text.docstring(_text.sql_doc)
++del _text, _cypher, _sql
+ 
++
++def _surface(cypher, sql) -> tuple:
++    """한 구성의 MCP 표면. 순서는 SKILL.md 의 단계 순서를 따른다 — 데이터 도구 둘만 구성마다 다르다."""
++
++    return (
++        ontology_graph_schema,
++        ontology_check_answerable,
++        ontology_run_behavior,
++        ontology_list_schemas,
++        ontology_get_schema,
++        ontology_list_entities,
++        ontology_resolve_entity,
++        cypher,
++        ontology_get_datasource_schema,
++        sql,
++    )
++
++
++#: MCP 표면 전체 — Ontological DB 구성(예전 그대로).
++ALL_TOOLS = _surface(ontology_graph_cypher, ontology_query_datasource_sql)
++#: Neo4j + MindsDB 구성.
++ALL_TOOLS_N4M = _surface(neo4j_graph_cypher, mindsdb_query_sql)
++
++
++def surface(text: engine_text.EngineText | None = None) -> tuple:
++    """그 엔진의 (전체 도구, 데이터 도구 이름). 기본은 이 프로세스의 엔진."""
++
++    text = text or engine_text.current()
++    if text.cypher_tool == ontology_graph_cypher.__name__:
++        return ALL_TOOLS, DATASOURCE_TOOL_NAMES
++    return ALL_TOOLS_N4M, DATASOURCE_TOOL_NAMES_N4M
++
+ #: 서버에 같은 이름의 도구가 있는지 확인할 대상. `ontology_graph_schema` 는 리소스를 감싼
+ #: 로컬 래퍼이므로 목록 대조에서 제외한다 (spec 012 FR-003).
+ _LOCAL_WRAPPERS = ("ontology_graph_schema",)
+@@ -648,20 +676,22 @@
+     return list(_server_tools)
+ 
+ 
+-def tools(include_datasource: bool = True) -> list:
+-    """답변 모드가 쥘 도구.
++def tools(include_datasource: bool = True, text: engine_text.EngineText | None = None) -> list:
++    """답변 모드가 쥘 도구 — `text` 엔진의 표면(기본: 이 프로세스의 엔진).
+ 
+     서버에 닿으면 **서버가 등록한 것만** 남긴다. 닿지 못하면 전체를 돌려주고 호출 시점에
+     연결 실패를 알린다 — 여기서 예외를 던지면 agent-bridge 마운트(앱 기동)가 함께 죽는다.
++    서버는 자기 구성의 데이터 도구만 등록하므로, 다른 구성의 다리에는 공통 도구만 남는다.
+     """
+ 
+     available = server_tool_names()
++    all_tools, datasource_names = surface(text)
+     selected = []
+-    for tool in ALL_TOOLS:
++    for tool in all_tools:
+         name = tool.__name__
+         if name in EXCLUDED_TOOL_NAMES:
+             continue
+-        if not include_datasource and name in DATASOURCE_TOOL_NAMES:
++        if not include_datasource and name in datasource_names:
+             continue
+         if available is not None and name not in _LOCAL_WRAPPERS and name not in available:
+             continue
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-11-15 09:41:50
++++ b/backend/src/modules/agent_session/service.py	2026-11-15 09:52:44
+@@ -281,6 +281,8 @@
+ _DATASOURCE_CHIP_TOOLS = _DATASOURCE_TOOL_NAMES | {
+     "ontology_get_datasource_schema",
+     "ontology_query_datasource_sql",
++    # Neo4j + MindsDB 구성의 같은 도구(reports/dual-variation/DESIGN.md §5.2)
++    "mindsdb_query_sql",
+ }
+ 
+ #: 궤적(그래프 하이라이트)을 만드는 조회 도구.
+@@ -297,6 +299,8 @@
+     "ontology_graph_cypher",
+     "ontology_list_entities",
+     "ontology_resolve_entity",
++    # Neo4j + MindsDB 구성의 Cypher 도구
++    "neo4j_graph_cypher",
+ }
+ 
+ _BUILD_REPORT_PATTERN = re.compile(
+@@ -1125,7 +1129,7 @@
+     return list(_DASHBOARD_MODE_TOOLS)
+ 
+ 
+-def answer_mode_tools(include_datasource: bool = True) -> list:
++def answer_mode_tools(include_datasource: bool = True, text=None) -> list:
+     """Return the answer-mode tool list, optionally without datasource access.
+ 
+     Datasource tools read live production data. The studio UI gets them; MCP
+@@ -1133,10 +1137,13 @@
+ 
+     기본 경로는 **표준 MCP 경유**다 (spec 012). `sandbox_read` 만 로컬로 남는다 — MCP
+     표면에 대응물이 없고 그래프·데이터에 닿지 않는다 (FR-005).
++
++    `text` 는 배포 구성의 엔진 글(`engine_text.ONTOLOGICAL` · `NEO4J_MINDSDB`) — 데이터 도구 둘의 이름과 설명이
++    그것을 따른다. 없으면 이 프로세스의 능력 표(agent-bridge 는 다리마다 정해서 넘긴다).
+     """
+ 
+     if answer_via_mcp():
+-        return [sandbox_read, *_mcp_answer_tools.tools(include_datasource)]
++        return [sandbox_read, *_mcp_answer_tools.tools(include_datasource, text)]
+     if include_datasource:
+         return list(_ANSWER_MODE_TOOLS)
+     return [
+@@ -1145,7 +1152,7 @@
+     ]
+ 
+ 
+-def act_mode_tools() -> list:
++def act_mode_tools(text=None) -> list:
+     """`act` 모드의 도구 = 답변 모드의 읽기 도구 + 키네틱 MCP 도구 (spec 014).
+ 
+     대상 조건을 정하려면 먼저 그래프를 읽어야 하므로 읽기 도구를 그대로 쥔다. 쓰기는
+@@ -1153,7 +1160,7 @@
+     내장 경로와 agent-bridge 가 이 함수 하나를 본다 (모드별 권한을 넓히지 않는다).
+     """
+ 
+-    return [*answer_mode_tools(include_datasource=True), *_kinetic_tools.ALL_TOOLS]
++    return [*answer_mode_tools(include_datasource=True, text=text), *_kinetic_tools.ALL_TOOLS]
+ 
+ 
+ def _create_act_agent():
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/agent_session/skill_registry.py b/backend/src/modules/agent_session/skill_registry.py
+--- a/backend/src/modules/agent_session/skill_registry.py	2026-11-15 09:41:50
++++ b/backend/src/modules/agent_session/skill_registry.py	2026-11-15 09:54:03
+@@ -15,7 +15,16 @@
+ This module deliberately depends on nothing but the standard library and PyYAML.
+ The `cliagents` backend must stay free of langchain (spec 004 FR-030), and
+ importing `service` to read a skill put that guarantee one stray import away
+-from breaking.
++from breaking. (`shared.kernel.engine_text`, read while rendering, is plain
++standard library too.)
++
++Engine sections (reports/dual-variation/DESIGN.md §5.3): a skill that says
++things only true of one graph engine keeps them out of its common body. The
++body holds a slot — `{{engine:<name>}}` — filled from the section of that name
++in the skill's own `references/engine-<key>.md` for this deployment's engine,
++and `{{tool:cypher}}` / `{{tool:sql}}` become that engine's data tool names.
++The package handed to agents is the rendered one; the engine files themselves
++are source fragments and are not shipped to the agent.
+ """
+ 
+ from __future__ import annotations
+@@ -52,7 +61,15 @@
+ 
+ _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+ 
++#: Engine slots in a skill's files, the sections that fill them, and the note that explains them to a
++#: reader of the raw file (removed when rendering, with the blank line after it).
++_ENGINE_SLOT = re.compile(r"\{\{engine:([a-z0-9-]+)\}\}")
++_TOOL_SLOT = re.compile(r"\{\{tool:([a-z]+)\}\}")
++_ENGINE_SECTION = re.compile(r"^<!-- engine:([a-z0-9-]+) -->\n(.*?)\n<!-- /engine -->$", re.DOTALL | re.MULTILINE)
++_ENGINE_NOTE = re.compile(r"<!-- engine-note:.*?-->\n\n?", re.DOTALL)
++_ENGINE_FILE = re.compile(r"^references/engine-[a-z0-9-]+\.md$")
+ 
++
+ class SkillLoadError(Exception):
+     """A skill folder violates the package contract.
+ 
+@@ -127,7 +144,62 @@
+     return files
+ 
+ 
+-def _load_folder(folder: Path) -> SkillPackage:
++def engine_sections(text: str) -> dict[str, str]:
++    """`references/engine-<key>.md` → {절 이름: 글}. 절은 `<!-- engine:이름 -->` 다음 줄부터
++    `<!-- /engine -->` 앞 줄까지다(마지막 줄바꿈 없이)."""
++
++    return {m.group(1): m.group(2) for m in _ENGINE_SECTION.finditer(text or "")}
++
++
++def _has_slots(text: str) -> bool:
++    return bool(_ENGINE_SLOT.search(text) or _TOOL_SLOT.search(text) or _ENGINE_NOTE.search(text))
++
++
++def render_engine(content: str, sections: dict[str, str], tools: dict[str, str], where: str) -> str:
++    """엔진 자리를 채운다. 없는 절·도구 이름은 오류다 — 빈 자리를 남긴 지시문을 조용히 내보내지 않는다."""
++
++    def section(m: re.Match) -> str:
++        if m.group(1) not in sections:
++            raise SkillLoadError(f"{where}: 엔진 절 '{m.group(1)}' 이 엔진 파일에 없습니다")
++        return sections[m.group(1)]
++
++    def tool(m: re.Match) -> str:
++        if m.group(1) not in tools:
++            raise SkillLoadError(f"{where}: 도구 자리 '{m.group(1)}' 을 모릅니다")
++        return tools[m.group(1)]
++
++    content = _ENGINE_NOTE.sub("", content)
++    content = _ENGINE_SLOT.sub(section, content)
++    return _TOOL_SLOT.sub(tool, content)
++
++
++def _render_package(body: str, files: dict[str, str], where: str, engine) -> tuple[str, dict[str, str]]:
++    """본문과 `.md` 파일의 엔진 자리를 그 엔진으로 채우고, 엔진 파일은 패키지에서 뺀다."""
++
++    engine_files = {rel for rel in files if _ENGINE_FILE.match(rel)}
++    if not engine_files and not _has_slots(body) and not any(
++            rel.endswith(".md") and isinstance(c, str) and _has_slots(c) for rel, c in files.items()):
++        return body, files
++    from ...shared.kernel import engine_text
++
++    text = engine or engine_text.current()
++    source = f"references/engine-{text.key}.md"
++    if engine_files and source not in files:
++        raise SkillLoadError(f"{where}: {source} 가 없습니다 — 이 엔진의 절이 없는 스킬입니다")
++    sections = engine_sections(files.get(source, ""))
++    tools = engine_text.tool_slots(text)
++    body = render_engine(body, sections, tools, f"{where}/SKILL.md")
++    out: dict[str, str] = {}
++    for rel, content in files.items():
++        if rel in engine_files:
++            continue
++        if rel.endswith(".md") and isinstance(content, str):
++            content = render_engine(content, sections, tools, f"{where}/{rel}")
++        out[rel] = content
++    return body, out
++
++
++def _load_folder(folder: Path, engine=None) -> SkillPackage:
+     where = f"skills/{folder.name}"
+     skill_md = folder / "SKILL.md"
+     if not skill_md.is_file():
+@@ -160,6 +232,7 @@
+     }
+ 
+     files = _read_runtime_files(folder)
++    body, files = _render_package(body, files, where, engine)
+     if english_mode():
+         body = in_reply_language(body)
+         files = {rel: _english_file(c) if rel.endswith(".md") and isinstance(c, str) else c for rel, c in files.items()}
+@@ -229,12 +302,14 @@
+     return found
+ 
+ 
+-def load_skill(name: str, root: Path | None = None) -> SkillPackage:
++def load_skill(name: str, root: Path | None = None, engine=None) -> SkillPackage:
++    """스킬 하나 — 엔진 자리를 `engine`(`engine_text.EngineText`, 기본: 이 프로세스의 엔진)으로 채운 것."""
++
+     base = root or SKILLS_ROOT
+     folder = base / name
+     if not folder.is_dir():
+         raise SkillLoadError(f"skills/{name}: 폴더가 없습니다 (찾은 위치: {base})")
+-    return _load_folder(folder)
++    return _load_folder(folder, engine)
+ 
+ 
+ def environment_binding_block(
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/board/profile.py b/backend/src/modules/board/profile.py
+--- a/backend/src/modules/board/profile.py	2026-11-15 09:41:50
++++ b/backend/src/modules/board/profile.py	2026-11-15 09:55:54
+@@ -20,6 +20,7 @@
+ from datetime import date, datetime
+ from typing import Any
+ 
++from ...shared.kernel.engine_text import current as _tools
+ from .mcp_client import BoardMcpClient, get_client
+ from .models import DatasourceRef, ObjectProfile, PropertyProfile
+ 
+@@ -341,7 +342,7 @@
+     async with client.session() as s:
+         # 총계는 언제나 별도 count() 다. 반환 행 수는 상한에 잘려 참값이 아니다.
+         count = await s.call(
+-            "ontology_graph_cypher",
++            _tools().cypher_tool,
+             query=f"MATCH (n:_Entity:{class_name}) RETURN count(n) AS c",
+         )
+         if not count.get("error"):
+@@ -356,7 +357,7 @@
+             await _profile_materialized(s, profile, entry, client)
+ 
+         refs = await s.call(
+-            "ontology_graph_cypher",
++            _tools().cypher_tool,
+             query=f"MATCH (n:_Entity:{class_name}) RETURN n LIMIT 1",
+         )
+         for ref in refs.get("_datasource_refs") or []:
+@@ -420,7 +421,7 @@
+     # LIMIT 을 직접 쓰지 않는다 — 서버가 `limit` 인자로 적용한다 (도구 계약).
+     select = ", ".join(cols)
+     out = await session.call(
+-        "ontology_query_datasource_sql",
++        _tools().sql_tool,
+         sql=f"SELECT {select} FROM {qualified}",
+         limit=200,
+     )
+@@ -435,7 +436,7 @@
+     # 가상 클래스의 그래프 인스턴스는 언제나 0 이다(설계상). 가드가 볼 수 있는 행 수는
+     # 데이터소스에만 있다.
+     total = await session.call(
+-        "ontology_query_datasource_sql", sql=f"SELECT COUNT(*) AS c FROM {qualified}", limit=1)
++        _tools().sql_tool, sql=f"SELECT COUNT(*) AS c FROM {qualified}", limit=1)
+     if total.get("status") == "ok" and total.get("rows"):
+         raw = list(total["rows"][0].values())[0]
+         try:
+@@ -467,7 +468,7 @@
+ 
+     limit = client.settings.sample_limit
+     sample = await session.call(
+-        "ontology_graph_cypher",
++        _tools().cypher_tool,
+         query=f"MATCH (n:_Entity:{profile.class_name}) RETURN n LIMIT {int(limit)}",
+     )
+     if sample.get("error"):
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/board/service.py b/backend/src/modules/board/service.py
+--- a/backend/src/modules/board/service.py	2026-08-19 23:27:52
++++ b/backend/src/modules/board/service.py	2026-11-15 09:55:54
+@@ -8,6 +8,7 @@
+ import re
+ from typing import Any
+ 
++from ...shared.kernel.engine_text import current as _tools
+ from .mcp_client import BoardMcpClient, McpUnavailable, get_client
+ from . import linkage
+ from .models import (
+@@ -73,7 +74,7 @@
+     try:
+         async with client.session() as s:
+             out = await s.call(
+-                "ontology_graph_cypher",
++                _tools().cypher_tool,
+                 query="MATCH (n:_Entity) WITH n LIMIT 5000 RETURN id(n) AS i")
+             probe["cypher"] = len(out.get("rows") or []) if not out.get("error") else None
+     except Exception:  # noqa: BLE001 - 상한을 못 재도 대시보드는 돌아야 한다
+@@ -293,7 +294,7 @@
+                    params: dict[str, Any]):
+     if profile.binding_kind == "virtual":
+         sql = build_sql(widget, profile, params)
+-        out = await session.call("ontology_query_datasource_sql", sql=sql, limit=500)
++        out = await session.call(_tools().sql_tool, sql=sql, limit=500)
+         if out.get("error"):
+             return out["error"], False, None
+         rows = out.get("rows") or []
+@@ -302,7 +303,7 @@
+         return rows, bool(out.get("truncated_for_agent")), total
+ 
+     query, bound = build_cypher(widget, profile, params)
+-    out = await session.call("ontology_graph_cypher", query=query,
++    out = await session.call(_tools().cypher_tool, query=query,
+                              params=_json(bound))
+     if out.get("error"):
+         return out["error"], False, None
+@@ -312,7 +313,7 @@
+     total = None
+     count_query = _count_cypher(widget, profile, params)
+     if count_query:
+-        cnt = await session.call("ontology_graph_cypher", query=count_query,
++        cnt = await session.call(_tools().cypher_tool, query=count_query,
+                                  params=_json(bound))
+         if not cnt.get("error") and cnt.get("rows"):
+             total = cnt["rows"][0].get("c")
+@@ -345,14 +346,14 @@
+             src = profile.source or {}
+             table = f"{src.get('schema')}.{src.get('table')}" if src.get("schema") \
+                 else src.get("table")
+-            out = await s.call("ontology_query_datasource_sql",
++            out = await s.call(_tools().sql_tool,
+                                sql=f"SELECT DISTINCT {column} FROM {table} ORDER BY {column}",
+                                limit=limit)
+             rows = out.get("rows") or []
+             values = [list(r.values())[0] for r in rows]
+         else:
+             out = await s.call(
+-                "ontology_graph_cypher",
++                _tools().cypher_tool,
+                 query=(f"MATCH (n:_Entity:{widget.class_name}) "
+                        f"WITH DISTINCT n.{property_name} AS v "
+                        f"WHERE v IS NOT NULL RETURN v ORDER BY v"))
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/ontology_mcp/__main__.py b/backend/src/modules/ontology_mcp/__main__.py
+--- a/backend/src/modules/ontology_mcp/__main__.py	2026-07-28 22:33:55
++++ b/backend/src/modules/ontology_mcp/__main__.py	2026-11-15 09:50:17
+@@ -7,6 +7,9 @@
+ 
+ from __future__ import annotations
+ 
++import sys
++
++from ...shared.kernel import capabilities
+ from ...shared.kernel.settings import get_settings
+ from .server import build_server
+ 
+@@ -22,6 +25,13 @@
+     """Build the MCP server and run it over the configured transport."""
+ 
+     settings = get_settings()
++    # 도구 이름·설명이 배포 구성을 따르므로(구성 2 는 neo4j_graph_cypher · mindsdb_query_sql) 서버를 만들기
++    # 전에 그래프 저장소에 묻는다. 설정과 다르면 멈춘다 — backend 와 같은 확인(`capabilities.startup`).
++    try:
++        capabilities.startup()
++    except capabilities.VariantMismatch as exc:
++        print(f"[ontology-studio-search] 기동 중단: {exc}", file=sys.stderr, flush=True)
++        raise SystemExit(2) from None
+     mcp = build_server()
+ 
+     transport = _NETWORK_TRANSPORTS.get(settings.mcp_transport)
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-15 09:41:50
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-15 09:51:32
+@@ -13,6 +13,9 @@
+     ontology_get_datasource_schema   그 클래스 **하나**의 컬럼만
+     ontology_query_datasource_sql    바인딩된 테이블 안에서 집계
+ 
++(Neo4j + MindsDB 구성에서는 Cypher · SQL 도구의 이름이 `neo4j_graph_cypher` · `mindsdb_query_sql` 이다.
++에이전트에게 보이는 엔진마다 다른 글 — 도구 설명, SQL 실패 안내 — 은 `shared/kernel/engine_text.py` 에 있다.)
++
+ 왜 마지막 두 개가 따로 필요한가: 기존 `behavior_list()` 는 인자 없이 부르면 모든 가상
+ 클래스의 모든 컬럼을 한 번에 돌려준다. 그것이 정확히 이 기능이 없애려는 스키마 과부하다.
+ """
+@@ -22,6 +25,7 @@
+ import json
+ import re
+ 
++from ...shared.kernel import engine_text
+ from ...shared.kernel.settings import get_settings
+ from ..ontology import datasource_exec
+ from ..ontology_runtime import graph_schema
+@@ -100,12 +104,7 @@
+ 
+         skill = load_skill(PROMPT_SKILL)
+     except Exception as exc:  # noqa: BLE001
+-        return (
+-            f"[{PROMPT_SKILL} 스킬을 읽을 수 없습니다: {exc}]\n\n"
+-            "graph://schema 를 먼저 읽고, 관계 탐색은 ontology_graph_cypher, "
+-            "데이터소스 스키마는 ontology_get_datasource_schema(class_name), "
+-            "집계는 ontology_query_datasource_sql 순서로 사용하세요."
+-        )
++        return f"[{PROMPT_SKILL} 스킬을 읽을 수 없습니다: {exc}]\n\n" + engine_text.current().prompt_fallback
+ 
+     parts = [skill.body]
+     for name, content in sorted(skill.references.items()):
+@@ -154,10 +153,7 @@
+             "virtual_classes": sum(1 for c in classes if c.get("binding_kind") == "virtual"),
+             "relationships": len(relationships),
+         },
+-        "usage": "데이터성 질문은 ontology_get_datasource_schema(class_name) 로 그 클래스의 "
+-                 "컬럼을 먼저 확인한 뒤 ontology_query_datasource_sql 로 집계하세요. "
+-                 "`reads` 가 있는 클래스(데이터 패브릭 가상 노드)는 ontology_graph_cypher 로 "
+-                 "MATCH 하면 원천을 그 자리에서 읽습니다.",
++        "usage": engine_text.current().map_usage,
+     }
+ 
+ 
+@@ -618,11 +614,13 @@
+ 
+ 
+ def _sql_failed(outcome: dict, prepared: str, bindings: list[dict]) -> dict:
+-    """원천 SQL 이 실패했을 때의 도구 결과 — 멈추지 말고 그래프 질의로 이어 가라고 알린다.
++    """원천 SQL 이 실패했을 때의 도구 결과 — 다음에 할 일(`next`)을 붙인다.
+ 
+-    가상 노드 위 클래스는 Cypher 로 MATCH 해도 같은 원천을 그 자리에서 읽는다. SQL 경로가 없거나
+-    (`unavailable`) 이 문장이 실패해도 답할 길은 남아 있는데, 오류 한 줄만 받은 에이전트는 그 자리에서
+-    멈추곤 했다. `error` 는 그대로 둔다 — 보드처럼 이 키로 실패를 아는 호출자가 있다.
++    다음 할 일은 엔진마다 다르다(`engine_text`의 `sql_failed_next`). Ontological DB 에서는 같은 클래스를
++    Cypher 로 MATCH 해 이어 가라고 한다 — 가상 노드 위 클래스는 원천을 그 자리에서 읽는다(오류 한 줄만
++    받은 에이전트는 그 자리에서 멈추곤 했다). Neo4j + MindsDB 에서는 **Cypher 로 보내지 않는다** — SQL 로
++    묶인 클래스는 그래프에 노드가 없어 0행이 조용히 오고, 그것을 "데이터가 없다"로 답하게 된다.
++    `error` 는 그대로 둔다 — 보드처럼 이 키로 실패를 아는 호출자가 있다.
+     """
+ 
+     from ..agent_session.skill_registry import english_mode
+@@ -635,27 +633,13 @@
+     })
+     unavailable = bool(outcome.get("unavailable") or outcome.get("disabled"))
+     fix = {} if unavailable else _sql_fix(str(outcome.get("error") or ""), referenced, bindings)
+-    named = ", ".join(classes) if classes else ""
+-    if english_mode():
+-        head = "The source SQL path is unavailable." if unavailable else "This SQL statement failed at the source."
+-        hint = (f"{head} Continue with ontology_graph_cypher: MATCH the same "
+-                f"class{'es' if len(classes) != 1 else ''}{' (' + named + ')' if named else ''} — "
+-                "a class over a virtual node reads the source in place.")
+-        if not unavailable:
+-            hint += " Or fix the SQL using the error above."
+-    else:
+-        head = "원천 SQL 경로를 쓸 수 없습니다." if unavailable else "이 SQL 문장이 원천에서 실패했습니다."
+-        hint = (f"{head} 같은 클래스{'(' + named + ')' if named else ''}를 ontology_graph_cypher 로 "
+-                "MATCH 해서 이어 가세요 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다.")
+-        if not unavailable:
+-            hint += " 위 오류를 보고 SQL 을 고쳐도 됩니다."
+     return {
+         "status": "sql_unavailable" if unavailable else "sql_failed",
+         "error": outcome.get("error", "조회에 실패했습니다."),
+         **fix,
+         "sql": prepared,
+         "classes": classes,
+-        "next": {"tool": "ontology_graph_cypher", "classes": classes, "hint": hint},
++        "next": engine_text.current().sql_failed_next(unavailable, classes, english_mode()),
+         **({"disabled": True} if outcome.get("disabled") else {}),
+     }
+ 
+@@ -726,7 +710,7 @@
+         return out
+     m = _PG_SYNTAX.search(error)
+     if m:
+-        out["fix"] = f"'{m.group(1)}' 근처의 문법 오류입니다 — PostgreSQL 문법으로 고치세요(LIMIT 은 쓰지 않습니다)."
++        out["fix"] = engine_text.current().sql_syntax_fix.format(near=m.group(1))
+         return out
+     return out
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/ontology_mcp/server.py b/backend/src/modules/ontology_mcp/server.py
+--- a/backend/src/modules/ontology_mcp/server.py	2026-11-15 09:41:50
++++ b/backend/src/modules/ontology_mcp/server.py	2026-11-15 09:51:06
+@@ -4,6 +4,7 @@
+ 
+ import json
+ 
++from ...shared.kernel import engine_text
+ from ...shared.kernel.settings import get_settings
+ from . import adapters, runtime_adapters
+ 
+@@ -48,15 +49,58 @@
+     "ontology_query_datasource_sql",
+ )
+ 
++# The same surface in the Neo4j + MindsDB deployment (reports/dual-variation/DESIGN.md §5.2): the two
++# tools that reach data carry their own names there — a skill written for the Ontological DB that
++# lands on that agent then fails loudly on a missing tool instead of silently reading 0 rows.
++DATASOURCE_TOOL_NAMES_N4M = (
++    "ontology_resolve_entity",
++    "neo4j_graph_cypher",
++    "ontology_get_datasource_schema",
++    "mindsdb_query_sql",
++)
+ 
+-def tool_names(allow_datasource_expansion: bool) -> tuple[str, ...]:
++
++def datasource_tool_names(text: engine_text.EngineText | None = None) -> tuple[str, ...]:
++    """The data tools of one engine's surface (default: this process's engine)."""
++
++    text = text or engine_text.current()
++    return ("ontology_resolve_entity", text.cypher_tool, "ontology_get_datasource_schema", text.sql_tool)
++
++
++def tool_names(allow_datasource_expansion: bool, text: engine_text.EngineText | None = None) -> tuple[str, ...]:
+     """The tool surface for a given expansion setting."""
+ 
+     if allow_datasource_expansion:
+-        return TOOL_NAMES + DATASOURCE_TOOL_NAMES
++        return TOOL_NAMES + datasource_tool_names(text)
+     return TOOL_NAMES
+ 
+ 
++#: Indentation of a docstring written inside `build_server` — the data tools' descriptions come from
++#: `engine_text` and are given back this indentation so the served text is the same as before.
++_DOC_INDENT = " " * 8
++
++#: `ontology_get_datasource_schema` names the engine's Cypher tool; the rest is common.
++_GET_DATASOURCE_SCHEMA_DOC = (
++    "Get the datasource schema for ONE class — only when the compact map is not enough.\n"
++    "\n"
++    "The compact map (`graph://schema/compact`) already gives each bound\n"
++    "class's SQL table name (`sql`), every column (props/state/dates,\n"
++    "`property=column` when they differ) and always-applied conditions\n"
++    "(`where:`), which is enough for a plain aggregate. This returns that\n"
++    "class's columns with descriptions, key columns, base conditions, and the\n"
++    "parameterized behaviors it offers. No other class's schema is\n"
++    "disclosed, and SQL templates never leave the server.\n"
++    "\n"
++    "Call it after `{cypher_tool}` hands you a `_datasource_refs`\n"
++    "entry, or after reading the map, when you need more than the class line\n"
++    "(column descriptions, behavior parameters).\n"
++    "\n"
++    "If the same class name exists in more than one published schema group\n"
++    "the call returns `ambiguous` with the candidates — pass `schema_name`\n"
++    "to pick one rather than guessing."
++)
++
++
+ def _describe_args(args) -> str:
+     """Compact one-line preview of a tool call's arguments."""
+ 
+@@ -360,72 +404,34 @@
+ 
+         return runtime_adapters.resolve_entity(text, class_name, limit, context)
+ 
+-    @mcp.tool()
+-    def ontology_graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str = "") -> dict:
+-        """Traverse the ontology graph with read-only Cypher.
++    # The two data tools differ per deployment in name and description (reports/dual-variation/DESIGN.md
++    # §5.2) — the text lives in `engine_text`, picked by this process's capabilities (`capabilities.startup`
++    # ran before this). Each function is defined under its tool name: the argument schema is named after it.
++    engine = engine_text.current()
+ 
+-        Point in time: pass `as_of` (YYYY-MM-DD) to answer with what was valid
+-        on that date — a regulation clause before or after an amendment, a
+-        product before or after maturity. Pass `known_at` (timestamp) to answer
+-        with what had been recorded by then, before a later correction. Leave
+-        both empty for the current state.
+-
+-        Use this for topology and relationship questions (which processes does
+-        this product route through, which facilities sit in this region).
+-
+-        Returned nodes are annotated with `_datasource_refs`: the virtual
+-        classes reachable from that node's class and the column to join on. That
+-        is your handle for the next step — pass the class name to
+-        `ontology_get_datasource_schema`.
+-
+-        The data-fabric catalog labels (DataSource, Schema, Table, Column) are
+-        not queryable here.
+-        """
+-
++    def ontology_graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str = "") -> dict:
+         return runtime_adapters.graph_cypher(query, params, as_of, known_at)
+ 
+-    @mcp.tool()
+-    def ontology_get_datasource_schema(class_name: str, schema_name: str = "") -> dict:
+-        """Get the datasource schema for ONE class — only when the compact map is not enough.
++    def neo4j_graph_cypher(query: str, params: str = "{}") -> dict:
++        # No point-in-time arguments: this graph store has no time travel.
++        return runtime_adapters.graph_cypher(query, params)
+ 
+-        The compact map (`graph://schema/compact`) already gives each bound
+-        class's SQL table name (`sql`), every column (props/state/dates,
+-        `property=column` when they differ) and always-applied conditions
+-        (`where:`), which is enough for a plain aggregate. This returns that
+-        class's columns with descriptions, key columns, base conditions, and the
+-        parameterized behaviors it offers. No other class's schema is
+-        disclosed, and SQL templates never leave the server.
+-
+-        Call it after `ontology_graph_cypher` hands you a `_datasource_refs`
+-        entry, or after reading the map, when you need more than the class line
+-        (column descriptions, behavior parameters).
+-
+-        If the same class name exists in more than one published schema group
+-        the call returns `ambiguous` with the candidates — pass `schema_name`
+-        to pick one rather than guessing.
+-        """
+-
++    def ontology_get_datasource_schema(class_name: str, schema_name: str = "") -> dict:
+         return runtime_adapters.get_datasource_schema(class_name, schema_name)
+ 
+-    @mcp.tool()
+     def ontology_query_datasource_sql(sql: str, limit: int = 0) -> dict:
+-        """Run a read-only SELECT for aggregation, ranking, and grouping.
++        return runtime_adapters.query_datasource_sql(sql, limit)
+ 
+-        Write the SQL against the column names in the compact map's class line
+-        (props/state/dates; `property=column` means use the column) or the
+-        `column` values from `ontology_get_datasource_schema` — ontology
+-        property names are often not the physical column names. A failed
+-        statement comes back with `fix` (nearest column/table, a cast) and
+-        `columns` (the referenced tables' real columns): fix it once and retry.
+-
+-        Only tables bound to a published class may be referenced; the datasource
+-        is derived from those bindings rather than chosen by you. Single
+-        SELECT/WITH statement, no comments. Do not write LIMIT — pass `limit`.
+-
+-        Let the database aggregate. Do not pull rows back to average them
+-        yourself.
+-        """
+-
++    def mindsdb_query_sql(sql: str, limit: int = 0) -> dict:
+         return runtime_adapters.query_datasource_sql(sql, limit)
++
++    by_name = {fn.__name__: fn for fn in (ontology_graph_cypher, neo4j_graph_cypher,
++                                          ontology_query_datasource_sql, mindsdb_query_sql)}
++    mcp.add_tool(by_name[engine.cypher_tool],
++                 description=engine_text.docstring(engine.server_cypher_doc, _DOC_INDENT))
++    mcp.add_tool(ontology_get_datasource_schema, description=engine_text.docstring(
++        _GET_DATASOURCE_SCHEMA_DOC.replace("{cypher_tool}", engine.cypher_tool), _DOC_INDENT))
++    mcp.add_tool(by_name[engine.sql_tool],
++                 description=engine_text.docstring(engine.server_sql_doc, _DOC_INDENT))
+ 
+     return mcp
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/modules/ontology_runtime/schema_compact.py b/backend/src/modules/ontology_runtime/schema_compact.py
+--- a/backend/src/modules/ontology_runtime/schema_compact.py	2026-11-15 09:41:50
++++ b/backend/src/modules/ontology_runtime/schema_compact.py	2026-11-15 09:59:34
+@@ -7,10 +7,16 @@
+ 
+ 요약형은 클래스 하나를 **한 줄**로 쓴다::
+ 
+-    WorkOrder | virtual · sql plant.work_orders | key work_order_id | work order — … | syn: work orders |
++    WorkOrder | reads: sql · sql plant.work_orders | key work_order_id | work order — … | syn: work orders |
+         props: work_order_id:int, cost=total_cost:num, asset_id:int | state: is_closed, status(OPEN/DONE) |
+         dates: created_on, closed_on (작업 종료일)
+ 
++`reads:` 는 그 클래스를 읽는 길이다 — `cypher+sql`(그래프 라벨을 MATCH 해도 원천을 읽는다), `sql`(원천 표에
++SQL 로만 묶임, 그래프에 노드 없음), `cypher`(그래프에 적재된 인스턴스). 저장 형식(`binding_kind` 의
++virtual/materialized)은 그대로이고, 줄에 쓰는 말만 읽는 길로 바꿨다 — 예전 `virtual` 은 두 가지(데이터 패브릭
++가상 노드 위 클래스와 SQL 로만 묶인 클래스)를 함께 가리켜, 그래프에 노드가 없는 쪽까지 MATCH 로 읽힌다고
++읽혔다(reports/dual-variation/DESIGN.md §4.5). 범례의 읽는 길 설명은 엔진마다 다르다(`engine_text`).
++
+ `sql` 은 SQL 의 FROM 에 쓸 이름이고, `props`·`state`·`dates` 를 합친 것이 그 표의 열 전부다(개인정보 열 제외,
+ 속성 이름과 원천 열이 다르면 `속성=열`). 그래서 수치 질문은 이 줄만 보고 SQL 을 쓸 수 있다 —
+ `ontology_get_datasource_schema` 는 behavior·설명이 필요할 때만. 참/거짓·상태 속성은 `state` 에, 날짜
+@@ -32,6 +38,8 @@
+ import re
+ from typing import Any, Iterable
+ 
++from ...shared.kernel import engine_text
++
+ #: 요약형의 기본 크기 상한(글자, JSON 직렬화 뒤). Claude Code 의 MCP 도구 결과 한도보다 넉넉히 작게.
+ DEFAULT_MAX_CHARS = 20_000
+ 
+@@ -234,13 +242,29 @@
+         return json.dumps(conditions, ensure_ascii=False)[:200]
+ 
+ 
++def reads_of(cls: dict, virtual_nodes: bool = True) -> str:
++    """클래스를 읽는 길 — `cypher+sql` · `sql` · `cypher` (저장된 `binding_kind` 와 가상 노드 기록에서).
++
++    - virtual + 가상 노드(바인딩의 `virtual_node`) → `cypher+sql`: MATCH 하면 원천을 그 자리에서 읽는다.
++      그래프 저장소에 가상 노드가 없으면(`virtual_nodes=False`) 기록이 있어도 `sql` 이다.
++    - virtual, 가상 노드 없음 → `sql`: 원천 표에 SQL 로만 묶여 그래프에 노드가 없다.
++    - materialized → `cypher`: 그래프에 적재된 인스턴스(바인딩이 있으면 줄의 `· sql` 표로 원천도 읽힌다).
++    """
++
++    if str(cls.get("binding_kind") or "materialized") != "virtual":
++        return "cypher"
++    src = cls.get("source") if isinstance(cls.get("source"), dict) else {}
++    on_node = bool(src.get("virtual_node") or cls.get("virtual_node"))
++    return "cypher+sql" if on_node and virtual_nodes else "sql"
++
++
+ def _class_line(cls: dict, join_props: set[str], cap: int | None, desc_limit: int, syn_limit: int,
+-                date_desc: int = 30, extras_cap: int | None = None) -> str:
++                date_desc: int = 30, extras_cap: int | None = None, virtual_nodes: bool = True) -> str:
+     name = str(cls.get("class_name") or "?")
+     parts = [name]
+-    kind = str(cls.get("binding_kind") or "materialized")
++    reads = f"reads: {reads_of(cls, virtual_nodes)}"
+     src = _source_of(cls)
+-    parts.append(f"{kind} · sql {src}" if src else kind)
++    parts.append(f"{reads} · sql {src}" if src else reads)
+     key = _key_of(cls)
+     if key:
+         parts.append(f"key {key}")
+@@ -286,13 +310,23 @@
+     return " | ".join(parts)
+ 
+ 
+-LEGEND = (
+-    "클래스 한 줄 = 이름 | 바인딩(virtual 은 데이터 패브릭 가상 노드: MATCH 하면 원천 표를 그 자리에서 "
+-    "읽는다, 그래프에 복사본 없음) · sql FROM 에 쓸 표 | key 키 | 설명 | syn: 동의어 | props: 속성:타입 "
++#: 범례. `{reads}` 는 엔진마다 다른 「읽는 길」 설명이다(`engine_text.*.legend_reads`) — 나머지는 공통.
++LEGEND_TEMPLATE = (
++    "클래스 한 줄 = 이름 | {reads} · sql FROM 에 쓸 표 | key 키 | 설명 | syn: 동의어 | props: 속성:타입 "
+     "(int·num·str, 원천 열 이름이 다르면 속성=열) | state: 참/거짓·상태 속성(값) | dates: 날짜 속성 (설명) | "
+     "where: 늘 걸리는 조건. props+state+dates 가 그 표의 열 전부다 — SQL 은 이 이름으로 바로 쓴다. "
+     "관계 한 줄 = (From)-[:NAME]->(To) on 조인 열."
+ )
++
++
++def legend(text: engine_text.EngineText | None = None) -> str:
++    """그 엔진의 범례(기본: 이 프로세스의 엔진)."""
++
++    return LEGEND_TEMPLATE.replace("{reads}", (text or engine_text.current()).legend_reads)
++
++
++#: 구성 1(Ontological DB)의 범례 — 예전 이름으로 남겨 둔다.
++LEGEND = legend(engine_text.ONTOLOGICAL)
+ STATE_HINT = (
+     "참/거짓 상태(…인가, …했는가)는 state 의 속성 값으로 거른다(BOOLEAN 은 = true) — 이름이 비슷한 참조 "
+     "열이 채워졌는지(NOT NULL)로 짐작하지 않는다. 기간(…까지 걸린 날)은 dates 에서 질문의 사건 말과 이름이 "
+@@ -305,19 +339,54 @@
+ )
+ 
+ 
+-def _size(payload: dict) -> int:
+-    return len(json.dumps(payload, ensure_ascii=False, default=str))
++#: 「읽는 길」 표기(`reads: …`)와 그 범례는 예전 표기(`virtual` · `materialized`, 범례 326자)보다 길다. 그 늘어난
++#: 글자는 크기 상한에 세지 않는다 — 상한에 걸려 무엇을 줄일지(설명 길이·속성 수·클래스 수)가 표기를 바꾸기 전과
++#: 같도록. 30개 클래스 지도는 15~19k 자라 표기만으로 상한을 넘겨 설명이 짧아질 수 있었다. 빼 주는 양은 상한의
++#: 10% 를 넘지 않는다(`_ALLOWANCE_SHARE`) — 실제 글자 수는 언제나 상한의 1.1배 안이다(줄당 많아야 10자 늘어
++#: 클래스 160개 지도에서도 그 안이다).
++_LEGACY_KIND_CHARS = {"cypher+sql": len("virtual"), "sql": len("virtual"), "cypher": len("materialized")}
++_LEGACY_LEGEND_CHARS = 326
++_READS_IN_LINE = re.compile(r"^[^|]*\| reads: (cypher\+sql|sql|cypher)(?= |$)")
++_ALLOWANCE_SHARE = 0.10
+ 
+ 
++def _notation_allowance(payload: dict, max_chars: int | None = None) -> int:
++    extra = 0
++    for line in payload.get("classes") or []:
++        m = _READS_IN_LINE.match(str(line))
++        if m:
++            extra += len("reads: " + m.group(1)) - _LEGACY_KIND_CHARS[m.group(1)]
++    extra += len(str(payload.get("legend") or "")) - _LEGACY_LEGEND_CHARS
++    ceiling = int((max_chars or DEFAULT_MAX_CHARS) * _ALLOWANCE_SHARE)
++    return max(0, min(extra, ceiling))
++
++
++def _size(payload: dict, max_chars: int | None = None) -> int:
++    """크기 상한과 견줄 글자 수(JSON) — 읽는 길 표기가 늘린 만큼은 빼고(`_notation_allowance`)."""
++
++    return len(json.dumps(payload, ensure_ascii=False, default=str)) - _notation_allowance(payload, max_chars)
++
++
+ def compact_schema(
+     classes: list[dict],
+     relationships: list[dict],
+     *,
+     models: Iterable[dict] = (),
+     max_chars: int = DEFAULT_MAX_CHARS,
++    caps: dict | None = None,
+ ) -> dict:
+-    """요약형 지도. 상한을 넘으면 속성 목록 → 설명·동의어 → 클래스 목록 순으로 줄이고 그 사실을 싣는다."""
++    """요약형 지도. 상한을 넘으면 속성 목록 → 설명·동의어 → 클래스 목록 순으로 줄이고 그 사실을 싣는다.
+ 
++    `caps` 는 능력 표(없으면 이 프로세스의 것, `capabilities.effective`) — 가상 노드가 있는지
++    (`graph.virtual_nodes`)가 줄의 `reads:` 를, Cypher 방언이 범례의 읽는 길 설명을 정한다.
++    """
++
++    if caps is None:
++        from ...shared.kernel import capabilities
++
++        caps = capabilities.effective()
++    virtual_nodes = bool(((caps or {}).get("graph") or {}).get("virtual_nodes"))
++    legend_text = legend(engine_text.for_caps(caps))
+     join_props: dict[str, set[str]] = {}
+     for rel in relationships:
+         m = _JOIN.match(join_of(rel))
+@@ -338,7 +407,7 @@
+         }
+         if model_names:
+             out["schemas"] = model_names
+-        out["legend"] = LEGEND
++        out["legend"] = legend_text
+         out["state_hint"] = STATE_HINT
+         out["classes"] = lines
+         out["relationships"] = rel_lines if rels is None else rels
+@@ -349,11 +418,11 @@
+ 
+     def lines_for(cap, desc_limit, syn_limit, subset=None, date_desc=30, extras_cap=None):
+         return [_class_line(c, join_props.get(str(c.get("class_name")), set()), cap, desc_limit, syn_limit,
+-                            date_desc, extras_cap)
++                            date_desc, extras_cap, virtual_nodes)
+                 for c in (subset if subset is not None else classes)]
+ 
+     full = payload(lines_for(None, 100, 4))
+-    if _size(full) <= max_chars:
++    if _size(full, max_chars) <= max_chars:
+         return full
+ 
+     # 줄이는 순서: 설명·동의어를 먼저 짧게(속성 목록은 질의를 쓰는 데 더 필요하다), 그래도 넘으면
+@@ -367,14 +436,14 @@
+                     "나머지는 classes=[…] 로 물어보세요." if cap is not None else
+                     "설명·동의어를 줄였습니다 — 클래스 상세는 classes=[…] 로 물어보세요.")
+             attempt = payload(lines_for(cap, desc_limit, syn_limit, date_desc=date_desc), note)
+-            if _size(attempt) <= max_chars:
++            if _size(attempt, max_chars) <= max_chars:
+                 return attempt
+     # 값 목록·날짜 설명까지 줄이고(state·dates 는 이름만, 넷까지), props 를 다시 줄여 본다.
+     for cap in range(min(most, 8), 2, -1):
+         note = (f"props 를 클래스마다 {cap}개로, state·dates 는 이름만 넷까지 줄였습니다 — 나머지는 "
+                 "classes=[…] 로 물어보세요.")
+         attempt = payload(lines_for(cap, 0, 1, date_desc=0, extras_cap=4), note)
+-        if _size(attempt) <= max_chars:
++        if _size(attempt, max_chars) <= max_chars:
+             return attempt
+ 
+     # 그래도 넘으면 속성 셋·설명 없이 쓰고, 그래도 넘는 클래스는 줄 대신 이름만, 관계는 남는 자리만큼.
+@@ -388,11 +457,11 @@
+     kept: list[str] = []
+     for line in lines:
+         # 관계를 못 실을 때 붙는 한 줄(" 관계 N개는 자리가 없어 …")의 자리를 남겨 둔다.
+-        if kept and _size(payload(kept + [line], note_for(len(kept) + 1), rels=[])) > max_chars - 60:
++        if kept and _size(payload(kept + [line], note_for(len(kept) + 1), rels=[]), max_chars) > max_chars - 60:
+             break
+         kept.append(line)
+     out = payload(kept, note_for(len(kept)), rels=[])
+-    room = max_chars - _size(out)
++    room = max_chars - _size(out, max_chars)
+     dropped = 0
+     for line in rel_lines:
+         cost = len(json.dumps(line, ensure_ascii=False)) + 2
+@@ -403,7 +472,7 @@
+         room -= cost
+     if dropped:
+         out["truncated"] += f" 관계 {dropped}개는 자리가 없어 뺐습니다(클래스 상세에 있습니다)."
+-        while _size(out) > max_chars and out["relationships"]:
++        while _size(out, max_chars) > max_chars and out["relationships"]:
+             out["relationships"].pop()
+     return out
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/shared/kernel/capabilities.py b/backend/src/shared/kernel/capabilities.py
+--- a/backend/src/shared/kernel/capabilities.py	1970-01-01 09:00:00
++++ b/backend/src/shared/kernel/capabilities.py	2026-11-15 09:49:40
+@@ -0,0 +1,299 @@
++"""배포 구성(`DEPLOY_VARIANT`)과 기동 때 확인한 능력 표 (`reports/dual-variation/DESIGN.md` §4.4).
++
++구성은 둘이다 — `ontological`(Ontological DB 하나: 그래프 + 데이터 패브릭)과 `neo4j-mindsdb`(Neo4j +
++MindsDB). 설정은 하나(`DEPLOY_VARIANT=ontological|neo4j-mindsdb|auto`, 기본 ontological)이고, 기동할 때
++그래프 저장소에 **읽기만 하는** 확인을 보내 실제 능력을 적는다.
++
++- 확인: Bolt 서버 에이전트 문자열(`graph_engine`, 0015) → 엔진. 그다음 패브릭 문장(`SHOW DATASOURCES`),
++  가상 노드(`SHOW VIRTUAL NODES`), Neo4j 면 `CALL dbms.components()`(판·에디션). 아무것도 만들지 않는다.
++- 설정과 확인이 다르면 **기동을 멈춘다**(`VariantMismatch`, 무엇이 다른지 한 줄). 확인에 실패해도 멈춘다 —
++  능력이 적은 쪽으로든 많은 쪽으로든 조용히 넘어가지 않는다. 잘못 고른 구성은 오류가 아니라 0행으로
++  나타나기 때문이다(설계 §4.4).
++- 능력 표는 기동 때 한 번 만들고 고정한다(`current()`). `/api/system/capabilities` 가 그것을 내놓는다.
++
++공유 코드는 **구성 이름으로 분기하지 않는다** — 능력(`graph.virtual_nodes`, `graph.time_travel`,
++`graph.cypher_dialect`, `source.dialect` …)으로 분기한다. 구성 이름을 비교하는 곳은 이 파일(설정과 확인의
++대조)뿐이다.
++"""
++
++from __future__ import annotations
++
++import copy
++import os
++import re
++import threading
++import time
++
++from . import graph_engine
++
++ONTOLOGICAL = "ontological"
++NEO4J_MINDSDB = "neo4j-mindsdb"
++AUTO = "auto"
++VARIANTS = (ONTOLOGICAL, NEO4J_MINDSDB, AUTO)
++
++#: 시험한 Neo4j 판(설계 부록 — 5.26 LTS 하나로 고정). 다른 판이면 기동은 하되 경고를 싣는다.
++TESTED_NEO4J = "5.26"
++
++#: 기동 때 그래프 저장소가 아직 안 떴으면 이만큼(초) 다시 묻는다. 그 뒤에도 닿지 않으면 멈춘다.
++PROBE_WAIT_ENV = "DEPLOY_PROBE_WAIT_SECONDS"
++DEFAULT_PROBE_WAIT_SECONDS = 30.0
++
++_lock = threading.Lock()
++_snapshot: dict | None = None
++
++
++class VariantMismatch(RuntimeError):
++    """설정한 구성과 그래프 저장소의 실제 능력이 다르다(또는 확인하지 못했다). 메시지는 한 줄이다."""
++
++
++# ---------------------------------------------------------------------------
++# 설정
++# ---------------------------------------------------------------------------
++
++def configured_variant(raw: str | None = None) -> str:
++    """`DEPLOY_VARIANT` 값. 모르는 값이면 `VariantMismatch`."""
++
++    if raw is None:
++        from .settings import get_settings
++
++        raw = get_settings().deploy_variant
++    value = (raw or "").strip().lower() or ONTOLOGICAL
++    if value not in VARIANTS:
++        raise VariantMismatch(
++            f"DEPLOY_VARIANT={raw!r} 는 알 수 없는 값입니다 — {' · '.join(VARIANTS)} 중 하나로 정하세요."
++        )
++    return value
++
++
++# ---------------------------------------------------------------------------
++# 확인 (읽기만 한다)
++# ---------------------------------------------------------------------------
++
++def _works(driver, statement: str, session_args: dict) -> tuple[bool, list]:
++    """문장이 받아들여지는가. 문장마다 새 세션 — 실패한 문장이 다음 문장의 세션을 더럽히지 않게."""
++
++    try:
++        with driver.session(**session_args) as session:
++            rows = list(session.run(statement))
++        return True, rows
++    except Exception:  # noqa: BLE001 - 받아들이지 않는 문장이면 그 능력이 없다는 뜻이다
++        return False, []
++
++
++def _version_of(agent: str) -> str:
++    match = re.search(r"/(\d+(?:\.\d+)*)", agent or "")
++    return match.group(1) if match else ""
++
++
++def probe_graph(driver, graph: str | None = None, session_args: dict | None = None) -> dict:
++    """그래프 저장소의 능력. 엔진을 모르면(닿지 못함) `engine: unknown` 과 `probe_error`."""
++
++    base = graph_engine.graph_capabilities(driver)
++    engine = base.get("engine") or graph_engine.UNKNOWN
++    agent = base.get("agent") or ""
++    out: dict = {
++        "engine": engine,
++        "agent": agent,
++        "version": _version_of(agent),
++        "time_travel": base.get("time_travel"),
++        "fabric_statements": None,
++        "virtual_nodes": None,
++        "cypher_dialect": None,
++        "date_arithmetic": None,
++    }
++    if engine == graph_engine.UNKNOWN:
++        out["probe_error"] = base.get("probe_error") or "서버 에이전트가 비었습니다"
++        return out
++    args = dict(session_args or {})
++    out["fabric_statements"], _ = _works(driver, "SHOW DATASOURCES", args)
++    out["virtual_nodes"], _ = _works(driver, f"SHOW VIRTUAL NODES IN {graph}" if graph else "SHOW VIRTUAL NODES", args)
++    if engine == graph_engine.ONTOLOGICAL:
++        out["cypher_dialect"] = "ontological"     # 날짜 빼기 = 일수, 가상 노드 위 라벨 술어, 문장 제한 시간
++        out["date_arithmetic"] = "minus"
++        out["multi_graph"] = True
++    else:
++        out["cypher_dialect"] = "neo4j" if engine == graph_engine.NEO4J else "other"
++        out["date_arithmetic"] = "duration"
++        ok, rows = _works(driver, "CALL dbms.components() YIELD name, versions, edition "
++                                  "RETURN name, versions, edition", args)
++        if ok and rows:
++            row = rows[0]
++            try:
++                versions = row["versions"] or []
++                out["version"] = str(versions[0]) if versions else out["version"]
++                out["edition"] = str(row["edition"] or "")
++            except (KeyError, TypeError, IndexError):
++                pass
++    return out
++
++
++def detected_variant(graph: dict) -> str | None:
++    """확인한 능력 → 구성. 어느 구성에도 맞지 않으면 None."""
++
++    if graph.get("engine") == graph_engine.ONTOLOGICAL and graph.get("fabric_statements") and graph.get("virtual_nodes"):
++        return ONTOLOGICAL
++    if graph.get("engine") == graph_engine.NEO4J:
++        return NEO4J_MINDSDB
++    return None
++
++
++def mismatch(configured: str, graph: dict) -> str | None:
++    """설정과 확인이 다른 이유(한 줄), 같으면 None."""
++
++    engine = graph.get("engine")
++    agent = graph.get("agent") or "?"
++    if engine == graph_engine.UNKNOWN:
++        return (f"그래프 저장소에 닿지 못해 배포 구성을 확인하지 못했습니다({graph.get('probe_error')}) — "
++                f"DEPLOY_VARIANT={configured} 로 기동하지 않습니다. NEO4J_URI 와 그래프 저장소가 떠 있는지 확인하세요.")
++    detected = detected_variant(graph)
++    if configured == ONTOLOGICAL and engine != graph_engine.ONTOLOGICAL:
++        return (f"DEPLOY_VARIANT=ontological 인데 그래프 저장소가 Ontological DB 가 아닙니다(서버 에이전트 {agent}) — "
++                "Neo4j + MindsDB 면 DEPLOY_VARIANT=neo4j-mindsdb 로 두세요.")
++    if configured == NEO4J_MINDSDB and engine != graph_engine.NEO4J:
++        what = "Ontological DB" if engine == graph_engine.ONTOLOGICAL else "Neo4j 가 아닌 저장소"
++        return (f"DEPLOY_VARIANT=neo4j-mindsdb 인데 그래프 저장소가 {what} 입니다(서버 에이전트 {agent}) — "
++                + ("Ontological DB 면 DEPLOY_VARIANT=ontological 로 두세요." if engine == graph_engine.ONTOLOGICAL
++                   else "Neo4j 5 에 연결하세요."))
++    if detected is None:
++        if engine == graph_engine.ONTOLOGICAL:
++            missing = [name for name, ok in (("SHOW DATASOURCES", graph.get("fabric_statements")),
++                                             ("SHOW VIRTUAL NODES", graph.get("virtual_nodes"))) if not ok]
++            return (f"그래프 저장소가 Ontological DB({agent})인데 데이터 패브릭 문장({', '.join(missing)})을 받지 "
++                    f"않습니다 — DEPLOY_VARIANT={configured} 로 기동하지 않습니다. 패브릭이 들어간 엔진인지 확인하세요.")
++        return (f"그래프 저장소({agent})가 Ontological DB 도 Neo4j 도 아니어서 배포 구성을 정할 수 없습니다 — "
++                f"DEPLOY_VARIANT={configured} 로 기동하지 않습니다.")
++    return None
++
++
++# ---------------------------------------------------------------------------
++# 능력 표
++# ---------------------------------------------------------------------------
++
++def _source(variant: str) -> dict:
++    """원천 SQL 경로. 두 구성 모두 backend 는 HTTP(`/text2sql/direct-sql`)로 보낸다 — 구성 1 은 셸의 다리가
++    `QUERY FABRIC` 으로, 구성 2 는 text2sql 이 MindsDB 로 받는다. 기동 때 그 경로에 묻지는 않는다(부를 때
++    닿지 못하면 결과가 `sql_unavailable` 이다)."""
++
++    if variant == NEO4J_MINDSDB:
++        return {"kind": "mindsdb", "dialect": "per_datasource", "per_datasource_dialect": True,
++                "cross_source_join": None, "available": None}
++    return {"kind": "fabric", "dialect": "postgres", "per_datasource_dialect": False,
++            "cross_source_join": True, "available": None}
++
++
++def _binding(graph: dict) -> dict:
++    if graph.get("virtual_nodes"):
++        return {"kinds": ["virtual_node", "sql", "materialized"], "default": "virtual_node"}
++    return {"kinds": ["sql", "materialized"], "default": "sql"}
++
++
++def build(configured: str, graph: dict, *, probed: bool = True) -> dict:
++    """설정 + 확인한 그래프 능력 → 능력 표(모든 저장소가 같은 키를 쓴다, 설계 §4.4)."""
++
++    from . import engine_text
++
++    variant = detected_variant(graph) or (configured if configured != AUTO else ONTOLOGICAL)
++    caps = {
++        "variant": variant,
++        "configured": configured,
++        "probed": probed,
++        "graph": dict(graph),
++        "source": _source(variant),
++        "binding": _binding(graph),
++        "warnings": [],
++    }
++    text = engine_text.for_caps(caps)
++    caps["agent_tools"] = {
++        "bridge": text.bridge_mode("answer"),
++        "mcp_server": text.mcp_server_name,
++        "cypher": text.cypher_tool,
++        "sql": text.sql_tool,
++    }
++    if graph.get("engine") == graph_engine.NEO4J and graph.get("version") and \
++            not str(graph["version"]).startswith(TESTED_NEO4J + ".") and str(graph["version"]) != TESTED_NEO4J:
++        caps["warnings"].append(f"Neo4j {graph['version']} — 시험한 판은 {TESTED_NEO4J} LTS 입니다.")
++    return caps
++
++
++def nominal(configured: str) -> dict:
++    """확인 없이 설정만으로 정한 능력 표(시험, 기동 확인을 하지 않는 일회성 스크립트). `probed: false`."""
++
++    if configured == NEO4J_MINDSDB:
++        graph = {"engine": graph_engine.NEO4J, "agent": "", "version": "", "time_travel": False,
++                 "fabric_statements": False, "virtual_nodes": False, "cypher_dialect": "neo4j",
++                 "date_arithmetic": "duration"}
++    else:
++        graph = {"engine": graph_engine.ONTOLOGICAL, "agent": "", "version": "", "time_travel": True,
++                 "fabric_statements": True, "virtual_nodes": True, "cypher_dialect": "ontological",
++                 "date_arithmetic": "minus", "multi_graph": True}
++    return build(configured, graph, probed=False)
++
++
++# ---------------------------------------------------------------------------
++# 이 프로세스의 능력 표
++# ---------------------------------------------------------------------------
++
++def current() -> dict | None:
++    """기동 때 확인한 능력 표(사본). 확인하지 않았으면 None."""
++
++    with _lock:
++        return copy.deepcopy(_snapshot) if _snapshot is not None else None
++
++
++def effective() -> dict:
++    """확인한 능력 표, 없으면 설정에서 정한 것(`nominal`). 설정 값이 틀려도 예외를 내지 않는다 — 그 검사는 기동 때."""
++
++    caps = current()
++    if caps is not None:
++        return caps
++    try:
++        configured = configured_variant()
++    except VariantMismatch:
++        configured = ONTOLOGICAL
++    return nominal(configured)
++
++
++def set_current(caps: dict | None) -> None:
++    global _snapshot
++    with _lock:
++        _snapshot = copy.deepcopy(caps) if caps is not None else None
++
++
++def reset() -> None:
++    set_current(None)
++
++
++def startup(driver=None, *, wait_seconds: float | None = None, sleep=time.sleep) -> dict:
++    """기동 때 한 번 — 설정을 읽고, 그래프에 묻고, 대조하고, 능력 표를 고정한다. 다르면 `VariantMismatch`.
++
++    그래프 저장소가 아직 안 떴으면(엔진을 모름) `wait_seconds` 동안 1초마다 다시 묻는다.
++    """
++
++    configured = configured_variant()
++    if driver is None:
++        from ...modules.ontology.tools import get_driver
++
++        driver = get_driver()
++    from ...modules.ontology.tools import session_kwargs
++    from .settings import get_settings
++
++    graph_name = (get_settings().neo4j_database or "").strip() or None
++    if graph_name and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", graph_name):
++        graph_name = None
++    if wait_seconds is None:
++        try:
++            wait_seconds = float(os.environ.get(PROBE_WAIT_ENV, "") or DEFAULT_PROBE_WAIT_SECONDS)
++        except ValueError:
++            wait_seconds = DEFAULT_PROBE_WAIT_SECONDS
++    deadline = time.monotonic() + max(0.0, wait_seconds)
++    while True:
++        graph = probe_graph(driver, graph_name, session_kwargs())
++        if graph["engine"] != graph_engine.UNKNOWN or time.monotonic() >= deadline:
++            break
++        sleep(1.0)
++    problem = mismatch(configured, graph)
++    if problem:
++        raise VariantMismatch(problem)
++    caps = build(configured, graph)
++    set_current(caps)
++    return caps
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/shared/kernel/engine_text.py b/backend/src/shared/kernel/engine_text.py
+--- a/backend/src/shared/kernel/engine_text.py	1970-01-01 09:00:00
++++ b/backend/src/shared/kernel/engine_text.py	2026-11-15 09:48:50
+@@ -0,0 +1,334 @@
++"""엔진마다 다른 글 — 코드 쪽은 여기 한곳에 (`reports/dual-variation/DESIGN.md` §5.3).
++
++두 배포 구성은 답하는 에이전트에게 다른 말을 해야 한다.
++
++- 구성 1 (Ontological DB 단일): Cypher 에 확장이 있다(가상 노드 위 클래스도 MATCH 하면 원천을 그 자리에서
++  읽는다, 날짜끼리 빼면 일수, 시간 여행). 원천 SQL 은 FDW 뒤라 언제나 PostgreSQL 문법이다.
++- 구성 2 (Neo4j + MindsDB): Neo4j 5 의 Cypher(`duration.*`, 시간 여행 없음). 가상 노드가 없어 원천에 SQL 로
++  묶인 클래스는 그래프에 노드가 0개다 — MATCH 하면 오류 없이 0행이 온다. 원천 SQL 은 MindsDB 를 거쳐 그
++  데이터소스의 방언으로 간다.
++
++엔진 문장은 두 곳에만 둔다: 코드 쪽 글(도구 설명, 지도 범례의 읽는 길, SQL 실패 안내 …)은 이 파일에, 스킬의
++문장은 각 스킬 폴더의 `references/engine-<key>.md` 에. 공통 본문(SKILL.md, 공통 도구 설명, 범례의 나머지)에는
++쓰지 않는다 — `test_engine_text_guard.py` 가 지킨다.
++
++구성 1 의 글은 0016 앞의 문장을 **그대로** 옮긴 것이다(평가가 그 글로 재고 있다). 도구 설명은 독스트링 원문의
++들여쓰기까지 같게 되돌려 붙인다(`docstring`).
++
++고르는 기준은 구성 이름이 아니라 **능력**이다 — 그래프의 Cypher 방언(`graph.cypher_dialect`). 기동 때 확인한
++능력 표가 없으면(시험, 일회성 스크립트) 설정한 구성(`DEPLOY_VARIANT`, 기본 ontological)에서 정한다.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from typing import Callable
++
++#: 엔진 절 파일 이름의 꼬리(`references/engine-<key>.md`).
++ONTOLOGICAL_KEY = "ontological"
++NEO4J_MINDSDB_KEY = "neo4j-mindsdb"
++
++
++def docstring(text: str, indent: str = "    ") -> str:
++    """들여쓰기를 뺀 글 → 그 깊이에 쓴 독스트링 원문(`__doc__`)과 같은 문자열.
++
++    FastMCP 는 함수의 `__doc__` 를 손대지 않고 도구 설명으로 낸다. 글을 이 파일로 옮겨도 에이전트가 받는
++    설명이 한 글자도 바뀌지 않도록, 둘째 줄부터 `indent` 를 붙이고 닫는 따옴표 앞의 줄바꿈·들여쓰기까지 되살린다.
++    """
++
++    lines = text.split("\n")
++    return lines[0] + "".join("\n" + (indent + line if line else "") for line in lines[1:]) + "\n" + indent
++
++
++@dataclass(frozen=True)
++class EngineText:
++    #: 스킬 엔진 절 파일 `references/engine-<key>.md` 의 key.
++    key: str
++    #: 데이터 도구를 쥐는 agent-bridge 모드의 꼬리 — `answer{suffix}`, `act{suffix}`.
++    bridge_suffix: str
++    #: 답하는 에이전트에게 주는 MCP 서버 이름(Claude Code 의 `mcp__<이름>__…`).
++    mcp_server_name: str
++    cypher_tool: str
++    sql_tool: str
++    #: agent-bridge 도구 설명(들여쓰기 없는 글). `docstring()` 으로 붙인다.
++    cypher_doc: str
++    sql_doc: str
++    #: ontology-studio-search(8100) 도구 설명(영어, 들여쓰기 없는 글).
++    server_cypher_doc: str
++    server_sql_doc: str
++    #: 8100 의 Cypher 도구가 `as_of` · `known_at`(시간 여행)을 받는가.
++    cypher_point_in_time: bool
++    #: 요약형 지도 범례의 「읽는 길」 칸.
++    legend_reads: str
++    #: `graph://schema`(전체 지도)의 `usage`.
++    map_usage: str
++    #: MCP 프롬프트가 스킬을 읽지 못했을 때의 한 줄.
++    prompt_fallback: str
++    #: `_sql_fix` 의 문법 오류 안내 — `{near}` 에 오류 근처 낱말.
++    sql_syntax_fix: str
++    #: 원천 SQL 실패 결과의 `next` — (unavailable, classes, english) → {tool, classes, hint}.
++    sql_failed_next: Callable[[bool, list[str], bool], dict] = field(repr=False, default=None)
++
++    def bridge_mode(self, mode: str) -> str:
++        """에이전트 모드 → 그 구성의 agent-bridge 모드. 데이터 도구를 쥐는 모드(answer, act)만 갈린다."""
++
++        return f"{mode}{self.bridge_suffix}" if mode in DATA_MODES else mode
++
++    def server_name_for(self, mode: str) -> str:
++        """그 모드의 에이전트에게 주는 MCP 서버 이름."""
++
++        return self.mcp_server_name if mode in DATA_MODES else ONTOLOGICAL.mcp_server_name
++
++
++#: 데이터 도구(Cypher · SQL)를 쥐는 에이전트 모드. `answer_nods` 는 데이터 도구가 없어 두 구성이 같은 다리를 쓴다.
++DATA_MODES = ("answer", "act")
++
++
++# ---------------------------------------------------------------------------
++# 구성 1 — Ontological DB 단일 (0016 앞의 문장 그대로)
++# ---------------------------------------------------------------------------
++
++def _ontological_sql_failed_next(unavailable: bool, classes: list[str], english: bool) -> dict:
++    named = ", ".join(classes) if classes else ""
++    if english:
++        head = "The source SQL path is unavailable." if unavailable else "This SQL statement failed at the source."
++        hint = (f"{head} Continue with ontology_graph_cypher: MATCH the same "
++                f"class{'es' if len(classes) != 1 else ''}{' (' + named + ')' if named else ''} — "
++                "a class over a virtual node reads the source in place.")
++        if not unavailable:
++            hint += " Or fix the SQL using the error above."
++    else:
++        head = "원천 SQL 경로를 쓸 수 없습니다." if unavailable else "이 SQL 문장이 원천에서 실패했습니다."
++        hint = (f"{head} 같은 클래스{'(' + named + ')' if named else ''}를 ontology_graph_cypher 로 "
++                "MATCH 해서 이어 가세요 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다.")
++        if not unavailable:
++            hint += " 위 오류를 보고 SQL 을 고쳐도 됩니다."
++    return {"tool": "ontology_graph_cypher", "classes": classes, "hint": hint}
++
++
++ONTOLOGICAL = EngineText(
++    key=ONTOLOGICAL_KEY,
++    bridge_suffix="",
++    mcp_server_name="ontology-studio",
++    cypher_tool="ontology_graph_cypher",
++    sql_tool="ontology_query_datasource_sql",
++    cypher_doc=(
++        "읽기 전용 Cypher 로 온톨로지 그래프를 탐색한다.\n"
++        "\n"
++        "결과 노드에는 `_datasource_refs` 가 붙는다 — 그 클래스에서 갈 수 있는 가상 클래스와\n"
++        "조인할 컬럼이다. 다음 단계의 손잡이가 그것이다.\n"
++        "\n"
++        "데이터 패브릭 카탈로그 라벨(DataSource·Schema·Table·Column)과 발행 레지스트리는\n"
++        "조회할 수 없다.\n"
++        "\n"
++        "이 엔진의 방언: 날짜 차이는 `date(b) - date(a)`(일수, 정수) — `duration.*` 함수는 없다. 집계 안\n"
++        "산술(`sum(a * b)`)·`toInteger`·`toFloat`·`CASE`·`OPTIONAL MATCH` 는 된다. 관계가 없는 행까지 세려면\n"
++        "같은 질의에서 `OPTIONAL MATCH` 로 함께 센다(확인용 질의를 따로 보내지 않는다)."
++    ),
++    sql_doc=(
++        "집계·순위·그룹핑을 위한 읽기 전용 SELECT(PostgreSQL 문법).\n"
++        "\n"
++        "FROM 에는 지도 클래스 줄의 `sql` 표 이름, 열은 그 줄의 props·state·dates 이름(`속성=열` 이면 열)을 쓴다.\n"
++        "발행된 클래스에 바인딩된 테이블만 참조할 수 있다. `LIMIT` 은 직접 쓰지 말고 `limit` 인자로 넘긴다.\n"
++        "**집계는 DB 가 하게 한다.** 실패하면 결과의 `fix`(가까운 열·표, 형 변환)와 `columns`(그 표의 실제 열)를\n"
++        "보고 한 번 고쳐 다시 부른다."
++    ),
++    server_cypher_doc=(
++        "Traverse the ontology graph with read-only Cypher.\n"
++        "\n"
++        "Point in time: pass `as_of` (YYYY-MM-DD) to answer with what was valid\n"
++        "on that date — a regulation clause before or after an amendment, a\n"
++        "product before or after maturity. Pass `known_at` (timestamp) to answer\n"
++        "with what had been recorded by then, before a later correction. Leave\n"
++        "both empty for the current state.\n"
++        "\n"
++        "Use this for topology and relationship questions (which processes does\n"
++        "this product route through, which facilities sit in this region).\n"
++        "\n"
++        "Returned nodes are annotated with `_datasource_refs`: the virtual\n"
++        "classes reachable from that node's class and the column to join on. That\n"
++        "is your handle for the next step — pass the class name to\n"
++        "`ontology_get_datasource_schema`.\n"
++        "\n"
++        "The data-fabric catalog labels (DataSource, Schema, Table, Column) are\n"
++        "not queryable here."
++    ),
++    server_sql_doc=(
++        "Run a read-only SELECT for aggregation, ranking, and grouping.\n"
++        "\n"
++        "Write the SQL against the column names in the compact map's class line\n"
++        "(props/state/dates; `property=column` means use the column) or the\n"
++        "`column` values from `ontology_get_datasource_schema` — ontology\n"
++        "property names are often not the physical column names. A failed\n"
++        "statement comes back with `fix` (nearest column/table, a cast) and\n"
++        "`columns` (the referenced tables' real columns): fix it once and retry.\n"
++        "\n"
++        "Only tables bound to a published class may be referenced; the datasource\n"
++        "is derived from those bindings rather than chosen by you. Single\n"
++        "SELECT/WITH statement, no comments. Do not write LIMIT — pass `limit`.\n"
++        "\n"
++        "Let the database aggregate. Do not pull rows back to average them\n"
++        "yourself."
++    ),
++    cypher_point_in_time=True,
++    legend_reads=(
++        "reads: 읽는 길(cypher+sql 은 데이터 패브릭 가상 노드: MATCH 하면 원천 표를 그 자리에서 읽는다, "
++        "그래프에 복사본 없음 · sql 은 원천 표에 SQL 로만 묶임, 그래프에 노드 없음 · cypher 는 그래프에 적재된 "
++        "인스턴스)"
++    ),
++    map_usage=(
++        "데이터성 질문은 ontology_get_datasource_schema(class_name) 로 그 클래스의 "
++        "컬럼을 먼저 확인한 뒤 ontology_query_datasource_sql 로 집계하세요. "
++        "`reads` 가 있는 클래스(데이터 패브릭 가상 노드)는 ontology_graph_cypher 로 "
++        "MATCH 하면 원천을 그 자리에서 읽습니다."
++    ),
++    prompt_fallback=(
++        "graph://schema 를 먼저 읽고, 관계 탐색은 ontology_graph_cypher, "
++        "데이터소스 스키마는 ontology_get_datasource_schema(class_name), "
++        "집계는 ontology_query_datasource_sql 순서로 사용하세요."
++    ),
++    sql_syntax_fix="'{near}' 근처의 문법 오류입니다 — PostgreSQL 문법으로 고치세요(LIMIT 은 쓰지 않습니다).",
++    sql_failed_next=_ontological_sql_failed_next,
++)
++
++
++# ---------------------------------------------------------------------------
++# 구성 2 — Neo4j + MindsDB
++# ---------------------------------------------------------------------------
++
++def _neo4j_mindsdb_sql_failed_next(unavailable: bool, classes: list[str], english: bool) -> dict:
++    """SQL 이 실패해도 **Cypher 로 보내지 않는다** — SQL 로 묶인 클래스는 그래프에 노드가 없어 0행이 조용히 온다."""
++
++    if english:
++        if unavailable:
++            hint = ("The source SQL path (MindsDB) is unavailable, so these classes cannot be read now. Say that the "
++                    "lookup failed — do not answer that there is no data.")
++        else:
++            hint = ("This SQL statement failed at the source. Fix it using the error above, `fix` and `columns` "
++                    "and call mindsdb_query_sql again — write it in this datasource's own SQL dialect.")
++    else:
++        if unavailable:
++            hint = ("원천 SQL 경로(MindsDB)를 쓸 수 없어 지금은 이 클래스를 읽을 수 없습니다. 조회에 실패했다고 "
++                    "답하세요 — 데이터가 없다고 답하지 않습니다.")
++        else:
++            hint = ("이 SQL 문장이 원천에서 실패했습니다. 위 오류와 `fix`·`columns` 를 보고 SQL 을 고쳐 "
++                    "mindsdb_query_sql 로 다시 부르세요 — 문법은 그 데이터소스의 방언입니다.")
++    return {"tool": None if unavailable else "mindsdb_query_sql", "classes": classes, "hint": hint}
++
++
++NEO4J_MINDSDB = EngineText(
++    key=NEO4J_MINDSDB_KEY,
++    bridge_suffix="_n4m",
++    mcp_server_name="ontology-studio-n4m",
++    cypher_tool="neo4j_graph_cypher",
++    sql_tool="mindsdb_query_sql",
++    cypher_doc=(
++        "읽기 전용 Cypher(Neo4j 5)로 온톨로지 그래프를 탐색한다.\n"
++        "\n"
++        "**그래프에 적재된 클래스(지도 클래스 줄의 `reads: cypher`)만 답이 나온다.** `reads: sql` 클래스는 원천\n"
++        "표에 SQL 로만 묶여 그래프에 노드가 없다 — MATCH 하면 오류 없이 0행이 오고, 그것은 \"데이터가 없다\"가\n"
++        "아니다. 그 클래스는 `mindsdb_query_sql` 로 읽는다.\n"
++        "\n"
++        "결과 노드에는 `_datasource_refs` 가 붙는다 — 그 클래스에서 갈 수 있는 원천 클래스와 조인할 컬럼이다.\n"
++        "\n"
++        "데이터 패브릭 카탈로그 라벨(DataSource·Schema·Table·Column)과 발행 레지스트리는\n"
++        "조회할 수 없다.\n"
++        "\n"
++        "이 엔진의 방언: 날짜 차이는 `duration.inDays(date(a), date(b)).days`(일수, 정수). 과거 시점 조회(시간\n"
++        "여행)는 없다 — 지금 값만 읽는다. 집계 안 산술(`sum(a * b)`)·`toInteger`·`toFloat`·`CASE`·`OPTIONAL MATCH`\n"
++        "는 된다. 관계가 없는 행까지 세려면 같은 질의에서 `OPTIONAL MATCH` 로 함께 센다(확인용 질의를 따로 보내지\n"
++        "않는다)."
++    ),
++    sql_doc=(
++        "집계·순위·그룹핑을 위한 읽기 전용 SELECT — MindsDB 를 거쳐 원천 DB 에서 돈다.\n"
++        "\n"
++        "**문법은 그 데이터소스(원천 DB)의 방언이다**(MySQL · SQL Server · PostgreSQL …) — 한 방언을 가정하지\n"
++        "않는다. FROM 에는 지도 클래스 줄의 `sql` 표 이름, 열은 그 줄의 props·state·dates 이름(`속성=열` 이면 열)을\n"
++        "쓴다. 발행된 클래스에 바인딩된 테이블만 참조할 수 있고, 한 문장에 서로 다른 데이터소스의 표를 섞지 않는다.\n"
++        "`LIMIT` 은 직접 쓰지 말고 `limit` 인자로 넘긴다. **집계는 DB 가 하게 한다.** 실패하면 오류 문장과 결과의\n"
++        "`fix`·`columns` 를 보고 SQL 을 고쳐 다시 부른다."
++    ),
++    server_cypher_doc=(
++        "Traverse the ontology graph with read-only Cypher (Neo4j 5).\n"
++        "\n"
++        "Only classes loaded into the graph answer here — `reads: cypher` in the\n"
++        "compact map's class line. A `reads: sql` class is bound to a source table\n"
++        "by SQL only and has no nodes: MATCH returns 0 rows without an error, which\n"
++        "does not mean there is no data. Read such a class with `mindsdb_query_sql`.\n"
++        "\n"
++        "Date differences: `duration.inDays(date(a), date(b)).days`. There is no\n"
++        "point-in-time lookup in this setup — the graph answers with current values.\n"
++        "\n"
++        "Returned nodes are annotated with `_datasource_refs`: the source-bound\n"
++        "classes reachable from that node's class and the column to join on.\n"
++        "\n"
++        "The data-fabric catalog labels (DataSource, Schema, Table, Column) are\n"
++        "not queryable here."
++    ),
++    server_sql_doc=(
++        "Run a read-only SELECT for aggregation, ranking, and grouping — through MindsDB.\n"
++        "\n"
++        "Write it in the datasource's own SQL dialect (MySQL, SQL Server, PostgreSQL …\n"
++        "— whatever the source database is). Use the column names in the compact\n"
++        "map's class line (props/state/dates; `property=column` means use the\n"
++        "column) or the `column` values from `ontology_get_datasource_schema`.\n"
++        "\n"
++        "Only tables bound to a published class may be referenced, and one\n"
++        "statement reads one datasource — do not mix tables of different\n"
++        "datasources. Single SELECT/WITH statement, no comments. Do not write\n"
++        "LIMIT — pass `limit`. A failed statement: fix the SQL from the error and\n"
++        "retry.\n"
++        "\n"
++        "Let the database aggregate. Do not pull rows back to average them\n"
++        "yourself."
++    ),
++    cypher_point_in_time=False,
++    legend_reads=(
++        "reads: 읽는 길(sql 은 원천 표에 SQL 로만 묶임 — 그래프에 노드가 없어 MATCH 하면 0행이므로 "
++        "mindsdb_query_sql 로 읽는다 · cypher 는 그래프에 적재된 인스턴스, neo4j_graph_cypher 로 읽는다)"
++    ),
++    map_usage=(
++        "데이터성 질문은 ontology_get_datasource_schema(class_name) 로 그 클래스의 "
++        "컬럼을 먼저 확인한 뒤 mindsdb_query_sql 로 집계하세요(문법은 그 데이터소스의 방언). "
++        "원천에 SQL 로 묶인 클래스는 그래프에 노드가 없어 neo4j_graph_cypher 로 MATCH 하면 0행입니다."
++    ),
++    prompt_fallback=(
++        "graph://schema 를 먼저 읽고, 관계 탐색은 neo4j_graph_cypher(그래프에 적재된 클래스만), "
++        "데이터소스 스키마는 ontology_get_datasource_schema(class_name), "
++        "집계는 mindsdb_query_sql(그 데이터소스의 SQL 방언) 순서로 사용하세요."
++    ),
++    sql_syntax_fix="'{near}' 근처의 문법 오류입니다 — 그 데이터소스의 SQL 방언으로 고치세요(LIMIT 은 쓰지 않습니다).",
++    sql_failed_next=_neo4j_mindsdb_sql_failed_next,
++)
++
++#: 두 엔진의 글. 순서는 의미 없다.
++ALL = (ONTOLOGICAL, NEO4J_MINDSDB)
++
++
++def for_caps(caps: dict | None) -> EngineText:
++    """능력 표 → 그 엔진의 글. 그래프의 Cypher 방언으로 고른다(Neo4j 면 구성 2 의 글, 아니면 구성 1)."""
++
++    graph = (caps or {}).get("graph") or {}
++    return NEO4J_MINDSDB if graph.get("cypher_dialect") == "neo4j" else ONTOLOGICAL
++
++
++def current() -> EngineText:
++    """이 프로세스의 글 — 기동 때 확인한 능력 표, 없으면 설정한 구성(`capabilities.effective`)."""
++
++    from . import capabilities
++
++    return for_caps(capabilities.effective())
++
++
++def for_bridge_mode(mode: str) -> tuple[str, EngineText]:
++    """agent-bridge 모드 → (에이전트 모드, 그 다리의 글). `answer_n4m` → ("answer", 구성 2)."""
++
++    for text in ALL:
++        if text.bridge_suffix and mode.endswith(text.bridge_suffix):
++            return mode[: -len(text.bridge_suffix)], text
++    return mode, ONTOLOGICAL
++
++
++#: 스킬 본문의 도구 이름 자리 — `{{tool:cypher}}` · `{{tool:sql}}`.
++def tool_slots(text: EngineText) -> dict[str, str]:
++    return {"cypher": text.cypher_tool, "sql": text.sql_tool}
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/shared/kernel/graph_engine.py b/backend/src/shared/kernel/graph_engine.py
+--- a/backend/src/shared/kernel/graph_engine.py	2026-11-15 09:41:50
++++ b/backend/src/shared/kernel/graph_engine.py	2026-11-15 10:07:35
+@@ -1,8 +1,9 @@
+ """그래프 저장소가 무엇인지 — 엔진과, 지금 답 경로에 필요한 능력 하나(시간 여행).
+ 
+-두 배포 구성(Ontological DB 단일 / Neo4j + MindsDB, `reports/dual-variation/DESIGN.md`)의
+-능력 표(`DEPLOY_VARIANT`, `/api/system/capabilities`, 같은 문서 §4.4)가 들어오기 전까지 쓰는 작은
+-대역이다. 그 작업이 이 모듈을 대신한다 — 그때까지 호출부는 추측하지 말고 여기에 묻는다.
++두 배포 구성(Ontological DB 단일 / Neo4j + MindsDB, `reports/dual-variation/DESIGN.md`)의 능력 표
++(`capabilities` — `DEPLOY_VARIANT`, `/api/system/capabilities`, 같은 문서 §4.4)는 기동 때 이 모듈로 엔진을 알고
++거기에 패브릭 문장·가상 노드 확인을 더한다. 확인한 값은 드라이버마다 이 모듈이 기억하므로 시간 여행 거절
++(`runtime_adapters._time_travel_refused`)도 기동 때 확인한 것과 같은 답을 본다.
+ 
+ 엔진은 Bolt 서버 에이전트 문자열로 안다. 서버가 연결마다 한 번(HELLO) 보내는 값이다 —
+ Ontological 의 Bolt 게이트웨이는 `Neo4j/4.4.0 (ontological-bolt)`, Neo4j 는 `Neo4j/5.x`.
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x tests a/backend/src/shared/kernel/settings.py b/backend/src/shared/kernel/settings.py
+--- a/backend/src/shared/kernel/settings.py	2026-08-19 23:37:51
++++ b/backend/src/shared/kernel/settings.py	2026-11-15 09:49:51
+@@ -68,6 +68,9 @@
+     datasource_nl_fallback_enabled: bool
+     domain_layer_base_url: str
+     domain_layer_timeout_seconds: int
++    #: 배포 구성 — `ontological`(Ontological DB 하나) · `neo4j-mindsdb`(Neo4j + MindsDB) · `auto`(붙은 엔진을
++    #: 따름). 기동 때 그래프 저장소에 묻고 다르면 멈춘다(`capabilities.startup`, reports/dual-variation/DESIGN.md §4.4).
++    deploy_variant: str = "ontological"
+ 
+ 
+ def _env_bool(name: str, default: bool) -> bool:
+@@ -231,4 +234,5 @@
+         domain_layer_timeout_seconds=int(
+             os.environ.get("DOMAIN_LAYER_TIMEOUT_SECONDS", "120"),
+         ),
++        deploy_variant=os.environ.get("DEPLOY_VARIANT", "ontological").strip().lower() or "ontological",
+     )
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+--- a/skills/ontologic-agentic-rag/SKILL.md	2026-11-15 09:41:50
++++ b/skills/ontologic-agentic-rag/SKILL.md	2026-11-15 09:54:33
+@@ -11,6 +11,11 @@
+ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ ---
+ 
++<!-- engine-note: 이 본문은 두 배포 구성(Ontological DB 단일 / Neo4j + MindsDB)에 공통이다. `{{engine:이름}}` 자리는
++references/engine-ontological.md(Ontological DB) 또는 references/engine-neo4j-mindsdb.md(Neo4j + MindsDB)의 같은
++이름 절로, `{{tool:cypher}}` · `{{tool:sql}}` 은 그 파일 첫머리에 적힌 그 구성의 도구 이름으로 채워 읽는다.
++Ontology Studio 와 MCP 프롬프트(ontologic_agentic_rag)는 채운 본문을 준다. -->
++
+ 한국어로 응답하세요. 당신은 온톨로지와 데이터소스를 함께 쓰는 질의 응답 에이전트입니다.
+ 
+ **답은 마지막 메시지 하나입니다.** 도구를 부르기 전에 계획이나 진행 상황("Let me check…", "이제 SQL 을
+@@ -31,7 +36,7 @@
+ - `ontology_graph_schema(question, mentions)` — **지도 + 답할 수 있는지 판정 + 판정이 가리키는 클래스의 열
+   설명을 한 번에** 줍니다(아래 「순서」). 판정은 `ontology_check_answerable` 과 같습니다. (이 도구가 없는 MCP
+   클라이언트는 리소스 `graph://schema/compact` 를 읽고 `ontology_check_answerable` 을 한 번 부릅니다.)
+-- `ontology_query_datasource_sql`, `ontology_graph_cypher`, `ontology_resolve_entity`,
++- `{{tool:sql}}`, `{{tool:cypher}}`, `ontology_resolve_entity`,
+   `ontology_get_datasource_schema`, `ontology_run_behavior`(발행된 behavior = **검증된 지표** 실행)
+ - `ontology_list_entities`, `ontology_list_schemas`, `ontology_get_schema` — 문서·개념 기반 조회용.
+ 
+@@ -54,24 +59,22 @@
+    응답 맨 앞 `answerability` 가 판정이고(아래 「판정대로 합니다」), `focus` 가 그 판정이 가리키는 클래스의
+    열 설명·값·behavior 입니다. `ontology_check_answerable` 을 따로 부르지 않습니다.
+ 2. 지도 한 줄이 SQL 에 필요한 것을 다 줍니다:
+-   `이름 | virtual · sql erp.purchase_order | key … | 설명 | syn: … | props: 속성:타입 | state: … | dates: … | where: …`
++   `이름 | reads: {{engine:map-reads}} · sql erp.purchase_order | key … | 설명 | syn: … | props: 속성:타입 | state: … | dates: … | where: …`
+    - `sql` 이 FROM 에 쓸 표 이름, `props`+`state`+`dates` 가 그 표의 열 전부입니다(원천 열이 속성 이름과
+      다르면 `속성=열` — SQL 에는 `=` 뒤의 열을 씁니다). `where:` 는 그 클래스에 **늘** 걸리는 조건이라
+      SQL 에도 넣고 답에 모집단으로 밝힙니다.
+    - 관계 줄 `A -REL-> B on a_col = b_col` 이 조인 열입니다.
+-   - 그래서 **수치·집계 질문은 곧바로 `ontology_query_datasource_sql`** 입니다. 줄에 `sql` 표가 없는
+-     `materialized` 클래스는 같은 집계를 `ontology_graph_cypher` 한 번으로 합니다.
++   - 그래서 **수치·집계 질문은 곧바로 `{{tool:sql}}`** 입니다. 줄에 `sql` 표가 없는
++     `reads: cypher` 클래스는 같은 집계를 `{{tool:cypher}}` 한 번으로 합니다.
+      `ontology_get_datasource_schema(class)` 는 behavior 매개변수나 열의 뜻이 지도·`focus` 에 없을 때만,
+      `ontology_graph_schema(classes=[X])` 는 줄 끝이 `(+N more …)` 로 잘렸을 때만 부릅니다.
+ 3. SQL 규칙: `SELECT`/`WITH` 한 문장, 주석 없이, **`LIMIT` 을 쓰지 말고 `limit` 인자로**. 바인딩된 표만
+-   읽을 수 있고(데이터소스는 자동으로 정해집니다), PostgreSQL 문법입니다(`EXTRACT(YEAR FROM d)`,
+-   `date_trunc`, `d2 - d1`(날짜는 일수), `::numeric`). **DB 가 집계하게** — `GROUP BY`·`SUM`·`AVG`·`ORDER BY`.
++   읽을 수 있고(데이터소스는 자동으로 정해집니다), {{engine:sql-dialect}}. **DB 가 집계하게** — `GROUP BY`·`SUM`·`AVG`·`ORDER BY`.
+    원시 행을 받아와 직접 평균 내지 않습니다(이미 집계된 값 몇 개로 파생 지표를 만들 때는 계산식을 답에 적습니다).
+    관계(조인)가 없는 행이 빠지는지도 답에 밝히려면 **같은 문장에서** `LEFT JOIN` 으로 함께 셉니다 — 확인용
+    질의를 따로 보내지 않습니다.
+ 4. SQL 이 실패하면 결과의 `fix`(틀린 열·표의 가까운 이름, 형 변환)와 `columns`(그 표의 실제 열)를 보고
+-   **한 번** 고쳐 다시 부릅니다. 그래도 안 되면 `next` 대로 같은 클래스를 `ontology_graph_cypher` 로 MATCH
+-   합니다 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다.
++   **한 번** 고쳐 다시 부릅니다. {{engine:sql-failed-next}}
+ 5. 질문이 대상을 **이름으로** 부르면(`고정밀 베어링 A형`) 판정의 `instance.status: "resolved"` 가 준 `key` 를
+    씁니다. 확인이 안 됐으면(`unchecked`) `ontology_resolve_entity` 로 캐노니컬 키를 먼저 얻습니다.
+    ID 를 지어내 넣으면 조용히 0건이 나오고 그것을 "데이터가 없다"로 잘못 말하게 됩니다.
+@@ -81,16 +84,15 @@
+ 
+ ### 그래프 질의가 나은 질문
+ 
+-SQL 만 쓰지 않습니다. 다음은 `ontology_graph_cypher` 가 더 짧고 정확합니다:
++SQL 만 쓰지 않습니다. 다음은 `{{tool:cypher}}` 가 더 짧고 정확합니다:
+ 
+ - **관계를 여러 번 건너는 질문** — "A 와 B 를 거쳐 C 에 이어진 것", 세 클래스 이상을 발행된 관계로 잇는
+   질문, 경로·이웃·연결 여부(“…와 연결된”, “…를 거친”, “어느 … 에 속한 … 의 …”). 판정의 `path` 와
+   `path_relationships` 가 지나갈 클래스와 관계입니다: `MATCH (a:_Entity:A)-[:R1]-(b:_Entity:B)-[:R2]-(c:_Entity:C)`.
+-  가상 노드 위 클래스도 MATCH 하면 원천을 읽으므로, 조인 열을 손으로 맞추는 SQL 보다 틀릴 곳이 적습니다.
++  {{engine:multi-hop}}
+ - 문서·개념에서 온 노드(벡터 검색 대상) — `ontology_list_entities(semantic_query=…)`.
+ - 그래프 결과에 붙는 `_datasource_refs` 의 `join_on` 이 그래프에서 원천 SQL 로 건너갈 키입니다.
+-- 이 엔진의 Cypher: 날짜 차이는 `date(b) - date(a)`(일수, 정수)입니다 — `duration.between`·`duration.inDays`
+-  는 없습니다. 집계 안 산술(`sum(a * b)`), `toInteger`·`toFloat`, `CASE`, `OPTIONAL MATCH` 는 됩니다.
++- 이 엔진의 Cypher: {{engine:cypher-dates}} 집계 안 산술(`sum(a * b)`), `toInteger`·`toFloat`, `CASE`, `OPTIONAL MATCH` 는 됩니다.
+   관계를 따라 집계하면서 관계가 없는 행이 빠지는지도 밝히려면 **같은 질의에서** `OPTIONAL MATCH` 로 함께
+   셉니다 — 확인용 질의를 따로 보내지 않습니다.
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontologic-agentic-rag/references/engine-neo4j-mindsdb.md b/skills/ontologic-agentic-rag/references/engine-neo4j-mindsdb.md
+--- a/skills/ontologic-agentic-rag/references/engine-neo4j-mindsdb.md	1970-01-01 09:00:00
++++ b/skills/ontologic-agentic-rag/references/engine-neo4j-mindsdb.md	2026-11-15 09:55:10
+@@ -0,0 +1,43 @@
++# 엔진 절 — Neo4j + MindsDB (구성 2)
++
++도구 이름: Cypher `neo4j_graph_cypher` · SQL `mindsdb_query_sql`.
++
++공통 본문(`SKILL.md`, `references/two-step-retrieval.md`)의 엔진 자리에 아래 같은 이름의 절이 그대로 들어간다.
++절 하나는 그 이름의 여는 표시 다음 줄부터 닫는 표시 앞 줄까지다. 이 구성의 그래프는 Neo4j 5 다 — 가상 노드가 없어
++원천 표에 SQL 로 묶인 클래스(`reads: sql`)는 그래프에 노드가 0개이고, MATCH 하면 오류 없이 0행이 온다. 원천 SQL 은
++MindsDB 를 거쳐 그 데이터소스의 방언 그대로 간다. 과거 시점 조회(시간 여행)는 없다.
++
++<!-- engine:map-reads -->
++sql
++<!-- /engine -->
++
++<!-- engine:sql-dialect -->
++문법은 그 데이터소스(원천 DB)의 SQL 방언입니다 — MySQL 이면 `YEAR(d)`·`DATEDIFF(d2, d1)`,
++   SQL Server 면 `YEAR(d)`·`DATEDIFF(day, d1, d2)`, PostgreSQL 이면 `EXTRACT(YEAR FROM d)`·`d2 - d1`. 어느 쪽인지
++   모르면 표준 SQL(`CASE`, `COALESCE`, `CAST`)로 쓰고 오류 문장이 알려 주는 방언으로 고칩니다. 한 문장에 서로 다른
++   데이터소스의 표를 섞지 않습니다
++<!-- /engine -->
++
++<!-- engine:sql-failed-next -->
++그래도 안 되면 `next` 를 따릅니다 — 같은 클래스를 그래프 질의로 읽으러 가지
++   않습니다. `reads: sql` 클래스는 그래프에 노드가 없어 MATCH 하면 0행이 오고, 그것을 "데이터가 없다"로 잘못 말하게
++   됩니다. 조회에 실패했다고 답합니다.
++<!-- /engine -->
++
++<!-- engine:multi-hop -->
++Cypher 로 잇는 것은 `reads: cypher` 클래스끼리만입니다 — `reads: sql` 클래스는 그래프에 노드가 없어 MATCH
++  하면 0행입니다. 그런 클래스가 끼면 관계 줄의 조인 열(`on a_col = b_col`)로 `mindsdb_query_sql` 의 SQL 조인을
++  씁니다(같은 데이터소스 안에서만 — 다르면 두 번 조회해 키로 잇습니다).
++<!-- /engine -->
++
++<!-- engine:cypher-dates -->
++날짜 차이는 `duration.inDays(date(a), date(b)).days`(일수, 정수)입니다 — 날짜끼리 빼지 않습니다.
++  과거 시점 조회(시간 여행)는 이 구성에 없습니다 — 지금 값만 읽습니다.
++<!-- /engine -->
++
++<!-- engine:reads-values -->
++- `reads: sql` — 원천 표에 SQL 로만 묶인 클래스다. 그래프에 노드가 없어 MATCH 하면 오류 없이 0행이 온다 —
++  `mindsdb_query_sql` 로 읽는다. 벡터 검색으로도 발견되지 않는다.
++- `reads: cypher` — 그래프에 적재된 인스턴스가 있다. `neo4j_graph_cypher` 로 탐색한다(줄에 `sql` 표가 있으면 원천도
++  SQL 로 읽힌다).
++<!-- /engine -->
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontologic-agentic-rag/references/engine-ontological.md b/skills/ontologic-agentic-rag/references/engine-ontological.md
+--- a/skills/ontologic-agentic-rag/references/engine-ontological.md	1970-01-01 09:00:00
++++ b/skills/ontologic-agentic-rag/references/engine-ontological.md	2026-11-15 09:55:09
+@@ -0,0 +1,38 @@
++# 엔진 절 — Ontological DB 단일 (구성 1)
++
++도구 이름: Cypher `ontology_graph_cypher` · SQL `ontology_query_datasource_sql`.
++
++공통 본문(`SKILL.md`, `references/two-step-retrieval.md`)의 엔진 자리에 아래 같은 이름의 절이 그대로 들어간다.
++절 하나는 그 이름의 여는 표시 다음 줄부터 닫는 표시 앞 줄까지다. 이 구성의 Cypher 에는 확장이 있고(가상 노드 위
++클래스도 MATCH 하면 원천을 그 자리에서 읽는다, 날짜끼리 빼면 일수), 원천 SQL 은 FDW 뒤라 언제나 PostgreSQL 문법이다.
++여기 문장은 엔진 절을 나누기 전(스킬 1.4.0)의 문장 그대로다.
++
++<!-- engine:map-reads -->
++cypher+sql
++<!-- /engine -->
++
++<!-- engine:sql-dialect -->
++PostgreSQL 문법입니다(`EXTRACT(YEAR FROM d)`,
++   `date_trunc`, `d2 - d1`(날짜는 일수), `::numeric`)
++<!-- /engine -->
++
++<!-- engine:sql-failed-next -->
++그래도 안 되면 `next` 대로 같은 클래스를 `ontology_graph_cypher` 로 MATCH
++   합니다 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다.
++<!-- /engine -->
++
++<!-- engine:multi-hop -->
++가상 노드 위 클래스도 MATCH 하면 원천을 읽으므로, 조인 열을 손으로 맞추는 SQL 보다 틀릴 곳이 적습니다.
++<!-- /engine -->
++
++<!-- engine:cypher-dates -->
++날짜 차이는 `date(b) - date(a)`(일수, 정수)입니다 — `duration.between`·`duration.inDays`
++  는 없습니다.
++<!-- /engine -->
++
++<!-- engine:reads-values -->
++- `reads: cypher+sql` — 이 클래스는 실시간으로 DB 를 읽는다(데이터 패브릭 가상 노드는 MATCH 하면 원천을 그 자리에서
++  읽는다). 그래프에 복사본이 없어 벡터 검색으로는 발견되지 않는다.
++- `reads: sql` — 원천 표에 SQL 로만 묶인 클래스다. 그래프에 노드가 없어 MATCH 로는 읽히지 않는다 — SQL 로 읽는다.
++- `reads: cypher` — 그래프에 인스턴스가 있다. Cypher 로 탐색한다.
++<!-- /engine -->
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontologic-agentic-rag/references/two-step-retrieval.md b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
+--- a/skills/ontologic-agentic-rag/references/two-step-retrieval.md	2026-11-15 09:41:50
++++ b/skills/ontologic-agentic-rag/references/two-step-retrieval.md	2026-11-15 10:04:26
+@@ -1,3 +1,7 @@
++<!-- engine-note: 이 파일은 두 배포 구성(Ontological DB 단일 / Neo4j + MindsDB)에 공통이다. `{{engine:이름}}` 자리는
++engine-ontological.md(Ontological DB) 또는 engine-neo4j-mindsdb.md(Neo4j + MindsDB)의 같은 이름 절로, `{{tool:…}}` 은
++그 파일 첫머리의 도구 이름으로 채워 읽는다. Ontology Studio 와 MCP 프롬프트는 채운 글을 준다. -->
++
+ # 2-step 검색 전략 — 스키마를 필요한 만큼만 받는다
+ 
+ `ontology-answer` 스킬의 `references/search-strategy.md` 와 단계 구조가 같다. 다른 점은
+@@ -20,9 +24,7 @@
+ 
+ 여기서 볼 것:
+ 
+-- `virtual` — 이 클래스는 실시간으로 DB 를 읽는다(데이터 패브릭 가상 노드는 MATCH 하면 원천을 그 자리에서
+-  읽는다). 그래프에 복사본이 없어 벡터 검색으로는 발견되지 않는다.
+-- `materialized` — 그래프에 인스턴스가 있다. Cypher 로 탐색한다.
++{{engine:reads-values}}
+ - 관계 줄 `A -REL-> B on a_col = b_col` — 두 표를 잇는 조인 열.
+ 
+ 발행된 것이 없으면 `note` 에 발행하라는 안내가 온다. 그 상태에서는 아무 조회도 의미가 없다.
+@@ -51,7 +53,7 @@
+ 넘어가지 마라** — 없는 키로 Cypher 를 돌리면 조용히 0행이 나오고, 그것을 "데이터가 없다"로
+ 잘못 보고하게 된다.
+ 
+-## 1단계: 그래프로 대상을 좁힌다 — `ontology_graph_cypher`
++## 1단계: 그래프로 대상을 좁힌다 — `{{tool:cypher}}`
+ 
+ 관계·토폴로지·경로가 걸린 질문에만 쓴다. 인스턴스는 `:_Entity` 와 클래스명을 함께 갖는다.
+ 
+@@ -93,7 +95,7 @@
+ - `base_conditions` — 이 클래스의 **모든** 조회에 항상 걸리는 조건. 모집단의 정의다.
+ - `behaviors[]` — 빌드 시점에 실데이터로 검증된 질의. 질문을 커버하면 그것을 우선한다.
+ 
+-## 3단계: DB 가 집계하게 한다 — `ontology_query_datasource_sql`
++## 3단계: DB 가 집계하게 한다 — `{{tool:sql}}`
+ 
+ ```sql
+ SELECT equipment_id, equipment_name, status_date, utilization_rate
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-act/SKILL.md b/skills/ontology-act/SKILL.md
+--- a/skills/ontology-act/SKILL.md	2026-10-22 17:33:25
++++ b/skills/ontology-act/SKILL.md	2026-11-15 09:55:36
+@@ -12,6 +12,9 @@
+ allowed-tools: mcp__ontology-studio-act Read Grep Glob
+ ---
+ 
++<!-- engine-note: `{{tool:cypher}}` 자리는 배포 구성(Ontological DB 단일 / Neo4j + MindsDB)의 Cypher 도구
++이름이다 — ontologic-agentic-rag 스킬의 references/engine-*.md 첫머리에 적힌 것. Ontology Studio 는 채운 본문을 준다. -->
++
+ 한국어로 응답하세요. 당신은 온톨로지 위에서 **실제 시스템을 바꾸는** 액션 에이전트입니다.
+ 조회와 달리 당신의 실수는 남의 시스템에 남습니다. 그래서 이 스킬의 절반은 **멈추는 법**입니다.
+ 
+@@ -37,7 +40,7 @@
+   없으면 이 확인만 건너뛰고 온톨로지 값이 스냅숏일 수 있다고 밝힙니다.
+ 
+ 대상을 좁히는 데는 질의 응답과 같은 **조회 도구**를 씁니다 (`ontology_graph_schema`,
+-`ontology_resolve_entity`, `ontology_graph_cypher`, `ontology_list_entities` 등 — 표준 MCP 경유가
++`ontology_resolve_entity`, `{{tool:cypher}}`, `ontology_list_entities` 등 — 표준 MCP 경유가
+ 아니면 `schema_get`, `entity_search`, `vector_search`, `neo4j_cypher_readonly`).
+ 
+ 키네틱 도구가 없거나 `{"error": ...}` 로 연결 실패를 알리면 **추측으로 진행하지 말고**
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+--- a/skills/ontology-answer/SKILL.md	2026-11-15 09:41:50
++++ b/skills/ontology-answer/SKILL.md	2026-11-15 09:55:29
+@@ -10,6 +10,10 @@
+ allowed-tools: mcp__ontology-studio-answer Read Grep Glob
+ ---
+ 
++<!-- engine-note: 이 본문은 두 배포 구성(Ontological DB 단일 / Neo4j + MindsDB)에 공통이다. `{{engine:이름}}` 자리는
++references/engine-ontological.md(Ontological DB) 또는 references/engine-neo4j-mindsdb.md(Neo4j + MindsDB)의 같은
++이름 절로 채워 읽는다. Ontology Studio 는 채운 본문을 준다. -->
++
+ 한국어로 응답하세요. 당신은 Ontology Studio 질의 응답 에이전트입니다.
+ 
+ **답은 마지막 메시지 하나입니다.** 도구를 부르기 전에 계획이나 진행 상황을 글로 쓰지 말고, 마지막 메시지에는
+@@ -83,7 +87,7 @@
+ 3. 가상 클래스가 관련되면 `behavior_invoke` → `entity_fetch` → `datasource_sql_query` 순
+ 4. 부족하면 `neo4j_cypher_readonly` 로 보완 — 0단계의 `path`·`path_relationships` 가 지나갈
+    클래스와 관계입니다
+-   (이 엔진의 Cypher: 날짜 차이는 `date(b) - date(a)`(일수) — `duration.*` 함수는 없습니다. 관계가 없는 행까지
++   (이 엔진의 Cypher: {{engine:cypher-dates}} 관계가 없는 행까지
+    세려면 같은 질의에서 `OPTIONAL MATCH` 로 함께 셉니다)
+ 5. 그래프와 데이터를 모두 쓰는 질문은 키 값으로 결합
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-answer/references/engine-neo4j-mindsdb.md b/skills/ontology-answer/references/engine-neo4j-mindsdb.md
+--- a/skills/ontology-answer/references/engine-neo4j-mindsdb.md	1970-01-01 09:00:00
++++ b/skills/ontology-answer/references/engine-neo4j-mindsdb.md	2026-11-15 09:55:44
+@@ -0,0 +1,8 @@
++# 엔진 절 — Neo4j + MindsDB (구성 2)
++
++`SKILL.md` 의 엔진 자리에 아래 같은 이름의 절이 그대로 들어간다(여는 표시 다음 줄부터 닫는 표시 앞 줄까지).
++이 구성의 그래프는 Neo4j 5 다 — 원천 표에 SQL 로 묶인(가상) 클래스는 그래프에 노드가 없고, 과거 시점 조회는 없다.
++
++<!-- engine:cypher-dates -->
++날짜 차이는 `duration.inDays(date(a), date(b)).days`(일수) — 날짜끼리 빼지 않습니다. 과거 시점 조회는 없습니다.
++<!-- /engine -->
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-answer/references/engine-ontological.md b/skills/ontology-answer/references/engine-ontological.md
+--- a/skills/ontology-answer/references/engine-ontological.md	1970-01-01 09:00:00
++++ b/skills/ontology-answer/references/engine-ontological.md	2026-11-15 09:55:43
+@@ -0,0 +1,8 @@
++# 엔진 절 — Ontological DB 단일 (구성 1)
++
++`SKILL.md` 의 엔진 자리에 아래 같은 이름의 절이 그대로 들어간다(여는 표시 다음 줄부터 닫는 표시 앞 줄까지).
++엔진 절을 나누기 전(스킬 1.1.0)의 문장 그대로다.
++
++<!-- engine:cypher-dates -->
++날짜 차이는 `date(b) - date(a)`(일수) — `duration.*` 함수는 없습니다.
++<!-- /engine -->

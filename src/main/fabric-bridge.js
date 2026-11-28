@@ -9,13 +9,16 @@
 // those services used to answer, using fabric statements only:
 //   SHOW DATASOURCES / SHOW TABLES FROM <ds> / SHOW COLUMNS FROM <ds>.<t> / MATCH (n:<VirtualNode>) …
 // No SQL is sent to Ontological's internals (ontological-layering rule).
-// Free-form SQL execution (text2sql direct-sql, MindsDB statements) is not
-// offered: in Ontological, querying a source goes through virtual nodes.
+// text2sql direct-sql is answered by src/main/source-sql.js with the fabric statement
+// QUERY FABRIC: one read-only SELECT over the datasources' foreign tables (the fabric's
+// own SQL surface), which the engine runs as a role that can read those tables and
+// nothing else. MindsDB statements are not offered.
 //
 // The datasource tab changes the fabric the same way: each write endpoint takes
 // a structured body, builds exactly one fabric statement from it (identifiers
 // checked, values passed as Bolt parameters), and returns that statement so the
 // screen can show what ran. `{"dry": true}` returns the statement without running it.
+const crypto = require('crypto')
 const { URL } = require('url')
 const neo4j = require('neo4j-driver')
 
@@ -50,13 +53,35 @@ const dsName = (x) => {
 }
 const credentialsKind = (c) => (!c || c === 'inline' ? 'inline' : String(c).split(':')[0])
 
+// Relationship-suggestion options: the keys of resources/relinfer/relinfer.py DEFAULT_OPTIONS
+// (test/fabric-suggest.test.js keeps the two lists equal). An unknown key or a value of the wrong kind is a
+// 400 — a misspelt option silently ignored would change nothing and look like it did.
+const SUGGEST_OPTIONS = {
+  min_ratio: 'number', min_matched: 'number', max_checks: 'number', low_card_max: 'number',
+  value_only_min_distinct: 'number', top_parents: 'number', include_audit: 'boolean',
+}
+function suggestOptions(o) {
+  if (o === undefined || o === null) return undefined
+  if (typeof o !== 'object' || Array.isArray(o)) throw bad('options 는 객체여야 합니다')
+  for (const [k, v] of Object.entries(o)) {
+    if (!Object.prototype.hasOwnProperty.call(SUGGEST_OPTIONS, k)) throw bad(`알 수 없는 options 키: ${k} (쓸 수 있는 키: ${Object.keys(SUGGEST_OPTIONS).join(', ')})`)
+    if (v === null) continue
+    if (typeof v !== SUGGEST_OPTIONS[k]) throw bad(`options.${k} 는 ${SUGGEST_OPTIONS[k] === 'number' ? '숫자' : 'true 또는 false'} 여야 합니다: ${JSON.stringify(v)}`)
+    if (typeof v === 'number' && (!Number.isFinite(v) || v < 0 || (k === 'min_ratio' ? v > 1 : !Number.isInteger(v)))) throw bad(`options.${k} 값이 범위를 벗어났습니다: ${v}`)
+  }
+  return o
+}
+
 // Ontological's messages arrive wrapped by the driver/Bolt; keep the sentence that matters.
 const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*)/s, '').replace(/^fabric statement:\s*/, '').trim()
 
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, keeper = null, log = () => {}, suggest = null } = {}) {
+// `directSqlToken`: a random value made at each start (index.js). The SQL path answers only under
+// /k/<token>/… — the address Studio's backend is given as TEXT2SQL_BASE_URL (services.js) — and is a 404
+// anywhere else. Without it (tests, a caller that sets none) the path is open as before.
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, keeper = null, inlinePasswords = null, log = () => {}, suggest = null, sourceSql = null, directSqlToken = '' } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())) } finally { await s.close() }
@@ -90,6 +115,8 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
     const rows = await credentialRows()
     return {
       keeper: keeper ? keeper.status() : { encrypted: false, backend: null, vault: false },
+      // what this run's PostgreSQL was started with (ontological.fabric_inline_passwords): refuse = references only
+      inline_passwords: inlinePasswords,
       datasources: rows.map((r) => ({ name: r.name, engine: r.engine, user: r.user, host: r.host, credentials: r.credentials, kind: credentialsKind(r.credentials) })),
     }
   }
@@ -140,6 +167,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
     oracle: { port: 1521, required: ['host', 'service', 'schema', 'user'], keys: ['host', 'port', 'service', 'schema', 'user', 'password'] },
     sqlserver: { port: 1433, schema: 'dbo', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password'] },
   }
+  const REFUSE_INLINE = '키체인을 쓸 수 없어 암호를 보관하지 못했습니다. 이 실행은 데이터소스 암호를 참조로만 받습니다 — Vault 참조를 쓰거나 앱을 다시 시작하세요.'
   const ENGINE_ALIAS = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver' }
   // Where a new password goes: `b.vault` names a Vault entry (vault:<mount>/<path>#<field>), else the
   // keychain. null: no keeper or no encryption on this machine — the password goes inline.
@@ -149,7 +177,11 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
       if (!keeper || !keeper.vault.configured) throw bad('Vault 가 설정되지 않았습니다 — studio.env 에 VAULT_ADDR 와 VAULT_ROLE_ID · VAULT_SECRET_ID (또는 VAULT_TOKEN) 를 넣으세요.')
       return { ref, secret: ref }
     }
-    if (!keeper || !keeper.encrypted()) return null
+    if (!keeper || !keeper.encrypted()) {
+      // this run's PostgreSQL takes references only (it started while the keychain worked): say so, do not send it inline
+      if (inlinePasswords === 'refuse' && b.password) throw bad(REFUSE_INLINE, 403)
+      return null
+    }
     return { ref: `keychain:ds/${name}`, secret: String(b.password || '') }
   }
   const statements = {
@@ -242,7 +274,9 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
       if (st.after) await st.after().catch((e) => log(`fabric: ${e.message}`))
       return { statement: shown, result: rows[0] ? rows[0].result ?? rows[0] : null }
     } catch (e) {
-      throw Object.assign(bad(e.status ? e.message : engineMessage(e), e.status || 422), { statement: shown })
+      // the engine refused it (42501 — e.g. an inline password where only references are allowed): 403, not 422
+      const status = e.status || (e.code === 'Neo.ClientError.Security.Forbidden' ? 403 : 422)
+      throw Object.assign(bad(e.status ? e.message : engineMessage(e), status), { statement: shown })
     }
   }
 
@@ -274,7 +308,8 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
     ['POST', /^\/fabric\/relationships\/suggest$/, async (m, b) => {
       if (!suggest) throw bad('이 설치에는 관계 제안이 없습니다', 501)
       const names = Array.isArray(b.datasources) ? b.datasources.map((d) => dsName(d)) : []
-      return suggest({ datasources: names, graph: b.graph ? ident(b.graph, '그래프 이름') : null, llm: !!b.llm, sample: Number(b.sample) || 1000, overlap_sample: Number(b.overlap_sample) || 200 })
+      const options = suggestOptions(b.options)
+      return suggest({ datasources: names, graph: b.graph ? ident(b.graph, '그래프 이름') : null, llm: !!b.llm, sample: Number(b.sample) || 1000, overlap_sample: Number(b.overlap_sample) || 200, ...(options ? { options } : {}) })
     }],
     ['POST', /^\/fabric\/virtual-nodes$/, (m, b) => write('createVirtualNode', b)],
     ['DELETE', /^\/fabric\/virtual-nodes\/([^/]+)$/, (m, b) => write('dropVirtualNode', { ...b, label: m[1] })],
@@ -291,9 +326,60 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
     })
   }
 
+  // text2sql direct-sql — what Studio's SQL tools send (ontology_query_datasource_sql, entity resolution,
+  // quality checks): {sql, datasource, max_sql_seconds} → {status: 'success', columns, rows, row_count,
+  // truncated, …}, the shape of neo4j-text2sql's answer. One read-only SELECT over the datasources'
+  // foreign tables, run by the engine (QUERY FABRIC over Bolt, src/main/source-sql.js). A refusal or a
+  // database error is a 4xx carrying the message (`error_message`); 503 when the path itself is down.
+  // Callers on this machine only, only with a JSON body, and not from a web page: a page elsewhere can
+  // neither send a JSON POST here without a preflight this server never answers, nor reach it under its
+  // own host name — and a page on this origin (an agent-written app under /apps/) is told apart by what
+  // every browser adds to a POST (Origin, Sec-Fetch-Site). Studio's backend and MCP send neither.
+  // And only under /k/<directSqlToken>/ (see createBridge): another program on this machine that does not
+  // know this run's token gets a 404.
+  async function directSql(req, res, send) {
+    let body = null
+    const fail = (e) => {
+      const msg = String(e.message || e)
+      send(e.status || 502, { status: 'error', sql: body && typeof body.sql === 'string' ? body.sql : null, error_message: msg, error: msg,
+        ...(e.code ? { code: e.code } : {}), ...(e.position ? { position: e.position } : {}) })
+    }
+    if (req.method !== 'POST') return fail(bad('POST 로 보내세요', 405))
+    const host = String(req.headers && req.headers.host || '').replace(/:\d+$/, '')
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(host)) return fail(bad('이 컴퓨터 안에서만 부를 수 있습니다', 403))
+    if (req.headers.origin || req.headers['sec-fetch-site']) return fail(bad('웹 페이지에서는 부를 수 없습니다 — Studio 의 SQL 도구만 씁니다', 403))
+    if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) return fail(bad('content-type: application/json 으로 보내세요', 415))
+    if (!sourceSql) return fail(bad('이 설치에는 원천 SQL 경로가 없습니다 — 그래프 질의(Cypher)로 조회하세요', 503))
+    // the caller went away (its own deadline): stop the statement rather than finish it for nobody
+    const gone = new AbortController()
+    if (typeof res.on === 'function') res.on('close', () => { if (!res.writableEnded) gone.abort() })
+    try {
+      body = await readBody(req)
+      let names
+      try { names = (await datasources()).map((d) => d.name) } catch (e) { throw bad(`데이터소스 목록을 읽지 못했습니다: ${engineMessage(e)}`, 503) }
+      return send(200, await sourceSql.query(body, names, { signal: gone.signal }))
+    } catch (e) { return fail(e) }
+  }
+
+  const tokenBuf = directSqlToken ? Buffer.from(String(directSqlToken)) : null
+  const tokenOk = (raw) => {
+    let t
+    try { t = decodeURIComponent(raw) } catch { return false }
+    const b = Buffer.from(String(t))
+    return !!tokenBuf && b.length === tokenBuf.length && crypto.timingSafeEqual(b, tokenBuf)
+  }
+
   return async function handle(req, res, subpath) {
-    const u = new URL(subpath, 'http://bridge')
     const send = (code, body) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)) }
+    // /k/<token>/… — the backend's address (TEXT2SQL_BASE_URL); every route answers under it, and only there the SQL path
+    let keyed = false
+    const k = /^\/k\/([^/?]+)(\/.*)?$/.exec(subpath)
+    if (k) {
+      if (!tokenOk(k[1])) return send(404, { error: 'no route' })
+      keyed = true
+      subpath = k[2] || '/'
+    }
+    const u = new URL(subpath, 'http://bridge')
     const fail = (e) => send(e.status || 502, { error: String(e.message || e), ...(e.statement ? { statement: e.statement } : {}) })
     if (req.method === 'GET') {
       for (const [re, fn] of GET) {
@@ -312,8 +398,12 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, k
         return send(200, await fn(m.map(decodeURIComponent), body))
       } catch (e) { return fail(e) }
     }
+    if (/^\/text2sql\/direct-sql\/?$/.test(u.pathname)) {
+      if (tokenBuf && !keyed) return send(404, { error: `no route ${u.pathname}` })
+      return directSql(req, res, send)
+    }
     send(501, { status: 'error', type: 'error', error: '이 패키지에서는 원천 DB에 임의 SQL을 보내지 않습니다. Ontological 데이터 패브릭의 가상 노드(Cypher)로 조회하세요.' })
   }
 }
 
-module.exports = { createBridge, plain }
+module.exports = { createBridge, plain, SUGGEST_OPTIONS }

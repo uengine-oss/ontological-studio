@@ -128,7 +128,7 @@ async function main() {
     {
       // a plan only (nothing runs): kinetic-action selects the targets in the Ontological graph
       const kinetic = require(path.join(ROOT, 'src', 'main', 'kinetic.js'))
-      const sec = JSON.parse(fs.readFileSync(path.join(status.userData || defaultUserData(), 'secrets.json'), 'utf8'))
+      const sec = await appSecrets(app, status.userData || defaultUserData())
       const r = await fetch(`http://127.0.0.1:${status.ports.kinetic}/api/kinetic/plans`, { method: 'POST',
         headers: { authorization: `Bearer ${kinetic.token(sec, 'lite-e2e', ['scm_operator'])}`, 'content-type': 'application/json' },
         body: JSON.stringify({ class: 'Shipment', action: 'expediteShipment', where: [{ prop: 'delay_days', op: '>', value: 3 }], params: { reason: 'e2e' } }) })
@@ -149,7 +149,7 @@ async function main() {
     result.checks.tabs = await shell.evaluate(() => window.liteShell.tabs.get())
 
     // Same question straight over Bolt with the Neo4j driver
-    const sec = JSON.parse(fs.readFileSync(path.join(status.userData || defaultUserData(), 'secrets.json'), 'utf8'))
+    const sec = await appSecrets(app, status.userData || defaultUserData())
     const d = neo4j.driver(`bolt://127.0.0.1:${status.ports.bolt}`, neo4j.auth.basic('og', sec.pgPassword))
     const s = d.session({ database: 'sample' })
     const r = await s.run(QUERY)
@@ -170,6 +170,15 @@ async function main() {
     fs.writeFileSync(path.join(DOCS, 'e2e-result.json'), JSON.stringify(result, null, 2))
     console.log(JSON.stringify({ ok: result.ok, uiReadyMs: result.uiReadyMs, quitMs: result.quitMs, bolt: result.checks.bolt && result.checks.bolt.length, homeRows: result.checks.homeRows, tabs: result.checks.tabs && result.checks.tabs.tabs.map((t) => t.title), virtualNodeRows: result.checks.virtualNodeRows, systems: result.checks.systems, plan: result.checks.plan, codeapps: result.checks.codeapps }, null, 2))
   }
+}
+// The app's own secrets (superuser, signing key): encrypted in credentials.json since the keychain
+// keeper (src/main/credentials.js), decrypted in the app's main process; secrets.json only where
+// the app runs without encryption.
+async function appSecrets(app, userData) {
+  const store = path.join(userData, 'credentials.json')
+  const b64 = fs.existsSync(store) ? (JSON.parse(fs.readFileSync(store, 'utf8')).items || {})['app/secrets'] : undefined
+  if (b64 === undefined) return JSON.parse(fs.readFileSync(path.join(userData, 'secrets.json'), 'utf8'))
+  return JSON.parse(await app.evaluate(({ safeStorage }, b) => safeStorage.decryptString(Buffer.from(b, 'base64')), b64))
 }
 function defaultUserData() {
   return process.platform === 'win32' ? path.join(process.env.APPDATA, 'Ontological Studio') : path.join(process.env.HOME, 'Library', 'Application Support', 'Ontological Studio')

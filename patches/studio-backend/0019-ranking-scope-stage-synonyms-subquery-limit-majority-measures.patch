@@ -1,0 +1,1071 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/agent_session/answer_shape.py b/backend/src/modules/agent_session/answer_shape.py
+--- a/backend/src/modules/agent_session/answer_shape.py	2026-11-15 19:31:14
++++ b/backend/src/modules/agent_session/answer_shape.py	2026-11-15 20:30:40
+@@ -37,6 +37,15 @@
+     re.IGNORECASE)
+ 
+ 
++#: 두 순위 기준 중 하나를 전체 행이 아니라 다른 기준의 상위 N 안에서만 매겼거나 아예 구하지 않았다고 말하는 글
++#: (7회차 — 6회차 평가의 일반 유형: 둘째 기준을 첫 기준의 상위 N 안에서만 구하거나 「조회하지 않음」으로 남김).
++_PARTIAL_BASIS = re.compile(
++    r"not (?:looked up|queried|computed|calculated|checked|retrieved|available)|wasn'?t (?:looked up|queried|computed)|"
++    r"(?:among|within|of|in) (?:the |these |those )?top[- ]?\d+|only (?:among|within) |"
++    r"조회하지\s*않|조회\s*안\s*함|계산하지\s*않|구하지\s*않|확인하지\s*않|상위\s*\d+\s*(?:개|곳|명|위|건)?\s*(?:안|중|내|에서)",
++    re.IGNORECASE)
++
++
+ def _bare(name: str) -> str:
+     return re.sub(r"^mcp__.+?__", "", str(name or ""))
+ 
+@@ -156,6 +165,9 @@
+             if not _has_both_bases(head):
+                 out.append({"kind": kind, "what": req.get("bases") or ["amount", "quantity"],
+                             "where": "first_line" if _has_both_bases(text) else "answer"})
++            elif _PARTIAL_BASIS.search(text):
++                # 두 기준이 첫 줄에 있어도 한쪽을 다른 기준의 상위 N 안에서만 매겼거나 구하지 않았다 — 전체 행에서 다시
++                out.append({"kind": kind, "what": req.get("bases") or ["amount", "quantity"], "where": "all_rows"})
+         elif kind == "date_pair":
+             pair = [str(p) for p in req.get("pair") or []]
+             props = [p.split(".", 1)[-1] for p in pair]
+@@ -174,6 +186,12 @@
+             what = ", ".join(gap["what"])
+             lines.append(f"- each stage side by side on the first line: {what} (the question names no stage)" if english
+                          else f"- 첫 줄에 단계마다의 값을 나란히: {what} (질문이 단계를 말하지 않았다)")
++        elif gap["kind"] == "both_bases" and gap.get("where") == "all_rows":
++            lines.append("- rank EACH basis over all rows on its own (e.g. one statement with a RANK() OVER per basis, "
++                         "or an ORDER BY … LIMIT 1 subquery per basis) — not the second basis inside the first basis's "
++                         "top N, and never leave one basis as 'not looked up'" if english else
++                         "- 두 기준을 **각각 전체 행에서** 매기기(한 문장에서 기준마다 RANK() OVER, 또는 기준마다 ORDER BY … "
++                         "LIMIT 1 하위 질의) — 한 기준의 상위 N 안에서 다른 기준을 고르지 않고, 한쪽을 「조회하지 않음」으로 두지 않는다")
+         elif gap["kind"] == "both_bases":
+             lines.append("- the top by amount AND the top by quantity (or count) side by side on the first line"
+                          if english else "- 첫 줄에 금액 기준 1위와 수량(또는 건수) 기준 1위를 나란히")
+@@ -189,6 +207,10 @@
+     if any(g.get("kind") in FIRST_LINE_KINDS for g in gaps):
+         lines.append("- the very first line is the answer itself: no heading, title or lead-in sentence before it"
+                      if english else "- 답의 맨 첫 줄이 답이다: 그 앞에 제목·머리말·도입 문장을 두지 않는다")
+-    tail = ("Query again only if a value is missing. Reply with the answer only." if english else
+-            "값이 없을 때만 다시 조회하세요. 답만 쓰세요.")
++    if any(g.get("where") == "all_rows" for g in gaps):
++        tail = ("Query again for the basis you did not rank over all rows. Reply with the answer only." if english else
++                "전체 행에서 매기지 않은 기준을 다시 조회하세요. 답만 쓰세요.")
++    else:
++        tail = ("Query again only if a value is missing. Reply with the answer only." if english else
++                "값이 없을 때만 다시 조회하세요. 답만 쓰세요.")
+     return "\n".join([head, *lines, tail])
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py	2026-11-15 19:31:14
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py	2026-11-15 20:52:05
+@@ -344,6 +344,10 @@
+         for x in (m.get("matches") or [])[:1]:
+             add(x.get("class"))
+         add((m.get("instance") or {}).get("class"))
++    # 순위의 측정값 클래스(관계 두 번까지 건넌 주문 줄 …) — 7회차: 그 줄이 지도에서 빠져 지도를 한 번 더 물었다.
++    ranking = verdict.get("ranking") if isinstance(verdict.get("ranking"), dict) else {}
++    for name in ranking.get("classes") or []:
++        add(name)
+     for h in verdict.get("state_properties") or []:
+         add(h.get("class"))
+     for c in (verdict.get("measure_choices") or []):
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/datasource_exec.py b/backend/src/modules/ontology/datasource_exec.py
+--- a/backend/src/modules/ontology/datasource_exec.py	2026-11-15 19:31:14
++++ b/backend/src/modules/ontology/datasource_exec.py	2026-11-15 20:31:59
+@@ -460,9 +460,10 @@
+     template = (sql_template or "").strip()
+     if not template:
+         raise SqlBindError("SQL 템플릿이 비어 있습니다.")
+-    if re.search(r"\bLIMIT\b", template, re.IGNORECASE):
++    if has_top_level_limit(template):
++        # 하위 질의·CTE 안의 LIMIT(기준마다의 상위 N)은 된다 — 맨 바깥 상한만 시스템의 것이다.
+         raise SqlBindError(
+-            "SQL 템플릿에 LIMIT을 넣을 수 없습니다. 행 수 상한은 시스템이 자동으로 적용합니다."
++            "SQL 템플릿의 맨 바깥에 LIMIT을 넣을 수 없습니다. 행 수 상한은 시스템이 자동으로 적용합니다."
+         )
+     if ";" in template:
+         raise SqlBindError("SQL 템플릿에 세미콜론(;)을 사용할 수 없습니다.")
+@@ -677,6 +678,72 @@
+     }
+ 
+ 
++def _top_level_words(sql: str) -> list[tuple[str, int, int]]:
++    """괄호 밖(깊이 0)·따옴표 밖의 낱말 — (대문자 낱말, 시작, 끝). 하위 질의·CTE 몸 안의 낱말은 넣지 않는다."""
++
++    out: list[tuple[str, int, int]] = []
++    depth, i, n = 0, 0, len(sql)
++    while i < n:
++        ch = sql[i]
++        if ch == "'":
++            i += 1
++            while i < n:
++                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
++                    i += 2
++                    continue
++                if sql[i] == "'":
++                    break
++                i += 1
++        elif ch in ('"', "`"):
++            close = sql.find(ch, i + 1)
++            i = n if close < 0 else close
++        elif ch == "(":
++            depth += 1
++        elif ch == ")":
++            depth -= 1
++        elif depth == 0 and (ch.isalpha() or ch == "_"):
++            j = i
++            while j < n and (sql[j].isalnum() or sql[j] == "_"):
++                j += 1
++            out.append((sql[i:j].upper(), i, j))
++            i = j
++            continue
++        i += 1
++    return out
++
++
++#: 맨 바깥 문장 끝의 `LIMIT n` — 숫자만(OFFSET·ALL·식은 아래에서 감싸서 처리).
++_TRAILING_LIMIT = re.compile(r"\bLIMIT\s+(\d+)\s*$", re.IGNORECASE)
++
++
++def cap_rows(sql: str, limit: int = 0) -> str:
++    """에이전트가 쓴 문장에 행 수 상한을 건다 — 상한은 언제나 시스템의 것(`effective_limit`).
++
++    7회차(6회차 평가 뒤): 예전에는 문장 어디에든 `LIMIT` 이 있으면 거절했다 — 기준마다 상위 N 을 구하는 하위
++    질의·CTE(`(SELECT … ORDER BY amount DESC LIMIT 1)`)까지 막혀 두 기준 순위를 한 문장으로 못 썼다. 이제:
++
++    - 하위 질의·CTE 안(괄호 안)의 `LIMIT` 은 그대로 둔다. 맨 바깥에 `LIMIT 상한` 을 붙인다.
++    - 맨 바깥 문장 끝이 `LIMIT n` 이면 `LIMIT min(n, 상한)` 으로 바꾼다(순서·뜻 그대로).
++    - 맨 바깥의 그 밖의 `LIMIT`·`OFFSET`·`FETCH` 는 문장을 하위 질의로 감싸 `LIMIT 상한` 을 건다.
++    """
++
++    text = (sql or "").strip().rstrip(";").strip()
++    cap = effective_limit(limit)
++    top = {word for word, _s, _e in _top_level_words(text)}
++    if not top & {"LIMIT", "OFFSET", "FETCH"}:
++        return f"{text} LIMIT {cap}"
++    m = _TRAILING_LIMIT.search(text)
++    if m and not top & {"OFFSET", "FETCH"} and sum(1 for w, _s, _e in _top_level_words(text) if w == "LIMIT") == 1:
++        return f"{text[: m.start()]}LIMIT {min(int(m.group(1)), cap)}"
++    return f"SELECT * FROM ({text}) AS capped_rows LIMIT {cap}"
++
++
++def has_top_level_limit(sql: str) -> bool:
++    """괄호 밖에 `LIMIT`·`FETCH` 가 있는가(behavior 템플릿은 맨 바깥 상한을 시스템이 붙인다)."""
++
++    return bool({w for w, _s, _e in _top_level_words(sql or "")} & {"LIMIT", "FETCH"})
++
++
+ def prepare_adhoc_sql(sql: str, limit: int = 0) -> str:
+     """Validate agent-authored SQL and cap its row count.
+ 
+@@ -692,12 +759,7 @@
+ 
+     text = (sql or "").strip().rstrip(";").strip()
+     _precheck_sql(text)
+-    if re.search(r"\bLIMIT\b", text, re.IGNORECASE):
+-        raise SqlBindError(
+-            "SQL에 LIMIT을 직접 쓰지 마세요. 행 수 상한은 limit 인자로 전달하면 "
+-            "시스템이 적용합니다."
+-        )
+-    return f"{text} LIMIT {effective_limit(limit)}"
++    return cap_rows(text, limit)
+ 
+ 
+ #: `WITH name AS (` / `, name AS (` — CTE 이름을 걷어낸다. 이것을 하지 않으면
+@@ -779,11 +841,6 @@
+ 
+     text = (sql or "").strip().rstrip(";").strip()
+     _precheck_sql(text)
+-    if re.search(r"\bLIMIT\b", text, re.IGNORECASE):
+-        raise SqlBindError(
+-            "SQL에 LIMIT을 직접 쓰지 마세요. 행 수 상한은 limit 인자로 전달하면 "
+-            "시스템이 적용합니다."
+-        )
+ 
+     problem = _function_scope_error(text)
+     if problem:
+@@ -795,7 +852,7 @@
+     if stray:
+         raise SqlBindError(_stray_tables_message(stray, permitted, bindings))
+ 
+-    return f"{text} LIMIT {effective_limit(limit)}", datasource_for_tables(text, bindings)
++    return cap_rows(text, limit), datasource_for_tables(text, bindings)
+ 
+ 
+ def _stray_tables_message(stray: set[str], permitted: set[str], bindings: list[dict]) -> str:
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/from_tables.py b/backend/src/modules/ontology/from_tables.py
+--- a/backend/src/modules/ontology/from_tables.py	2026-11-15 19:31:14
++++ b/backend/src/modules/ontology/from_tables.py	2026-11-15 20:33:38
+@@ -325,15 +325,17 @@
+         return out
+ 
+     def sample_rows(self, datasource: str, table: str, columns: list[str], limit: int,
+-                    timeout: float) -> list[dict] | None:
++                    timeout: float, require_any: list[str] | None = None) -> list[dict] | None:
+         """한 원천 표의 행 몇 개 — 측정값 메모를 값으로 확인할 때만. 읽기 전용 패브릭 문장 `QUERY FABRIC`
+-        (원천 읽기 전용 역할, 언제나 되돌리는 하위 트랜잭션), 행 수(`limit`)·시간(`timeout` 초) 상한. 못 읽으면 None."""
++        (원천 읽기 전용 역할, 언제나 되돌리는 하위 트랜잭션), 행 수(`limit`)·시간(`timeout` 초) 상한. 못 읽으면 None.
+ 
++        `require_any`: 이 열 중 하나라도 값이 있는 행만(7회차 — 표 앞쪽이 금액이 빈 다른 종류의 행이면 읽은 행이
++        모두 쓸 수 없었다). 열 이름은 언제나 따옴표로(예약어·대소문자)."""
++
+         if not columns:
+             return None
+-        cols = ", ".join(_sql_ident(c) for c in columns)
+         stmt = (f"QUERY FABRIC WITH {{datasource: $datasource, max_rows: {int(limit)}}} "
+-                f"SELECT {cols} FROM {_sql_ident(datasource)}.{_sql_ident(table)} LIMIT {int(limit)}")
++                + sample_select(datasource, table, columns, limit, require_any, quote_all=True))
+         try:
+             from neo4j import Query
+ 
+@@ -375,6 +377,19 @@
+     return text if _PLAIN_IDENT.match(text) else '"' + text.replace('"', '""') + '"'
+ 
+ 
++def sample_select(datasource: str, table: str, columns: list[str], limit: int,
++                  require_any: list[str] | None = None, quote_all: bool = False) -> str:
++    """측정값 표본을 읽는 SELECT — `require_any` 열 중 하나라도 값이 있는 행만, `limit` 행까지."""
++
++    ident = (lambda c: '"' + str(c).replace('"', '""') + '"') if quote_all else _sql_ident
++    cols = ", ".join(ident(c) for c in columns)
++    where = ""
++    wanted = [c for c in (require_any or []) if c in columns]
++    if wanted:
++        where = " WHERE " + " OR ".join(f"{ident(c)} IS NOT NULL" for c in wanted)
++    return f"SELECT {cols} FROM {_sql_ident(datasource)}.{_sql_ident(table)}{where} LIMIT {int(limit)}"
++
++
+ def measure_sampler(fabric: "Fabric", datasource: str, table: str):
+     """측정값 메모를 값으로 확인할 때 쓰는 표본 읽기 — 배포 구성의 원천 SQL 경로를 따른다.
+ 
+@@ -390,13 +405,13 @@
+     except Exception:  # noqa: BLE001
+         kind = "fabric"
+     if kind == "fabric":
+-        return lambda columns: fabric.sample_rows(datasource, table, list(columns), limit, seconds)
++        return lambda columns, require_any=None: fabric.sample_rows(datasource, table, list(columns), limit, seconds,
++                                                                  require_any=require_any)
+ 
+-    def via_sql_tool(columns):
++    def via_sql_tool(columns, require_any=None):
+         from .datasource_exec import run_direct_sql
+ 
+-        cols = ", ".join(_sql_ident(c) for c in columns)
+-        out = run_direct_sql(f"SELECT {cols} FROM {_sql_ident(datasource)}.{_sql_ident(table)} LIMIT {limit}",
++        out = run_direct_sql(sample_select(datasource, table, list(columns), limit, require_any),
+                              datasource, max_seconds=int(max(1, seconds)))
+         return out.get("rows") if out.get("status") == "ok" else None
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology/naming.py b/backend/src/modules/ontology/naming.py
+--- a/backend/src/modules/ontology/naming.py	2026-11-15 19:31:14
++++ b/backend/src/modules/ontology/naming.py	2026-11-15 20:33:38
+@@ -452,6 +452,9 @@
+ SAMPLE_SECONDS = 5.0
+ HOLDS_SHARE = 0.95
+ MIN_ROWS = 3
++#: 식이 이만큼(뚜렷한 다수) 맞으면 몫과 함께 적는다 — 나머지 행은 다른 종류의 행(두 부분이 모두 0 인 행 등)이다.
++#: 7회차: 예전에는 95 % 에 못 미치면 "맞는 식이 없음"이라고만 해, 대부분의 행에서 맞는 두 열의 합을 버렸다.
++MAJORITY_SHARE = 0.6
+ 
+ 
+ def _measure_role(words: list[str]) -> str:
+@@ -479,13 +482,25 @@
+     return ""
+ 
+ 
++#: 통화 기호·공백(money 형은 "$1,234.50", "₩1,000" 같은 글로 온다)
++_CURRENCY = re.compile(r"[\s$€£¥₩₹¢]|(?i:usd|eur|krw|jpy|gbp)")
++
++
+ def _num(value) -> float | None:
+     if value is None or isinstance(value, bool):
+         return None
++    if isinstance(value, (int, float)):
++        out = float(value)
++        return out if math.isfinite(out) else None
++    text = str(value).strip()
++    negative = text.startswith("(") and text.endswith(")")  # 회계 표기 (12.00) = -12.00
++    text = _CURRENCY.sub("", text.strip("()")).replace(",", "")
+     try:
+-        out = float(str(value).replace(",", ""))
++        out = float(text)
+     except (TypeError, ValueError):
+         return None
++    if negative:
++        out = -out
+     return out if math.isfinite(out) else None
+ 
+ 
+@@ -577,12 +592,28 @@
+     return None if v is None else 1.0 + v
+ 
+ 
++def _rest_kind(misses: list[dict], target: str, used: list[str]) -> str:
++    """식이 맞지 않은 행이 어떤 행인지 — 쓰는 열이 모두 0 / 목표 열이 0 / 그 밖(''). 다른 종류의 행을 알아보게."""
++
++    if not misses:
++        return ""
++    if all(all((_num(r.get(c)) or 0.0) == 0.0 for c in used) for r in misses):
++        return "parts_zero"
++    if all((_num(r.get(target)) or 0.0) == 0.0 for r in misses):
++        return "target_zero"
++    return ""
++
++
+ def check_formulas(roles: dict[str, list[str]], rows: list[dict]) -> list[dict]:
+-    """표본 행으로 후보 식을 잰다 → [{target, formula, matched, usable, holds}] (단순한 식 먼저)."""
++    """표본 행으로 후보 식을 잰다 → [{target, formula, matched, usable, holds, majority, share, rest}] (단순한 식 먼저).
+ 
++    `holds` 는 거의 모든 행(`HOLDS_SHARE`), `majority` 는 뚜렷한 다수(`MAJORITY_SHARE` 이상, holds 아님) — 그때 `rest` 가
++    맞지 않은 행의 종류(`parts_zero`: 식의 열이 모두 0, `target_zero`: 목표 열이 0, '': 그 밖)."""
++
+     results = []
+     for target, text, used, fn in _candidate_formulas(roles):
+         usable = matched = 0
++        misses: list[dict] = []
+         for row in rows:
+             lhs = _num(row.get(target))
+             try:
+@@ -592,9 +623,16 @@
+             if lhs is None or rhs is None:
+                 continue
+             usable += 1
+-            matched += _close(lhs, rhs)
++            if _close(lhs, rhs):
++                matched += 1
++            else:
++                misses.append(row)
++        holds = usable >= MIN_ROWS and matched >= HOLDS_SHARE * usable
++        majority = not holds and usable >= MIN_ROWS and matched >= MIN_ROWS and matched >= MAJORITY_SHARE * usable
+         results.append({"target": target, "formula": text, "uses": used, "matched": matched, "usable": usable,
+-                        "holds": usable >= MIN_ROWS and matched >= HOLDS_SHARE * usable})
++                        "holds": holds, "majority": majority,
++                        "share": round(matched / usable, 3) if usable else 0.0,
++                        "rest": _rest_kind(misses, target, used) if majority else ""})
+     return results
+ 
+ 
+@@ -642,8 +680,13 @@
+     head = f"{MEASURES_MARK_EN} ({', '.join(listed)})" if english else f"{MEASURES_MARK}({', '.join(listed)})"
+     rows = None
+     if sample is not None:
++        # 금액 열이 비어 있지 않은 행을 읽는다 — 표 앞쪽 행이 다른 종류(금액이 빈 행)이면 읽은 행 모두가 쓸 수 없어
++        # 「맞는 식 없음(0행)」이 되던 것(7회차). 그런 조건을 못 받는 표본 함수는 예전처럼 부른다.
+         try:
+-            rows = sample(listed)
++            try:
++                rows = sample(listed, require_any=[*amounts, *taxes])
++            except TypeError:
++                rows = sample(listed)
+         except Exception:  # noqa: BLE001 - 확인 못 함으로 내려간다
+             rows = None
+     if not rows:
+@@ -651,6 +694,12 @@
+                 f"관계는 {UNCHECKED_MARK} — 이름으로 식을 짐작하지 말 것")
+         return f"{head}: {tail}"
+     results = check_formulas(roles, rows)
++    if not any(r["usable"] for r in results):
++        # 행은 읽었지만 어느 식에도 쓸 값이 없다(열이 비었거나 수로 읽히지 않음) — "맞는 식 없음"이 아니라 확인 못 함이다.
++        tail = (f"{UNCHECKED_MARK_EN} — {len(rows)} rows read but none has numbers in these columns; "
++                "do not infer a formula from the names" if english else
++                f"관계는 {UNCHECKED_MARK} — {len(rows)}행을 읽었지만 이 열들에 수가 있는 행이 없음, 이름으로 식을 짐작하지 말 것")
++        return f"{head}: {tail}"
+     # 비율 열의 값이 백분율(5, 10)이면 식에 /100 을 적는다 — 값은 그렇게 쟀다(`_candidate_formulas` 의 pct).
+     for col in [*roles.get("tax_rate", []), *roles.get("discount_rate", [])]:
+         values = [abs(v) for v in (_num(r.get(col)) for r in rows) if v is not None]
+@@ -661,6 +710,10 @@
+     for r in results:
+         if r["holds"] and all(h["target"] != r["target"] for h in held):
+             held.append(r)
++    # 거의 모든 행에서 맞는 식이 없는 목표 열은, 뚜렷한 다수에서 맞는 식을 몫과 함께 적는다(가장 많이 맞는 것 하나).
++    for r in sorted((x for x in results if x["majority"]), key=lambda x: (-x["share"], len(x["uses"]))):
++        if all(h["target"] != r["target"] for h in held):
++            held.append(r)
+     # 이름만 보고 짐작한 식(4회차 메모의 "수량 × 단가 → 금액") — 값과 맞지 않으면 그렇다고 적는다.
+     guess_target = None
+     if qty and price and amounts:
+@@ -680,9 +733,23 @@
+             pre = rhs[: -len(f" × (1 + {roles['tax_rate'][0]})")]
+         if pre and r["target"] != (taxes or [None])[0]:
+             label = f" (tax included; pre-tax = {pre})" if english else f" (세금 포함 · 세전 = {pre})"
+-        parts.append(f"{r['formula']}{label} — " + (f"{CHECKED_MARK_EN} {r['matched']}/{r['usable']} rows" if english
+-                                                     else f"{CHECKED_MARK} {r['matched']}/{r['usable']}행"))
+-    if guess is not None and not guess["holds"] and guess["usable"] >= MIN_ROWS:
++        share = ""
++        if r.get("majority"):
++            rest = r["usable"] - r["matched"]
++            parts_text = "·".join(r["uses"])
++            if r.get("rest") == "parts_zero":
++                why = (f"the other {rest} rows have {', '.join(r['uses'])} all zero — another kind of row" if english
++                       else f"나머지 {rest}행은 {parts_text} 가 모두 0 — 다른 종류의 행")
++            elif r.get("rest") == "target_zero":
++                why = (f"the other {rest} rows have {r['target']} zero" if english
++                       else f"나머지 {rest}행은 {r['target']} 가 0")
++            else:
++                why = f"the other {rest} rows differ" if english else f"나머지 {rest}행은 맞지 않음"
++            pct = round(100 * r["share"])
++            share = f" ({pct}% · {why})" if english else f"({pct}% · {why})"
++        parts.append(f"{r['formula']}{label} — " + (f"{CHECKED_MARK_EN} {r['matched']}/{r['usable']} rows{share}" if english
++                                                     else f"{CHECKED_MARK} {r['matched']}/{r['usable']}행{share}"))
++    if guess is not None and not guess["holds"] and guess["usable"] >= MIN_ROWS and guess not in held:
+         g = f"{guess['formula'].split(' = ', 1)[1]} → {guess['target']}"
+         parts.append(f"the name guess {g} does not match the values ({guess['matched']}/{guess['usable']} rows)"
+                      if english else f"이름으로 짐작한 {g} 은 값과 맞지 않음({guess['matched']}/{guess['usable']}행)")
+@@ -746,9 +813,10 @@
+     checked = []
+     for part in body.split(";"):
+         part = part.strip()
+-        m = re.match(r"^(.*?)\s+—\s+(?:값으로 확인|checked against values)\s+(\d+/\d+)", part)
++        m = re.match(r"^(.*?)\s+—\s+(?:값으로 확인|checked against values)\s+(\d+/\d+)(?:행| rows)?\s*(?:\((\d+)%)?", part)
+         if m:
+-            checked.append(f"{m.group(1)} ({'checked' if CHECKED_MARK_EN in part else '값 확인'} {m.group(2)})")
++            pct = f", {m.group(3)}%" if m.group(3) else ""
++            checked.append(f"{m.group(1)} ({'checked' if CHECKED_MARK_EN in part else '값 확인'} {m.group(2)}{pct})")
+     if checked:
+         return "; ".join(checked)
+     english = head.startswith(MEASURES_MARK_EN)
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-15 19:31:14
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-15 20:46:06
+@@ -566,8 +566,8 @@
+         "columns": columns,
+         "column_count": len(columns),
+         "behaviors": behaviors,
+-        "usage": "SQL 에는 property 가 아니라 column 값을 쓰세요. LIMIT 은 직접 쓰지 말고 "
+-                 "limit 인자로 넘기세요.",
++        "usage": "SQL 에는 property 가 아니라 column 값을 쓰세요. 결과 행 수 상한은 limit 인자로 넘기세요 "
++                 "(하위 질의·CTE 안의 LIMIT 은 됩니다).",
+     }
+ 
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+--- a/backend/src/modules/ontology_runtime/answerability.py	2026-11-15 19:31:14
++++ b/backend/src/modules/ontology_runtime/answerability.py	2026-11-15 20:52:05
+@@ -2275,89 +2275,299 @@
+     r"건수|몇\s*건|횟수|빈도|주문\s*수|거래\s*수|자주", re.IGNORECASE)
+ 
+ 
+-def _ranking_hints(index: Index, q: str, classes: list[str], schema: str | None = None) -> dict | None:
+-    """기준 말 없는 순위 질문("가장 큰 고객", "top seller") — 금액과 수량(또는 건수) 두 기준을 나란히 답하게.
++#: 순위 말(기준이 없어도 되는 것까지) — 기간 순위("highest lead time", "가장 오래 걸린")를 알아볼 때.
++_RANK_ANY_EN = re.compile(
++    r"\b(highest|lowest|longest|shortest|slowest|fastest|largest|biggest|greatest|smallest|most|least|maximum|"
++    r"minimum|max|min|top|worst|best|bottom)\b", re.IGNORECASE)
++_RANK_ANY_KO = re.compile(r"가장|제일|최대|최소|최장|최단|상위|하위|1\s*위")
++#: 기간을 매기는 말 — 순위 말과 함께 있으면 기간 순위다("highest lead time", "지연이 가장 긴").
++_DURATION_RANK_EN = re.compile(
++    r"\b(duration|lead ?times?|delays?|delayed|lateness|turnaround|cycle ?times?|elapsed|how long|"
++    r"(?:delivery|processing|shipping|transit|waiting|wait|response|resolution|payment) times?|time to \w+|"
++    r"days (?:late|between|from|to|until|taken)|number of days|how many days)\b", re.IGNORECASE)
++_DURATION_RANK_KO = re.compile(r"기간|걸린|걸리|걸렸|소요|리드\s*타임|며칠|일수|경과|지연|늦")
++#: 무엇의 개수로 매기는 순위 — "the most customers", "가장 많은 협력사" — 건수 하나로 매긴다(금액·수량 아님).
++_COUNT_RANK_EN = re.compile(r"\bmost\s+(?!valuable\b|important\b|expensive\b|profitable\b)[a-z]{3,}s\b",
++                            re.IGNORECASE)
++_COUNT_RANK_KO = re.compile(r"가장\s*많은\s*(?!매출|금액|판매)[가-힣]{2,}|제일\s*많은\s*(?!매출|금액|판매)[가-힣]{2,}")
+ 
+-    4회차의 짧은 답 모양 뒤 "biggest·largest·top" 을 한 기준(대개 금액)으로만 매긴 답이 늘었다(평가의 일반 유형).
+-    질문에 순위 말이 있고 금액·수량·건수 어느 기준 말도 없으면 `ambiguous: true` 와, 질문이 가리키는 클래스와
+-    관계 한 번 이웃에서 찾은 금액 열·수량 열을 준다(이름 낱말로 — `naming._measure_role`). LLM 없음, 결정적."""
+ 
++def _duration_question(text: str) -> bool:
++    return bool(_DURATION_RANK_EN.search(text) or _DURATION_RANK_KO.search(text))
++
++
++def _ranking_hints(index: Index, q: str, classes: list[str], schema: str | None = None,
++                   covered: list[dict] | None = None, cfg=None) -> dict | None:
++    """순위 질문의 기준 — 금액과 수량이 **정말로** 갈리는 순위만 두 기준을 나란히 답하게 한다.
++
++    5회차: 기준 말 없는 순위("가장 큰 고객", "top seller")를 한 기준으로만 매기던 것 → `ambiguous: true`(두 기준).
++    7회차(6회차 평가 뒤 — 일반 유형만 받음): 그 규칙이 너무 넓었다 — 기간("biggest delay"), 개수만 있는 순위("most
++    customers"), 금액이 아닌 측정값(인구·면적 같은 이름 있는 속성)이나 지리 순위에도 두 기준을 요구했다. 이제:
++
++    - 기간을 매기는 순위(기간 말 + 순위 말, "highest lead time") → `basis: "duration"`, 주체마다 행이 여럿이면 **평균**
++      (`aggregate: "average"`, 그렇다고 밝힘). 두 기준 아님.
++    - 무엇의 개수로 매기는 순위("the most customers") → 건수 하나. 질문이 측정값을 이름으로 부르면(덮인 말의 첫 일치가
++      수치 속성) 그 속성 하나 — 둘 다 `ranking` 을 내지 않는다.
++    - 금액 열과 수량 열을 **함께** 가진 클래스(줄 단위의 사실 — 주문 줄·송장 줄)가 질문의 클래스에서 관계 두 번 안에
++      있을 때만 `ambiguous: true`(금액 기준 1위와 수량 기준 1위). 금액만 있으면 `basis: "amount"`, 수량만 있으면
++      `basis: "quantity"` 하나로(밝힘), 둘 다 없으면 단서 없음.
++
++    LLM 없음, 결정적. 열 역할은 이름 낱말로(`naming._measure_role`)."""
++
+     text = unicodedata.normalize("NFKC", q or "")
+-    words = [m.group(0) for m in _RANK_AMBIGUOUS_EN.finditer(text)] + \
+-            [m.group(0) for m in _RANK_AMBIGUOUS_KO.finditer(text)]
+-    if not words:
+-        return None
+-    if _BASIS_AMOUNT.search(text) or _BASIS_QUANTITY.search(text) or _BASIS_COUNT.search(text):
+-        return None
++    rank_words = [m.group(0) for m in _RANK_AMBIGUOUS_EN.finditer(text)] + \
++                 [m.group(0) for m in _RANK_AMBIGUOUS_KO.finditer(text)]
++    any_rank = [m.group(0) for m in _RANK_ANY_EN.finditer(text)] + [m.group(0) for m in _RANK_ANY_KO.finditer(text)]
++    if _BASIS_AMOUNT.search(text):
++        return None  # 기준을 말했다(금액)
++    if _duration_question(text) and (rank_words or any_rank):
++        return {
++            "words": list(dict.fromkeys(w.strip() for w in (rank_words or any_rank)))[:3],
++            "ambiguous": False,
++            "basis": "duration",
++            "aggregate": "average",
++            "rule": ("기간으로 매기는 순위다 — 금액·수량 두 기준이 아니다. 주체(공급처·고객·운송사 …)마다 행이 여럿이면 "
++                     "**평균** 기간으로 매기고 근거 줄에 「평균」이라고 밝힌다(행 하나하나를 매기는 질문이면 그 행의 값)."),
++        }
++    if not rank_words or _BASIS_QUANTITY.search(text) or _BASIS_COUNT.search(text):
++        return None  # 순위 말이 없거나 기준을 말했다(수량·건수)
++    if _COUNT_RANK_EN.search(text) or _COUNT_RANK_KO.search(text):
++        return None  # 무엇의 개수로 매긴다 — 기준은 건수 하나다
++    if covered and cfg is not None:
++        for entry in covered:
++            first = next((m for m in entry["scored"] if _counts(m, cfg)), None)
++            if first is not None and _is_measure(index, first, schema):
++                return None  # 질문이 측정값을 이름으로 불렀다("largest population") — 그 속성 하나로 매긴다
+     from ..ontology import naming
+ 
+     props = _class_props(index)
+     adjacent = _adjacent(index)
+-    scope = [c for c in _scope(index, classes) if _in_schema(index, c, schema)][:8]
+-    near = list(scope)
+-    for cls in scope:
+-        for other, _rel, _line in adjacent.get(cls, []):
+-            if other not in near and _in_schema(index, other, schema):
+-                near.append(other)
+-    amount, quantity = [], []
+     vocab = naming.vocabulary((), general=True)
+-    for cls in near[:24]:
++
++    def measures_of(cls: str) -> tuple[list[str], list[str], bool]:
++        amt, qty, roles = [], [], set()
+         for term in props.get(cls) or []:
+             kind = str(term.extra.get("type") or "").lower()
+             if not kind.startswith(_NUMERIC_TYPES) or term.extra.get("key") or _REFERENCE_SUFFIX.search(term.name):
+                 continue
+             role = naming._measure_role([w.lower() for w in naming.name_words(term.name, None, vocab)])
+             if role == "amount":
+-                amount.append(f"{cls}.{term.name}")
++                amt.append(f"{cls}.{term.name}")
+             elif role == "qty":
+-                quantity.append(f"{cls}.{term.name}")
++                qty.append(f"{cls}.{term.name}")
++            if role in ("amount", "unit_price", "qty"):
++                roles.add("qty" if role == "qty" else "amount")
++        return amt, qty, roles == {"qty", "amount"}
++
++    # 가까운 것부터: 질문의 클래스 자신 → 관계 한 번 → 두 번. 측정값이 처음 나오는 거리의 클래스들로 정한다
++    # (정산 클래스 자신에 금액이 있으면 두 번 건넌 주문 줄의 수량을 끌어오지 않는다).
++    layer = [c for c in _scope(index, classes) if _in_schema(index, c, schema)][:8]
++    seen = set(layer)
++    parent: dict[str, str] = {}
++    amount: list[str] = []
++    quantity: list[str] = []
++    both: list[str] = []
++    for _hop in range(3):
++        for cls in layer:
++            amt, qty, has_both = measures_of(cls)
++            amount += amt
++            quantity += qty
++            if has_both:
++                both.append(cls)
++        if amount or quantity:
++            break
++        nxt = []
++        for cls in layer:
++            for other, _rel, _line in adjacent.get(cls, []):
++                if other not in seen and _in_schema(index, other, schema) and len(seen) < 24:
++                    seen.add(other)
++                    parent[other] = cls
++                    nxt.append(other)
++        layer = nxt
++        if not layer:
++            break
++
++    def reach(columns: list[str]) -> list[str]:
++        """측정값 클래스와, 질문의 클래스에서 거기까지 건너는 클래스 — 지도·focus 에 줄 전체로 싣는다(지도를 다시 묻지 않게)."""
++
++        out: list[str] = []
++        for ref in columns:
++            chain, cls = [], ref.split(".", 1)[0]
++            while cls is not None and cls not in chain:
++                chain.append(cls)
++                cls = parent.get(cls)
++            for c in reversed(chain):
++                if c not in out:
++                    out.append(c)
++        return out[:6]
++    words = list(dict.fromkeys(w.strip() for w in rank_words))[:3]
++    if not both:
++        if amount:
++            return {"words": words, "ambiguous": False, "basis": "amount", "columns": amount[:4],
++                    "classes": reach(amount[:4]),
++                    "rule": "순위의 기준을 질문이 말하지 않았다 — 금액 열이 있어 금액으로 매기고 근거 줄에 「금액 기준」이라고 밝힌다."}
++        if quantity:
++            return {"words": words, "ambiguous": False, "basis": "quantity", "columns": quantity[:4],
++                    "classes": reach(quantity[:4]),
++                    "rule": "순위의 기준을 질문이 말하지 않았다 — 수량 열이 있어 수량으로 매기고 근거 줄에 「수량 기준」이라고 밝힌다."}
++        return None
++    amount = [c for c in amount if c.split(".", 1)[0] in both] + [c for c in amount if c.split(".", 1)[0] not in both]
++    quantity = [c for c in quantity if c.split(".", 1)[0] in both] + [c for c in quantity if c.split(".", 1)[0] not in both]
+     return {
+-        "words": list(dict.fromkeys(w.strip() for w in words))[:3],
++        "words": words,
+         "ambiguous": True,
++        "classes": reach(amount[:4] + quantity[:4]),
+         "bases": [
+             {"basis": "amount", "columns": amount[:4]},
+-            {"basis": "quantity" if quantity else "count", **({"columns": quantity[:4]} if quantity else {}),
+-             **({"count_of": "행 수(건수)"} if not quantity else {})},
+-            *([{"basis": "count", "count_of": "행 수(건수)"}] if quantity else []),
++            {"basis": "quantity", "columns": quantity[:4]},
+         ],
+-        "rule": ("순위의 기준을 질문이 말하지 않았다 — 한 기준으로만 매기지 말고 금액 기준 1위와 수량(또는 건수) 기준 1위를 "
+-                 "첫 줄에 나란히, 기준 이름을 붙여 쓴다(같은 대상이면 그렇다고)."),
++        "rule": ("순위의 기준을 질문이 말하지 않았고 금액과 수량으로 갈린다 — 한 기준으로만 매기지 말고 금액 기준 1위와 수량 기준 "
++                 "1위를 첫 줄에 나란히, 기준 이름을 붙여 쓴다(같은 대상이면 그렇다고). **두 기준 모두 전체 행에서 따로** "
++                 "매긴다 — 한 기준의 상위 N 안에서 다른 기준을 고르지 않고, 「조회하지 않음」으로 남기지 않는다(한 문장에서 "
++                 "기준마다 RANK() OVER, 또는 기준마다 ORDER BY … LIMIT 1 하위 질의)."),
+     }
+ 
+ 
++def _mention_roles(text: str) -> set[str]:
++    """말이 가리키는 측정값 역할(qty · amount · unit_price …) — 낱말과 그 흔한 비슷한 말("units" → quantity)에서."""
++
++    from ..ontology import common_words, naming
++
++    roles: set[str] = set()
++    for word in _question_words(text):
++        for w in [word, *common_words.near_synonyms(word)]:
++            role = naming._measure_role([str(w).lower()])
++            if role:
++                roles.add(role)
++    return roles
++
++
++def _prop_role(name: str) -> str:
++    from ..ontology import naming
++
++    vocab = naming.vocabulary((), general=True)
++    return naming._measure_role([w.lower() for w in naming.name_words(name, None, vocab)])
++
++
++def _is_measure(index: Index, m: dict, schema: str | None) -> bool:
++    return (m["type"] == "property" and str(m["_term"].extra.get("type") or "").lower().startswith(_NUMERIC_TYPES)
++            and not m["_term"].extra.get("key") and not _REFERENCE_SUFFIX.search(m["name"])
++            and _in_schema(index, m["class"], schema))
++
++
++def _measure_props(entry: dict, index: Index, cfg, schema: str | None, has_hangul: bool) -> tuple[list[dict], str]:
++    """한 말이 가리키는 측정값 속성 일치(점수 순)와, 측정값을 찾은 말(말 전체 또는 그 안의 측정값 낱말).
++
++    6회차 평가의 일반 유형: 단계 말이 동의어로 덮이면(말 전체가 클래스 동의어·한 단계의 속성 동의어에 닿음, 또는
++    "units sold" 처럼 말 전체는 어디에도 닿지 않음) 단계 선택이 아예 나오지 않아 한 단계만 답했다. 그래서 첫 일치가
++    클래스여도 측정값 일치를 보고, 말 전체에 측정값이 없으면 그 안의 측정값 낱말("units")로 다시 맞춘다."""
++
++    mention = entry["mention"]
++    scored = entry["scored"]
++    counted = [m for m in scored if _counts(m, cfg)]
++    props = [m for m in counted if _is_measure(index, m, schema)]
++    if props and counted and counted[0]["type"] != "property" and props[0]["score"] < counted[0]["score"] - 0.05 \
++            and not _mention_roles(mention.text):
++        props = []  # 말이 가리키는 것이 측정값이 아니라 클래스다("product" → Product)
++    found_by = mention.text
++    roles = _mention_roles(mention.text)
++    if props and roles and not any(_prop_role(m["name"]) in roles for m in props):
++        props = []  # 말은 수량을 묻는데 닿은 것은 단가("units" → unit price) — 그 안의 측정값 낱말로 다시
++    if not props:
++        words = [w for w in _SPLIT.split(mention.text) if w]
++        if len(words) >= 2:
++            for word in words:
++                if not _mention_roles(word):
++                    continue
++                sub = _make_mention(word, has_hangul, cfg["head_factor"])
++                if sub is None:
++                    continue
++                props = [m for m in _score_terms(sub, index.terms, None, None, cfg)
++                         if _counts(m, cfg) and _is_measure(index, m, schema)]
++                if props:
++                    found_by = word
++                    break
++    roles = _mention_roles(found_by)
++    if props and roles:
++        agreeing = [m for m in props if _prop_role(m["name"]) in roles]
++        props = agreeing or props
++    return props, found_by
++
++
++def _lemmas(word: str) -> list[str]:
++    """굴절형의 원형 후보 — invoiced → invoice·invoic, billed → bill, shipping → ship·shipe (흔한 비슷한 말을 찾을 때)."""
++
++    w = str(word or "").lower()
++    out = []
++    for suf, add in (("ied", "y"), ("ies", "y"), ("ed", ""), ("ed", "e"), ("d", ""), ("es", ""), ("s", ""),
++                     ("ing", ""), ("ing", "e")):
++        if w.endswith(suf) and len(w) - len(suf) >= 3:
++            base = w[: -len(suf)] + add
++            if len(base) >= 4 and base[-1] == base[-2] and suf in ("ed", "ing") and not add:
++                out.append(base[:-1])  # shipped → ship
++            out.append(base)
++    return list(dict.fromkeys(out))
++
++
++def _stage_neighbors(index: Index, cls: str, candidates: list[str]) -> list[str]:
++    """`cls` 가 가리키는 단계 — 후보 클래스 자신이거나, 관계 한 번으로 닿는 후보가 **하나**뿐이면 그것."""
++
++    if cls in candidates:
++        return [cls]
++    near = [c for c in candidates if any(other == c for other, _r, _l in _adjacent(index).get(cls, []))]
++    return near if len(near) == 1 else []
++
++
+ def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str | None = None) -> list[dict]:
+     """같은 측정값(수치 속성)이 업무 단계가 다른 여러 클래스에 있다 — 후보를 클래스 설명과 함께, 질문에서
+     그 클래스를 가리키는 말(단계 말)이 있으면 `preferred`. 후보는 질문이 가리키는 온톨로지(`schema`) 안에서만 —
+-    다른 온톨로지의 같은 이름 측정값이 단계 후보로 끼어 그쪽이 `preferred` 가 되던 것을 막는다."""
++    다른 온톨로지의 같은 이름 측정값이 단계 후보로 끼어 그쪽이 `preferred` 가 되던 것을 막는다.
+ 
++    7회차(6회차 평가 뒤): 단계 말이 **어떻게 덮였든**(이름·동의어·흔한 비슷한 말) 단계 선택을 낸다 — 예전에는 말이
++    동의어로 덮이면 측정값의 첫 일치가 클래스가 되거나(건너뜀), 한 단계의 동의어 점수만 높아 다른 단계가 창 밖으로
++    밀려 후보가 하나가 되어(건너뜀) 단계 선택이 아예 나오지 않았고, 에이전트는 한 단계만 답했다. 이제는 같은 이름의
++    측정값을 가진 다른 단계 클래스도 후보로 넣고, 단계 말은 ① 질문 낱말과 클래스 이름 낱말(굴절형·흔한 비슷한 말
++    포함) ② 다른 말이 덮은 클래스(그 단계 클래스이거나, 관계 한 번으로 닿는 단계가 하나뿐인 클래스) ③ 측정값 말
++    자신이 한 단계의 동의어로 덮인 것에서 찾는다."""
++
++    from ..ontology import common_words
++
+     qwords = _question_words(q)
++    has_hangul = bool(_HANGUL.search(q or ""))
+     out: list[dict] = []
++    done: set[tuple] = set()
+     for entry in entries:
+         mention = entry["mention"]
+         if mention.constant or mention.code:
+             continue
+-        first = next((m for m in entry["scored"] if _counts(m, cfg)), None)
+-        if first is None or first["type"] != "property":
+-            continue  # 그 말이 가리키는 것이 측정값(속성)이 아니라 클래스·관계다
+-        # 측정값만 — 수치 속성이고, 키·참조 열(…id, …no, …code)이 아니다.
+-        props = [m for m in entry["scored"] if m["type"] == "property" and _counts(m, cfg)
+-                 and str(m["_term"].extra.get("type") or "").lower().startswith(_NUMERIC_TYPES)
+-                 and not m["_term"].extra.get("key") and not _REFERENCE_SUFFIX.search(m["name"])
+-                 and _in_schema(index, m["class"], schema)]
++        props, found_by = _measure_props(entry, index, cfg, schema, has_hangul)
+         if not props:
+             continue
+-        top = props[0]["score"]
++        top = props[0]
+         by_class: dict[str, dict] = {}
+         for m in props:
+-            if m["score"] >= top - 0.05 and m["class"] not in by_class:
++            if m["score"] >= top["score"] - 0.05 and m["class"] not in by_class:
+                 by_class[m["class"]] = m
++        # 같은 이름의 측정값을 가진 다른 단계 클래스 — 한쪽만 동의어로 덮여 점수 창 밖으로 밀렸어도 후보다.
++        for term in index.terms:
++            if (term.type == "property" and term.name == top["name"] and term.cls not in by_class
++                    and str(term.extra.get("type") or "").lower().startswith(_NUMERIC_TYPES)
++                    and not term.extra.get("key") and _in_schema(index, term.cls, schema)):
++                by_class[term.cls] = {"type": "property", "class": term.cls, "name": term.name,
++                                      "score": 0.0, "signal": "same_measure", "_term": term}
+         if len(by_class) < 2:
+             continue
++        key = tuple(sorted((c, m["name"]) for c, m in by_class.items()))
++        if key in done:
++            continue
++        done.add(key)
+         # 측정값 자신의 말("quantity", "units")은 단계 말이 아니다. 말 안의 단계 말("invoiced quantity" 의
+         # invoiced)은 남긴다 — 예전에는 말의 낱말을 모두 빼서 그 단계 말을 잃었다.
+         class_parts = [p for cls in by_class for p in _name_parts(cls) if len(p) >= 4]
+-        own = {_root(w) for w in _question_words(mention.text)
++        own = {_root(w) for w in _question_words(found_by)
+                if not any(_same_event(w, p) for p in class_parts)}
++        if found_by != mention.text:
++            own |= {_root(w) for w in _question_words(found_by)}
+         measure_roots = None
+         for m in by_class.values():
+             roots = {_root(p) for p in _name_parts(m["name"])}
+@@ -2369,21 +2579,57 @@
+             roots = {_root(p) for p in _name_parts(cls)}
+             shared = roots if shared is None else shared & roots
+         own |= shared or set()
+-        candidates = []
+-        for cls, m in list(by_class.items())[:4]:
++        names = list(by_class)[:4]
++        stage_of: dict[str, list[str]] = {cls: [] for cls in names}
++        via: dict[str, str] = {}
++        for cls in names:
++            m = by_class[cls]
+             info = index.classes.get(cls) or {}
+             class_term = next((t for t in index.terms if t.type == "class" and t.cls == cls), None)
+             synonyms = (class_term.extra.get("synonym_texts") if class_term else None) or []
+             # 단계 말은 클래스 이름·동의어와 속성 이름(측정값 낱말 빼고 — "issued quantity" 의 issued)에서 찾는다.
+-            words = _name_parts(cls) + [w for syn in synonyms for w in _norm_tokens(syn)] + _name_parts(m["name"])
+-            stage = [w for w in qwords if _root(w) not in own and any(_same_event(w, p) for p in words if len(p) >= 4)]
+-            stage += [w for w in _korean_words(info.get("description") or "", *synonyms) if w in q]
++            words = [p for p in _name_parts(cls) + [w for syn in synonyms for w in _norm_tokens(syn)]
++                     + _name_parts(m["name"]) if len(p) >= 4 and _root(p) not in (shared | (measure_roots or set()))]
++            for w in qwords:
++                if _root(w) in own:
++                    continue
++                # ① 낱말 그대로·굴절형, 또는 그 흔한 비슷한 말("invoiced" → invoice → bill)
++                alikes = {w, _event_root(w), *_lemmas(w)}
++                alikes |= {x for a in list(alikes) for x in common_words.near_synonyms(a) if x.isascii()}
++                if any(_same_event(a, p) for a in alikes for p in words):
++                    stage_of[cls].append(w)
++            stage_of[cls] += [w for w in _korean_words(info.get("description") or "", *synonyms) if w in q]
++        # ② 다른 말이 덮은 클래스 — 그 단계이거나 관계 한 번으로 닿는 단계가 하나뿐이면(덮은 방식은 묻지 않는다)
++        for other in entries:
++            if other is entry or other["mention"].constant or other["mention"].code:
++                continue
++            first = next((x for x in other["scored"] if _counts(x, cfg) and x["signal"] != "embedding"), None)
++            if first is None or first["type"] not in ("class", "property"):
++                continue
++            if first["type"] == "property" and _is_measure(index, first, schema):
++                continue
++            for cls in _stage_neighbors(index, first["class"], names):
++                stage_of[cls].append(other["mention"].text)
++                via.setdefault(cls, first["signal"])
++        # ③ 측정값 말 자신이 한 단계의 동의어로 덮였다("units sold" 가 한 단계 속성의 동의어)
++        if top["signal"] in ("synonym", "near_synonym") and top["score"] - max(
++                (m["score"] for c, m in by_class.items() if c != top["class"]), default=0.0) >= 0.1:
++            # 그 동의어는 그 단계의 낱말이다 — 말 전체가 단계 말
++            stage_of[top["class"]].append(mention.text)
++            via.setdefault(top["class"], top["signal"])
++        candidates = []
++        for cls in names:
++            m = by_class[cls]
++            info = index.classes.get(cls) or {}
+             candidates.append({"class": cls, "property": m["name"],
+                                "class_description": " ".join(str(info.get("description") or "").split())[:80],
+-                               "stage_words": list(dict.fromkeys(stage))[:3]})
++                               "stage_words": list(dict.fromkeys(stage_of[cls]))[:3],
++                               **({"stage_via": via[cls]} if cls in via and stage_of[cls] else {})})
+         with_stage = [c for c in candidates if c["stage_words"]]
+         preferred = with_stage[0]["class"] if len(with_stage) == 1 else None
+         item = {"mention": mention.text, "candidates": candidates, "preferred": preferred}
++        if found_by != mention.text:
++            item["measure_word"] = found_by
+         if preferred is None:
+             # 질문이 단계를 말하지 않았다(또는 두 단계를 다 말했다) — 한쪽을 조용히 고르지 않고 단계마다 답한다.
+             # 5회차: 권고만으로는 절반쯤 한쪽만 답했다 — 답의 첫 줄에 들어갈 단계 목록(`stages`)을 준다(answer_shape).
+@@ -2412,7 +2658,8 @@
+     if ranking and ranking.get("ambiguous"):
+         second = ranking["bases"][1]["basis"] if len(ranking.get("bases") or []) > 1 else "count"
+         lines.append(f"첫 줄: **금액 기준 1위: … · {'수량' if second == 'quantity' else '건수'} 기준 1위: …** — 두 기준을 나란히"
+-                     " (같은 대상이면 그렇다고).")
++                     " (같은 대상이면 그렇다고). 두 기준 모두 **전체 행에서 따로** 매긴다 — 한 기준의 상위 N 안에서 다른 기준을"
++                     " 고르지 않고, 한쪽을 「조회하지 않음」으로 남기지 않는다.")
+         required.append({"kind": "both_bases", "bases": [b.get("basis") for b in ranking.get("bases") or []]})
+     if durations and durations.get("evidence"):
+         lines.append(f"근거 줄: 날짜 쌍 {durations['evidence']}")
+@@ -2841,11 +3088,14 @@
+                    " — 근거 줄에 이 쌍과 조인을 밝히세요(다른 쌍을 쓰면 그 쌍을).")
+     elif durations:
+         reason += " 기간을 잴 날짜가 여럿입니다(date_properties) — 질문의 사건 말과 맞는 쌍을 고르고 답에 밝히세요."
+-    measure_choices = _measure_choices(covered, index, q, cfg, hint_schema)
+-    ranking = _ranking_hints(index, q, scope_classes, hint_schema)
+-    if ranking:
+-        reason += (f" '{', '.join(ranking['words'])}' 은(는) 순위의 기준을 말하지 않습니다 — 금액 기준과 수량(또는 건수) "
+-                   "기준의 1위를 첫 줄에 나란히 쓰세요.")
++    measure_choices = _measure_choices(covered + [e for e in uncovered if e not in covered], index, q, cfg,
++                                       hint_schema)
++    ranking = _ranking_hints(index, q, scope_classes, hint_schema, covered, cfg)
++    if ranking and ranking.get("ambiguous"):
++        reason += (f" '{', '.join(ranking['words'])}' 은(는) 순위의 기준을 말하지 않습니다 — 금액 기준과 수량 "
++                   "기준의 1위를 첫 줄에 나란히, 두 기준 모두 전체 행에서 따로 매겨 쓰세요.")
++    elif ranking:
++        reason += " " + ranking["rule"]
+     for choice in measure_choices:
+         names = " / ".join(f"{c['class']}.{c['property']}" for c in choice["candidates"])
+         if choice.get("preferred"):
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/src/shared/kernel/engine_text.py b/backend/src/shared/kernel/engine_text.py
+--- a/backend/src/shared/kernel/engine_text.py	2026-11-15 19:31:14
++++ b/backend/src/shared/kernel/engine_text.py	2026-11-15 20:32:20
+@@ -129,7 +129,8 @@
+         "집계·순위·그룹핑을 위한 읽기 전용 SELECT(PostgreSQL 문법).\n"
+         "\n"
+         "FROM 에는 지도 클래스 줄의 `sql` 표 이름, 열은 그 줄의 props·state·dates 이름(`속성=열` 이면 열)을 쓴다.\n"
+-        "발행된 클래스에 바인딩된 테이블만 참조할 수 있다. `LIMIT` 은 직접 쓰지 말고 `limit` 인자로 넘긴다.\n"
++        "발행된 클래스에 바인딩된 테이블만 참조할 수 있다. 결과 행 수는 `limit` 인자로(하위 질의·CTE 안의 `LIMIT` —\n"
++        "기준마다의 상위 N — 은 된다).\n"
+         "**집계는 DB 가 하게 한다.** 실패하면 결과의 `fix`(가까운 열·표, 형 변환)와 `columns`(그 표의 실제 열)를\n"
+         "보고 한 번 고쳐 다시 부른다."
+     ),
+@@ -165,7 +166,8 @@
+         "\n"
+         "Only tables bound to a published class may be referenced; the datasource\n"
+         "is derived from those bindings rather than chosen by you. Single\n"
+-        "SELECT/WITH statement, no comments. Do not write LIMIT — pass `limit`.\n"
++        "SELECT/WITH statement, no comments. Cap the result with `limit`; a LIMIT\n"
++        "inside a subquery or CTE (top N per basis) is fine.\n"
+         "\n"
+         "Let the database aggregate. Do not pull rows back to average them\n"
+         "yourself."
+@@ -187,7 +189,7 @@
+         "데이터소스 스키마는 ontology_get_datasource_schema(class_name), "
+         "집계는 ontology_query_datasource_sql 순서로 사용하세요."
+     ),
+-    sql_syntax_fix="'{near}' 근처의 문법 오류입니다 — PostgreSQL 문법으로 고치세요(LIMIT 은 쓰지 않습니다).",
++    sql_syntax_fix="'{near}' 근처의 문법 오류입니다 — PostgreSQL 문법으로 고치세요(행 수 상한은 limit 인자로).",
+     sql_failed_next=_ontological_sql_failed_next,
+ )
+ 
+@@ -245,7 +247,7 @@
+         "**문법은 그 데이터소스(원천 DB)의 방언이다**(MySQL · SQL Server · PostgreSQL …) — 한 방언을 가정하지\n"
+         "않는다. FROM 에는 지도 클래스 줄의 `sql` 표 이름, 열은 그 줄의 props·state·dates 이름(`속성=열` 이면 열)을\n"
+         "쓴다. 발행된 클래스에 바인딩된 테이블만 참조할 수 있고, 한 문장에 서로 다른 데이터소스의 표를 섞지 않는다.\n"
+-        "`LIMIT` 은 직접 쓰지 말고 `limit` 인자로 넘긴다. **집계는 DB 가 하게 한다.** 실패하면 오류 문장과 결과의\n"
++        "결과 행 수는 `limit` 인자로(하위 질의 안의 `LIMIT` 은 된다). **집계는 DB 가 하게 한다.** 실패하면 오류 문장과 결과의\n"
+         "`fix`·`columns` 를 보고 SQL 을 고쳐 다시 부른다."
+     ),
+     server_cypher_doc=(
+@@ -276,7 +278,8 @@
+         "Only tables bound to a published class may be referenced, and one\n"
+         "statement reads one datasource — do not mix tables of different\n"
+         "datasources. Single SELECT/WITH statement, no comments. Do not write\n"
+-        "LIMIT — pass `limit`. A failed statement: fix the SQL from the error and\n"
++        "a top-level LIMIT — pass `limit` (a LIMIT inside a subquery is fine). A failed\n"
++        "statement: fix the SQL from the error and\n"
+         "retry.\n"
+         "\n"
+         "Let the database aggregate. Do not pull rows back to average them\n"
+@@ -297,7 +300,7 @@
+         "데이터소스 스키마는 ontology_get_datasource_schema(class_name), "
+         "집계는 mindsdb_query_sql(그 데이터소스의 SQL 방언) 순서로 사용하세요."
+     ),
+-    sql_syntax_fix="'{near}' 근처의 문법 오류입니다 — 그 데이터소스의 SQL 방언으로 고치세요(LIMIT 은 쓰지 않습니다).",
++    sql_syntax_fix="'{near}' 근처의 문법 오류입니다 — 그 데이터소스의 SQL 방언으로 고치세요(행 수 상한은 limit 인자로).",
+     sql_failed_next=_neo4j_mindsdb_sql_failed_next,
+ )
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+--- a/skills/ontologic-agentic-rag/SKILL.md	2026-11-15 19:31:14
++++ b/skills/ontologic-agentic-rag/SKILL.md	2026-11-15 20:31:14
+@@ -3,7 +3,7 @@
+ description: 지식그래프의 관계·토폴로지 탐색과 데이터소스의 시계열·집계 조회를 결합해 답한다.
+   그래프를 먼저 훑어 대상을 좁힌 뒤, 그 대상에 연결된 데이터소스의 스키마만 그 시점에 받아
+   SQL 로 집계한다. 조회 전용이며 ontology-studio 없이 동작한다.
+-version: 1.5.1
++version: 1.6.0
+ compatibility: 온톨로지가 그래프에 발행돼 있어야 한다(POST /api/schema/{id}/publish).
+   MCP 서버 ontology-studio-search 에 연결되고 MCP_ALLOW_DATASOURCE_EXPANSION=true 여야 한다.
+   Ontology Studio 의 답변 모드도 이 지시문을 쓴다 — 그 경로 역시 같은 MCP 표면을 경유한다
+@@ -69,7 +69,8 @@
+      `reads: cypher` 클래스는 같은 집계를 `{{tool:cypher}}` 한 번으로 합니다.
+      `ontology_get_datasource_schema(class)` 는 behavior 매개변수나 열의 뜻이 지도·`focus` 에 없을 때만,
+      `ontology_graph_schema(classes=[X])` 는 줄 끝이 `(+N more …)` 로 잘렸을 때만 부릅니다.
+-3. SQL 규칙: `SELECT`/`WITH` 한 문장, 주석 없이, **`LIMIT` 을 쓰지 말고 `limit` 인자로**. 바인딩된 표만
++3. SQL 규칙: `SELECT`/`WITH` 한 문장, 주석 없이, 결과 행 수 상한은 **`limit` 인자로**(하위 질의·CTE 안의 `LIMIT`
++   — 기준마다의 상위 N — 은 됩니다. 맨 바깥의 `LIMIT` 은 상한과 함께 적용됩니다). 바인딩된 표만
+    읽을 수 있고(데이터소스는 자동으로 정해집니다), {{engine:sql-dialect}}. **DB 가 집계하게** — `GROUP BY`·`SUM`·`AVG`·`ORDER BY`.
+    원시 행을 받아와 직접 평균 내지 않습니다(이미 집계된 값 몇 개로 파생 지표를 만들 때는 계산식을 답에 적습니다).
+    관계(조인)가 없는 행이 빠지는지도 답에 밝히려면 **같은 문장에서** `LEFT JOIN` 으로 함께 셉니다 — 확인용
+@@ -152,6 +153,7 @@
+   `date_properties` 에서 그 이유가 보일 때만이고, 그때는 그 쌍과 조인을 밝힙니다.
+ - **같은 측정값이 업무 단계가 다른 클래스에 있으면**(주문 수량과 송장 수량, 계획과 실적) `measure_choices`
+   를 봅니다. 질문에 단계 말이 있으면(`preferred`) 그 클래스 하나로 답하고 어느 단계를 썼는지 밝힙니다.
++  단계 말이 이름이 아니라 동의어·비슷한 말로 덮였어도 같습니다(`stage_words`, `stage_via`) — 그 단계를 썼다고 밝힙니다.
+   **단계 말이 없으면(`answer_each: true`) `stages` 의 단계마다 값을 구해 첫 줄에 나란히, 단계 이름을 붙여
+   씁니다**("주문 기준 120 · 송장 기준 112") — 한 문장(`UNION ALL` 이나 단계마다 하위 질의)으로 함께 집계합니다.
+   한쪽만 쓴 답은 틀린 답입니다.
+@@ -160,15 +162,23 @@
+   `measures` — 세전·세후, 할인 전·후, 수량×단가) **하나를 결론으로 내세우지 말고 각각의 값을 같은 무게로 나란히**
+   쓰고, 각 값이 어느 정의(열 또는 계산식)인지 붙입니다("세전(quantity × unitprice) 1,200 · 세금 포함(linetotal) 1,320").
+   `measures` 의 식은 **값으로 확인한 것**(「값으로 확인 n/n행」)만 믿습니다 — 「값으로 확인하지 못함」이면 열 이름으로
+-  세전·세후를 짐작하지 말고, 필요하면 표본 몇 행으로 직접 확인한 뒤 씁니다.
++  세전·세후를 짐작하지 말고, 필요하면 표본 몇 행으로 직접 확인한 뒤 씁니다. 식에 몫이 붙어 있으면(「값으로 확인 146/200행
++  (73%) · 나머지 54행은 … 모두 0」) 그 식은 그 몫의 행에서만 맞습니다 — 나머지 행은 다른 종류의 행이니 그 식으로
++  나머지 행을 계산하지 말고, 쓴 정의와 몫을 근거 줄에 밝힙니다.
+ - **모집단은 질문이 말한 그대로** — 맨 앞의 수치는 질문이 이름 댄 모집단 전체여야 합니다. 질문에 없는
+   조건(특정 연도·상태·상위 N)을 덧붙여 좁힌 값을 결론으로 내지 않습니다. 좁혀야 했다면 가정으로 밝히고,
+   전체 값을 구할 수 있으면 그것을 결론으로 씁니다.
+ - **순위의 기준** — "매출·판매액·revenue·sales·금액" 은 **금액**(금액 열, 없으면 수량×단가), "몇 개·수량·units·
+-  how many units" 는 **수량**, "몇 건·건수·how many orders" 는 **행 수**. 질문이 기준을 말하지 않는 순위 말
+-  ("가장 큰", "상위", "biggest", "largest", "top", "best seller")이면 판정이 `ranking.ambiguous` 를 줍니다 — **한
+-  기준으로만 매기지 말고 금액 기준 1위와 수량(또는 건수) 기준 1위를 첫 줄에 나란히**, 기준 이름을 붙여 씁니다
+-  (`ranking.bases` 의 열, 같은 대상이면 그렇다고). 같은 질문에는 같은 기준을 씁니다.
++  how many units" 는 **수량**, "몇 건·건수·how many orders·the most customers" 는 **행 수**, 이름 댄 측정값("인구가
++  가장 큰")은 그 속성 하나. 판정의 `ranking` 이 기준을 줍니다:
++  - `ambiguous: true` — 기준 말이 없고 금액과 수량으로 갈리는 순위("biggest client", "top seller"). **금액 기준 1위와
++    수량 기준 1위를 첫 줄에 나란히**, 기준 이름을 붙여(`ranking.bases` 의 열, 같은 대상이면 그렇다고). **두 기준 모두
++    전체 행에서 따로** 매깁니다 — 한 문장에서 기준마다 `RANK() OVER (ORDER BY …)`, 또는 기준마다
++    `ORDER BY … LIMIT 1` 하위 질의. 한 기준의 상위 N 안에서 다른 기준을 고르거나 한쪽을 「조회하지 않음」으로 남기지 않습니다.
++  - `basis: "duration"` — 기간으로 매기는 순위("highest lead time", "지연이 가장 긴"). 주체마다 행이 여럿이면 **평균**
++    기간으로 매기고 근거 줄에 「평균」이라고 밝힙니다. 두 기준이 아닙니다.
++  - `basis: "amount"`·`"quantity"` — 그 기준 하나(근거 줄에 밝힘). `ranking` 이 없으면 질문이 말한 기준입니다.
++  같은 질문에는 같은 기준을 씁니다.
+ 
+ ## 답의 모양 — 짧게
+ 
+@@ -178,6 +188,7 @@
+    (`both_bases`), 근거 줄의 날짜 쌍(`date_pair`). 줄을 빼거나 한쪽만 쓰지 않습니다(백엔드가 마지막 답에서 확인하고 —
+    단계마다·두 기준은 **첫 줄에서** 봅니다 — 빠졌으면 다시 쓰게 합니다. 시간이 더 듭니다).
+ 1. **첫 줄이 답**입니다 — 질문이 묻는 수치·이름만(굵게). 맞는 정의·단계·기준이 여럿이면 그 값들을 이 줄에 나란히.
++   답 전체는 **400자 안팎**으로 — 표가 꼭 필요한 모양(여러 행·단계마다)일 때만 그보다 깁니다.
+    그 앞에 제목·머리말·도입 문장("기준에 따라 다릅니다:", "Two readings:")을 두지 않습니다.
+ 2. **근거 한 줄** — 어느 클래스·속성(열)·조건(`where:`, 필터)으로 몇 행을 셌는지, 그리고 읽은 방식(비슷한 말,
+    고른 단계, 날짜 쌍, 금액 정의, 순위 기준)이 있으면 같은 줄에.
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontologic-agentic-rag/references/two-step-retrieval.md b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
+--- a/skills/ontologic-agentic-rag/references/two-step-retrieval.md	2026-11-15 19:31:14
++++ b/skills/ontologic-agentic-rag/references/two-step-retrieval.md	2026-11-15 20:32:33
+@@ -109,7 +109,7 @@
+ - 단일 `SELECT` 또는 `WITH` 문장, 주석 불가.
+ - **바인딩된 테이블만** 참조할 수 있다. 거부당하면 온톨로지가 그 테이블을 담고 있지 않은
+   것이다 — 다른 이름으로 우회하지 말고 그렇게 답한다.
+-- `LIMIT` 을 쓰지 않는다. `limit` 인자로 넘긴다.
++- 결과 행 수 상한은 `limit` 인자로 넘긴다(하위 질의·CTE 안의 `LIMIT` — 기준마다의 상위 N — 은 된다).
+ - `datasource` 를 고르지 않는다. 바인딩에서 도출된다.
+ 
+ **행을 받아와 직접 계산하지 않는다.** 500행을 컨텍스트로 끌어와 평균 내는 것이 정확히 이
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+--- a/skills/ontology-answer/SKILL.md	2026-11-15 19:31:14
++++ b/skills/ontology-answer/SKILL.md	2026-11-15 20:31:14
+@@ -3,7 +3,7 @@
+ description: 이미 구축된 온톨로지와 Neo4j 지식그래프를 조회하여 사용자의 질문에 근거와 함께
+   답한다. 그래프에 있는 개념·관계를 묻거나, 데이터소스에 바인딩된 가상 클래스의 수치·집계·최신
+   데이터를 물을 때 사용한다. 조회 전용이며 스키마나 데이터를 바꾸지 않는다.
+-version: 1.1.1
++version: 1.1.2
+ compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(answer 모드)에
+   연결되어 있어야 한다. **내장 도구 표면(ANSWER_TOOLS_VIA_MCP=false)을 설명한다** — 표준 MCP
+   경유가 기본이며 그 경로의 지시문은 ontologic-agentic-rag 다 (spec 012).
+@@ -154,7 +154,7 @@
+   찾아 그 값으로 거릅니다. 이름이 비슷한 참조 열이 채워졌는지(NULL 아님)로 상태를 짐작하지 마세요.
+ - **같은 측정값이 업무 단계가 다른 두 클래스에 있으면**(예: 계획 수량과 실적 수량) 질문이 말한 단계의
+   클래스를 고르고, 어느 클래스의 값을 썼는지 답에 밝히세요. 판정의 `measure_choices`(후보·`stage_words`·
+-  `preferred`)가 그 단서입니다.
++  `preferred`)가 그 단서입니다 — 단계 말이 동의어로 덮였어도 `preferred` 가 그 단계이고, `answer_each` 면 단계마다 나란히.
+ - 판정의 `state_properties` 는 상태 말에 맞는 참/거짓·상태 속성과 그 `filter` 입니다 — 그것으로 거릅니다.
+ - **기간**은 질문의 사건 말과 이름이 맞는 날짜 쌍으로 잽니다(판정의 `durations.suggested_pair`). 쓴 쌍을
+   답에 밝히세요.
+@@ -162,7 +162,9 @@
+   가정으로 밝힙니다.
+ - **순위 기준은 정해진 규칙으로** — 매출·금액·sales·revenue 는 금액, 수량·units 는 수량, 건수·how many
+   orders 는 행 수. 무엇으로 순위를 매겼는지 답에 적습니다. 기준 말 없는 순위("가장 큰", "top", "biggest")는
+-  판정의 `ranking.ambiguous` — 금액 기준과 수량(또는 건수) 기준의 1위를 나란히 씁니다. 판정에 `answer_shape` 가
++  판정의 `ranking` 을 따릅니다 — `ambiguous: true` 일 때만(금액과 수량으로 갈리는 순위) 금액 기준과 수량 기준의 1위를
++  나란히, **두 기준 모두 전체 행에서 따로** 매겨 씁니다(한 기준의 상위 N 안에서 다른 기준을 고르지 않습니다). `basis` 가
++  하나면(`duration` — 주체마다 평균 기간, `amount`, `quantity`) 그 기준 하나로 매기고 근거 줄에 밝힙니다. 판정에 `answer_shape` 가
+   있으면 그 줄들(단계마다의 값, 두 기준, 날짜 쌍과 조인)은 답에 반드시 넣습니다 — 「첫 줄:」 줄은 답의 맨 첫 줄에(그 앞에
+   제목·머리말 없이). 답은 질문의 언어로 씁니다.
+ - 판정의 `assumptions`(비슷한 말로 읽은 말)는 그렇게 읽었다고 답에 밝힙니다.
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-answer/references/search-strategy.md b/skills/ontology-answer/references/search-strategy.md
+--- a/skills/ontology-answer/references/search-strategy.md	2026-08-07 14:02:34
++++ b/skills/ontology-answer/references/search-strategy.md	2026-11-15 20:32:33
+@@ -48,8 +48,8 @@
+ GROUP BY step_name ORDER BY oee ASC
+ ```
+ 
+-제약: SELECT 또는 WITH 로 시작하는 **단일 문장**, 주석 불가. `LIMIT` 은 직접 쓰지 말고 `limit`
+-인자로 넘기세요 — 상한은 시스템이 적용합니다.
++제약: SELECT 또는 WITH 로 시작하는 **단일 문장**, 주석 불가. 결과 행 수는 `limit` 인자로 넘기세요 — 상한은
++시스템이 적용합니다(하위 질의·CTE 안의 `LIMIT` 은 됩니다).
+ 
+ 답이 필요한 컬럼이 스키마에 없으면 SQL 을 지어내지 말고, **온톨로지가 그 개념을 담고 있지
+ 않다**고 답하세요. 물리 계층을 뒤져 메우는 것은 빌드 단계의 일입니다.
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-build/references/datasource-binding.md b/skills/ontology-build/references/datasource-binding.md
+--- a/skills/ontology-build/references/datasource-binding.md	2026-11-15 19:31:14
++++ b/skills/ontology-build/references/datasource-binding.md	2026-11-15 20:32:33
+@@ -206,7 +206,7 @@
+ ### SQL 템플릿 규칙
+ 
+ - 파라미터는 `{{param}}` 형태. 모든 플레이스홀더를 parameters 에 선언해야 합니다.
+-- **LIMIT 을 쓰지 마세요.** 행 수 상한은 시스템이 자동으로 붙입니다.
++- **맨 바깥에 LIMIT 을 쓰지 마세요.** 행 수 상한은 시스템이 자동으로 붙입니다(하위 질의 안의 LIMIT 은 됩니다).
+ - 바인딩에 `base_conditions` 가 있으면 WHERE 절에 **`{{__base_filter__}}` 마커가 필수**입니다.
+ - 바인딩된 테이블과 `extra_tables` 외의 테이블은 참조할 수 없습니다.
+ - 집계가 필요하면 SQL 이 집계하게 하세요. 행을 다 가져와 세지 마세요.

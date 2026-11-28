@@ -403,12 +403,36 @@
             </tbody>
           </table>
           <p v-for="j in sug.result.junctions || []" :key="j.table" class="fds-sub">접합 테이블 <b class="fds-mono">{{ j.table }}</b> — {{ j.links.map((l) => l[1]).join(' ↔ ') }} 를 잇습니다.</p>
+          <details v-if="tableNotes.length" class="fds-rejected" :open="tableNotes.length <= 6">
+            <summary>뷰·이력 표 {{ tableNotes.length }}개 — 관계의 끝으로 쓰지 않고, 초안에서도 클래스로 만들지 않습니다</summary>
+            <p v-for="n in tableNotes" :key="'v' + n.table" class="fds-sub fds-note">{{ n.label }} <b class="fds-mono">{{ n.table }}</b> {{ n.tail }}</p>
+          </details>
+          <details v-if="(sug.result.unverified || []).length" class="fds-rejected">
+            <summary>확인 못 한 후보 {{ sug.result.unverified.length }}개<span v-if="unverifiedChosen" class="fds-dim"> — 고른 것 {{ unverifiedChosen }}개</span></summary>
+            <p v-if="reviewCount < sug.result.unverified.length" class="fds-sub">자식 열이 비어 있어(또는 표에 행이 없어) 값을 맞춰 보지 못했습니다. 이름이 부모 키를 가리킬 뿐이니 맞는 것만 고르세요 — 고른 것은 위의 관계와 함께 만들어집니다.</p>
+            <p v-if="reviewCount" class="fds-sub">「검토」라고 적힌 것은 값을 재 봤지만 근거가 약한 후보입니다 — 값 종류가 적은 코드 열이 작은 참조 표에 모두 들어 있거나, 행이 서너 개뿐인 표의 값 하나가 맞았습니다. 「다른 후보」가 있으면 그 표들에도 값이 모두 들어 있습니다.</p>
+            <!-- not .fds-suggest: `table.fds-suggest` is the measured suggestions (scripts and demos select it) -->
+            <table class="fds-grid fds-unverified">
+              <thead><tr><th></th><th>자식 열</th><th></th><th>부모 키</th><th>근거</th><th>신뢰도</th><th>관계 이름</th></tr></thead>
+              <tbody>
+                <tr v-for="r in sug.result.unverified" :key="'u' + keyOf(r)">
+                  <td><input v-model="sug.chosen" type="checkbox" :value="keyOf(r)" /></td>
+                  <td class="fds-mono">{{ r.child_table }}.{{ r.child_column }}</td>
+                  <td>→</td>
+                  <td class="fds-mono">{{ r.parent_table }}.{{ r.parent_column }}</td>
+                  <td :title="r.evidence?.detail || ''">{{ evidence(r) }}<template v-if="(r.evidence?.alternatives || []).length"><br /><span class="fds-dim fds-mono" :title="r.evidence.alternatives.join(', ')">{{ alternativesLabel(r.evidence.alternatives) }}</span></template></td>
+                  <td>{{ Math.round((r.confidence || 0) * 100) }}%</td>
+                  <td><input v-model="relNames[keyOf(r)]" class="fds-mono fds-input-sm" spellcheck="false" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
           <details v-if="(sug.result.rejected || []).length" class="fds-rejected">
             <summary>거른 후보 {{ sug.result.rejected.length }}개 — 왜 관계가 아닌지</summary>
-            <table class="fds-grid">
+            <table class="fds-grid fds-reason-grid">
               <tbody>
                 <tr v-for="(r, i) in sug.result.rejected" :key="'r' + i">
-                  <td class="fds-mono">{{ r.child_table }}.{{ r.child_column }}{{ r.parent_table ? ` → ${r.parent_table}.${r.parent_column}` : '' }}</td>
+                  <td class="fds-mono">{{ rejectedTarget(r) }}</td>
                   <td>{{ reasonLabel(r.reason) }}</td>
                   <td class="fds-dim">{{ r.detail }}</td>
                 </tr>
@@ -417,8 +441,89 @@
           </details>
           <ol v-if="sug.plan.length" class="fds-plan"><li v-for="(st, i) in sug.plan" :key="i" class="fds-mono">{{ st }}</li></ol>
           <div class="fds-form-actions">
+            <button class="fds-btn" :disabled="busy || draft.loading" title="이력·뷰가 아닌 표마다 클래스 하나, 고른 관계마다 관계 하나 — 검토 대기로 만듭니다" @click="openDraft">온톨로지 초안 만들기</button>
             <button class="fds-btn fds-btn-primary" :disabled="busy || !sug.chosen.length" @click="createSuggested">선택한 관계 {{ sug.chosen.length }}개를 {{ sug.graph }} 그래프에 만들기</button>
           </div>
+          <section v-if="draft.open" class="fds-card fds-draft">
+            <div class="fds-card-head">
+              <span class="fds-card-title">온톨로지 초안</span>
+              <span class="fds-sub">이력·뷰가 아닌 표마다 클래스 하나, 고른 관계마다 관계 하나를 만듭니다. 모두 검토 대기(미인증)로 두고 발행합니다.</span>
+            </div>
+            <div class="fds-draft-body">
+              <div class="fds-suggest-form">
+                <span class="fds-suggest-label">스키마</span>
+                <select v-model="draft.schemaId" :disabled="draft.loading || draft.applying" @change="planDraft">
+                  <option value="">새 스키마</option>
+                  <option v-for="s in draft.schemas" :key="s.id" :value="s.id">{{ s.name }}</option>
+                </select>
+                <input v-if="!draft.schemaId" v-model="draft.schemaName" class="fds-input-sm fds-draft-name" spellcheck="false" :disabled="draft.applying" @change="planDraft" />
+                <span class="fds-sub">클래스는 원천을 가상 노드로 읽습니다 — Studio 그래프 <b class="fds-mono">{{ overview.graph }}</b></span>
+              </div>
+              <p v-if="draft.loading" class="fds-sub">만들 것의 목록을 정리하는 중…</p>
+              <div v-if="draft.error" class="fds-err">{{ draft.error }}</div>
+              <template v-if="draft.plan && !draft.loading">
+                <p v-if="draft.applied" class="fds-draft-counts fds-ok" data-testid="draft-applied">적용 완료 — 아래 계획대로 만들었습니다</p>
+                <p v-else class="fds-draft-counts">클래스 {{ draft.plan.counts.classes }}개 · 관계 {{ draft.plan.counts.relationships }}개 · 뺀 표 {{ draft.plan.counts.skipped_tables }}개</p>
+                <table v-if="draft.plan.classes.length" class="fds-grid fds-reason-grid">
+                  <thead><tr><th>표</th><th>클래스</th><th>키</th><th></th></tr></thead>
+                  <tbody>
+                    <tr v-for="c in draft.plan.classes" :key="c.table" :class="{ 'fds-dim': !c.create }">
+                      <td class="fds-mono">{{ c.table }}</td>
+                      <td class="fds-mono">{{ c.class_name }}</td>
+                      <td class="fds-mono">{{ c.key }}</td>
+                      <td>{{ draft.applied && c.create ? appliedLabel(appliedClass(c)) : c.create ? (c.junction ? '접합 표 — 클래스로 둠' : '') : '이미 있음' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <table v-if="draft.plan.relationships.length" class="fds-grid fds-reason-grid">
+                  <thead><tr><th>관계</th><th>잇는 열</th><th>신뢰도</th><th v-if="draft.applied"></th></tr></thead>
+                  <tbody>
+                    <tr v-for="r in draft.plan.relationships" :key="r.key" :class="{ 'fds-dim': !r.create }">
+                      <td class="fds-mono">(:{{ r.from_class }})-[:{{ r.name }}]->(:{{ r.to_class }})</td>
+                      <td class="fds-mono">{{ r.from_table }}.{{ r.from_column }} → {{ r.to_table }}.{{ r.to_column }}</td>
+                      <td>{{ Math.round((r.confidence || 0) * 100) }}%{{ unverifiedKeys.has(r.key) ? ' · 확인 못 함' : '' }}</td>
+                      <td v-if="draft.applied">{{ r.create ? appliedLabel(appliedRelationship(r)) : '이미 있음' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <details v-if="draft.plan.skipped_tables.length" class="fds-rejected" open>
+                  <summary>뺀 표 {{ draft.plan.skipped_tables.length }}개 — 왜 클래스로 만들지 않는지</summary>
+                  <table class="fds-grid fds-reason-grid">
+                    <tbody>
+                      <tr v-for="t in draft.plan.skipped_tables" :key="'t' + t.table">
+                        <td class="fds-mono">{{ t.table }}{{ t.class_name ? ` (${t.class_name})` : '' }}</td>
+                        <td>{{ draftReason(t.reason) }}{{ t.junction ? ' · 접합 표' : '' }}</td>
+                        <td class="fds-dim">{{ t.detail }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </details>
+                <details v-if="draft.plan.skipped_relationships.length" class="fds-rejected">
+                  <summary>뺀 관계 {{ draft.plan.skipped_relationships.length }}개</summary>
+                  <table class="fds-grid fds-reason-grid">
+                    <tbody>
+                      <tr v-for="r in draft.plan.skipped_relationships" :key="'r' + r.key">
+                        <td class="fds-mono">{{ r.key.replace('>', ' → ') }}</td>
+                        <td>{{ draftReason(r.reason) }}</td>
+                        <td class="fds-dim fds-mono">{{ r.detail }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </details>
+                <div class="fds-form-actions">
+                  <button class="fds-btn" :disabled="draft.applying" @click="draft.open = false">닫기</button>
+                  <button v-if="!draft.applied" class="fds-btn fds-btn-primary" :disabled="draft.applying || !(draft.plan.counts.classes || draft.plan.counts.relationships)" @click="applyDraft">{{ draft.applying ? '만드는 중…' : `클래스 ${draft.plan.counts.classes}개 · 관계 ${draft.plan.counts.relationships}개 만들기` }}</button>
+                </div>
+              </template>
+              <div v-if="draft.result" class="fds-draft-result">
+                <p :class="draft.result.status === 'ok' ? 'fds-ok' : 'fds-err'">{{ draftStatus(draft.result) }}</p>
+                <ul v-if="draftProblems.length" class="fds-plan">
+                  <li v-for="(x, i) in draftProblems" :key="i"><span class="fds-mono">{{ x.what }}</span> — {{ x.why }}</li>
+                </ul>
+                <p class="fds-sub">만든 클래스·관계는 검토 대기(미인증)입니다. 「온톨로지 구축」의 정보·그래프에서 확인하고 인증하세요.</p>
+              </div>
+            </div>
+          </section>
         </template>
         </div>
       </template>
@@ -1012,11 +1117,28 @@ async function runSuggest() {
   const t = setInterval(() => { sug.elapsed++ }, 1000)
   try {
     const r = await api('POST', '/relationships/suggest', { datasources: sug.pick, graph: sug.graph, llm: sug.llm })
-    for (const x of r.relationships) relNames[keyOf(x)] = x.suggested_name
+    for (const x of [...r.relationships, ...(r.unverified || [])]) relNames[keyOf(x)] = x.suggested_name
+    // unverified links (confidence ~0.3) start unticked like any other below the threshold
     sug.chosen = r.relationships.filter((x) => (x.confidence || 0) >= 0.7).map(keyOf)
     sug.result = r
   } catch (e) { actionError.value = e.message } finally { clearInterval(t); sug.running = false }
 }
+// Unverified: links whose child column (or whole table) holds no value, so nothing was measured — the
+// name points at the parent's key. Listed apart and unticked; one the person ticks is treated like a
+// ticked measured link: 「선택한 관계 … 만들기」 creates it, and the ontology draft receives it.
+const suggestedRows = () => [...(sug.result?.relationships || []), ...(sug.result?.unverified || [])]
+const unverifiedKeys = computed(() => new Set((sug.result?.unverified || []).map(keyOf)))
+const unverifiedChosen = computed(() => sug.chosen.filter((k) => unverifiedKeys.value.has(k)).length)
+// Views and history tables (relinfer `tables{}.kind`): never a parent or a child, never a draft class.
+const tableNotes = computed(() => Object.entries(sug.result?.tables || {})
+  .map(([table, t]) => ({ table, t: t || {}, kind: (t && t.kind) || (t?.view_of ? 'view' : t?.archive_of ? 'archive' : 'table') }))
+  .filter((x) => x.kind === 'view' || x.kind === 'archive')
+  .map(({ table, t, kind }) => {
+    if (kind === 'archive') return { table, label: '이력 표', tail: t.archive_of ? `— ${t.archive_of} 의 이력·사본입니다.` : '— 원본을 모릅니다.' }
+    if (t.mirror && t.view_of) return { table, label: '사본', tail: `— ${t.view_of} 와 같은 행을 담습니다.` }
+    return { table, label: '뷰', tail: t.view_of ? `— ${t.view_of} 를 비춥니다.` : '— 원본을 모릅니다.' }
+  })
+  .sort((a, b) => a.table.localeCompare(b.table)))
 const REASONS = {
   parent_not_unique: '부모 열이 유일하지 않음', low_ratio: '값이 충분히 겹치지 않음', low_cardinality: '값 종류가 너무 적음',
   type_mismatch: '타입이 다름', excluded_type: '키가 될 수 없는 타입', excluded_name: '상태·수량·날짜 같은 열', generic_name_only: '흔한 이름뿐(id 등)',
@@ -1024,12 +1146,31 @@ const REASONS = {
   trap_name: '상태·수량·날짜 같은 열', generic_name: '흔한 이름뿐(id 등)', no_values: '자식 열에 값이 없음', low_overlap: '값이 충분히 겹치지 않음',
   too_few_matches: '일치한 값이 너무 적음', value_only_low_distinct: '이름 근거 없이 값 종류가 적음', ambiguous: '부모 후보가 여럿', llm_declined: 'AI 가 고르지 않음',
   reverse_of: '반대 방향이 맞음',
+  audit_column: '감사 열(만든·고친 사람)', archive_of: '이력·사본 표', view_of: '뷰(다른 표의 일부)',
+  extension_of: '1:1 확장 표 — 본 표를 고름',
+  value_only_serial: '측정값 열 — 1, 2, 3… 으로 매긴 키에 우연히 들어감',
 }
+// relinfer `unverified[].evidence.review`: measured, but too weak to suggest on its own
+const REVIEWS = {
+  low_cardinality: '검토: 값 종류가 적은 코드 열',
+  tiny_table: '검토: 행이 3개 이하인 표',
+  ambiguous_lookup: '검토: 1, 2, 3… 으로 매긴 작은 참조 표 여럿에 맞음(재지 않음)',
+}
+const reviewCount = computed(() => (sug.result?.unverified || []).filter((r) => r.evidence?.review).length)
+// other lookups that hold every value too (relinfer `evidence.alternatives`, "table.column")
+const alternativesLabel = (alts) => `다른 후보 ${alts.slice(0, 3).join(', ')}${alts.length > 3 ? ` 외 ${alts.length - 3}개` : ''}`
 const reasonLabel = (c) => REASONS[c] || c
+// A rejected row is about a column pair, or — archive_of / view_of — about a whole table
+// (child_column null, parent_table the source table or null).
+const rejectedTarget = (r) => (r.child_column == null
+  ? `${r.child_table}${r.parent_table ? ` ← ${r.parent_table}` : ''}`
+  : `${r.child_table}.${r.child_column}${r.parent_table ? ` → ${r.parent_table}.${r.parent_column}` : ''}`)
 function evidence(r) {
   const e = r.evidence || {}
   const parts = []
-  if (e.sampled) parts.push(`표본 ${e.matched}/${e.sampled} 일치`)
+  if (e.unverified) parts.push('값 없음(이름만 근거)')
+  else if (e.review) parts.push(REVIEWS[e.review] || `검토: ${e.review}`)
+  if (!e.unverified && e.sampled) parts.push(`표본 ${e.matched}/${e.sampled} 일치`)
   if (e.parent_unique) parts.push('부모 유일')
   if (e.name_rule && e.name_rule !== 'none') parts.push(`이름 ${e.name_rule}`)
   if (e.llm) parts.push('AI 선택')
@@ -1040,7 +1181,8 @@ const nodeIn = (table, g) => overview.virtual_nodes.find((n) => n.source === tab
 async function ensureNode(table, g, key) {
   const have = nodeIn(table, g)
   if (have) return have
-  const k = key || (sug.result.tables[table]?.key_candidates || [])[0]
+  // key_candidates may be empty (no declared key, nothing unique in the sample — e.g. a table without rows)
+  const k = key || (sug.result.tables?.[table]?.key_candidates || [])[0]
   if (!k) throw new Error(`${table} 에 키로 쓸 열이 없어 가상 노드를 만들 수 없습니다`)
   let label = pascal(table.split('.').pop()) // the panel's own naming rule, as for a node made by hand
   if (overview.virtual_nodes.some((n) => n.node === label && n.graph === g)) label += 'Src'
@@ -1051,7 +1193,7 @@ async function ensureNode(table, g, key) {
 async function createSuggested() {
   const g = sug.graph
   sug.plan = []
-  for (const r of sug.result.relationships.filter((x) => sug.chosen.includes(keyOf(x)))) {
+  for (const r of suggestedRows().filter((x) => sug.chosen.includes(keyOf(x)))) {
     try {
       const child = await ensureNode(r.child_table, g)
       const parent = await ensureNode(r.parent_table, g, r.parent_column)
@@ -1061,6 +1203,109 @@ async function createSuggested() {
       sug.chosen = sug.chosen.filter((k) => k !== keyOf(r))
     } catch (e) { actionError.value = e.message; break }
   }
+}
+
+// ── ontology draft: the suggestions → classes + relationships, pending review
+//    (Studio POST /api/schemas/draft → backend ontology_draft → from_tables). The plan comes first;
+//    nothing is made until the person confirms it.
+// `applied`: the plan on screen is the one that was just made (shown with what became of each row) —
+// planning again right after would only list every row as 「이미 있음」 (0 classes · 0 relationships).
+const draft = reactive({ open: false, loading: false, applying: false, applied: false, plan: null, result: null, error: '', schemas: [], schemaId: '', schemaName: '' })
+const DRAFT_REASONS = {
+  archive_of: '이력·사본 표', view_of: '뷰(다른 표의 일부)', not_table: '표가 아님', no_key: '키로 쓸 열이 없음', name_conflict: '같은 이름의 클래스가 이미 있음',
+  exists: '이미 있음', endpoint_skipped: '양 끝 표 중 하나를 만들지 않음', below_confidence: '신뢰도가 기준보다 낮음', not_accepted: '고르지 않은 제안',
+}
+const draftReason = (c) => DRAFT_REASONS[c] || REASONS[c] || c
+async function studioApi(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok || data.status === 'error') throw new Error(data.error || data.detail || `HTTP ${res.status}`)
+  return data
+}
+// The backend reads the links to make from `suggestions.relationships` only (ontology_draft
+// suggested_relationships) and, given `accepted`, takes exactly those keys whatever their confidence.
+// So the unverified links the person ticked go in as relationships of a copy, and the rest of
+// `unverified` is left out. Everything else — `tables{}` with its kind / *_of / name_parts /
+// key_candidates, junctions, rejected — goes as the engine returned it.
+function draftSuggestions() {
+  const { unverified, ...rest } = sug.result
+  const have = new Set((rest.relationships || []).map(keyOf))
+  const picked = (unverified || []).filter((x) => sug.chosen.includes(keyOf(x)) && !have.has(keyOf(x)))
+  return { ...rest, relationships: [...(rest.relationships || []), ...picked] }
+}
+function draftBody(apply) {
+  const accepted = [...sug.chosen]
+  const names = Object.fromEntries(accepted.filter((k) => relNames[k]).map((k) => [k, relNames[k]]))
+  return { suggestions: draftSuggestions(), accepted, names, schema_id: draft.schemaId, schema_name: draft.schemaId ? '' : draft.schemaName, apply }
+}
+async function planDraft() {
+  draft.loading = true; draft.error = ''; draft.result = null; draft.applied = false
+  try {
+    const p = await studioApi('/api/schemas/draft', draftBody(false))
+    draft.plan = p
+    draft.schemas = p.schemas || []
+    if (!draft.schemaId && !draft.schemaName) draft.schemaName = p.suggested_schema_name || ''
+  } catch (e) { draft.error = e.message; draft.plan = null } finally { draft.loading = false }
+}
+// The draft is built in the Studio graph (overview.graph). Suggestions measured for another graph —
+// the screen starts on the sample's — leave out what is declared there (「이 그래프에 이미 가상 관계로
+// 있음」), and the draft would lose those relationships. So measure again for the Studio graph first,
+// keeping what the person chose; a newly suggested one starts chosen at the usual threshold.
+async function openDraft() {
+  draft.open = true; draft.result = null
+  if (overview.graph && sug.graph !== overview.graph) {
+    const before = new Set(suggestedRows().map(keyOf))
+    const chosen = new Set(sug.chosen)
+    const named = Object.fromEntries([...before].filter((k) => relNames[k]).map((k) => [k, relNames[k]]))
+    sug.graph = overview.graph
+    await runSuggest()
+    if (!sug.result) { draft.open = false; return } // runSuggest put its error in actionError
+    // the person's ticks and names survive the new measurement; an unverified link is never ticked for them
+    Object.assign(relNames, named)
+    sug.chosen = suggestedRows()
+      .filter((x) => (before.has(keyOf(x)) ? chosen.has(keyOf(x)) : !unverifiedKeys.value.has(keyOf(x)) && (x.confidence || 0) >= 0.7)).map(keyOf)
+  }
+  planDraft()
+}
+async function applyDraft() {
+  draft.applying = true; draft.error = ''
+  try {
+    const r = await studioApi('/api/schemas/draft', draftBody(true))
+    draft.result = r
+    if (r.target?.schema_id) {
+      // a new schema: the select needs it among its options (the response listed the schemas before it was made)
+      if (!draft.schemas.some((s) => s.id === r.target.schema_id)) draft.schemas = [...draft.schemas, { id: r.target.schema_id, name: r.target.schema_name }]
+      draft.schemaId = r.target.schema_id
+    }
+    for (const st of r.result?.steps || []) if (st.statement) record(st.statement, st.status !== 'failed', st.error || st.status)
+    await refreshAfterWrite()
+    // Keep the plan that was confirmed (the response carries it) with what became of each row.
+    // 「nothing」 means it was all there already — then planning again shows that honestly.
+    if (r.status === 'nothing') { await planDraft(); draft.result = r } else { draft.plan = r.classes ? r : draft.plan; draft.applied = true }
+  } catch (e) { draft.error = e.message } finally { draft.applying = false }
+}
+const APPLIED = { created: '만듦', updated: '고침', reused: '이미 있음', exists: '이미 있음', error: '실패', failed: '실패' }
+const appliedLabel = (x) => (x ? APPLIED[x.status] || x.status || '' : '')
+const appliedClass = (c) => (draft.result?.result?.classes || []).find((x) => x.datasource_table === c.table || (x.class_name && x.class_name === c.class_name))
+const appliedRelationship = (r) => (draft.result?.result?.relationships || []).find((x) =>
+  x.from_table === r.from_table && x.from_column === r.from_column && x.to_table === r.to_table && x.to_column === r.to_column)
+const draftProblems = computed(() => {
+  const r = draft.result?.result
+  if (!r) return []
+  return [
+    ...(r.classes || []).filter((c) => c.status === 'error').map((c) => ({ what: c.class_name || c.datasource_table, why: c.error })),
+    ...(r.relationships || []).filter((x) => x.status === 'error').map((x) => ({ what: `${x.from_table}.${x.from_column} → ${x.to_table}.${x.to_column}`, why: x.error })),
+    ...(r.warnings || []).map((w) => ({ what: w.class || '', why: w.message })),
+    ...((r.published && r.published.status === 'error') ? [{ what: '발행', why: r.published.error }] : []),
+  ]
+})
+function draftStatus(r) {
+  if (r.status === 'nothing') return '새로 만들 것이 없습니다 — 이미 모두 있습니다.'
+  const x = r.result || {}
+  const made = (x.classes || []).filter((c) => c.status === 'created').length
+  const rels = (x.relationships || []).filter((c) => c.status === 'created').length
+  const pub = x.published && x.published.status === 'ok' ? '발행함' : '발행 안 됨'
+  return r.status === 'ok' ? `클래스 ${made}개 · 관계 ${rels}개를 만들고 ${pub}` : `일부만 만들었습니다 — 클래스 ${made}개 · 관계 ${rels}개 · ${pub}`
 }
 
 // ── credentials: where each datasource's password lives (bridge GET /fabric/credentials) ──
@@ -1353,12 +1598,31 @@ table.fds-grid, table.fds-rows { width: 100%; border-collapse: collapse; }
 .fds-suggest-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 24px 18px; }
 .fds-suggest-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0 14px; }
 .fds-suggest-label { font-weight: 600; }
-.fds-suggest td { vertical-align: middle; }
-table.fds-suggest th, table.fds-suggest td { padding: 6px 8px; }
-.fds-suggest .fds-input-sm { width: 110px; }
+.fds-suggest td, .fds-unverified td { vertical-align: middle; }
+table.fds-suggest th, table.fds-suggest td, table.fds-unverified th, table.fds-unverified td { padding: 6px 8px; }
+.fds-suggest .fds-input-sm, .fds-unverified .fds-input-sm { width: 110px; }
 .fds-input-sm { width: 150px; padding: 2px 6px; font-size: 12px; }
 .fds-dim { opacity: .62; }
 .fds-rejected { margin: 10px 0; }
 .fds-rejected summary { cursor: pointer; }
+.fds-rejected > .fds-sub { margin: 6px 0; }
+.fds-rejected > .fds-note { margin: 2px 0; }
+/* reason tables: the mono column breaks anywhere, the reason never squeezes to one letter */
+.fds-reason-grid td { vertical-align: top; }
+.fds-reason-grid td.fds-mono { overflow-wrap: anywhere; }
+/* the first column (table · column names) is the one the browser squeezes when the detail is long */
+.fds-reason-grid td:first-child { min-width: 16em; }
+.fds-reason-grid td:nth-child(2):not(.fds-mono) { white-space: nowrap; }
+.fds-reason-grid td.fds-dim { min-width: 12em; }
+/* ontology draft */
+.fds-draft { margin: 12px 0; }
+.fds-draft-body { padding: 4px 14px 12px; display: flex; flex-direction: column; gap: 8px; }
+.fds-draft-body .fds-suggest-form { margin: 6px 0 2px; }
+.fds-draft-body select { height: 28px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12.5px; }
+.fds-draft-name { width: 220px; height: 28px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.fds-draft-counts { margin: 4px 0 0; font-weight: 600; font-size: 13px; }
+.fds-draft-body .fds-form-actions { padding: 4px 0 0; }
+.fds-draft-result { border-top: 1px solid var(--border); padding-top: 8px; }
+.fds-ok { color: var(--accent); font-weight: 600; }
 .fds-plan { margin: 8px 0; padding-left: 20px; font-size: 12px; }
 </style>

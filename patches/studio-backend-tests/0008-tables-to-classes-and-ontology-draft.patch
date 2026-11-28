@@ -1,0 +1,811 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/backend/tests/modules/ontology/test_from_tables.py b/backend/tests/modules/ontology/test_from_tables.py
+--- a/backend/tests/modules/ontology/test_from_tables.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology/test_from_tables.py	2026-11-15 07:09:32
+@@ -0,0 +1,807 @@
++"""원천 표 → 클래스 한 번에(`from_tables`), 온톨로지 초안(`ontology_draft`), 발행 결함 고침.
++
++그래프는 **작은 가짜 엔진**이다. ontological-db 의 동작 가운데 이 기능이 기대는 것만 흉내 낸다
++(엔진 소스에서 확인한 것 — 원문 위치는 각 메서드 주석):
++
++- 속성은 처음 선언된 타입을 지킨다. 가상 노드는 이미 선언된 속성을 그 타입으로 읽는다
++  (`fabric/mod.rs` map_relation) — 그래서 발행이 키를 문자열로 먼저 선언하면 정수 조인이 깨진다.
++- `CREATE CONSTRAINT` 는 선언 안 된 속성을 문자열로 선언하고(`compat/ddl.rs` ensure_property),
++  가상 노드(뷰) 위에는 인덱스를 만들지 못한다.
++- `__` 로 시작하는 속성은 예약어라 쓸 수 없다(`security::is_reserved_key`).
++- 뷰가 된 타입에는 노드를 만들 수 없다.
++
++실그래프 확인은 통합 검증의 몫이다(`test/from-tables-sample.py`).
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from pathlib import Path
++
++import pytest
++
++from backend.src.modules.ontology import from_tables, ontology_draft, publish, tools
++
++GRAPH = "ontology"
++
++APOC = {"integer": "INTEGER", "bigint": "INTEGER", "smallint": "INTEGER", "numeric": "FLOAT",
++        "date": "DATE", "boolean": "BOOLEAN"}
++
++
++def _apoc(sql_type: str) -> str:
++    return APOC.get(sql_type.split("(")[0].strip(), "STRING")
++
++
++class FakeEngine:
++    """Bolt 세션 하나처럼 받는다. 상태는 엔진 하나 분량."""
++
++    def __init__(self, tables: dict[str, list[tuple[str, str]]]):
++        # 원천: "ds.table" -> [(column, sql type)]
++        self.tables = tables
++        self.types: dict[str, dict[str, str]] = {}      # 라벨 -> {속성: APOC 타입}  (선언)
++        self.parents: dict[str, str] = {}                 # 라벨 -> 상위 타입
++        self.vnodes: dict[str, dict] = {}                 # 라벨 -> {source, key}
++        self.vrels: dict[str, tuple] = {}                 # 이름 -> (from, fprop, to, tprop)
++        self.stored: dict[str, int] = {}                  # 저장 인스턴스 수
++        self.constraints: dict[str, str] = {}             # 이름 -> 라벨
++        self.registry: dict[str, dict] = {}               # schema_id -> {classes: {name: params}, bindings: {}}
++        self.calls: list[str] = []
++        self.fail_declare: set[str] = set()
++        self._eid = 0
++
++    # 드라이버·세션 흉내
++    def session(self, **kwargs):
++        return self
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++    def run(self, query, params=None, **kw):
++        params = dict(params or {})
++        q = " ".join(str(query).split())
++        self.calls.append(q)
++        return self._dispatch(q, params)
++
++    # ---------------------------------------------------------------
++    def _declare(self, label: str, prop: str, kind: str) -> None:
++        self.types.setdefault(label, {}).setdefault(prop, kind)  # 처음 선언된 타입을 지킨다
++
++    def _dispatch(self, q: str, p: dict):
++        m = re.match(r"SHOW VIRTUAL NODES(?: IN (\w+))?$", q)
++        if m:
++            return [{"node": k, "source": v["source"], "key": v["key"]} for k, v in sorted(self.vnodes.items())]
++        m = re.match(r"SHOW VIRTUAL RELATIONSHIPS(?: IN (\w+))?$", q)
++        if m:
++            return [{"relationship": n, "from": f"{a}.{ap}", "to": f"{b}.{bp}"}
++                    for n, (a, ap, b, bp) in sorted(self.vrels.items())]
++        m = re.match(r"SHOW COLUMNS FROM (\w+)\.(\w+)$", q)
++        if m:
++            src = f"{m[1]}.{m[2]}"
++            if src not in self.tables:
++                raise RuntimeError(f"table {src} not found")
++            keys = {v["key"] for v in self.vnodes.values() if v["source"] == src}
++            return [{"column": c, "type": t, "nullable": True, "key": c in keys} for c, t in self.tables[src]]
++        if q.startswith("CALL db.labels()"):
++            return [{"label": label} for label in sorted(self.types)]
++        if q.startswith("CALL apoc.meta.schema()"):
++            return [{"value": {label: {"type": "node", "properties": {k: {"type": v} for k, v in props.items()}}
++                               for label, props in self.types.items()}}]
++        m = re.match(r"MATCH \(n:`(\w+)`\) RETURN count\(n\) AS c$", q)
++        if m:
++            return [{"c": self.stored.get(m[1], 0)}]
++        m = re.match(r"CREATE \(n:_Entity:`(\w+)`(?: \{`(\w+)`: \$sample\})?\) RETURN elementId\(n\) AS eid$", q)
++        if m:
++            label, key = m[1], m[2]
++            if label in self.fail_declare:
++                raise RuntimeError("no node can carry the labels (:_Entity:%s) at once" % label)
++            if label in self.vnodes:
++                raise RuntimeError(f"cannot insert into view og_data.n_{label}")
++            self.types.setdefault("_Entity", {})
++            self.types.setdefault(label, {})
++            self.parents.setdefault(label, "_Entity")
++            if key:
++                v = p["sample"]
++                self._declare(label, key, "INTEGER" if isinstance(v, int) else "FLOAT" if isinstance(v, float) else "STRING")
++            self._eid += 1
++            return [{"eid": f"4:{self._eid}"}]
++        if re.match(r"MATCH \(n:_Entity:`\w+`\) WHERE elementId\(n\) = \$eid DELETE n$", q):
++            assert p.get("eid")
++            return []
++        if re.search(r"CREATE \(n:[^)]*\{__", q) or "__ontology_publish_declare" in q:
++            raise RuntimeError("OG_RESERVED_PROPERTY: '__…' is system-managed and cannot be written")
++        m = re.match(r"CREATE VIRTUAL NODE (\w+)(?: IN (\w+))? FROM (\w+)\.(\w+) KEY (\w+)(?: PROPERTIES \((.*)\))?$", q)
++        if m:
++            label, _g, ds, table, key, plist = m.groups()
++            src = f"{ds}.{table}"
++            cols = dict(self.tables[src])
++            if self.stored.get(label):
++                raise RuntimeError("would drop stored rows")  # from_tables 는 여기까지 오지 않아야 한다
++            picks = [(x.split(" AS ")[0].strip(), x.split(" AS ")[-1].strip()) for x in plist.split(",")] if plist else [(c, c) for c in cols]
++            for col, prop in picks:
++                self._declare(label, prop, _apoc(cols[col]))   # 이미 선언됐으면 그 타입 그대로
++            self.vnodes[label] = {"source": src, "key": key}
++            return [{"result": f"virtual node {label}"}]
++        m = re.match(r"DROP VIRTUAL NODE (\w+)", q)
++        if m:
++            self.vnodes.pop(m[1], None)
++            return []
++        m = re.match(r"CREATE VIRTUAL RELATIONSHIP (\w+)(?: IN \w+)? FROM (\w+)\((\w+)\) TO (\w+)\((\w+)\)$", q)
++        if m:
++            name, a, ap, b, bp = m.groups()
++            for t, prop in ((a, ap), (b, bp)):
++                if prop not in self.types.get(t, {}):
++                    raise RuntimeError(f"'{t}' has no declared property '{prop}' to join on")
++            self.vrels[name] = (a, ap, b, bp)   # 같은 이름이면 덮어쓴다(엔진과 같다)
++            return []
++        if q.startswith("SHOW CONSTRAINTS"):
++            return [{"name": n, "labelsOrTypes": [lab]} for n, lab in self.constraints.items()
++                    if n.startswith(p.get("prefix", ""))]
++        m = re.match(r"CREATE CONSTRAINT (\w+) IF NOT EXISTS FOR \(n:`(\w+)`\) REQUIRE n\.`(\w+)` IS UNIQUE$", q)
++        if m:
++            name, label, key = m.groups()
++            if label in self.vnodes:
++                raise RuntimeError("cannot create index on relation \"n_%s\"" % label)
++            self.types.setdefault(label, {})
++            self._declare(label, key, "STRING")   # ensure_property: 선언 안 됐으면 문자열
++            self.constraints[name] = label
++            return []
++        m = re.match(r"DROP CONSTRAINT (\w+)", q)
++        if m:
++            self.constraints.pop(m[1], None)
++            return []
++        # 발행 레지스트리
++        m = re.match(r"MATCH \(m:_OntologyModel\)-\[:HAS_CLASS\]->\(c:_OntologyClass\) WHERE m\.schema_id (=|<>) \$schema_id", q)
++        if m:
++            own = m[1] == "="
++            names = set()
++            for sid, reg in self.registry.items():
++                if (sid == p["schema_id"]) == own:
++                    names |= set(reg["classes"])
++            return [{"class_name": n} for n in sorted(names)]
++        if q.startswith("MATCH (m:_OntologyModel {schema_id: $schema_id}) OPTIONAL MATCH"):
++            self.registry.pop(p["schema_id"], None)
++            return []
++        if q.startswith("MERGE (m:_OntologyModel"):
++            self.registry.setdefault(p["schema_id"], {"classes": {}, "bindings": {}})
++            return []
++        if "CREATE (c:_OntologyClass" in q:
++            self.registry[p["schema_id"]]["classes"][p["class_name"]] = p
++            return []
++        if "CREATE (b:_OntologyBinding" in q:
++            self.registry[p["schema_id"]]["bindings"][p["class_name"]] = p
++            return []
++        return []
++
++
++@pytest.fixture
++def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
++    from backend.src.modules.agent_session import session_store as mod
++
++    monkeypatch.setattr(mod, "_DB_PATH", tmp_path / "sessions.db")
++    monkeypatch.setattr(mod, "_local", type(mod._local)())
++    mod.init_db()
++    yield mod
++    conn = getattr(mod._local, "conn", None)
++    if conn is not None:
++        conn.close()
++
++
++SOURCES = {
++    "wms.tradeitems": [("tradeitemid", "integer"), ("tradeitemname", "character varying(100)"),
++                       ("unitprice", "numeric(18,2)")],
++    "wms.orderparts": [("orderpartid", "integer"), ("orderid", "integer"), ("tradeitemid", "integer"),
++                       ("quantity", "integer"), ("description", "text")],
++    "wms.orders": [("orderid", "integer"), ("orderdate", "date"), ("customerref", "character varying(20)")],
++    "wms.orders_archive": [("orderid", "integer"), ("orderdate", "date"), ("customerref", "character varying(20)")],
++    "crm.customer": [("cust_no", "character varying(20)"), ("name", "character varying(100)")],
++    "wms.orderparts_v": [("orderpartid", "integer"), ("quantity", "integer")],
++    "wms.order_tags": [("orderid", "integer"), ("tag", "text")],
++}
++
++
++@pytest.fixture
++def engine(monkeypatch):
++    eng = FakeEngine(SOURCES)
++    monkeypatch.setattr(publish, "get_driver", lambda: eng)
++    monkeypatch.setattr(from_tables, "get_driver", lambda: eng)
++    monkeypatch.setattr(tools, "get_driver", lambda: eng)
++    monkeypatch.setattr(publish, "_graph_name", lambda: GRAPH)
++    from backend.src.modules.kinetic import client
++
++    monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
++    return eng
++
++
++@pytest.fixture
++def schema(store):
++    return store.create_schema("주문", "표에서 올린 클래스")
++
++
++TABLES = [
++    {"datasource_table": "wms.tradeitems"},
++    {"datasource_table": "wms.orderparts", "key": "orderpartid"},
++]
++RELS = [{"from_table": "wms.orderparts", "from_column": "tradeitemid",
++         "to_table": "wms.tradeitems", "to_column": "tradeitemid"}]
++
++
++def _state(store, schema_id: str) -> dict:
++    """비교용 SQLite 상태 — 시각 칸을 뺀다."""
++
++    s = store.get_schema(schema_id)
++    bindings = store.list_bindings_for_schema(schema_id)
++    for b in bindings:
++        b.pop("created_at"), b.pop("updated_at")
++    return {
++        "classes": sorted((c["class_name"], c["binding_kind"], json.dumps(c["properties"], sort_keys=True))
++                          for c in s["classes"]),
++        "relationships": sorted((r["name"], r["from_class"], r["to_class"], r["description"])
++                                for r in s["relationships"]),
++        "bindings": sorted(json.dumps(b, sort_keys=True) for b in bindings),
++        "glossary": store.list_glossary(schema_id),
++    }
++
++
++# ---------------------------------------------------------------------------
++# 1. 표 → 클래스 한 번에
++# ---------------------------------------------------------------------------
++
++def test_from_tables_makes_classes_nodes_relationship_and_publishes(store, engine, schema) -> None:
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++
++    assert out["status"] == "ok", out
++    assert [c["class_name"] for c in out["classes"]] == ["Tradeitem", "Orderpart"]
++    assert all(c["status"] == "created" for c in out["classes"])
++    assert engine.vnodes == {
++        "Tradeitem": {"source": "wms.tradeitems", "key": "tradeitemid"},
++        "Orderpart": {"source": "wms.orderparts", "key": "orderpartid"},
++    }
++    assert engine.vrels == {"TRADEITEM": ("Orderpart", "tradeitemid", "Tradeitem", "tradeitemid")}
++
++    # 클래스 정의: 열 → 속성(타입 그대로, 키 표시), 가상 바인딩
++    cls = {c["class_name"]: c for c in store.get_schema(schema["id"])["classes"]}
++    assert cls["Orderpart"]["binding_kind"] == "virtual"
++    props = {p["name"]: p for p in cls["Orderpart"]["properties"]}
++    assert props["orderpartid"]["key"] is True and props["orderpartid"]["type"] == "integer"
++    assert props["description"]["type"] == "string" and props["description"]["source_type"] == "text"
++    binding = store.get_class_binding(schema["id"], "Orderpart")
++    assert binding["virtual_node"] == "Orderpart" and binding["key_columns"] == ["orderpartid"]
++    rel = store.list_relationships_for_schema(schema["id"])[0]
++    assert (rel["name"], rel["from_class"], rel["to_class"]) == ("TRADEITEM", "Orderpart", "Tradeitem")
++    assert rel["properties"][0]["description"] == "Orderpart.tradeitemid = Tradeitem.tradeitemid"
++
++    # 발행: 가상 노드 위 클래스에는 엔진 제약을 만들지 않고, 레지스트리에 virtual 로 기록한다
++    assert out["published"]["status"] == "ok"
++    assert engine.constraints == {}
++    reg = engine.registry[schema["id"]]
++    assert reg["classes"]["Orderpart"]["binding_kind"] == "virtual"
++    assert reg["bindings"]["Orderpart"]["virtual_node"] == "Orderpart"
++
++
++def test_subtype_is_declared_before_the_virtual_node(store, engine, schema) -> None:
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    declare = next(i for i, q in enumerate(engine.calls) if q.startswith("CREATE (n:_Entity:`Tradeitem`)"))
++    node = next(i for i, q in enumerate(engine.calls) if q.startswith("CREATE VIRTUAL NODE Tradeitem"))
++    assert declare < node
++    assert engine.parents["Tradeitem"] == "_Entity"
++    assert f"CREATE VIRTUAL NODE Tradeitem IN {GRAPH} FROM wms.tradeitems KEY tradeitemid" in engine.calls[node]
++
++
++def test_integer_key_join_stays_integer(store, engine, schema) -> None:
++    """정수 키 클래스의 가상 노드 조인 — 양 끝 속성이 원천 그대로 정수로 선언된다."""
++
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    assert engine.types["Tradeitem"]["tradeitemid"] == "INTEGER"
++    assert engine.types["Orderpart"]["tradeitemid"] == "INTEGER"
++    a, ap, b, bp = engine.vrels["TRADEITEM"]
++    assert engine.types[a][ap] == engine.types[b][bp] == "INTEGER"
++
++
++def test_publish_first_no_longer_turns_an_integer_key_into_text(store, engine, schema) -> None:
++    """예전 우회 순서(클래스 정의 → 발행 → 가상 노드)에서도 정수 키가 정수로 남는다.
++
++    예전 발행은 키 제약이 선언되지 않은 키를 문자열로 만들었고, 그 뒤에 만든 가상 노드가 그 타입을
++    물려받아 `integer = text` 조인이 전부 실패했다. 이제 발행이 키를 선언 타입(integer)으로 먼저 둔다.
++    """
++
++    store.add_class_to_schema(schema["id"], "Tradeitem", "품목", json.dumps([
++        {"name": "tradeitemid", "type": "integer", "key": True},
++        {"name": "tradeitemname", "type": "string"},
++    ]))
++    publish.publish(schema["id"])
++    assert engine.types["Tradeitem"]["tradeitemid"] == "INTEGER"
++    assert list(engine.constraints.values()) == ["Tradeitem"]
++
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    assert out["status"] == "ok", out
++    assert engine.types["Tradeitem"]["tradeitemid"] == "INTEGER"
++    # 클래스가 가상이 되면 예전 제약은 이 스키마의 것이므로 정리된다
++    assert engine.constraints == {}
++
++
++def test_from_tables_is_idempotent(store, engine, schema) -> None:
++    first = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    snap = lambda: json.loads(json.dumps(  # noqa: E731 - 깊은 사본
++        [_state(store, schema["id"]), engine.vnodes, engine.vrels, engine.types, engine.constraints]))
++    before = snap()
++    n = len(engine.calls)
++
++    second = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    after = snap()
++
++    assert first["status"] == second["status"] == "ok"
++    assert before == after
++    again = engine.calls[n:]
++    assert not [q for q in again if q.startswith(("CREATE VIRTUAL", "DROP VIRTUAL", "CREATE (n:_Entity"))]
++    assert {s["status"] for s in second["steps"] if s["step"] in ("virtual_node", "virtual_relationship")} == {"reused"}
++    assert [r["status"] for r in second["relationships"]] == ["reused"]
++
++
++def test_a_bad_table_stops_only_itself_and_its_relationships(store, engine, schema) -> None:
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"],
++        [{"datasource_table": "wms.tradeitems"}, {"datasource_table": "wms.nope"}],
++        [{"from_table": "wms.nope", "from_column": "x", "to_table": "wms.tradeitems", "to_column": "tradeitemid"}],
++    )
++    assert out["status"] == "partial"
++    assert [c["status"] for c in out["classes"]] == ["created", "error"]
++    assert "열을 읽지 못했습니다" in out["classes"][1]["error"]
++    assert out["relationships"][0]["status"] == "error"
++    assert "Tradeitem" in engine.vnodes and len(engine.vnodes) == 1
++    assert any(s["status"] == "failed" for s in out["steps"])
++
++
++def test_failed_class_definition_rolls_back_its_new_node(store, engine, schema, monkeypatch) -> None:
++    def boom(*a, **k):
++        raise RuntimeError("disk full")
++
++    monkeypatch.setattr(store, "upsert_class_binding", boom)
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": "wms.tradeitems", "key": "tradeitemid"}])
++    assert out["status"] == "error"
++    assert engine.vnodes == {}
++    assert {"virtual_node": "Tradeitem", "statement": f"DROP VIRTUAL NODE Tradeitem IN {GRAPH}"} in out["rolled_back"]
++    assert store.get_schema(schema["id"])["classes"] == []
++
++
++def test_stored_nodes_of_the_same_name_are_never_replaced(store, engine, schema) -> None:
++    engine.types["Tradeitem"] = {"tradeitemid": "INTEGER"}
++    engine.stored["Tradeitem"] = 12
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": "wms.tradeitems", "key": "tradeitemid"}])
++    assert out["status"] == "error"
++    assert "저장 노드 타입" in out["classes"][0]["error"]
++    assert "Tradeitem" not in engine.vnodes
++
++
++def test_key_comes_from_the_request_a_relationship_or_the_table_name(store, engine, schema) -> None:
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": "wms.tradeitems"}, {"datasource_table": "crm.customer"}],
++        dry_run=True)
++    by = {c["datasource_table"]: c for c in out["classes"]}
++    assert by["wms.tradeitems"]["key"] == "tradeitemid" and by["wms.tradeitems"]["key_guessed"] is True
++    assert by["crm.customer"]["status"] == "error" and "키 열을 정할 수 없습니다" in by["crm.customer"]["error"]
++    assert out["status"] == "partial"
++
++
++def test_an_old_text_declaration_is_reported(store, engine, schema) -> None:
++    """예전 발행이 정수 키를 문자열로 선언해 둔 빈 타입 — 고칠 수는 없으니 경고로 알린다."""
++
++    engine.types["Tradeitem"] = {"tradeitemid": "STRING"}
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": "wms.tradeitems", "key": "tradeitemid"}])
++    assert out["status"] == "ok"
++    warning = next(w for w in out["warnings"] if w["code"] == "declared_type_mismatch")
++    assert warning["properties"] == {"tradeitemid": "STRING"}
++
++
++def test_existing_virtual_node_is_reused_or_refused(store, engine, schema) -> None:
++    engine.vnodes["Tradeitem"] = {"source": "wms.tradeitems", "key": "tradeitemid"}
++    engine.types["Tradeitem"] = {"tradeitemid": "INTEGER", "tradeitemname": "STRING", "unitprice": "FLOAT"}
++    engine.vnodes["Orderpart"] = {"source": "wms.orders", "key": "orderid"}
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    by = {c["datasource_table"]: c for c in out["classes"]}
++    assert by["wms.tradeitems"]["virtual_node"]["reused"] is True and by["wms.tradeitems"]["status"] == "created"
++    assert by["wms.orderparts"]["status"] == "error" and "다른 표" in by["wms.orderparts"]["error"]
++
++
++def test_relationship_name_taken_by_another_definition_is_renamed(store, engine, schema) -> None:
++    engine.vrels["TRADEITEM"] = ("Something", "a", "Else", "b")
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    rel = out["relationships"][0]
++    assert rel["status"] == "created" and rel["renamed_from"] == "TRADEITEM"
++    assert rel["name"] == "ORDERPART_TRADEITEM"
++    assert engine.vrels["TRADEITEM"] == ("Something", "a", "Else", "b")
++
++
++def test_dry_run_reads_but_changes_nothing(store, engine, schema) -> None:
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS, dry_run=True)
++    assert out["status"] == "ok" and out["dry_run"] is True
++    assert engine.vnodes == {} and engine.vrels == {}
++    assert store.get_schema(schema["id"])["classes"] == []
++    planned = [s for s in out["steps"] if s["status"] == "planned" and s.get("statement")]
++    assert any(s["statement"].startswith("CREATE VIRTUAL NODE Orderpart") for s in planned)
++
++
++def test_build_tool_and_schema_surface(store, engine, schema) -> None:
++    out = json.loads(from_tables.classes_from_tables(schema["name"], json.dumps(TABLES), json.dumps(RELS)))
++    assert out["status"] == "ok"
++    entry = next(c for c in json.loads(tools.schema_get())["classes"] if c["name"] == "Orderpart")
++    assert entry["binding_kind"] == "virtual"
++    assert entry["binding"]["virtual_node"] == "Orderpart"
++    assert entry["reads"].startswith("원천에서 읽는다") and "wms.orderparts" in entry["reads"]
++    missing = json.loads(from_tables.classes_from_tables("없는 스키마", json.dumps(TABLES)))
++    assert missing["status"] == "error"
++
++
++def test_build_mode_carries_the_tool_on_both_agent_surfaces() -> None:
++    from backend.src.modules.agent_bridge_mcp.server import tools_for
++    from backend.src.modules.agent_session.service import _BUILD_MODE_TOOLS
++
++    assert from_tables.classes_from_tables in _BUILD_MODE_TOOLS
++    assert from_tables.classes_from_tables in tools_for("build")
++
++
++# ---------------------------------------------------------------------------
++# 2. 발행 결함
++# ---------------------------------------------------------------------------
++
++def test_declare_uses_no_reserved_marker_and_deletes_by_id(store, engine, schema) -> None:
++    store.add_class_to_schema(schema["id"], "Customer", "고객", '[{"name": "cust_no", "type": "string", "key": true}]')
++    out = publish.publish(schema["id"])
++    assert out["warnings"] == []
++    creates = [q for q in engine.calls if q.startswith("CREATE (n:_Entity:`Customer`")]
++    assert creates and "__" not in creates[0]
++    assert any(q.startswith("MATCH (n:_Entity:`Customer`) WHERE elementId(n) = $eid DELETE n") for q in engine.calls)
++    assert engine.parents["Customer"] == "_Entity"
++
++
++def test_declare_failure_is_a_warning_not_silence(store, engine, schema) -> None:
++    store.add_class_to_schema(schema["id"], "Customer", "고객", '[{"name": "cust_no", "type": "string", "key": true}]')
++    engine.fail_declare.add("Customer")
++    out = publish.publish(schema["id"])
++    assert out["status"] == "ok"
++    assert out["warnings"][0]["class"] == "Customer"
++    assert out["warnings"][0]["code"] == "declare_subtype_failed"
++    assert "inheritance" in out["warnings"][0]["error"] or "carry" in out["warnings"][0]["error"]
++
++
++def test_publishing_one_schema_keeps_another_schemas_constraints(store, engine) -> None:
++    a = store.create_schema("A", "")
++    b = store.create_schema("B", "")
++    store.add_class_to_schema(a["id"], "Customer", "", '[{"name": "cust_no", "type": "string", "key": true}]')
++    store.add_class_to_schema(a["id"], "Ticket", "", '[{"name": "ticket_no", "type": "string", "key": true}]')
++    store.add_class_to_schema(b["id"], "Invoice", "", '[{"name": "invoice_no", "type": "string", "key": true}]')
++    publish.publish(a["id"])
++    publish.publish(b["id"])
++    assert set(engine.constraints.values()) == {"Customer", "Ticket", "Invoice"}
++
++    # A 가 Ticket 을 빼고 다시 발행 — 자기 것(Ticket)만 정리하고 B 의 Invoice 는 남긴다.
++    store.remove_class_from_schema(a["id"], "Ticket")
++    out = publish.publish(a["id"])
++    assert set(engine.constraints.values()) == {"Customer", "Invoice"}
++    assert out["constraints_dropped"] == [publish._constraint_name("Ticket")]
++
++
++def test_shared_class_constraint_survives_when_one_schema_drops_it(store, engine) -> None:
++    a = store.create_schema("A", "")
++    b = store.create_schema("B", "")
++    for s in (a, b):
++        store.add_class_to_schema(s["id"], "Customer", "", '[{"name": "cust_no", "type": "string", "key": true}]')
++    publish.publish(a["id"])
++    publish.publish(b["id"])
++    store.remove_class_from_schema(a["id"], "Customer")
++    publish.publish(a["id"])
++    assert list(engine.constraints.values()) == ["Customer"]
++
++
++def test_same_name_virtual_node_no_longer_fails_publish(store, engine, schema) -> None:
++    """같은 이름의 가상 노드가 있어도 발행된다 — 그 클래스는 virtual 로 기록되고 저장 구조가 없다."""
++
++    engine.vnodes["Customer"] = {"source": "crm.customer", "key": "cust_no"}
++    engine.types["Customer"] = {"cust_no": "STRING", "name": "STRING"}
++    store.add_class_to_schema(schema["id"], "Customer", "고객",
++                              '[{"name": "cust_no", "type": "string"}, {"name": "name", "type": "string"}]')
++    out = publish.publish(schema["id"])
++
++    assert out["status"] == "ok" and out["warnings"] == []
++    assert out["virtual_nodes"] == ["Customer"] and out["adopted_virtual"] == ["Customer"]
++    assert engine.constraints == {}
++    assert not [q for q in engine.calls if q.startswith("CREATE (n:_Entity:`Customer`")]
++    cls = store.get_schema(schema["id"])["classes"][0]
++    assert cls["binding_kind"] == "virtual"
++    binding = store.get_class_binding(schema["id"], "Customer")
++    assert (binding["datasource"], binding["table_name"], binding["key_columns"], binding["virtual_node"]) == (
++        "crm", "customer", ["cust_no"], "Customer")
++    entry = next(c for c in out["classes"] if c["class_name"] == "Customer")
++    assert entry["key_property"] == "cust_no" and entry["binding_kind"] == "virtual"
++    assert engine.registry[schema["id"]]["classes"]["Customer"]["binding_kind"] == "virtual"
++
++
++def test_virtual_class_never_falls_back_to_its_first_property() -> None:
++    cls = {"binding_kind": "virtual", "properties": [{"name": "label"}, {"name": "id"}]}
++    assert publish._key_property(None, cls) is None
++    assert publish._key_property(None, cls, "id") == "id"
++    assert publish._key_property(None, {"properties": [{"name": "label"}, {"name": "id", "key": True}]}) == "id"
++    assert publish._key_property(None, {"properties": [{"name": "label"}]}) == "label"
++
++
++def test_published_schema_map_says_virtual_node_classes_read_the_source(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import graph_schema
++
++    def read(cypher, params=None):
++        if "HAS_CLASS" in cypher:
++            return [{"schema_name": "주문", "class_name": "Orderpart", "description": "", "binding_kind": "virtual",
++                     "properties": "[]", "datasource": "wms", "source_schema": "", "table_name": "orderparts",
++                     "key_columns": '["orderpartid"]', "virtual_node": "Orderpart", "behavior_count": 0}]
++        return []
++
++    monkeypatch.setattr(graph_schema, "_read", read)
++    monkeypatch.setattr(graph_schema, "schema_api_classes", lambda: {})
++    monkeypatch.setattr(graph_schema, "schema_api_properties", lambda: {})
++    entry = graph_schema.list_classes()[0]
++    assert entry["binding_kind"] == "virtual"
++    assert entry["source"]["virtual_node"] == "Orderpart"
++    assert entry["reads"].startswith("원천에서 읽는다")
++
++
++def test_embedding_skips_virtual_node_classes(store, engine, schema, monkeypatch) -> None:
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    seen = {}
++
++    def fake_query(query, params=None):
++        seen["q"], seen["p"] = query, params
++        return []
++
++    monkeypatch.setattr(tools, "_run_query", fake_query)
++    assert tools._embed_entity_nodes() == 0
++    assert "NOT any(l IN labels(n) WHERE l IN $virtual)" in seen["q"]
++    assert seen["p"] == {"virtual": ["Orderpart", "Tradeitem"]}
++
++
++# ---------------------------------------------------------------------------
++# 3. 온톨로지 초안
++# ---------------------------------------------------------------------------
++
++def _suggestions(marks: bool = True) -> dict:
++    s = {
++        "datasources": ["wms", "crm"],
++        "relationships": [
++            {"child_table": "wms.orderparts", "child_column": "tradeitemid", "parent_table": "wms.tradeitems",
++             "parent_column": "tradeitemid", "confidence": 0.92, "suggested_name": "TRADEITEM", "cardinality": "N:1"},
++            {"child_table": "wms.orderparts", "child_column": "orderid", "parent_table": "wms.orders",
++             "parent_column": "orderid", "confidence": 0.88, "suggested_name": "ORDER", "cardinality": "N:1"},
++            {"child_table": "wms.order_tags", "child_column": "orderid", "parent_table": "wms.orders",
++             "parent_column": "orderid", "confidence": 0.55, "suggested_name": "ORDER"},
++        ],
++        "junctions": [],
++        "rejected": [],
++        "tables": {
++            "wms.tradeitems": {"virtual_nodes": [], "key_candidates": ["tradeitemid", "tradeitemname"]},
++            "wms.orderparts": {"virtual_nodes": [], "key_candidates": ["orderpartid"]},
++            "wms.orders": {"virtual_nodes": [], "key_candidates": ["orderid"]},
++            "wms.orders_archive": {"virtual_nodes": [], "key_candidates": ["orderid"]},
++            "wms.orderparts_v": {"virtual_nodes": [], "key_candidates": ["orderpartid"]},
++            "wms.order_tags": {"virtual_nodes": [], "key_candidates": []},
++            "crm.customer": {"virtual_nodes": [], "key_candidates": ["cust_no"]},
++        },
++    }
++    if marks:
++        # 관계 제안(relinfer)의 표 항목 — 표마다 항상 kind·archive_of·view_of·extension_of·junction·name_parts
++        parts = {"wms.tradeitems": ["trade", "items"], "wms.orderparts": ["order", "parts"],
++                 "wms.orders": ["orders"], "wms.orders_archive": ["orders", "archive"],
++                 "wms.orderparts_v": ["orderparts", "v"], "wms.order_tags": ["order", "tags"],
++                 "crm.customer": ["customer"]}
++        for t, entry in s["tables"].items():
++            entry.update({"kind": "table", "archive_of": None, "view_of": None, "extension_of": None,
++                          "junction": False, "name_parts": parts[t]})
++        s["tables"]["wms.orders_archive"].update({"kind": "archive", "archive_of": "wms.orders"})
++        s["tables"]["wms.orderparts_v"].update({"kind": "view", "view_of": None})   # 원천 모르는 뷰
++        # 접합 표에도 extension_of 가 붙을 수 있다 — 클래스를 만들지 말지와 무관하다
++        s["tables"]["wms.orderparts"].update({"junction": True, "extension_of": "wms.orders"})
++        s["junctions"] = [{"table": "wms.orderparts", "links": [], "suggested_name": "ORDERPART"}]
++        s["rejected"] = [
++            {"child_table": "wms.orders_archive", "child_column": None, "parent_table": "wms.orders",
++             "parent_column": None, "reason": "archive_of", "detail": "named like an archive of wms.orders"},
++            {"child_table": "wms.orderparts_v", "child_column": None, "parent_table": None,
++             "parent_column": None, "reason": "view_of", "detail": "the catalog says this is a view"},
++        ]
++    return s
++
++
++def test_draft_plan_lists_classes_relationships_and_skips_with_reasons() -> None:
++    plan = ontology_draft.plan_draft(_suggestions())
++    classes = {c["table"]: c for c in plan["classes"]}
++    assert set(classes) == {"wms.tradeitems", "wms.orderparts", "wms.orders", "crm.customer"}
++    assert classes["wms.tradeitems"]["class_name"] == "TradeItem"     # 사전으로 자른 낱말을 쓴다
++    assert classes["wms.orders"]["class_name"] == "Order"
++    assert classes["wms.orderparts"]["junction"] is True               # 접합 표도 클래스로 둔다
++    assert classes["wms.orders"]["key"] == "orderid"                   # 관계가 가리키는 부모 열
++    skipped = {s["table"]: s["reason"] for s in plan["skipped_tables"]}
++    assert skipped == {"wms.orders_archive": "archive_of", "wms.orderparts_v": "view_of",
++                       "wms.order_tags": "no_key"}
++    assert next(s for s in plan["skipped_tables"] if s["table"] == "wms.orders_archive")["detail"] == "wms.orders"
++    assert [r["name"] for r in plan["relationships"]] == ["TRADEITEM", "ORDER"]
++    assert plan["skipped_relationships"][0]["reason"] == "below_confidence"
++    assert plan["counts"]["classes"] == 4 and plan["counts"]["relationships"] == 2
++
++
++def test_draft_without_marks_takes_every_table() -> None:
++    """관계 제안이 이력·뷰 표시를 아직 내지 않으면 모든 표가 대상이다(키가 없는 표만 빠진다)."""
++
++    plan = ontology_draft.plan_draft(_suggestions(marks=False))
++    tables = {c["table"]: c["class_name"] for c in plan["classes"]}
++    assert "wms.orders_archive" in tables and "wms.orderparts_v" in tables
++    assert tables["wms.tradeitems"] == "Tradeitem"                     # 사전이 없으면 이렇게
++    assert {s["table"] for s in plan["skipped_tables"]} == {"wms.order_tags"}
++    assert tables["wms.orders_archive"] == "OrdersArchive"
++
++
++def test_kind_decides_which_tables_become_classes() -> None:
++    """`kind != "table"` 인 표는 빠진다 — `*_of` 가 비어 있어도, 처음 보는 kind 여도."""
++
++    s = _suggestions()
++    s["tables"]["crm.customer"]["kind"] = "synonym"
++    plan = ontology_draft.plan_draft(s)
++    skipped = {x["table"]: x for x in plan["skipped_tables"]}
++    assert skipped["wms.orderparts_v"]["reason"] == "view_of" and skipped["wms.orderparts_v"]["detail"] == ""
++    assert skipped["crm.customer"]["reason"] == "not_table" and skipped["crm.customer"]["detail"] == "synonym"
++    # 붙여 쓴 이름이 한 낱말로 와도 단수·파스칼
++    s["tables"]["wms.tradeitems"]["name_parts"] = ["tradeitems"]
++    assert {c["table"]: c["class_name"] for c in ontology_draft.plan_draft(s)["classes"]}["wms.tradeitems"] == "Tradeitem"
++
++
++def test_table_marks_reads_the_shapes_it_may_arrive_in() -> None:
++    marks = ontology_draft.table_marks({
++        "tables": {"a.t1": {"archive_of": "a.t"}, "a.v": {"view_of": True}},
++        "archives": {"a.t2": "a.t"},
++        "views": [{"table": "a.v2", "of": "a.t"}],
++        "junctions": [{"table": "a.j"}],
++        "rejected": [{"reason": "archive_of", "child_table": "a.t3", "parent_table": "a.t"}],
++    })
++    assert marks["a.t1"]["archive_of"] == "a.t" and marks["a.t2"]["archive_of"] == "a.t"
++    assert marks["a.t3"]["archive_of"] == "a.t"
++    assert marks["a.v"]["view_of"] is True and marks["a.v2"]["view_of"] == "a.t"
++    assert marks["a.j"]["junction"] is True
++
++
++def test_draft_conflicting_names_are_skipped_and_listed() -> None:
++    context = {"classes": {"Order": {"schema": "다른 것", "source": None}},
++               "virtual_nodes": {"Customer": {"source": "crm.other", "key": "id"}}, "stored": set()}
++    plan = ontology_draft.plan_draft(_suggestions(), context=context, target_schema="초안")
++    skipped = {s["table"]: s for s in plan["skipped_tables"]}
++    assert skipped["wms.orders"]["reason"] == "name_conflict"
++    assert skipped["crm.customer"]["reason"] == "name_conflict"
++    assert [r["name"] for r in plan["relationships"]] == ["TRADEITEM"]
++    assert plan["skipped_relationships"][-1] == {
++        "key": "wms.orderparts.orderid>wms.orders.orderid", "reason": "endpoint_skipped", "detail": "wms.orders"}
++
++
++def test_draft_is_made_pending_review(store, engine) -> None:
++    """초안의 미인증 표시 — 클래스·관계 모두 미인증 + 사유, 설명에 자동 초안과 신뢰도."""
++
++    out = ontology_draft.draft(_suggestions(), schema_name="주문 초안", apply=True)
++    assert out["status"] == "ok", out
++    sid = out["target"]["schema_id"]
++    schema = store.get_schema(sid)
++    assert {c["class_name"] for c in schema["classes"]} == {"TradeItem", "OrderPart", "Order", "Customer"}
++    for cls in schema["classes"]:
++        assert cls["certified"] is False
++        assert cls["certification_note"] == ontology_draft.PENDING_NOTE
++        assert cls["description"].startswith("자동 초안(")
++    rels = {r["name"]: r for r in schema["relationships"]}
++    assert set(rels) == {"TRADEITEM", "ORDER"}
++    assert rels["TRADEITEM"]["certified"] is False
++    assert rels["TRADEITEM"]["certification_note"] == ontology_draft.PENDING_NOTE
++    assert "신뢰도 0.92" in rels["TRADEITEM"]["description"]
++    assert "접합 표" in next(c for c in schema["classes"] if c["class_name"] == "OrderPart")["description"]
++    # 발행물에도 미인증으로 실린다
++    reg = engine.registry[sid]["classes"]
++    assert reg["TradeItem"]["certified"] is False
++
++
++def test_english_mode_writes_the_draft_in_english(store, engine, monkeypatch) -> None:
++    """영어 모드에서는 초안이 써 넣는 글(스키마 이름·설명·미인증 사유)도 영어다 — 데이터라 화면 번역기가 못 바꾼다."""
++
++    monkeypatch.setenv("STUDIO_LANG", "en")
++    plan = ontology_draft.draft(_suggestions())
++    assert plan["suggested_schema_name"].endswith(" draft")
++    out = ontology_draft.draft(_suggestions(), apply=True)
++    assert out["status"] == "ok", out
++    schema = store.get_schema(out["target"]["schema_id"])
++    assert schema["name"].endswith(" draft") and schema["description"].startswith("Ontology draft")
++    texts = [schema["name"], schema["description"]]
++    for item in schema["classes"] + schema["relationships"]:
++        assert item["certified"] is False
++        assert item["certification_note"] == ontology_draft.PENDING_NOTE_EN
++        assert item["description"].startswith("Automatic draft (")
++        texts += [item["certification_note"], item["description"]]
++    assert not [t for t in texts if re.search("[가-힣]", t or "")]
++
++
++def test_redrafting_changes_nothing_and_keeps_human_certification(store, engine) -> None:
++    first = ontology_draft.draft(_suggestions(), schema_name="주문 초안", apply=True)
++    sid = first["target"]["schema_id"]
++    store.set_glossary_certification(sid, "class", "TradeItem", True, "김")
++    before = _state(store, sid)
++
++    plan = ontology_draft.draft(_suggestions(), schema_id=sid)
++    assert plan["counts"]["classes"] == 0 and plan["counts"]["relationships"] == 0
++    assert plan["counts"]["existing_classes"] == 4 and plan["counts"]["existing_relationships"] == 2
++    again = ontology_draft.draft(_suggestions(), schema_id=sid, apply=True)
++    assert again["status"] == "nothing"
++    assert _state(store, sid) == before
++
++
++def test_draft_rest_endpoint_plans_then_applies(store, engine) -> None:
++    import asyncio
++
++    from backend.src.modules.ontology import api
++
++    body = api.OntologyDraftBody(suggestions=_suggestions(), schema_name="REST 초안")
++    planned = asyncio.run(api.ontology_draft_endpoint(body))
++    assert planned["status"] == "planned" and planned["target"]["exists"] is False
++    assert store.get_schema_by_name("REST 초안", exact=True) is None
++    body.apply = True
++    made = asyncio.run(api.ontology_draft_endpoint(body))
++    assert made["status"] == "ok" and made["target"]["exists"] is True
++
++    ft = api.FromTablesBody(tables=[{"datasource_table": "crm.customer"}])
++    sid = made["target"]["schema_id"]
++    out = asyncio.run(api.classes_from_tables_endpoint(sid, ft))
++    assert out["status"] == "ok" and out["classes"][0]["class_name"] == "Customer"
++    missing = asyncio.run(api.classes_from_tables_endpoint("nope", ft))
++    assert missing.status_code == 404
++
++
++def test_deleting_a_virtual_node_class_keeps_the_source_rows(store, engine, schema) -> None:
++    """가상 노드 위 클래스를 지우면 정의만 지운다 — 원천 행(뷰)을 DETACH DELETE 하려다 실패하지 않는다."""
++
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    out = json.loads(tools.schema_delete_class("Tradeitem"))
++    assert out["status"] == "ok" and out["entities_deleted"] == 0 and out["virtual_node_kept"] == "Tradeitem"
++    assert "Tradeitem" not in {c["class_name"] for c in store.get_schema(schema["id"])["classes"]}
++    assert "Tradeitem" in engine.vnodes
++    assert not [q for q in engine.calls if "DETACH DELETE" in q and "Tradeitem" in q]
++
++
++def test_a_miss_on_a_virtual_node_class_is_conclusive() -> None:
++    """가상 노드 위 클래스는 virtual 이어도 그래프 조회가 원천을 읽는다 — 0건은 "없다"이다.
++
++    (예전 가상 클래스 — 노드가 0건인 것 — 의 0건은 여전히 "확인 못 함"이다.)
++    """
++
++    from backend.tests.modules.ontology_runtime.test_answerability import (
++        VIRTUAL, FakeProber, FakeRegistry, _models, check,
++    )
++
++    snapshot = {"classes": [{**VIRTUAL, "virtual_node": "InventoryLevel"}], "relationships": []}
++    result = check("SKU-77 의 재고", ["SKU-77", "재고"],
++                   registry=FakeRegistry(models=_models(published_at=7.0), snapshot=snapshot),
++                   prober=FakeProber(rows={}))
++    assert result["unchecked"] == []
++
++
++def test_draft_lists_the_suggestions_nobody_chose() -> None:
++    """`accepted` 가 있으면 고른 것만 만들고, 고르지 않은 제안은 「뺀 관계」에 `not_accepted` 로 남는다."""
++
++    s = _suggestions()
++    picked = "wms.orderparts.tradeitemid>wms.tradeitems.tradeitemid"
++    plan = ontology_draft.plan_draft(s, accepted=[picked])
++    assert [r["key"] for r in plan["relationships"]] == [picked]
++    skipped = {x["key"]: x for x in plan["skipped_relationships"]}
++    assert {k: x["reason"] for k, x in skipped.items()} == {
++        "wms.orderparts.orderid>wms.orders.orderid": "not_accepted",
++        "wms.order_tags.orderid>wms.orders.orderid": "not_accepted",   # 신뢰도가 낮아도 사유는 「고르지 않음」
++    }
++    assert skipped["wms.order_tags.orderid>wms.orders.orderid"]["detail"] == "0.55"
++    assert plan["counts"]["relationships"] == 1 and plan["counts"]["skipped_relationships"] == 2
++    assert "not_accepted" in plan["reasons"]
++    # 하나도 고르지 않으면 모든 제안이 그 사유로 빠진다
++    none = ontology_draft.plan_draft(s, accepted=[])
++    assert none["relationships"] == []
++    assert {x["reason"] for x in none["skipped_relationships"]} == {"not_accepted"}

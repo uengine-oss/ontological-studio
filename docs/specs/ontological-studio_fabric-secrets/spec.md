@@ -26,6 +26,27 @@ NVIDIA Auto Ontology 는 Vault 를 켜지 않으면 원천 접속 정보를 DB �
 - **AND** 앱 데이터 폴더의 보관 파일에는 암호문만 있고 평문 암호가 없다
 - **AND** PostgreSQL 로그에 암호 문자열이 나타나지 않는다
 
+### Requirement: 키체인을 쓸 수 있으면 암호를 직접 넣은 데이터소스는 엔진이 거절한다
+
+앱이 데이터소스를 만드는 길은 모두 참조를 보낸다 — 데이터소스 탭(패브릭 브리지의 `CREATE DATASOURCE`·`ALTER DATASOURCE … SET CREDENTIALS`), 첫 실행의
+예제 시드(`fabric.cypher`), 예전 평문 데이터소스를 옮기는 시작 단계. Studio 백엔드의 데이터소스 API 는 읽기만 하고 `studio.env` 는 데이터소스를
+만들지 않는다. 그러므로 앱은 보관자가 암호화할 수 있으면(macOS 키체인 · Windows DPAPI) PostgreSQL 을 `-c ontological.fabric_inline_passwords=refuse`
+로 띄워야 한다(SHALL, `src/main/postgres.js` `inlinePasswordsFor`·`serverSettings`, 엔진 패치 0014). 그러면 다른 데서 온 `password:` — 포털의 Cypher 창,
+Bolt 클라이언트 — 는 아무것도 만들거나 바꾸지 않고 SQLSTATE 42501(Bolt `Neo.ClientError.Security.Forbidden`)로 거절되고, 참조를 넘기라는 말을
+받아야 한다(SHALL). 빈 암호와 참조는 거절하지 않는다. 이 설정은 슈퍼유저만 바꿀 수 있다(`PGC_SUSET`). 이미 평문으로 있는 데이터소스는 그대로 읽히고
+시작 단계가 옮긴다. 보관자가 암호화할 수 없는 PC 에서만 `allow`(예전처럼 평문 저장, 경고)이고, 시작 로그가 그렇다고 말한다. 화면 `GET /fabric/credentials`
+의 `inline_passwords` 가 이번 실행의 값이다. 브리지가 그런데도 평문으로 보내야 하는 경우(실행 중 키체인을 잃음)는 엔진에 보내지 않고 403 과 이유를 낸다.
+
+#### Scenario: Bolt 로 암호를 직접 넣는다
+- **GIVEN** 키체인이 있는 PC 에서 띄운 앱(`SHOW ontological.fabric_inline_passwords` 가 `refuse`)
+- **WHEN** Bolt 로 `CREATE DATASOURCE inlinepw … PARAMETERS = {…, user: 'fabric_ro', password: $pw}` 를 보낸다
+- **THEN** `Neo.ClientError.Security.Forbidden` 와 「a password given inline is refused here …」로 거절되고, 데이터소스·외부 서버가 생기지 않으며
+- **AND** SQL 로 같은 문장(`og_fabric`)을 부르면 SQLSTATE 42501 이고, PostgreSQL 로그에 그 암호가 없다
+
+#### Scenario: 암호를 직접 넣어 암호를 바꾼다
+- **WHEN** 키체인 참조로 만든 erp2 에 Bolt 로 `ALTER DATASOURCE erp2 SET CREDENTIALS = {user: …, password: $pw}` 를 보낸다
+- **THEN** 같은 코드로 거절되고, erp2 는 `keychain:ds/erp2` 로 그대로 읽힌다
+
 ### Requirement: 원천 암호가 바뀌면 가상 노드를 지우지 않고 암호만 바꾼다
 
 「암호 바꾸기」는 서버와 외부 테이블을 그대로 두고 로그인 정보만 바꿔야 한다(SHALL). 그 데이터소스 위의 가상 노드와
@@ -64,7 +85,8 @@ NVIDIA Auto Ontology 는 Vault 를 켜지 않으면 원천 접속 정보를 DB �
 평문 파일을 지워야 한다(SHALL).
 
 #### Scenario: 평문 데이터소스가 있는 채로 켠다
-- **GIVEN** 데이터소스 legacy 가 사용자 매핑에 암호를 가진 채(「DB 평문」 배지) 있다
+- **GIVEN** 데이터소스 legacy 가 사용자 매핑에 암호를 가진 채(「DB 평문」 배지) 있다 — 예전 판이 만든 것(시험은 거절 설정을 그 세션에서만 `allow` 로 둔
+  슈퍼유저 세션에서 만든다)
 - **WHEN** 앱을 다시 켠다
 - **THEN** legacy 의 자격 증명은 `keychain:ds/legacy` 가 되고
 - **AND** `password=` 를 가진 사용자 매핑은 0개다

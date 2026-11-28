@@ -1,0 +1,1021 @@
+{
+ "checks": [
+  {
+   "name": "앱이 떠 있음",
+   "ok": true,
+   "detail": "ready"
+  },
+  {
+   "name": "스키마 그룹 만들기",
+   "ok": true,
+   "detail": {
+    "status": "ok",
+    "schema": {
+     "id": "44534af498ad",
+     "name": "표에서 바로 (시험)",
+     "description": "test/from-tables-sample.py",
+     "intent": "",
+     "golden_questions": [],
+     "golden_commands": [],
+     "created_at": 1794755228.05309,
+     "updated_at": 1794755228.05309
+    }
+   }
+  },
+  {
+   "name": "classes_from_tables 한 번 — status ok",
+   "ok": true,
+   "detail": {
+    "status": "ok",
+    "errors": [],
+    "seconds": 0.2
+   }
+  },
+  {
+   "name": "클래스 5개를 새로 만듦",
+   "ok": true,
+   "detail": [
+    [
+     "FtSupplier",
+     "created",
+     "supplier_id"
+    ],
+    [
+     "FtPurchaseOrder",
+     "created",
+     "po_id"
+    ],
+    [
+     "FtPoLine",
+     "created",
+     "po_line_id"
+    ],
+    [
+     "FtItem",
+     "created",
+     "item_id"
+    ],
+    [
+     "FtShipment",
+     "created",
+     "shipment_no"
+    ]
+   ]
+  },
+  {
+   "name": "FtItem 의 키는 관계가 가리키는 열(item_id)",
+   "ok": true,
+   "detail": {
+    "datasource_table": "erp.item",
+    "status": "created",
+    "class_name": "FtItem",
+    "key": "item_id",
+    "properties": 3,
+    "virtual_node": {
+     "label": "FtItem",
+     "reused": false
+    },
+    "synonyms": [
+     "item",
+     "items"
+    ]
+   }
+  },
+  {
+   "name": "관계 4개를 새로 만듦",
+   "ok": true,
+   "detail": [
+    [
+     "FT_SUPPLIER",
+     "created"
+    ],
+    [
+     "FT_PO",
+     "created"
+    ],
+    [
+     "FT_ITEM",
+     "created"
+    ],
+    [
+     "FT_SHIPS",
+     "created"
+    ]
+   ]
+  },
+  {
+   "name": "발행까지 됨",
+   "ok": true,
+   "detail": {
+    "status": "ok",
+    "classes": 5,
+    "virtual_classes": 5,
+    "relationships": 4,
+    "virtual_nodes": [
+     "FtItem",
+     "FtPoLine",
+     "FtPurchaseOrder",
+     "FtShipment",
+     "FtSupplier"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "하위 타입 선언·제약 경고 없음",
+   "ok": true,
+   "detail": []
+  },
+  {
+   "name": "하위 타입 선언 → 가상 노드 → 클래스 정의 순서",
+   "ok": true,
+   "detail": [
+    "declare_subtype",
+    "virtual_node",
+    "define_class"
+   ]
+  },
+  {
+   "name": "두 번째 요청은 아무것도 새로 만들지 않음",
+   "ok": true,
+   "detail": []
+  },
+  {
+   "name": "가상 노드 5개 (Studio 그래프)",
+   "ok": true,
+   "detail": {
+    "FtItem": "erp.item",
+    "FtPoLine": "erp.po_line",
+    "FtPurchaseOrder": "erp.purchase_order",
+    "FtShipment": "wms.shipment",
+    "FtSupplier": "erp.supplier"
+   }
+  },
+  {
+   "name": "가상 관계 4개",
+   "ok": true,
+   "detail": {
+    "FT_ITEM": [
+     "FtPoLine.item_id",
+     "FtItem.item_id"
+    ],
+    "FT_PO": [
+     "FtPoLine.po_id",
+     "FtPurchaseOrder.po_id"
+    ],
+    "FT_SHIPS": [
+     "FtShipment.ref_po_no",
+     "FtPurchaseOrder.po_id"
+    ],
+    "FT_SUPPLIER": [
+     "FtPurchaseOrder.supplier_id",
+     "FtSupplier.supplier_id"
+    ]
+   }
+  },
+  {
+   "name": "세 홉 조인: 발주 줄 → 발주 → 협력사 9행",
+   "ok": true,
+   "detail": {
+    "rows": [
+     {
+      "n": 9
+     }
+    ],
+    "row_count": 1,
+    "truncated": false,
+    "_datasource_refs": [
+     {
+      "from_class": "FtPoLine",
+      "class": "FtItem",
+      "datasource": "erp",
+      "schema": "",
+      "table": "item",
+      "virtual_node": "FtItem",
+      "via_relationship": "FT_ITEM",
+      "join_on": "FtPoLine.item_id = FtItem.item_id"
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": "FT_PO",
+      "join_on": "FtPoLine.po_id = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtPoLine",
+      "datasource": "erp",
+      "schema": "",
+      "table": "po_line",
+      "virtual_node": "FtPoLine",
+      "via_relationship": null,
+      "join_on": ""
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtPoLine",
+      "datasource": "erp",
+      "schema": "",
+      "table": "po_line",
+      "virtual_node": "FtPoLine",
+      "via_relationship": "FT_PO",
+      "join_on": "FtPoLine.po_id = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtShipment",
+      "datasource": "wms",
+      "schema": "",
+      "table": "shipment",
+      "virtual_node": "FtShipment",
+      "via_relationship": "FT_SHIPS",
+      "join_on": "FtShipment.ref_po_no = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtSupplier",
+      "datasource": "erp",
+      "schema": "",
+      "table": "supplier",
+      "virtual_node": "FtSupplier",
+      "via_relationship": "FT_SUPPLIER",
+      "join_on": "FtPurchaseOrder.supplier_id = FtSupplier.supplier_id"
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": null,
+      "join_on": ""
+     },
+     {
+      "from_class": "FtSupplier",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": "FT_SUPPLIER",
+      "join_on": "FtPurchaseOrder.supplier_id = FtSupplier.supplier_id"
+     },
+     {
+      "from_class": "FtSupplier",
+      "class": "FtSupplier",
+      "datasource": "erp",
+      "schema": "",
+      "table": "supplier",
+      "virtual_node": "FtSupplier",
+      "via_relationship": null,
+      "join_on": ""
+     }
+    ],
+    "_datasource_hint": "이 질의가 다룬 클래스에서 도달 가능한 데이터소스 바인딩입니다. 수치·시계열이 필요하면 ontology_get_datasource_schema(class) 로 해당 클래스의 컬럼을 먼저 받으세요."
+   }
+  },
+  {
+   "name": "정수 키 비교(po_line_id = 3) — integer = text 오류 없음",
+   "ok": true,
+   "detail": {
+    "rows": [
+     {
+      "item": "I-MAG",
+      "_element_id": "3917010173955"
+     }
+    ],
+    "row_count": 1,
+    "truncated": false,
+    "_datasource_refs": [
+     {
+      "from_class": "FtPoLine",
+      "class": "FtItem",
+      "datasource": "erp",
+      "schema": "",
+      "table": "item",
+      "virtual_node": "FtItem",
+      "via_relationship": "FT_ITEM",
+      "join_on": "FtPoLine.item_id = FtItem.item_id"
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": "FT_PO",
+      "join_on": "FtPoLine.po_id = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtPoLine",
+      "datasource": "erp",
+      "schema": "",
+      "table": "po_line",
+      "virtual_node": "FtPoLine",
+      "via_relationship": null,
+      "join_on": ""
+     }
+    ],
+    "_datasource_hint": "이 질의가 다룬 클래스에서 도달 가능한 데이터소스 바인딩입니다. 수치·시계열이 필요하면 ontology_get_datasource_schema(class) 로 해당 클래스의 컬럼을 먼저 받으세요."
+   }
+  },
+  {
+   "name": "정수 키 범위 + 조인 5행",
+   "ok": true,
+   "detail": {
+    "rows": [
+     {
+      "n": 5
+     }
+    ],
+    "row_count": 1,
+    "truncated": false,
+    "_datasource_refs": [
+     {
+      "from_class": "FtItem",
+      "class": "FtPoLine",
+      "datasource": "erp",
+      "schema": "",
+      "table": "po_line",
+      "virtual_node": "FtPoLine",
+      "via_relationship": "FT_ITEM",
+      "join_on": "FtPoLine.item_id = FtItem.item_id"
+     },
+     {
+      "from_class": "FtItem",
+      "class": "FtItem",
+      "datasource": "erp",
+      "schema": "",
+      "table": "item",
+      "virtual_node": "FtItem",
+      "via_relationship": null,
+      "join_on": ""
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtItem",
+      "datasource": "erp",
+      "schema": "",
+      "table": "item",
+      "virtual_node": "FtItem",
+      "via_relationship": "FT_ITEM",
+      "join_on": "FtPoLine.item_id = FtItem.item_id"
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": "FT_PO",
+      "join_on": "FtPoLine.po_id = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPoLine",
+      "class": "FtPoLine",
+      "datasource": "erp",
+      "schema": "",
+      "table": "po_line",
+      "virtual_node": "FtPoLine",
+      "via_relationship": null,
+      "join_on": ""
+     }
+    ],
+    "_datasource_hint": "이 질의가 다룬 클래스에서 도달 가능한 데이터소스 바인딩입니다. 수치·시계열이 필요하면 ontology_get_datasource_schema(class) 로 해당 클래스의 컬럼을 먼저 받으세요."
+   }
+  },
+  {
+   "name": "DB 가 다른 조인: 선적 → 발주 7행(원천에 없는 PO-999 는 빠짐)",
+   "ok": true,
+   "detail": {
+    "rows": [
+     {
+      "n": 7
+     }
+    ],
+    "row_count": 1,
+    "truncated": false,
+    "_datasource_refs": [
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtPoLine",
+      "datasource": "erp",
+      "schema": "",
+      "table": "po_line",
+      "virtual_node": "FtPoLine",
+      "via_relationship": "FT_PO",
+      "join_on": "FtPoLine.po_id = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtShipment",
+      "datasource": "wms",
+      "schema": "",
+      "table": "shipment",
+      "virtual_node": "FtShipment",
+      "via_relationship": "FT_SHIPS",
+      "join_on": "FtShipment.ref_po_no = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtSupplier",
+      "datasource": "erp",
+      "schema": "",
+      "table": "supplier",
+      "virtual_node": "FtSupplier",
+      "via_relationship": "FT_SUPPLIER",
+      "join_on": "FtPurchaseOrder.supplier_id = FtSupplier.supplier_id"
+     },
+     {
+      "from_class": "FtPurchaseOrder",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": null,
+      "join_on": ""
+     },
+     {
+      "from_class": "FtShipment",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": "FT_SHIPS",
+      "join_on": "FtShipment.ref_po_no = FtPurchaseOrder.po_id"
+     },
+     {
+      "from_class": "FtShipment",
+      "class": "FtShipment",
+      "datasource": "wms",
+      "schema": "",
+      "table": "shipment",
+      "virtual_node": "FtShipment",
+      "via_relationship": null,
+      "join_on": ""
+     }
+    ],
+    "_datasource_hint": "이 질의가 다룬 클래스에서 도달 가능한 데이터소스 바인딩입니다. 수치·시계열이 필요하면 ontology_get_datasource_schema(class) 로 해당 클래스의 컬럼을 먼저 받으세요."
+   }
+  },
+  {
+   "name": "FtSupplier 가 _Entity 하위 타입(5행)",
+   "ok": true,
+   "detail": {
+    "rows": [
+     {
+      "n": 5
+     }
+    ],
+    "row_count": 1,
+    "truncated": false,
+    "_datasource_refs": [
+     {
+      "from_class": "FtSupplier",
+      "class": "FtPurchaseOrder",
+      "datasource": "erp",
+      "schema": "",
+      "table": "purchase_order",
+      "virtual_node": "FtPurchaseOrder",
+      "via_relationship": "FT_SUPPLIER",
+      "join_on": "FtPurchaseOrder.supplier_id = FtSupplier.supplier_id"
+     },
+     {
+      "from_class": "FtSupplier",
+      "class": "FtSupplier",
+      "datasource": "erp",
+      "schema": "",
+      "table": "supplier",
+      "virtual_node": "FtSupplier",
+      "via_relationship": null,
+      "join_on": ""
+     }
+    ],
+    "_datasource_hint": "이 질의가 다룬 클래스에서 도달 가능한 데이터소스 바인딩입니다. 수치·시계열이 필요하면 ontology_get_datasource_schema(class) 로 해당 클래스의 컬럼을 먼저 받으세요."
+   }
+  },
+  {
+   "name": "클래스는 모두 binding_kind virtual",
+   "ok": true,
+   "detail": {
+    "FtItem": "virtual",
+    "FtPoLine": "virtual",
+    "FtPurchaseOrder": "virtual",
+    "FtShipment": "virtual",
+    "FtSupplier": "virtual"
+   }
+  },
+  {
+   "name": "에이전트가 보는 스키마에 '원천에서 읽는다'",
+   "ok": true,
+   "detail": "원천에서 읽는다: 이 클래스의 노드는 데이터 패브릭 가상 노드라, Cypher 로 MATCH 하면 원천 표(erp.po_line)를 그 자리에서 읽는다. 그래프에 복사본(적재된 인스턴스)은 없고, 결과는 조회하는 순간의 원천 값이다."
+  }
+ ],
+ "calls": {
+  "first": {
+   "status": "ok",
+   "schema_id": "44534af498ad",
+   "schema_name": "표에서 바로 (시험)",
+   "graph": "ontology",
+   "dry_run": false,
+   "auto_vocabulary": true,
+   "classes": [
+    {
+     "datasource_table": "erp.supplier",
+     "status": "created",
+     "class_name": "FtSupplier",
+     "key": "supplier_id",
+     "properties": 4,
+     "virtual_node": {
+      "label": "FtSupplier",
+      "reused": false
+     },
+     "synonyms": [
+      "supplier",
+      "suppliers"
+     ]
+    },
+    {
+     "datasource_table": "erp.purchase_order",
+     "status": "created",
+     "class_name": "FtPurchaseOrder",
+     "key": "po_id",
+     "properties": 5,
+     "virtual_node": {
+      "label": "FtPurchaseOrder",
+      "reused": false
+     },
+     "synonyms": [
+      "purchase order",
+      "purchase orders",
+      "purchase_order"
+     ]
+    },
+    {
+     "datasource_table": "erp.po_line",
+     "status": "created",
+     "class_name": "FtPoLine",
+     "key": "po_line_id",
+     "properties": 4,
+     "virtual_node": {
+      "label": "FtPoLine",
+      "reused": false
+     },
+     "synonyms": [
+      "po line",
+      "po lines",
+      "po_line"
+     ]
+    },
+    {
+     "datasource_table": "erp.item",
+     "status": "created",
+     "class_name": "FtItem",
+     "key": "item_id",
+     "properties": 3,
+     "virtual_node": {
+      "label": "FtItem",
+      "reused": false
+     },
+     "synonyms": [
+      "item",
+      "items"
+     ]
+    },
+    {
+     "datasource_table": "wms.shipment",
+     "status": "created",
+     "class_name": "FtShipment",
+     "key": "shipment_no",
+     "properties": 7,
+     "virtual_node": {
+      "label": "FtShipment",
+      "reused": false
+     },
+     "synonyms": [
+      "shipment",
+      "shipments"
+     ]
+    }
+   ],
+   "relationships": [
+    {
+     "from_table": "erp.purchase_order",
+     "from_column": "supplier_id",
+     "to_table": "erp.supplier",
+     "to_column": "supplier_id",
+     "status": "created",
+     "from_class": "FtPurchaseOrder",
+     "from_property": "supplier_id",
+     "to_class": "FtSupplier",
+     "to_property": "supplier_id",
+     "name": "FT_SUPPLIER"
+    },
+    {
+     "from_table": "erp.po_line",
+     "from_column": "po_id",
+     "to_table": "erp.purchase_order",
+     "to_column": "po_id",
+     "status": "created",
+     "from_class": "FtPoLine",
+     "from_property": "po_id",
+     "to_class": "FtPurchaseOrder",
+     "to_property": "po_id",
+     "name": "FT_PO"
+    },
+    {
+     "from_table": "erp.po_line",
+     "from_column": "item_id",
+     "to_table": "erp.item",
+     "to_column": "item_id",
+     "status": "created",
+     "from_class": "FtPoLine",
+     "from_property": "item_id",
+     "to_class": "FtItem",
+     "to_property": "item_id",
+     "name": "FT_ITEM"
+    },
+    {
+     "from_table": "wms.shipment",
+     "from_column": "ref_po_no",
+     "to_table": "erp.purchase_order",
+     "to_column": "po_id",
+     "status": "created",
+     "from_class": "FtShipment",
+     "from_property": "ref_po_no",
+     "to_class": "FtPurchaseOrder",
+     "to_property": "po_id",
+     "name": "FT_SHIPS"
+    }
+   ],
+   "steps": [
+    {
+     "step": "declare_subtype",
+     "target": "FtSupplier",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtSupplier",
+     "status": "done",
+     "statement": "CREATE VIRTUAL NODE FtSupplier IN ontology FROM erp.supplier KEY supplier_id PROPERTIES (supplier_id, name, country, tier)"
+    },
+    {
+     "step": "define_class",
+     "target": "FtSupplier",
+     "status": "done"
+    },
+    {
+     "step": "declare_subtype",
+     "target": "FtPurchaseOrder",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtPurchaseOrder",
+     "status": "done",
+     "statement": "CREATE VIRTUAL NODE FtPurchaseOrder IN ontology FROM erp.purchase_order KEY po_id PROPERTIES (po_id, supplier_id, order_date, amount_usd, status)"
+    },
+    {
+     "step": "define_class",
+     "target": "FtPurchaseOrder",
+     "status": "done"
+    },
+    {
+     "step": "declare_subtype",
+     "target": "FtPoLine",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtPoLine",
+     "status": "done",
+     "statement": "CREATE VIRTUAL NODE FtPoLine IN ontology FROM erp.po_line KEY po_line_id PROPERTIES (po_line_id, po_id, item_id, qty)"
+    },
+    {
+     "step": "define_class",
+     "target": "FtPoLine",
+     "status": "done"
+    },
+    {
+     "step": "declare_subtype",
+     "target": "FtItem",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtItem",
+     "status": "done",
+     "statement": "CREATE VIRTUAL NODE FtItem IN ontology FROM erp.item KEY item_id PROPERTIES (item_id, name, safety_stock)"
+    },
+    {
+     "step": "define_class",
+     "target": "FtItem",
+     "status": "done"
+    },
+    {
+     "step": "declare_subtype",
+     "target": "FtShipment",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtShipment",
+     "status": "done",
+     "statement": "CREATE VIRTUAL NODE FtShipment IN ontology FROM wms.shipment KEY shipment_no PROPERTIES (shipment_no, ref_po_no, vendor_code, ship_status, delay_days, eta, priority)"
+    },
+    {
+     "step": "define_class",
+     "target": "FtShipment",
+     "status": "done"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_SUPPLIER",
+     "status": "done",
+     "statement": "CREATE VIRTUAL RELATIONSHIP FT_SUPPLIER IN ontology FROM FtPurchaseOrder(supplier_id) TO FtSupplier(supplier_id)"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_PO",
+     "status": "done",
+     "statement": "CREATE VIRTUAL RELATIONSHIP FT_PO IN ontology FROM FtPoLine(po_id) TO FtPurchaseOrder(po_id)"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_ITEM",
+     "status": "done",
+     "statement": "CREATE VIRTUAL RELATIONSHIP FT_ITEM IN ontology FROM FtPoLine(item_id) TO FtItem(item_id)"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_SHIPS",
+     "status": "done",
+     "statement": "CREATE VIRTUAL RELATIONSHIP FT_SHIPS IN ontology FROM FtShipment(ref_po_no) TO FtPurchaseOrder(po_id)"
+    },
+    {
+     "step": "publish",
+     "target": "표에서 바로 (시험)",
+     "status": "done"
+    }
+   ],
+   "warnings": [],
+   "rolled_back": [],
+   "published": {
+    "status": "ok",
+    "classes": 5,
+    "virtual_classes": 5,
+    "relationships": 4,
+    "virtual_nodes": [
+     "FtItem",
+     "FtPoLine",
+     "FtPurchaseOrder",
+     "FtShipment",
+     "FtSupplier"
+    ],
+    "warnings": []
+   }
+  },
+  "again": {
+   "status": "ok",
+   "schema_id": "44534af498ad",
+   "schema_name": "표에서 바로 (시험)",
+   "graph": "ontology",
+   "dry_run": false,
+   "auto_vocabulary": true,
+   "classes": [
+    {
+     "datasource_table": "erp.supplier",
+     "status": "updated",
+     "class_name": "FtSupplier",
+     "key": "supplier_id",
+     "properties": 4,
+     "virtual_node": {
+      "label": "FtSupplier",
+      "reused": true
+     },
+     "synonyms": [
+      "supplier",
+      "suppliers"
+     ]
+    },
+    {
+     "datasource_table": "erp.purchase_order",
+     "status": "updated",
+     "class_name": "FtPurchaseOrder",
+     "key": "po_id",
+     "properties": 5,
+     "virtual_node": {
+      "label": "FtPurchaseOrder",
+      "reused": true
+     },
+     "synonyms": [
+      "purchase order",
+      "purchase orders",
+      "purchase_order"
+     ]
+    },
+    {
+     "datasource_table": "erp.po_line",
+     "status": "updated",
+     "class_name": "FtPoLine",
+     "key": "po_line_id",
+     "properties": 4,
+     "virtual_node": {
+      "label": "FtPoLine",
+      "reused": true
+     },
+     "synonyms": [
+      "po line",
+      "po lines",
+      "po_line"
+     ]
+    },
+    {
+     "datasource_table": "erp.item",
+     "status": "updated",
+     "class_name": "FtItem",
+     "key": "item_id",
+     "properties": 3,
+     "virtual_node": {
+      "label": "FtItem",
+      "reused": true
+     },
+     "synonyms": [
+      "item",
+      "items"
+     ]
+    },
+    {
+     "datasource_table": "wms.shipment",
+     "status": "updated",
+     "class_name": "FtShipment",
+     "key": "shipment_no",
+     "properties": 7,
+     "virtual_node": {
+      "label": "FtShipment",
+      "reused": true
+     },
+     "synonyms": [
+      "shipment",
+      "shipments"
+     ]
+    }
+   ],
+   "relationships": [
+    {
+     "from_table": "erp.purchase_order",
+     "from_column": "supplier_id",
+     "to_table": "erp.supplier",
+     "to_column": "supplier_id",
+     "status": "reused",
+     "from_class": "FtPurchaseOrder",
+     "from_property": "supplier_id",
+     "to_class": "FtSupplier",
+     "to_property": "supplier_id",
+     "name": "FT_SUPPLIER"
+    },
+    {
+     "from_table": "erp.po_line",
+     "from_column": "po_id",
+     "to_table": "erp.purchase_order",
+     "to_column": "po_id",
+     "status": "reused",
+     "from_class": "FtPoLine",
+     "from_property": "po_id",
+     "to_class": "FtPurchaseOrder",
+     "to_property": "po_id",
+     "name": "FT_PO"
+    },
+    {
+     "from_table": "erp.po_line",
+     "from_column": "item_id",
+     "to_table": "erp.item",
+     "to_column": "item_id",
+     "status": "reused",
+     "from_class": "FtPoLine",
+     "from_property": "item_id",
+     "to_class": "FtItem",
+     "to_property": "item_id",
+     "name": "FT_ITEM"
+    },
+    {
+     "from_table": "wms.shipment",
+     "from_column": "ref_po_no",
+     "to_table": "erp.purchase_order",
+     "to_column": "po_id",
+     "status": "reused",
+     "from_class": "FtShipment",
+     "from_property": "ref_po_no",
+     "to_class": "FtPurchaseOrder",
+     "to_property": "po_id",
+     "name": "FT_SHIPS"
+    }
+   ],
+   "steps": [
+    {
+     "step": "virtual_node",
+     "target": "FtSupplier",
+     "status": "reused"
+    },
+    {
+     "step": "define_class",
+     "target": "FtSupplier",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtPurchaseOrder",
+     "status": "reused"
+    },
+    {
+     "step": "define_class",
+     "target": "FtPurchaseOrder",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtPoLine",
+     "status": "reused"
+    },
+    {
+     "step": "define_class",
+     "target": "FtPoLine",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtItem",
+     "status": "reused"
+    },
+    {
+     "step": "define_class",
+     "target": "FtItem",
+     "status": "done"
+    },
+    {
+     "step": "virtual_node",
+     "target": "FtShipment",
+     "status": "reused"
+    },
+    {
+     "step": "define_class",
+     "target": "FtShipment",
+     "status": "done"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_SUPPLIER",
+     "status": "reused"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_PO",
+     "status": "reused"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_ITEM",
+     "status": "reused"
+    },
+    {
+     "step": "virtual_relationship",
+     "target": "FT_SHIPS",
+     "status": "reused"
+    },
+    {
+     "step": "publish",
+     "target": "표에서 바로 (시험)",
+     "status": "done"
+    }
+   ],
+   "warnings": [],
+   "rolled_back": [],
+   "published": {
+    "status": "ok",
+    "classes": 5,
+    "virtual_classes": 5,
+    "relationships": 4,
+    "virtual_nodes": [
+     "FtItem",
+     "FtPoLine",
+     "FtPurchaseOrder",
+     "FtShipment",
+     "FtSupplier"
+    ],
+    "warnings": []
+   }
+  }
+ },
+ "seconds": 0.4
+}

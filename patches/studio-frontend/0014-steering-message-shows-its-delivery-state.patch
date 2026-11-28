@@ -1,0 +1,222 @@
+diff -ruN a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+--- a/src/features/chat/ChatPanel.vue	2026-11-15 06:19:38
++++ b/src/features/chat/ChatPanel.vue	2026-11-15 06:37:20
+@@ -20,7 +20,15 @@
+       <template v-for="(msg, index) in messages" :key="index">
+         <div v-if="msg.role === 'user'" class="msg msg-user">
+           <div class="msg-bubble" :class="{ 'msg-steering': msg.steering }">
+-            <div v-if="msg.steering" class="steering-note">작업 중 지시</div>
++            <div v-if="msg.steering" class="steering-note">
++              <span>작업 중 지시</span>
++              <span
++                v-if="steerStateLabel(msg)"
++                class="steer-state"
++                :class="`steer-${msg.steerState}`"
++                :data-steer-state="msg.steerState"
++              >{{ steerStateLabel(msg) }}</span>
++            </div>
+             <div class="msg-text">{{ msg.text }}</div>
+             <div v-if="msg.buildBrief" class="msg-brief">
+               <div class="msg-brief-intent">
+@@ -400,6 +408,25 @@
+ // Graph-layer tools are labelled with the store this build talks to (as Neo4jStatusBadge
+ // does): with VITE_GRAPH_CONSOLE=ontological they go to Ontological DB, not Neo4j.
+ const GRAPH_TOOL_LABEL = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'ONTOLOGICAL' : 'NEO4J'
++
++// What became of a message sent while the agent was working (backend steering.py):
++// every agent kind answers, so the bubble never just sits there unexplained.
++const STEER_STATE_LABEL = {
++  sending: '보내는 중',
++  accepted: '받음',
++  delivered: '전달됨',
++  queued: '다음 단계에 반영',
++  applied: '반영됨',
++  rejected: '반영되지 못함',
++  unsupported: '이 에이전트는 진행 중 지시를 받지 못함',
++  no_active_turn: '받을 단계가 없음 — 끝난 뒤 다시 보내세요',
++  awaiting_human_input: '질문에 먼저 답하세요',
++  failed: '전달 실패',
++}
++
++function steerStateLabel(msg) {
++  return STEER_STATE_LABEL[msg.steerState] || ''
++}
+ 
+ function toolBadgeLabel(name) {
+   if (props.isDatasourceTool(name)) return 'DATA'
+diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-11-15 07:15:49
++++ b/src/shared/hooks/useOntologyStudio.js	2026-11-15 07:15:54
+@@ -1580,13 +1580,19 @@
+     })
+     es.addEventListener('node_update', scrollBottom)
+ 
+-    // The agent accepted a message sent while it was working. Marking it on the
+-    // current reply keeps the transcript honest about why the answer changed.
+-    es.addEventListener('steered', (event) => {
++    // What became of a message sent while the agent works (accepted · applied · rejected),
++    // for every agent kind. The bubble is found by the client id it was sent with, so an
++    // event that beats the POST's own answer still lands on it.
++    es.addEventListener('steer', (event) => {
+       const data = JSON.parse(event.data)
+-      const aiMsg = getAiMsg()
+-      aiMsg.steeredBy = [...(aiMsg.steeredBy || []), data.text || '']
+-      aiMsg.statusMessage = '사용자 지시를 반영해 방향을 바꿉니다...'
++      const bubble = getModeState(currentMode).messages.find((m) => m.steering && m.steerId && m.steerId === data.client_id)
++      if (bubble) applySteerState(bubble, data.state, data.reason)
++      if (data.state === 'applied') {
++        // Marking it on the current reply keeps the transcript honest about why the answer changed.
++        const aiMsg = getAiMsg()
++        aiMsg.steeredBy = [...(aiMsg.steeredBy || []), data.text || '']
++        aiMsg.statusMessage = '사용자 지시를 반영해 방향을 바꿉니다...'
++      }
+       scrollBottom()
+     })
+ 
+@@ -1644,12 +1650,12 @@
+   /**
+    * Hand a message to the agent while it is still working.
+    *
+-   * Only the external-CLI backend can take one mid-run; the reply tells us
+-   * whether it landed, so a backend that cannot is simply left alone rather
+-   * than silently swallowing what the user typed.
++   * Every agent kind answers with a state (backend steering.py): `delivered` (in the
++   * running agent's input now), `queued` (goes in at its next step), `unsupported`,
++   * `no_active_turn` — so the bubble says what happened instead of nothing.
+    */
+-  async function steer(text) {
+-    const body = JSON.stringify({ text })
++  async function steer(text, clientId) {
++    const body = JSON.stringify({ text, client_id: clientId })
+     const url = `${API}/api/agent/steer?session_id=${encodeURIComponent(sessionId.value)}`
+       + `&mode=${mode.value}`
+     try {
+@@ -1659,13 +1665,28 @@
+         body,
+       })
+       const data = await res.json()
+-      return Boolean(data.delivered)
++      return { ...data, delivered: Boolean(data.delivered), state: data.state || (data.delivered ? 'delivered' : 'failed') }
+     } catch {
+-      return false
++      return { delivered: false, state: 'failed' }
+     }
+   }
+ 
+   /**
++   * Steer states only move forward — the stream's events and the POST's answer can
++   * arrive in either order, and a late `accepted` must not undo `applied`.
++   */
++  const STEER_RANK = { sending: 0, accepted: 1, delivered: 2, queued: 2, applied: 3, rejected: 3 }
++
++  function applySteerState(bubble, state, reason = '') {
++    if (!state) return
++    const now = STEER_RANK[bubble.steerState]
++    const next = STEER_RANK[state]
++    if (now !== undefined && next !== undefined && next < now) return
++    bubble.steerState = state
++    if (reason) bubble.steerReason = reason
++  }
++
++  /**
+    * Put a steering message in the transcript without displacing the reply.
+    *
+    * The streaming assistant message has to stay last: the SSE handlers find it
+@@ -1673,23 +1694,37 @@
+    * later token into the user bubble and the answer would vanish.
+    */
+   function insertSteeringMessage(state, text) {
+-    const bubble = { role: 'user', text, steering: true }
++    const bubble = {
++      role: 'user', text, steering: true,
++      steerId: `steer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
++      steerState: 'sending',
++    }
+     const last = state.messages[state.messages.length - 1]
+     if (last && last.role !== 'user') {
+       state.messages.splice(state.messages.length - 1, 0, bubble)
+     } else {
+       state.messages.push(bubble)
+     }
++    // the reactive copy, so later state changes re-render
++    return state.messages.find((m) => m.steerId === bubble.steerId)
+   }
+ 
++  /** Send a steer and show what became of it on its bubble. Returns the answer. */
++  async function sendSteer(state, text) {
++    const bubble = insertSteeringMessage(state, text)
++    scrollBottom()
++    const answer = await steer(text, bubble.steerId)
++    applySteerState(bubble, answer.state, answer.reason)
++    return answer
++  }
++
+   /** Answer an AskUserQuestion by steering the turn that raised it. */
+   async function answerAskUser(question, option) {
+     const label = option?.label || option
+     const text = `${question?.question || '선택'}: ${label}`
+     const state = getModeState(mode.value)
+-    const delivered = await steer(text)
+-    if (!delivered) return
+-    insertSteeringMessage(state, text)
++    const answer = await sendSteer(state, text)
++    if (!answer.delivered) return
+     // The question has been answered; stop offering the buttons.
+     for (const msg of state.messages) {
+       if (msg.askUser) msg.askUser = null
+@@ -1702,13 +1737,13 @@
+     const rawText = (textOverride ?? state.draft).trim()
+ 
+     if (isStreaming.value) {
+-      // A turn is in flight. Try to steer it instead of refusing the input.
++      // A turn is in flight. Steer it instead of refusing the input; the bubble shows
++      // whether it was delivered, queued for the next step, or could not be taken.
+       if (!rawText) return
+-      const delivered = await steer(rawText)
+-      if (delivered) {
+-        state.draft = ''
+-        insertSteeringMessage(state, rawText)
+-      }
++      state.draft = ''
++      const answer = await sendSteer(state, rawText)
++      // Not taken: give the text back so it can be sent once the turn ends.
++      if (!answer.delivered && !state.draft) state.draft = rawText
+       return
+     }
+ 
+diff -ruN a/src/styles.css b/src/styles.css
+--- a/src/styles.css	2026-10-22 11:32:49
++++ b/src/styles.css	2026-11-15 06:37:21
+@@ -2027,6 +2027,32 @@
+   color: #f0a500;
+   margin-bottom: 4px;
+   font-weight: 600;
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  align-items: baseline;
++}
++
++/* What became of it: delivered · queued · applied · not taken. */
++.steer-state {
++  font-weight: 500;
++  color: var(--text-muted);
++}
++
++.steer-state::before {
++  content: '· ';
++}
++
++.steer-applied,
++.steer-delivered {
++  color: var(--green);
++}
++
++.steer-rejected,
++.steer-unsupported,
++.steer-no_active_turn,
++.steer-failed {
++  color: var(--datasource);
+ }
+ 
+ /* The agent asked the user to choose before continuing. */

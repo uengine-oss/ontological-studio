@@ -7,12 +7,22 @@ that a PTY spawn of it actually produces output.
 
 from __future__ import annotations
 
+import os
 import shutil
 import time
 
 import pytest
 
-from cliagents import PTY_SUPPORTED, PtySession, Surface, registry
+from cliagents import (
+    PTY_SUPPORTED,
+    ExecEventKind,
+    ExecRequest,
+    Permission,
+    PtySession,
+    Surface,
+    registry,
+    run_exec,
+)
 
 pytestmark = pytest.mark.skipif(not PTY_SUPPORTED, reason="requires a POSIX host")
 
@@ -51,3 +61,33 @@ def test_at_least_one_terminal_agent_is_installed_here():
     if not installed:
         pytest.skip("no agent CLI installed on this machine")
     assert all(p.supports(Surface.TERMINAL) for p in installed)
+
+
+@pytest.mark.parametrize("agent_id", ["claude-code", "codex"])
+def test_a_real_headless_run_produces_normalised_events(agent_id: str, tmp_path):
+    """The end of the contract that fixtures cannot prove: that these argv and
+    these parsers match what the installed CLI actually does.
+
+    Off by default — it spends real tokens and takes tens of seconds. Turn on
+    with ``CLIAGENTS_LIVE_EXEC=1`` when changing exec_argv or a parser, which
+    is exactly when a canned transcript stops being evidence.
+    """
+    if os.environ.get("CLIAGENTS_LIVE_EXEC") != "1":
+        pytest.skip("set CLIAGENTS_LIVE_EXEC=1 to run live exec tests")
+
+    provider = registry.get(agent_id)
+    if not provider.detect(refresh=True).installed:
+        pytest.skip(f"{agent_id} is not installed on this machine")
+
+    request = ExecRequest(
+        prompt="Write a file named live.txt containing the word hi, then reply exactly: done",
+        workdir=str(tmp_path),
+        permission=Permission.WORKSPACE_WRITE,
+    )
+    result = run_exec(provider, request)
+
+    assert result.ok, f"{agent_id} run failed: {result.text or result.stderr}"
+    assert result.session_id, "no session id — resuming this run would be impossible"
+    assert (tmp_path / "live.txt").exists(), "the agent was not able to write to its workdir"
+    assert any(e.kind is ExecEventKind.FILE_CHANGE for e in result.events)
+    assert result.text

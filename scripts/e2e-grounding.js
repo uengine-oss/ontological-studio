@@ -81,7 +81,7 @@ async function main() {
     // ── S2 ──
     await cypher('CREATE GRAPH scm').catch(() => {})
     const s = await api('POST', '/relationships/suggest', { datasources: ['erp', 'wms', 'crm'], graph: 'scm' })
-    result.suggestions = { relationships: s.relationships.map((r) => ({ ...r, key: key(r) })), rejected: s.rejected.length, junctions: s.junctions, checks: s.checks, elapsed_ms: s.elapsed_ms }
+    result.suggestions = { relationships: s.relationships.map((r) => ({ ...r, key: key(r) })), unverified: (s.unverified || []).map(key), rejected: s.rejected.length, junctions: s.junctions, checks: s.checks, elapsed_ms: s.elapsed_ms }
     const got = new Set(s.relationships.map(key))
     console.log('suggested:\n  ' + s.relationships.map((r) => `${key(r)}  ${Math.round(r.confidence * 100)}%  ${r.evidence.name_rule} ${r.evidence.matched}/${r.evidence.sampled}`).join('\n  '))
     const declared = ['erp.purchase_order.supplier_id>erp.supplier.supplier_id', 'erp.po_line.po_id>erp.purchase_order.po_id',
@@ -93,18 +93,31 @@ async function main() {
     check('S2 no status, quantity or date column suggested', traps.length === 0, traps.map(key))
     check('S2 every suggestion has a unique parent and ≥80% of child values in it',
       s.relationships.every((r) => r.evidence.parent_unique && r.evidence.ratio >= 0.8), s.relationships.filter((r) => !(r.evidence.parent_unique && r.evidence.ratio >= 0.8)).map(key))
+    // key_candidates may be empty now (no declared key and nothing unique in the sample): such a table
+    // cannot get a virtual node of its own, so a relationship that needs one is left out, as the tab does
+    check('S2 every table entry lists its key candidates (possibly none)',
+      Object.values(s.tables || {}).every((t) => Array.isArray(t && t.key_candidates)),
+      Object.entries(s.tables || {}).filter(([, t]) => !Array.isArray(t && t.key_candidates)).map(([n]) => n))
     // create the suggested ones in scm, the way the tab does: nodes for both ends, then the relationship
     const nodes = {}
     const pascal = (t) => t.split('.').pop().split(/_+/).map((w) => w[0].toUpperCase() + w.slice(1)).join('')
+    const keyOf = (t, k) => k || ((s.tables || {})[t]?.key_candidates || [])[0] || null
+    const noKey = []
     for (const r of s.relationships) {
-      for (const [t, k] of [[r.child_table, null], [r.parent_table, r.parent_column]]) {
+      const ends = [[r.child_table, null], [r.parent_table, r.parent_column]]
+      const missing = ends.filter(([t, k]) => !nodes[t] && !keyOf(t, k)).map(([t]) => t)
+      if (missing.length) { noKey.push({ relationship: key(r), tables: missing }); continue }
+      for (const [t, k] of ends) {
         if (nodes[t]) continue
-        const kk = k || s.tables[t].key_candidates[0]
-        await api('POST', '/virtual-nodes', { label: pascal(t), source: t, key: kk, graph: 'scm' })
+        await api('POST', '/virtual-nodes', { label: pascal(t), source: t, key: keyOf(t, k), graph: 'scm' })
         nodes[t] = pascal(t)
       }
       await api('POST', '/virtual-relationships', { name: r.suggested_name, graph: 'scm', from: { node: nodes[r.child_table], property: r.child_column }, to: { node: nodes[r.parent_table], property: r.parent_column } })
     }
+    result.suggestions.no_key = noKey
+    if (noKey.length) console.log('left out (a table with no key candidate):\n  ' + noKey.map((x) => `${x.relationship}  [${x.tables.join(', ')}]`).join('\n  '))
+    const needed = [...declared, ...across].filter((k) => noKey.some((x) => x.relationship === k))
+    check('S2 the expected relationships could be created (both ends have a key)', needed.length === 0, needed)
     const rels = await cypher('SHOW VIRTUAL RELATIONSHIPS IN scm', {}, 'scm')
     const hop = await cypher(`MATCH (sh:Shipment)-[:REF_PO]->(po:PurchaseOrder)-[:SUPPLIER]->(s:Supplier) WHERE sh.delay_days > 3 RETURN sh.shipment_no AS shipment, po.po_id AS po, s.name AS supplier ORDER BY shipment`, {}, 'scm')
     result.suggestions.created = rels.map((r) => `${r.relationship} ${r.from} → ${r.to}`)

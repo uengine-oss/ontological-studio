@@ -1,0 +1,371 @@
+diff -ruN -x __pycache__ -x *.pyc a/backend/tests/modules/ontology_mcp/test_datasource_sql_fallback.py b/backend/tests/modules/ontology_mcp/test_datasource_sql_fallback.py
+--- a/backend/tests/modules/ontology_mcp/test_datasource_sql_fallback.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology_mcp/test_datasource_sql_fallback.py	2026-11-15 00:50:45
+@@ -0,0 +1,205 @@
++"""원천 SQL 이 실패해도 질의는 이어진다 — `run_direct_sql` 의 실패 정보와 SQL 도구의 실패 결과.
++
++데스크톱판의 text2sql 브리지는 거절·DB 오류를 4xx(본문 `error_message`)로, 경로 자체가 없거나
++내려가 있으면 5xx·404 로 답한다. 도구가 상태 코드 한 줄만 돌려주면 에이전트는 그 자리에서 멈추곤
++했다 — 같은 클래스를 그래프 질의로 읽으면 답할 수 있는데도. 그래서 실패 결과는 예외가 아니라
++"그래프 질의로 이어 가라"는 구조화된 결과다(`error` 는 보드처럼 그 키로 실패를 아는 호출자를 위해 남는다).
++"""
++
++from __future__ import annotations
++
++import json
++
++import httpx
++import pytest
++
++from backend.src.modules.ontology import datasource_exec
++from backend.src.modules.ontology_mcp import runtime_adapters
++from backend.src.shared.kernel import settings as settings_mod
++
++BINDINGS = [
++    {"class_name": "Supplier", "datasource": "erp", "source_schema": "", "table_name": "supplier", "extra_tables": []},
++    {"class_name": "PurchaseOrder", "datasource": "erp", "source_schema": "", "table_name": "purchase_order", "extra_tables": []},
++    {"class_name": "Shipment", "datasource": "wms", "source_schema": "", "table_name": "shipment", "extra_tables": []},
++]
++
++
++@pytest.fixture
++def env(monkeypatch: pytest.MonkeyPatch):
++    settings_mod.get_settings.cache_clear()
++    monkeypatch.setenv("DATASOURCE_ENABLED", "true")
++    monkeypatch.setenv("TEXT2SQL_BASE_URL", "http://bridge.test")
++    monkeypatch.setenv("TEXT2SQL_TIMEOUT_SECONDS", "60")
++    monkeypatch.setenv("DATASOURCE_MAX_ROWS", "500")
++    monkeypatch.setenv("MCP_ALLOW_DATASOURCE_EXPANSION", "true")
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    yield monkeypatch
++    settings_mod.get_settings.cache_clear()
++
++
++def _bridge(monkeypatch: pytest.MonkeyPatch, handler) -> dict:
++    """httpx.Client 를 가짜 전송으로 바꾼다. 클라이언트에 준 인자(시간 제한)도 남긴다."""
++
++    seen: dict = {"requests": [], "client_kwargs": []}
++    real_client = httpx.Client
++
++    def wrapped(request: httpx.Request) -> httpx.Response:
++        seen["requests"].append(request)
++        return handler(request)
++
++    def fake_client(**kwargs):
++        seen["client_kwargs"].append(dict(kwargs))
++        kwargs.pop("transport", None)
++        return real_client(transport=httpx.MockTransport(wrapped), **kwargs)
++
++    monkeypatch.setattr(datasource_exec.httpx, "Client", fake_client)
++    return seen
++
++
++# ---------------------------------------------------------------------------
++# run_direct_sql — 무엇이 실패했는지를 넘긴다
++# ---------------------------------------------------------------------------
++
++def test_a_4xx_carries_the_database_message(env) -> None:
++    _bridge(env, lambda r: httpx.Response(400, json={
++        "status": "error", "error_message": 'column "nope" does not exist', "code": "42703"}))
++    out = datasource_exec.run_direct_sql("SELECT nope FROM supplier LIMIT 5", "erp")
++    assert out["status"] == "error"
++    assert 'column "nope" does not exist' in out["error"]
++    assert out["http_status"] == 400
++    assert out["unavailable"] is False
++
++
++@pytest.mark.parametrize("status", [501, 503, 502, 404])
++def test_a_missing_or_down_path_is_unavailable(env, status) -> None:
++    _bridge(env, lambda r: httpx.Response(status, json={"status": "error", "error": "no direct-sql here"}))
++    out = datasource_exec.run_direct_sql("SELECT 1", "erp")
++    assert out["status"] == "error"
++    assert out["unavailable"] is True
++    assert "no direct-sql here" in out["error"]
++
++
++def test_a_body_that_is_not_json_still_gives_the_status(env) -> None:
++    _bridge(env, lambda r: httpx.Response(501, text="Not Implemented"))
++    out = datasource_exec.run_direct_sql("SELECT 1", "erp")
++    assert out["error"] == "실행 실패 (HTTP 501)"
++    assert out["unavailable"] is True
++
++
++def test_transport_failure_is_unavailable(env) -> None:
++    def refuse(request: httpx.Request) -> httpx.Response:
++        raise httpx.ConnectError("refused", request=request)
++
++    _bridge(env, refuse)
++    out = datasource_exec.run_direct_sql("SELECT 1", "erp")
++    assert out["unavailable"] is True
++    assert out["rows"] == []
++
++
++def test_the_client_waits_longer_than_the_statement_may_run(env) -> None:
++    seen = _bridge(env, lambda r: httpx.Response(200, json={"status": "success", "columns": [], "rows": []}))
++    datasource_exec.run_direct_sql("SELECT 1", "erp", max_seconds=90)
++    sent = json.loads(seen["requests"][0].content)
++    assert sent["max_sql_seconds"] == 90
++    assert seen["client_kwargs"][0]["timeout"].read >= 95
++
++
++def test_the_servers_truncated_flag_is_kept(env) -> None:
++    _bridge(env, lambda r: httpx.Response(200, json={
++        "status": "success", "columns": ["n"], "rows": [[1], [2]], "row_count": 2, "truncated": True}))
++    out = datasource_exec.run_direct_sql("SELECT n FROM t", "erp")
++    assert out["status"] == "ok"
++    assert out["truncated"] is True
++
++
++# ---------------------------------------------------------------------------
++# ontology_query_datasource_sql — 실패하면 그래프 질의로 이어 가라고 한다
++# ---------------------------------------------------------------------------
++
++def _with_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(runtime_adapters.graph_schema, "all_bindings", lambda: BINDINGS)
++
++
++def test_sql_path_unavailable_says_continue_with_the_graph(env) -> None:
++    _with_bindings(env)
++    _bridge(env, lambda r: httpx.Response(501, json={"status": "error", "error": "not implemented"}))
++
++    out = runtime_adapters.query_datasource_sql(
++        "SELECT p.po_id, s.name FROM purchase_order p JOIN supplier s ON s.supplier_id = p.supplier_id")
++
++    json.dumps(out)  # 예외가 아니라 그대로 직렬화되는 결과
++    assert out["status"] == "sql_unavailable"
++    assert out["error"]  # 보드는 이 키로 실패를 안다
++    assert out["classes"] == ["PurchaseOrder", "Supplier"]
++    assert out["next"]["tool"] == "ontology_graph_cypher"
++    assert out["next"]["classes"] == ["PurchaseOrder", "Supplier"]
++    hint = out["next"]["hint"]
++    assert "ontology_graph_cypher" in hint and "PurchaseOrder" in hint and "Supplier" in hint
++    assert "SQL 을 고쳐" not in hint  # 경로가 없으면 고칠 SQL 도 없다
++    assert "Shipment" not in json.dumps(out)  # 이 문장이 건드리지 않은 클래스는 싣지 않는다
++
++
++def test_a_failed_statement_offers_both_ways(env) -> None:
++    _with_bindings(env)
++    _bridge(env, lambda r: httpx.Response(400, json={
++        "status": "error", "error_message": 'column "nope" does not exist'}))
++
++    out = runtime_adapters.query_datasource_sql("SELECT nope FROM shipment")
++
++    assert out["status"] == "sql_failed"
++    assert 'column "nope" does not exist' in out["error"]
++    assert out["classes"] == ["Shipment"]
++    assert "ontology_graph_cypher" in out["next"]["hint"]
++    assert "SQL 을 고쳐" in out["next"]["hint"]
++    assert out["sql"].startswith("SELECT nope FROM shipment LIMIT ")
++
++
++def test_transport_failure_is_a_result_not_an_exception(env) -> None:
++    _with_bindings(env)
++
++    def refuse(request: httpx.Request) -> httpx.Response:
++        raise httpx.ConnectError("refused", request=request)
++
++    _bridge(env, refuse)
++    out = runtime_adapters.query_datasource_sql("SELECT count(*) FROM supplier")
++    assert out["status"] == "sql_unavailable"
++    assert out["classes"] == ["Supplier"]
++
++
++def test_disabled_datasources_also_point_to_the_graph(env) -> None:
++    _with_bindings(env)
++    env.setenv("DATASOURCE_ENABLED", "false")
++    settings_mod.get_settings.cache_clear()
++    out = runtime_adapters.query_datasource_sql("SELECT count(*) FROM supplier")
++    assert out["status"] == "sql_unavailable"
++    assert out["disabled"] is True
++    assert out["next"]["tool"] == "ontology_graph_cypher"
++
++
++def test_english_mode_hint(env) -> None:
++    _with_bindings(env)
++    env.setenv("STUDIO_LANG", "en")
++    _bridge(env, lambda r: httpx.Response(503, json={"status": "error", "error": "down"}))
++    out = runtime_adapters.query_datasource_sql("SELECT count(*) FROM supplier")
++    hint = out["next"]["hint"]
++    assert hint.startswith("The source SQL path is unavailable.")
++    assert "ontology_graph_cypher" in hint and "(Supplier)" in hint
++    assert not any("가" <= ch <= "힣" for ch in hint)  # no Hangul
++
++
++def test_success_is_unchanged(env) -> None:
++    _with_bindings(env)
++    _bridge(env, lambda r: httpx.Response(200, json={
++        "status": "success", "columns": ["n"], "rows": [[3]], "row_count": 1}))
++    out = runtime_adapters.query_datasource_sql("SELECT count(*) AS n FROM supplier")
++    assert out["status"] == "ok"
++    assert out["rows"] == [{"n": 3}]
++    assert "next" not in out and "error" not in out
++
++
++def test_a_statement_the_scope_check_refuses_is_still_refused_before_the_bridge(env) -> None:
++    _with_bindings(env)
++    seen = _bridge(env, lambda r: httpx.Response(200, json={"status": "success"}))
++    out = runtime_adapters.query_datasource_sql("SELECT * FROM pg_foreign_server")
++    assert "error" in out and "status" not in out
++    assert seen["requests"] == []
+diff -ruN -x __pycache__ -x *.pyc a/backend/tests/modules/ontology_runtime/test_entity_resolution_graph_fallback.py b/backend/tests/modules/ontology_runtime/test_entity_resolution_graph_fallback.py
+--- a/backend/tests/modules/ontology_runtime/test_entity_resolution_graph_fallback.py	1970-01-01 09:00:00
++++ b/backend/tests/modules/ontology_runtime/test_entity_resolution_graph_fallback.py	2026-11-15 00:50:45
+@@ -0,0 +1,158 @@
++"""이름 찾기(`ontology_resolve_entity`)는 원천 SQL 이 안 되면 그래프로 찾는다.
++
++가상 노드 위 클래스는 그래프에 적재된 노드가 없다. 그래서 이름 찾기는 그 클래스의 원천 표를 SQL 로
++읽었는데, SQL 경로가 없거나(데스크톱판의 501) 실패하면 그 클래스의 후보가 조용히 0건이 됐다. 같은
++원천을 가상 노드(Cypher)로 읽으면 찾을 수 있으므로 그쪽으로 넘어간다 — 같은 컬럼, 같은 낱말로.
++그래프·원천 없이 돈다: 그래프 읽기와 SQL 실행은 가짜다.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++
++import pytest
++
++from backend.src.modules.ontology import datasource_exec
++from backend.src.modules.ontology_runtime import entity_resolution as er
++from backend.src.modules.ontology_runtime import graph_schema as gs
++
++BINDING = {
++    "class_name": "Supplier",
++    "description": "협력사",
++    "datasource": "erp",
++    "source_schema": "",
++    "table_name": "supplier",
++    "extra_tables": [],
++    "key_columns": ["supplier_id"],
++    # 가상 노드의 속성 이름은 컬럼 이름과 다를 수 있다(from-tables 의 PROPERTIES (name AS supplier_name))
++    "column_map": [
++        {"column": "supplier_id", "property": "supplier_id", "type": "string"},
++        {"column": "name", "property": "supplier_name", "type": "string"},
++        {"column": "grade", "property": "grade", "type": "integer"},
++    ],
++    "base_conditions": [],
++    "label_property": "name",
++    "default_limit": 100,
++    "behaviors": [],
++}
++
++NODES = [
++    {"_id": 1, "_type": "Supplier", "supplier_id": "S-KR-01", "supplier_name": "대성케이블", "grade": 1},
++]
++
++
++@pytest.fixture
++def graph(monkeypatch: pytest.MonkeyPatch):
++    """발행 레지스트리·가상 노드를 흉내 낸 그래프. 보낸 Cypher 를 남긴다."""
++
++    for cache in (er._BINDING_CACHE, er._GLOSS_CACHE):
++        cache.update(at=0.0, data={})
++    er._VNODE_CACHE.update(at=0.0, data=None)
++    er._PROFILE_CACHE.clear()
++    sent: list[tuple[str, dict]] = []
++    state = {"virtual_node": "Supplier", "lookup_error": None}
++
++    def read(cypher: str, params: dict | None = None) -> list[dict]:
++        sent.append((cypher, dict(params or {})))
++        if "RETURN DISTINCT c.class_name AS n, b.key_columns AS k" in cypher:
++            return [{"n": "Supplier", "k": json.dumps(["supplier_id"])}]
++        if "b.virtual_node AS v" in cypher:
++            return [{"n": "Supplier", "v": state["virtual_node"]}] if state["virtual_node"] else []
++        if cypher.startswith("MATCH (n:`Supplier`) WHERE"):
++            if state["lookup_error"]:
++                raise RuntimeError(state["lookup_error"])
++            words = [v for k, v in sorted(params.items()) if k.startswith("t")]
++            props = re.findall(r"n\.`([^`]+)`", cypher)
++            return [{"n": dict(n)} for n in NODES
++                    if any(w in str(n.get(p, "")).lower() for p in props for w in words)]
++        return []
++
++    monkeypatch.setattr(gs, "_read", read)
++    monkeypatch.setattr(gs, "schema_api_classes", lambda: {})
++    monkeypatch.setattr(gs, "_searchable_properties", lambda targets: {})
++    monkeypatch.setattr(gs, "get_binding", lambda name, schema_name=None: dict(BINDING))
++    monkeypatch.setattr(gs, "all_bindings", lambda: [{k: BINDING[k] for k in
++                                                     ("class_name", "datasource", "source_schema", "table_name", "extra_tables")}])
++    # 벡터 경로와 재순위 서비스는 이 시험의 관심이 아니다
++    import backend.src.modules.ontology.embedding as embedding
++
++    monkeypatch.setattr(embedding, "embed_text", lambda text: [0.0] * 10)
++    monkeypatch.setattr(er, "rerank", lambda query, docs: [0.9] + [0.1] * (len(docs) - 1) if docs else [])
++    return {"sent": sent, "state": state}
++
++
++def _sql_answers(monkeypatch: pytest.MonkeyPatch, outcome: dict) -> list[str]:
++    calls: list[str] = []
++
++    def run(prepared, ds, max_seconds=0):
++        calls.append(prepared)
++        return dict(outcome)
++
++    monkeypatch.setattr(datasource_exec, "run_direct_sql", run)
++    return calls
++
++
++def _fallback_queries(sent):
++    return [(c, p) for c, p in sent if c.startswith("MATCH (n:`Supplier`) WHERE")]
++
++
++def test_sql_unavailable_finds_the_name_through_the_virtual_node(graph, monkeypatch) -> None:
++    calls = _sql_answers(monkeypatch, {"status": "error", "error": "실행 실패 (HTTP 501)", "unavailable": True})
++
++    out = er.resolve("대성케이블", None, 5)
++
++    assert calls, "SQL 을 먼저 시도한다"
++    assert out["resolution"]["status"] == "resolved"
++    top = out["matches"][0]
++    assert top["class_name"] == "Supplier"
++    assert top["retrieved_by"] == ["graph"]
++    assert top["binding_kind"] == "virtual"
++    # 원천 컬럼 이름으로 되돌린 행 — 키와 레이블이 SQL 경로와 같은 모양
++    assert top["key"] == {"supplier_id": "S-KR-01"}
++    assert top["properties"]["name"] == "대성케이블"
++    assert not any(k.startswith("_") for k in top["properties"])
++    assert top["label"] == "대성케이블"
++    sql_stage = next(s for s in out["trace"]["stages"] if s["stage"] == "sql")
++    assert sql_stage["tables"] == [{"class": "Supplier", "rows": 1, "via": "graph",
++                                    "sql_error": "실행 실패 (HTTP 501)"}]
++    # 같은 컬럼(레이블·키 + 이름 같은 컬럼)을 가상 노드의 속성 이름으로, 낱말은 파라미터로
++    (cypher, params), = _fallback_queries(graph["sent"])
++    assert "n.`supplier_name`" in cypher and "n.`supplier_id`" in cypher
++    assert "대성케이블" not in cypher
++    assert "대성케이블" in params.values()
++
++
++def test_a_failed_statement_also_falls_back(graph, monkeypatch) -> None:
++    _sql_answers(monkeypatch, {"status": "error", "error": "실행 실패 (HTTP 400): relation does not exist",
++                               "unavailable": False})
++    out = er.resolve("S-KR-01", "Supplier", 5)
++    assert [m["key"] for m in out["matches"]] == [{"supplier_id": "S-KR-01"}]
++
++
++def test_when_sql_answers_the_graph_is_not_asked(graph, monkeypatch) -> None:
++    _sql_answers(monkeypatch, {"status": "ok", "columns": ["supplier_id", "name", "grade"],
++                               "rows": [{"supplier_id": "S-KR-01", "name": "대성케이블", "grade": 1}], "row_count": 1})
++    out = er.resolve("대성케이블", None, 5)
++    assert out["matches"][0]["retrieved_by"] == ["sql"]
++    assert _fallback_queries(graph["sent"]) == []
++
++
++def test_without_a_virtual_node_the_sql_error_is_reported_not_raised(graph, monkeypatch) -> None:
++    graph["state"]["virtual_node"] = None
++    _sql_answers(monkeypatch, {"status": "error", "error": "실행 실패 (HTTP 501)", "unavailable": True})
++    out = er.resolve("대성케이블", None, 5)
++    assert out["matches"] == []
++    sql_stage = next(s for s in out["trace"]["stages"] if s["stage"] == "sql")
++    assert sql_stage["tables"] == [{"class": "Supplier", "error": "실행 실패 (HTTP 501)"}]
++    assert _fallback_queries(graph["sent"]) == []
++
++
++def test_a_failing_graph_lookup_is_reported_not_raised(graph, monkeypatch) -> None:
++    graph["state"]["lookup_error"] = "virtual node read failed"
++    _sql_answers(monkeypatch, {"status": "error", "error": "실행 실패 (HTTP 503)", "unavailable": True})
++    out = er.resolve("대성케이블", None, 5)
++    assert out["matches"] == []
++    entry = next(s for s in out["trace"]["stages"] if s["stage"] == "sql")["tables"][0]
++    assert entry["error"] == "실행 실패 (HTTP 503)"
++    assert "virtual node read failed" in entry["graph_error"]

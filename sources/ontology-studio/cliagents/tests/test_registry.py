@@ -100,12 +100,19 @@ def test_surface_filtering_hides_non_runnable_agents_from_the_terminal():
 
 
 def test_registering_one_provider_exposes_it_on_every_declared_surface():
-    """SC-005: one registration, three surfaces, no per-surface edits."""
+    """SC-005: one registration, every surface it declared, no per-surface edits.
+
+    Iterates the provider's own ``surfaces`` rather than the whole enum, so
+    adding a surface to the library does not silently turn this into an
+    assertion about a surface the fixture never claimed to support.
+    """
+    provider = _FakeInstalled()
     reg = AgentRegistry()
     before = {s: len(reg.for_surface(s)) for s in Surface}
-    reg.register(_FakeInstalled())
+    reg.register(provider)
     for surface in Surface:
-        assert len(reg.for_surface(surface)) == before[surface] + 1
+        expected = before[surface] + (1 if surface in provider.surfaces else 0)
+        assert len(reg.for_surface(surface)) == expected
 
 
 def test_resolve_auto_selects_the_only_installed_agent():
