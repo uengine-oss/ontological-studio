@@ -1004,7 +1004,9 @@ patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.j
                           0005 보드 멘션 입력·앱 만들기·팔레트 속성, 0006 코드 앱, 0007 위젯 액션 버튼·표 행 선택,
                           0008 보드 여러 패치 카드·시스템 상태 경고, 0009 개발자 링크, 0010 그래프 노드 자리 유지·클래스 행위,
                           0011 홈 카드로 연 질의 탭은 새 대화, 0012 답하는 모드의 작업 메모를 진행 줄로,
-                          0014 작업 중 지시 말풍선의 전달 상태)
+                          0014 작업 중 지시 말풍선의 전달 상태,
+                          0015 골든 퀘스천 보강 제안 — 의도가 있고 질문이 3개 미만이면 질문 목록 아래 「질문 제안 받기」, 체크한 것만
+                          더함(평범한 골든 퀘스천)·질문별 출처(직접·초안·제안+종류)를 구축 build_context·브리프 저장에 실어 보냄)
 patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류,
                           0003 보드 품질·적재, 0004 영어 답, 0005 답변 가능 판정, 0006 용어집·인증·값 확인·Cypher behavior,
                           0007 behavior REST 의 Cypher 템플릿, 0008 표 → 클래스 한 번에·온톨로지 초안, 0009 에이전트 가두기·도구·턴 마감,
@@ -1027,8 +1029,15 @@ patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드
                           0020 8회차 — 단계 선택은 한 흐름의 단계에만(거래의 반대편은 꾸밈말로 한쪽)·두 단계가 함께 닿는 말은 단계를 고르지 않음,
                           장소·빈도 순위에 두 기준 없음, frequency·direct_measures·geo_level 단서, 측정값 메모의 금액 열끼리 합·「미확인」의 실제 이유,
                           0021 9회차 — 빈도를 꼴로(인용한 거름 값 제외·값 목록 클래스), 질문 글의 측정값 말로 단계 선택, 간접으로 닿은 기록의
-                          direct_measures, 개체 수 순위 count_distinct, 장소 단계의 path)
-                          — 시험은 patches/studio-backend-tests/ (0005~0021, 빌드에 안 씀)
+                          direct_measures, 개체 수 순위 count_distinct, 장소 단계의 path,
+                          0022 새 온톨로지의 골든 퀘스천이 남는다 — 에이전트가 브리프의 새 스키마 이름으로 스키마를 만들 때 그 턴의
+                          build_context 에서 의도·골든 퀘스천·출처·커맨드를 담음(같은 턴의 발행에 실림), 턴 끝마다 빈 칸만 채움(다른 이름이면
+                          세션·도구 호출의 이름으로, 발행된 모델의 빈 칸은 다시 발행하지 않고), 질문별 출처 열 golden_question_meta(문자열
+                          목록 golden_questions 는 그대로)·발행 모델 속성 m.golden_question_meta·PUT brief 의 golden_question_meta,
+                          0023 골든 퀘스천 보강 제안 — 모드 brief_suggest·스킬 ontology-brief-suggest(초안과 같은 읽기 전용 도구),
+                          POST /api/build-brief/suggestions(카탈로그 글을 라벨로 · 일반화형/이웃 질문 5~7개 · 저장 없음), 초안 스킬은
+                          바꿔 말하기 금지를 그대로 두고 일반화는 제안의 몫이라고만 고침)
+                          — 시험은 patches/studio-backend-tests/ (0005~0023, 빌드에 안 씀)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋,
                           0004 _Entity 뷰 타입·OPTIONAL MATCH 기준·collect, 0005 원천 암호 참조, 0006 원천 측정(관계 제안),
                           0007 질의 시간 제한·날짜·우산 라벨·toInteger, 0008 산술·목록 자르기·라벨 술어·끝 라벨 없는 가상 관계·boolean·오류 코드·n.id,

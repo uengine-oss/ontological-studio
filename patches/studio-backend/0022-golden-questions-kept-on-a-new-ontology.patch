@@ -1,0 +1,482 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-11-29 01:50:42
++++ b/backend/src/modules/agent_session/service.py	2026-11-29 01:55:11
+@@ -86,6 +86,7 @@
+ from .session_store import (
+     delete_session_messages as _db_delete_messages,
+     ensure_session as _db_ensure_session,
++    golden_question_meta_records,
+     init_db as _db_init,
+     load_build_context as _db_load_build_context,
+     save_build_context as _db_save_build_context,
+@@ -405,6 +406,7 @@
+         "documents": [],
+         "golden_commands": [],
+         "systems": [],
++        "golden_question_meta": [],
+     }
+     if not raw_context:
+         return default_context
+@@ -480,6 +482,11 @@
+             )
+             if name
+         ],
++        # 골든 퀘스천마다 어디서 왔는가(직접 입력·초안·받아들인 제안과 종류). 구축 지시문에는 싣지 않는다 —
++        # 에이전트에게는 모두 같은 골든 퀘스천이다. 구축된 스키마에 브리프와 함께 남긴다(`_persist_brief`).
++        "golden_question_meta": golden_question_meta_records(
++            payload.get("golden_question_meta"), golden_questions
++        ),
+     }
+ 
+ 
+@@ -843,32 +850,65 @@
+     )
+     if commands:
+         report["golden_commands"] = commands
+-    _persist_golden_commands(build_context)
+     return cleaned_text, report
+ 
+ 
+-def _persist_golden_commands(build_context: dict) -> None:
+-    """브리프의 골든 커맨드를 구축된 스키마에 남긴다 (골든 퀘스천처럼 스키마의 일부).
++def _persist_brief(
++    build_context: dict, session_id: str = "", tool_runs: list[dict] | None = None
++) -> list[str]:
++    """브리프(의도 · 골든 퀘스천과 그 출처 · 골든 커맨드)를 구축된 스키마에 남긴다 — 비어 있는 칸만.
+ 
+-    스키마 그룹은 에이전트가 구축 중에 만들므로 구축이 시작될 때는 아직 없다 — 끝난 뒤에 붙인다.
+-    이미 값이 있으면 건드리지 않는다 (사람이 고친 것을 덮지 않게).
++    구축 턴이 끝날 때마다 부른다(보고서가 있든 없든). 예전에는 골든 커맨드만, 그것도 보고서를 찾았을
++    때만 남겼고 골든 퀘스천은 어디에도 남지 않았다 — 새 온톨로지의 `golden_questions` 가 저장소에도
++    발행물에도 빈 배열이었고, 에이전트가 behavior 에 적어 둔 것만 남았다.
++
++    - 브리프의 새 스키마 이름 그대로 만들어졌으면 만들 때 이미 담겼다(`session_store.create_schema` →
++      `pending_build_brief`) — 같은 턴 안의 발행에도 실렸다. 여기서는 아무것도 바뀌지 않는다.
++    - 에이전트가 다른 이름으로 만들었으면 세션에 남은 이름, 이 턴 도구 호출의 `schema_name` 으로 찾는다.
++      이미 발행됐으면 모델 노드의 빈 칸도 채운다(`publish.fill_model_brief` — 다시 발행하지 않는다).
++    - 사람이 이미 적었거나 고친 칸은 덮지 않는다.
++
++    채운 칸 이름을 돌려준다. 실패는 삼킨다 — 저장이 안 돼도 턴의 결과는 나간다.
+     """
+-    commands = build_context.get("golden_commands") or []
+-    name = build_context.get("new_schema_name") or build_context.get("target_schema")
+-    if not commands or not name:
+-        return
++
++    if not (
++        build_context.get("intent")
++        or build_context.get("golden_questions")
++        or build_context.get("golden_commands")
++    ):
++        return []
+     try:
+-        from .session_store import get_schema_by_name, update_schema_brief
++        from . import session_store as _ss
+ 
+-        schema = get_schema_by_name(name)
+-        if schema and not schema.get("golden_commands"):
+-            update_schema_brief(
+-                schema["id"], schema.get("intent") or build_context.get("intent", ""),
+-                json.dumps(schema.get("golden_questions") or [], ensure_ascii=False),
+-                json.dumps(commands, ensure_ascii=False),
++        names = [build_context.get("new_schema_name"), build_context.get("target_schema")]
++        if session_id:
++            names.append((_ss.get_session(session_id) or {}).get("schema_name"))
++        names.extend(run.get("schema_name") for run in reversed(tool_runs or []))
++        schema = None
++        for name in names:
++            if name and str(name).strip():
++                schema = _ss.get_schema_by_name(str(name).strip(), exact=True)
++                if schema:
++                    break
++        if not schema:
++            return []
++        filled = _ss.fill_empty_brief(schema["id"], build_context)
++        if filled:
++            from ..ontology import publish as _publish
++
++            try:
++                _publish.fill_model_brief(schema["id"])
++            except Exception:  # noqa: BLE001 - 그래프가 없어도 저장소에는 남았다. 다음 발행이 싣는다
++                pass
++            SmartLogger.log(
++                "INFO",
++                "구축 브리프를 스키마에 남겼습니다",
++                category="build_brief",
++                params={"schema": schema["name"], "filled": filled, "session_id": session_id},
+             )
+-    except Exception:  # noqa: BLE001 - 보고서 생성은 저장 실패와 무관하게 나간다
+-        pass
++        return filled
++    except Exception:  # noqa: BLE001 - 보고서·턴 결과는 저장 실패와 무관하게 나간다
++        return []
+ 
+ 
+ #: 에이전트가 커맨드 앞에 붙이는 번호("1. ", "2) ") — 비교할 때 뗀다. 원문 비교만 하면 같은 커맨드가 두 줄이 된다.
+@@ -2579,6 +2619,8 @@
+         final_text, build_report = _extract_build_report(final_text, build_context)
+         if build_report is not None:
+             build_report["quality"] = _quality_status_for(session_id, tool_runs)
++        # 보고서가 없어도(형식을 안 지킨 턴·실패한 턴) 사용자가 적은 브리프는 구축된 스키마에 남는다.
++        _persist_brief(build_context, session_id, tool_runs)
+ 
+     # Touch session metadata timestamp (SqliteSaver handles message persistence)
+     if not run_failed:
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+--- a/backend/src/modules/agent_session/session_store.py	2026-11-29 01:50:42
++++ b/backend/src/modules/agent_session/session_store.py	2026-11-29 01:53:48
+@@ -592,6 +592,15 @@
+         conn.execute(
+             "ALTER TABLE ontology_schemas ADD COLUMN golden_commands TEXT NOT NULL DEFAULT '[]'"
+         )
++    # Migrate: 골든 퀘스천마다 어디서 왔는가(직접 입력 · 브리프 초안 · 받아들인 제안과 그 종류).
++    # 질문 목록(golden_questions — 문자열 배열)은 그대로 두고 옆 열에 따로 둔다 — 문자열 목록을 읽는
++    # 곳(발행·판정·보드·화면)이 바뀌지 않는다. 기존 스키마는 빈 배열(= 기록 없음, 읽을 때 `unrecorded`).
++    try:
++        conn.execute("SELECT golden_question_meta FROM ontology_schemas LIMIT 1")
++    except Exception:
++        conn.execute(
++            "ALTER TABLE ontology_schemas ADD COLUMN golden_question_meta TEXT NOT NULL DEFAULT '[]'"
++        )
+     # Migrate: 다단계 액션(사가)과 골든 커맨드 검증 기록 (spec 014 §1.3). 기존 행은 steps
+     # 가 비어 단일 단계(구형) 정의로 읽힌다 — 소급 해석이 없다.
+     for column, ddl in (
+@@ -643,9 +652,149 @@
+     return _json_load(row[0] if row else None, [])
+ 
+ 
++#: 골든 퀘스천의 출처. `user` 직접 입력 · `draft` 브리프 초안이 채운 것 · `suggestion` 받아들인 보강 제안.
++#: 기록이 없는 질문(예전 스키마, 출처를 보내지 않는 호출부)은 읽을 때 `unrecorded` 로 보인다 — 저장하지 않는다.
++GOLDEN_QUESTION_ORIGINS = ("user", "draft", "suggestion")
++#: 보강 제안의 종류 — 주어진 질문의 일반화형 · 의도에서 이어지는 이웃 질문.
++SUGGESTION_KINDS = ("generalised", "neighbour")
++
++
++def golden_question_meta_records(items: Any, questions: list[str]) -> list[dict[str, Any]]:
++    """저장할 출처 기록 — `questions` 에 있는 문장의 것만, 그 순서로, 문장마다 하나.
++
++    출처는 목록 위치가 아니라 **문장**에 붙는다. 출처를 모르는 옛 화면이 질문만 고쳐 저장해도
++    엉뚱한 질문에 출처가 붙지 않는다(고친 문장은 기록이 없는 질문이 된다).
++    """
++
++    by_text: dict[str, dict[str, Any]] = {}
++    for item in items if isinstance(items, list) else []:
++        if not isinstance(item, dict):
++            continue
++        question = str(item.get("question") or "").strip()
++        origin = str(item.get("origin") or "").strip()
++        if not question or origin not in GOLDEN_QUESTION_ORIGINS or question in by_text:
++            continue
++        record: dict[str, Any] = {"question": question, "origin": origin}
++        if origin == "suggestion" and str(item.get("kind") or "") in SUGGESTION_KINDS:
++            record["kind"] = str(item["kind"])
++        if origin != "user" and item.get("edited"):
++            record["edited"] = True
++        by_text[question] = record
++    out = []
++    for question in questions or []:
++        text = str(question or "").strip()
++        if text in by_text:
++            out.append(by_text.pop(text))
++    return out
++
++
++def golden_question_meta_view(items: Any, questions: list[str]) -> list[dict[str, Any]]:
++    """읽는 쪽에 주는 모양 — `golden_questions` 와 같은 길이·순서, 기록이 없으면 `unrecorded`."""
++
++    known = {r["question"]: r for r in golden_question_meta_records(items, questions)}
++    return [
++        known.get(str(q or "").strip(), {"question": str(q or "").strip(), "origin": "unrecorded"})
++        for q in questions or []
++        if str(q or "").strip()
++    ]
++
++
++def _golden_question_meta(schema_id: str, questions: list[str]) -> list[dict[str, Any]]:
++    """골든 퀘스천 출처. 골든 커맨드처럼 별도 조회 — 기존 SELECT 의 열 위치를 건드리지 않으려고."""
++
++    row = _get_conn().execute(
++        "SELECT golden_question_meta FROM ontology_schemas WHERE id = ?", (schema_id,)
++    ).fetchone()
++    return golden_question_meta_view(_json_load(row[0] if row else None, []), questions)
++
++
++#: 구축 브리프를 새 스키마에 옮겨 담을 수 있는 나이. 턴 마감(AGENT_TURN_TIMEOUT_SECONDS)보다 넉넉하게 —
++#: 오래된 브리프가 나중에 같은 이름으로 만든 다른 스키마에 붙지 않을 만큼만.
++PENDING_BRIEF_MAX_AGE_SECONDS = 24 * 3600
++
++
++def pending_build_brief(name: str) -> dict[str, Any] | None:
++    """이 이름의 **새 스키마**를 만들라고 한 가장 최근 구축 브리프(세션의 `build_context`), 없으면 None.
++
++    새 스키마는 구축 에이전트가 구축 중에 `schema_group_create` 로 만든다. 화면은 그 전에 브리프를 저장할
++    스키마가 없어 저장하지 못했고(`saveSchemaBrief` 가 그냥 돌아섰다), 그래서 새 온톨로지의 골든 퀘스천이
++    저장소에도 발행물에도 남지 않았다. 구축 턴은 시작할 때 브리프를 `build_context` 에 저장하므로, 스키마가
++    만들어지는 그 순간 여기서 찾아 담는다 — 같은 턴 안의 발행에도 실린다.
++    """
++
++    target = str(name or "").strip()
++    if not target:
++        return None
++    try:
++        rows = _get_conn().execute(
++            "SELECT context_json FROM build_context WHERE updated_at >= ? ORDER BY updated_at DESC",
++            (time.time() - PENDING_BRIEF_MAX_AGE_SECONDS,),
++        ).fetchall()
++    except sqlite3.OperationalError:  # 세션 표가 없는 저장소(시험·도구 전용)
++        return None
++    for (raw,) in rows:
++        context = _json_load(raw, {})
++        if isinstance(context, dict) and str(context.get("new_schema_name") or "").strip() == target:
++            return context
++    return None
++
++
++def fill_empty_brief(schema_id: str, brief: dict[str, Any]) -> list[str]:
++    """스키마의 **비어 있는** 브리프 칸만 채운다 — 의도 · 골든 퀘스천(과 그 출처) · 골든 커맨드.
++
++    채운 칸 이름을 돌려준다. 사람이 이미 적었거나 고친 값은 덮지 않는다.
++    """
++
++    _ensure_schema_tables()
++    conn = _get_conn()
++    row = conn.execute(
++        "SELECT intent, golden_questions, golden_commands, golden_question_meta "
++        "FROM ontology_schemas WHERE id = ?",
++        (schema_id,),
++    ).fetchone()
++    if not row:
++        return []
++    stored_questions = _json_load(row[1], [])
++    stored_commands = _json_load(row[2], [])
++    stored_meta = _json_load(row[3], [])
++    intent = str(brief.get("intent") or "").strip()
++    questions = [str(q).strip() for q in brief.get("golden_questions") or [] if str(q).strip()]
++    commands = [str(c).strip() for c in brief.get("golden_commands") or [] if str(c).strip()]
++    meta = golden_question_meta_records(brief.get("golden_question_meta"), questions)
++
++    filled: list[str] = []
++    sets: dict[str, str] = {}
++    if intent and not (row[0] or "").strip():
++        sets["intent"] = intent
++        filled.append("intent")
++    if questions and not stored_questions:
++        sets["golden_questions"] = json.dumps(questions, ensure_ascii=False)
++        sets["golden_question_meta"] = json.dumps(meta, ensure_ascii=False)
++        filled.append("golden_questions")
++    elif meta and not stored_meta and stored_questions == questions:
++        # 같은 질문이 출처 없이 저장돼 있으면(출처를 모르는 호출부가 먼저 저장) 출처만 더한다
++        sets["golden_question_meta"] = json.dumps(meta, ensure_ascii=False)
++        filled.append("golden_question_meta")
++    if commands and not stored_commands:
++        sets["golden_commands"] = json.dumps(commands, ensure_ascii=False)
++        filled.append("golden_commands")
++    if sets:
++        assignments = ", ".join(f"{column} = ?" for column in sets)
++        conn.execute(
++            f"UPDATE ontology_schemas SET {assignments}, updated_at = ? WHERE id = ?",
++            (*sets.values(), time.time(), schema_id),
++        )
++        conn.commit()
++    return filled
++
++
+ def create_schema(name: str, description: str = "", intent: str = "", golden_questions: str = "[]") -> dict[str, Any]:
+-    """Create or return an ontology schema group."""
++    """Create or return an ontology schema group.
+ 
++    새로 만들 때 의도·골든 퀘스천을 받지 않았으면 이 이름을 지정한 구축 브리프(`pending_build_brief`)의
++    값을 담는다 — 구축 에이전트가 만드는 새 스키마가 사용자가 적은 브리프를 갖고 태어난다.
++    """
++
+     _ensure_schema_tables()
+     conn = _get_conn()
+     # Check if already exists
+@@ -655,9 +804,11 @@
+         (name,),
+     ).fetchone()
+     if row:
++        questions = json.loads(row[4]) if row[4] else []
+         return {"id": row[0], "name": row[1], "description": row[2],
+-                "intent": row[3], "golden_questions": json.loads(row[4]) if row[4] else [],
++                "intent": row[3], "golden_questions": questions,
+                 "golden_commands": _golden_commands(row[0]),
++                "golden_question_meta": _golden_question_meta(row[0], questions),
+                 "created_at": row[5], "updated_at": row[6]}
+     schema_id = _uuid.uuid4().hex[:12]
+     now = time.time()
+@@ -667,19 +818,28 @@
+         (schema_id, name, description, intent, golden_questions, now, now),
+     )
+     conn.commit()
++    if not intent.strip() and not _json_load(golden_questions, []):
++        pending = pending_build_brief(name)
++        if pending:
++            fill_empty_brief(schema_id, pending)
++            return get_schema(schema_id) or {"id": schema_id, "name": name}
++    questions = json.loads(golden_questions) if golden_questions else []
+     return {"id": schema_id, "name": name, "description": description,
+-            "intent": intent, "golden_questions": json.loads(golden_questions) if golden_questions else [],
++            "intent": intent, "golden_questions": questions,
+             "golden_commands": [],
++            "golden_question_meta": golden_question_meta_view([], questions),
+             "created_at": now, "updated_at": now}
+ 
+ 
+ def update_schema_brief(
+-    schema_id: str, intent: str, golden_questions: str, golden_commands: str | None = None
++    schema_id: str, intent: str, golden_questions: str, golden_commands: str | None = None,
++    golden_question_meta: str | None = None,
+ ) -> None:
+     """Update the intent and golden questions (and, when given, golden commands) for a schema.
+ 
+     `golden_commands` 를 주지 않으면 건드리지 않는다 — 골든 커맨드를 모르는 옛 호출부가
+-    값을 지우지 않게.
++    값을 지우지 않게. `golden_question_meta`(질문별 출처 JSON 배열)도 같다 — 주지 않으면 저장된 기록을
++    두고, 읽을 때 문장으로 이어 붙인다(고쳐진 문장은 기록 없음). 주면 지금 질문의 것만 남긴다.
+     """
+ 
+     _ensure_schema_tables()
+@@ -694,6 +854,14 @@
+             "UPDATE ontology_schemas SET golden_commands = ? WHERE id = ?",
+             (golden_commands, schema_id),
+         )
++    if golden_question_meta is not None:
++        records = golden_question_meta_records(
++            _json_load(golden_question_meta, []), _json_load(golden_questions, [])
++        )
++        conn.execute(
++            "UPDATE ontology_schemas SET golden_question_meta = ? WHERE id = ?",
++            (json.dumps(records, ensure_ascii=False), schema_id),
++        )
+     conn.commit()
+ 
+ 
+@@ -718,10 +886,12 @@
+             "FROM schema_relationships WHERE schema_id = ?",
+             (s[0],),
+         ).fetchall()
++        questions = json.loads(s[4]) if s[4] else []
+         entry = {
+             "id": s[0], "name": s[1], "description": s[2],
+-            "intent": s[3] or "", "golden_questions": json.loads(s[4]) if s[4] else [],
++            "intent": s[3] or "", "golden_questions": questions,
+             "golden_commands": _golden_commands(s[0]),
++            "golden_question_meta": _golden_question_meta(s[0], questions),
+             "created_at": s[5], "updated_at": s[6],
+             "classes": [
+                 {"class_name": c[0], "description": c[1],
+@@ -762,10 +932,12 @@
+         "FROM schema_relationships WHERE schema_id = ?",
+         (schema_id,),
+     ).fetchall()
++    questions = json.loads(row[4]) if row[4] else []
+     result = {
+         "id": row[0], "name": row[1], "description": row[2],
+-        "intent": row[3] or "", "golden_questions": json.loads(row[4]) if row[4] else [],
++        "intent": row[3] or "", "golden_questions": questions,
+         "golden_commands": _golden_commands(row[0]),
++        "golden_question_meta": _golden_question_meta(row[0], questions),
+         "created_at": row[5], "updated_at": row[6],
+         "classes": [
+             {"class_name": c[0], "description": c[1],
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+--- a/backend/src/modules/ontology/api.py	2026-11-29 01:50:42
++++ b/backend/src/modules/ontology/api.py	2026-11-29 01:55:21
+@@ -283,6 +283,9 @@
+     golden_questions: list[str] = []
+     # 골든 커맨드 (spec 014). 생략(None)이면 저장된 값을 그대로 둔다 — 옛 클라이언트가 지우지 않게.
+     golden_commands: list[str] | None = None
++    # 질문별 출처 [{question, origin: user|draft|suggestion, kind?: generalised|neighbour, edited?}].
++    # 생략(None)이면 저장된 기록을 둔다(질문 문장으로 이어 붙이므로 고친 질문은 기록 없음이 된다).
++    golden_question_meta: list[dict] | None = None
+ 
+ 
+ @router.put("/api/schemas/{schema_id}/brief")
+@@ -295,6 +298,8 @@
+         json.dumps(body.golden_questions, ensure_ascii=False),
+         None if body.golden_commands is None
+         else json.dumps([c.strip() for c in body.golden_commands if c.strip()], ensure_ascii=False),
++        None if body.golden_question_meta is None
++        else json.dumps(body.golden_question_meta, ensure_ascii=False),
+     )
+     return {"status": "ok"}
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+--- a/backend/src/modules/ontology/publish.py	2026-11-29 01:50:42
++++ b/backend/src/modules/ontology/publish.py	2026-11-29 01:54:07
+@@ -418,6 +418,7 @@
+         f"MERGE (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
+         "SET m.name = $name, m.description = $description, m.intent = $intent, "
+         "    m.golden_questions = $golden_questions, m.golden_commands = $golden_commands, "
++        "    m.golden_question_meta = $golden_question_meta, "
+         "    m.format_version = $format_version, "
+         "    m.published_at = $published_at",
+         {
+@@ -427,6 +428,9 @@
+             "intent": schema.get("intent") or "",
+             "golden_questions": _json(schema.get("golden_questions")),
+             "golden_commands": _json(schema.get("golden_commands")),
++            # 질문별 출처(직접 입력·초안·받아들인 제안과 그 종류) — `golden_questions` 와 같은 길이·순서.
++            # 따로 둔 속성이라 문자열 목록을 읽는 리더(판정·보드·런타임)는 그대로다.
++            "golden_question_meta": _json(schema.get("golden_question_meta")),
+             "format_version": FORMAT_VERSION,
+             "published_at": time.time(),
+         },
+@@ -951,6 +955,56 @@
+         "warnings": warnings,
+         "kinetic_refresh": refresh_catalog_quietly(),
+     }
++
++
++def fill_model_brief(schema_id: str) -> list[str]:
++    """발행된 모델(`_OntologyModel`)의 **비어 있는** 브리프 칸만 저장소 값으로 채운다. 다시 발행하지 않는다.
++
++    구축이 끝난 뒤에야 스키마에 브리프가 담긴 경우(에이전트가 브리프와 다른 이름으로 스키마를 만들었다)를
++    위한 것이다 — 그 턴 안의 발행은 빈 골든 퀘스천을 실었다. 다시 발행하면 사람이 아직 검토하지 않은
++    나머지 변경까지 실릴 수 있으므로, 모델 노드의 그 칸만 고친다. 발행된 적이 없으면 아무것도 안 한다
++    (다음 발행이 싣는다). 채운 칸 이름을 돌려준다.
++    """
++
++    from ..agent_session.session_store import get_schema
++
++    schema = get_schema(schema_id)
++    if not schema:
++        return []
++    with get_driver().session(**session_kwargs()) as session:
++        record = session.run(
++            f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
++            "RETURN m.intent AS intent, m.golden_questions AS golden_questions, "
++            "       m.golden_commands AS golden_commands",
++            {"schema_id": schema_id},
++        ).single()
++        if record is None:
++            return []
++
++        def empty(value: Any) -> bool:
++            if value in (None, ""):
++                return True
++            try:
++                return not json.loads(value) if isinstance(value, str) else not value
++            except ValueError:
++                return False
++
++        params: dict[str, Any] = {"schema_id": schema_id}
++        if not (record["intent"] or "").strip() and schema.get("intent"):
++            params["intent"] = schema["intent"]
++        if empty(record["golden_questions"]) and schema.get("golden_questions"):
++            params["golden_questions"] = _json(schema["golden_questions"])
++            params["golden_question_meta"] = _json(schema.get("golden_question_meta"))
++        if empty(record["golden_commands"]) and schema.get("golden_commands"):
++            params["golden_commands"] = _json(schema["golden_commands"])
++        filled = [key for key in params if key != "schema_id"]
++        if filled:
++            session.run(
++                f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) SET "
++                + ", ".join(f"m.{key} = ${key}" for key in filled),
++                params,
++            )
++    return filled
+ 
+ 
+ def unpublish(schema_id: str) -> dict:

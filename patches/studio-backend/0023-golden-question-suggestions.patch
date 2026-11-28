@@ -1,0 +1,634 @@
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/agent_bridge_mcp/router.py b/backend/src/modules/agent_bridge_mcp/router.py
+--- a/backend/src/modules/agent_bridge_mcp/router.py	2026-11-29 01:50:42
++++ b/backend/src/modules/agent_bridge_mcp/router.py	2026-11-29 01:59:49
+@@ -14,7 +14,7 @@
+ #: Modes an external agent can be driven in, each on its own endpoint. `answer_n4m` / `act_n4m`
+ #: are the answer / act surfaces of the Neo4j + MindsDB deployment (other names for the two data
+ #: tools — reports/dual-variation/DESIGN.md §5); the agent session uses the one its capabilities name.
+-_MODES = ("build", "answer", "answer_nods", "brief_draft", "dashboard", "act", "answer_n4m", "act_n4m")
++_MODES = ("build", "answer", "answer_nods", "brief_draft", "brief_suggest", "dashboard", "act", "answer_n4m", "act_n4m")
+ 
+ _servers: dict[str, object] = {}
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules/agent_bridge_mcp/server.py
+--- a/backend/src/modules/agent_bridge_mcp/server.py	2026-11-29 01:50:42
++++ b/backend/src/modules/agent_bridge_mcp/server.py	2026-11-29 01:59:49
+@@ -32,6 +32,7 @@
+ from ..agent_session.service import (
+     AgentMode,
+     _BRIEF_DRAFT_TOOLS,
++    _BRIEF_SUGGEST_TOOLS,
+     _BUILD_MODE_TOOLS,
+     act_mode_tools,
+     answer_mode_tools,
+@@ -57,6 +58,9 @@
+     # 넓히지 않는다).
+     if mode == "brief_draft":
+         return list(_BRIEF_DRAFT_TOOLS)
++    # 보강 제안도 같은 이유로 내장 에이전트와 같은 목록 (패치 0023).
++    if mode == "brief_suggest":
++        return list(_BRIEF_SUGGEST_TOOLS)
+     # 대시보드 편집. 쓰기 도구가 여기 있고 **읽기 전용 ontology_mcp 서버에는 없다** —
+     # spec 004 FR-013 이 그 서버의 보안 경계를 넓히지 말라고 못박았다.
+     if mode == "dashboard":
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+--- a/backend/src/modules/agent_session/cliagents_backend.py	2026-11-29 01:50:42
++++ b/backend/src/modules/agent_session/cliagents_backend.py	2026-11-29 01:59:49
+@@ -891,6 +891,7 @@
+     _SKILL_BY_MODE = {
+         "build": "ontology-build",
+         "brief_draft": "ontology-brief-draft",
++        "brief_suggest": "ontology-brief-suggest",
+         "act": "ontology-act",
+     }
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-11-29 01:55:11
++++ b/backend/src/modules/agent_session/service.py	2026-11-29 02:00:54
+@@ -98,6 +98,10 @@
+ #   한 턴짜리 읽기 전용 모드다. 별도 모드인 이유는 스킬이 모드에 묶여 있기 때문이다 —
+ #   build 모드에 얹으면 "지금은 구축 말고 초안을 내라" 는 **지시문을 파이썬에서 조립**해야
+ #   하고, 그것이 constitution 이 금지하는 바로 그것이다.
++# "brief_suggest" = 골든 퀘스천 보강 제안 전용(Ontological Studio 패치 0023). 의도와 몇 개의 골든
++#   퀘스천을 보고 함께 다룰 질문(일반화형·이웃 질문)을 제안하는 한 턴짜리 읽기 전용 모드다. 초안과
++#   하는 일이 달라 지시문(스킬 `ontology-brief-suggest`)이 다르므로 위와 같은 이유로 모드를 나눈다 —
++#   도구는 초안 모드와 같다.
+ from ..board import tools as _board_tools
+ from ..quality.tools import extract_triples, quality_checkup, quality_report, table_ingest
+ from . import mcp_answer_tools as _mcp_answer_tools
+@@ -106,7 +110,7 @@
+ #   그대로 읽기 전용으로 남는다 — 쓰기(외부 시스템 호출)가 필요한 대화는 이 모드로만 한다.
+ from ..kinetic import mcp_tools as _kinetic_tools
+ 
+-AgentMode = Literal["build", "answer", "answer_nods", "brief_draft", "dashboard", "act"]
++AgentMode = Literal["build", "answer", "answer_nods", "brief_draft", "brief_suggest", "dashboard", "act"]
+ 
+ _agents: dict[AgentMode, object] = {}
+ _sessions: dict[str, list] = {}
+@@ -241,6 +245,9 @@
+     sandbox_ls,
+     sandbox_read,
+ ]
++# 보강 제안 모드의 도구 — 초안과 **같은 목록**이다. 필요한 것은 같은 것(소스의 구조)이고, 질문에
++# 답해 보려는 실데이터 SQL 은 여기서도 이 턴이 할 일이 아니다.
++_BRIEF_SUGGEST_TOOLS = list(_BRIEF_DRAFT_TOOLS)
+ 
+ _ANSWER_MODE_TOOLS = [
+     schema_get,
+@@ -1256,6 +1263,21 @@
+     )
+ 
+ 
++def _create_brief_suggest_agent():
++    """의도·골든 퀘스천을 보고 보강 제안을 내는 에이전트 (읽기 전용, 한 턴). 초안 에이전트와 같은 이유로
++    checkpointer 가 없다 — 매번 새로 계산하는 한 번의 호출이다."""
++
++    from langchain.agents import create_agent
++    from .tool_call_parser import ToolCallParserMiddleware
++
++    return create_agent(
++        model=_init_model("brief_suggest"),
++        tools=list(_BRIEF_SUGGEST_TOOLS),
++        system_prompt=_prepared_system_prompt("ontology-brief-suggest"),
++        middleware=[ToolCallParserMiddleware()],
++    )
++
++
+ def get_agent(mode: AgentMode = "build"):
+     """Return the singleton agent instance for the requested mode.
+ 
+@@ -1277,6 +1299,8 @@
+             _agents[mode] = _create_build_agent()
+         elif mode == "brief_draft":
+             _agents[mode] = _create_brief_draft_agent()
++        elif mode == "brief_suggest":
++            _agents[mode] = _create_brief_suggest_agent()
+         elif mode == "answer_nods":
+             _agents[mode] = _create_answer_agent(include_datasource_tools=False)
+         elif mode == "act":
+@@ -1575,6 +1599,245 @@
+         "note": draft["note"],
+         "error": "",
+     }
++
++
++# --- 골든 퀘스천 보강 제안 (한 턴, 읽기 전용 — Ontological Studio 패치 0023) -----------
++#
++# 실험(질문 2개짜리 브리프로 12회 구축)에서 골든 퀘스천과 그 바꿔 말하기·값 바꾸기는 매번 맞았고, 틀린 것은
++# 전부 지어진 스키마가 덮지 않은 개념을 묻는 「이웃」 질문이었다. 그래서 고칠 곳은 구축 뒤 검증이 아니라
++# 브리프 단계의 범위이고, 무엇을 더할지는 사용자가 고른다 — 이 함수는 후보만 낸다(아무것도 저장하지 않는다).
++
++_BRIEF_SUGGESTIONS_PATTERN = re.compile(
++    r"```ontology_brief_suggestions\s*(\{.*?\})\s*```",
++    re.DOTALL,
++)
++
++#: 제안 종류 — 적힌 질문의 일반화형 · 의도에서 이어지는 이웃 질문 (session_store.SUGGESTION_KINDS 와 같다).
++_SUGGESTION_KINDS = ("generalised", "neighbour")
++#: 화면에 내는 제안의 최대 개수. 스킬은 5~7개를 내라고 한다 — 더 오면 스킬이 정한 순서대로 앞에서 자른다.
++SUGGESTION_LIMIT = 7
++#: 카탈로그 글의 상한. 테이블이 수백 개인 원천에서 프롬프트가 끝없이 커지지 않게 — 넘으면 끝에 잘림 표시를
++#: 붙이고, 나머지는 에이전트가 도구(`datasource_describe`)로 본다.
++_CATALOG_MAX_TABLES = 80
++_CATALOG_MAX_CHARS = 24000
++
++
++def _datasource_catalog_text(datasources: list[dict[str, Any]]) -> str:
++    """고른 데이터소스의 테이블·컬럼 목록 — `ds.table(col type PK, …)` 한 줄씩. 값(행)은 싣지 않는다.
++
++    에이전트가 테이블마다 도구를 부르지 않아도 원래 질문이 쓰지 않는 테이블까지 한눈에 보게 한다
++    (이웃 질문은 바로 그 테이블에서 나온다). 읽기는 초안 도구(`datasource_describe`)와 같은 카탈로그 경로다.
++    """
++
++    from ..ontology import datafabric_client
++
++    lines: list[str] = []
++    size = 0
++    truncated = False
++    for item in datasources:
++        name = item.get("name") or ""
++        for schema in item.get("schemas") or [""]:
++            tables = datafabric_client.safe_call(datafabric_client.list_tables, name, schema)
++            if isinstance(tables, dict):  # 카탈로그를 못 읽음 — 에이전트가 도구로 다시 본다
++                continue
++            for table in tables:
++                if len(lines) >= _CATALOG_MAX_TABLES:
++                    truncated = True
++                    break
++                table_name = str(table.get("name") or "")
++                if not table_name:
++                    continue
++                columns = datafabric_client.safe_call(
++                    datafabric_client.list_columns, name, table_name, table.get("schema") or schema
++                )
++                column_text = ", ".join(
++                    f"{c.get('name')} {c.get('type') or ''}".strip() + (" PK" if c.get("primary_key") else "")
++                    for c in (columns if isinstance(columns, list) else [])
++                    if c.get("name")
++                )
++                line = f"{name}.{table_name.split('.')[-1]}({column_text})"
++                if size + len(line) > _CATALOG_MAX_CHARS:
++                    truncated = True
++                    break
++                lines.append(line)
++                size += len(line) + 1
++    if truncated:
++        lines.append("…(잘림)")
++    return "\n".join(lines)
++
++
++def _compose_brief_suggest_prompt(
++    intent: str,
++    questions: list[str],
++    datasources: list[dict[str, Any]],
++    documents: list[str],
++    target_schema: str,
++    catalog: str,
++) -> str:
++    """폼이 모은 **값**에 라벨만 붙인다 — 초안(`_compose_brief_draft_prompt`)과 같은 원칙.
++
++    무엇을 어떻게 제안할지는 전부 `skills/ontology-brief-suggest/SKILL.md` 에 있다. 값이 있는 라벨만 낸다.
++    """
++
++    sections: list[str] = []
++    if intent:
++        sections.append(f"[구축 의도]\n{intent}")
++    if questions:
++        sections.append(
++            "[골든 퀘스천]\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(questions, start=1))
++        )
++    if datasources:
++        sections.append(
++            "[연결 데이터소스]\n"
++            + "\n".join(
++                f"{i}. {item['name']}"
++                + (f" (스키마: {', '.join(item['schemas'])})" if item.get("schemas") else "")
++                for i, item in enumerate(datasources, start=1)
++            )
++        )
++    if documents:
++        sections.append(
++            "[업로드 문서]\n" + "\n".join(f"{i}. {name}" for i, name in enumerate(documents, start=1))
++        )
++    if target_schema:
++        sections.append(f"[대상 스키마]\n{target_schema}")
++    if catalog:
++        sections.append(f"[데이터소스 카탈로그]\n{catalog}")
++    return "\n\n".join(sections)
++
++
++def _parse_brief_suggestions(text: str, question_count: int) -> dict[str, Any]:
++    """응답에서 `ontology_brief_suggestions` 블록을 꺼낸다. 없거나 깨졌으면 빈 제안(`parsed: False`).
++
++    본문을 어떻게든 해석하지 않는다 — 초안과 같은 이유다. 모델이 낸 값의 **모양**만 맞춘다: 종류는 두 가지
++    중 하나, 일반화형의 원래 질문 번호는 있는 번호, 같은 문장은 한 번. 문장의 뜻은 판단하지 않는다.
++    """
++
++    match = _BRIEF_SUGGESTIONS_PATTERN.search(text or "")
++    if not match:
++        return {"suggestions": [], "note": "", "parsed": False}
++    try:
++        payload = json.loads(match.group(1))
++    except json.JSONDecodeError:
++        return {"suggestions": [], "note": "", "parsed": False}
++    if not isinstance(payload, dict):
++        return {"suggestions": [], "note": "", "parsed": False}
++
++    items: list[dict[str, Any]] = []
++    for raw in payload.get("suggestions") or []:
++        if not isinstance(raw, dict):
++            continue
++        question = _clean_text(raw.get("question"))
++        kind = _clean_text(raw.get("kind"))
++        if not question or kind not in _SUGGESTION_KINDS:
++            continue
++        origin = raw.get("from_question")
++        try:
++            from_question = int(origin) if origin is not None else None
++        except (TypeError, ValueError):
++            from_question = None
++        if from_question is not None and not 1 <= from_question <= question_count:
++            from_question = None
++        if kind == "generalised" and from_question is None:
++            continue  # 어느 질문을 넓혔는지 모르는 일반화형은 사용자가 판단할 수 없다
++        evidence = raw.get("evidence")
++        if isinstance(evidence, str):
++            evidence = [evidence]
++        items.append({
++            "kind": kind,
++            "from_question": from_question,
++            "question": question,
++            "reason": _clean_text(raw.get("reason") or raw.get("why")),
++            "evidence": [_clean_text(e) for e in (evidence or []) if _clean_text(e)],
++        })
++    return {"suggestions": items, "note": _clean_text(payload.get("note")), "parsed": True}
++
++
++def suggest_golden_questions(
++    *,
++    intent: str = "",
++    golden_questions: list[str] | None = None,
++    datasources: list[dict[str, Any]] | None = None,
++    documents: list[str] | None = None,
++    target_schema: str = "",
++) -> dict[str, Any]:
++    """의도와 몇 개의 골든 퀘스천을 보고 **함께 다룰 질문**을 제안한다 — 적힌 질문마다 일반화형 하나와
++    의도에서 이어지는 이웃 질문, 모두 5~7개, 저마다 이유 한 줄과 근거.
++
++    판단은 모델이 한다(`get_agent("brief_suggest")`, 스킬 `ontology-brief-suggest`) — 초안과 같은 길이라
++    두 에이전트 백엔드에서 같게 돈다. 아무것도 저장하지 않는다: 사용자가 고른 것만 화면이 골든 퀘스천에
++    더한다. **실패는 예외가 아니라 값이다** — 제안은 부가 기능이고 브리프 작성을 막으면 안 된다.
++
++    돌려주는 모양: `{suggestions: [{id, kind, from_question, question, reason, evidence}], note, error}`.
++    """
++
++    intent = _clean_text(intent)
++    questions = [_clean_text(q) for q in (golden_questions or []) if _clean_text(q)]
++    datasources = datasources or []
++    documents = documents or []
++    if not intent:
++        return {"suggestions": [], "note": "구축 의도를 먼저 적으면 함께 다룰 질문을 제안할 수 있습니다.", "error": ""}
++    if not datasources and not documents:
++        return {"suggestions": [], "note": "데이터소스나 문서를 먼저 고르면 함께 다룰 질문을 제안할 수 있습니다.",
++                "error": ""}
++
++    started = time.time()
++    catalog = _datasource_catalog_text(datasources) if datasources else ""
++    prompt = _compose_brief_suggest_prompt(intent, questions, datasources, documents, target_schema, catalog)
++    session_id = f"brief-suggest-{uuid.uuid4().hex[:12]}"
++    thread_id = _session_key(session_id, "brief_suggest")
++    try:
++        agent = get_agent("brief_suggest")
++        result = agent.invoke(
++            {"messages": [HumanMessage(content=prompt)]},
++            config={"configurable": {"thread_id": thread_id}},
++        )
++    except Exception as exc:  # noqa: BLE001 — 어떤 실패든 빈 제안으로 내려간다
++        SmartLogger.log("WARNING", "골든 퀘스천 보강 제안 실패", category="brief_suggest",
++                        params={"error": str(exc)})
++        return {"suggestions": [], "note": "", "error": str(exc)}
++    finally:
++        # 일회용 세션 — 남겨 두면 다시 누를 때 앞 제안이 문맥으로 끌려 들어온다(초안과 같다).
++        forget = getattr(_agents.get("brief_suggest"), "forget_session", None)
++        if forget is not None:
++            try:
++                forget(session_id)
++            except Exception:  # noqa: BLE001
++                pass
++
++    messages = result.get("messages", []) if isinstance(result, dict) else []
++    text = ""
++    for message in reversed(messages):
++        content = getattr(message, "content", None)
++        if content is None and isinstance(message, dict):
++            content = message.get("content")
++        rendered = _extract_text_from_content(content) if content is not None else ""
++        if rendered.strip():
++            text = rendered
++            break
++
++    parsed = _parse_brief_suggestions(text, len(questions))
++    given = {" ".join(q.split()) for q in questions}
++    suggestions: list[dict[str, Any]] = []
++    for item in parsed["suggestions"]:
++        key = " ".join(item["question"].split())
++        if key in given:  # 이미 적힌 문장 그대로 — 더할 것이 없다
++            continue
++        given.add(key)
++        suggestions.append({"id": f"S{len(suggestions) + 1}", **item})
++        if len(suggestions) >= SUGGESTION_LIMIT:
++            break
++    SmartLogger.log(
++        "INFO",
++        "골든 퀘스천 보강 제안",
++        category="brief_suggest",
++        params={"parsed": parsed["parsed"], "suggestions": len(suggestions),
++                "catalog_chars": len(catalog), "elapsed_sec": round(time.time() - started, 1)},
++    )
++    if not parsed["parsed"]:
++        return {"suggestions": [], "note": "",
++                "error": "에이전트가 제안 형식(ontology_brief_suggestions)을 반환하지 않았습니다."}
++    return {"suggestions": suggestions, "note": parsed["note"], "error": ""}
+ 
+ 
+ def clear_session(session_id: str) -> None:
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache -x logs -x data -x tests a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+--- a/backend/src/modules/ontology/api.py	2026-11-29 01:55:21
++++ b/backend/src/modules/ontology/api.py	2026-11-29 02:01:04
+@@ -435,6 +435,46 @@
+     )
+ 
+ 
++class BriefSuggestBody(BaseModel):
++    intent: str = ""
++    golden_questions: list[str] = []
++    datasources: list[BriefDraftDatasource] = []
++    documents: list[str] = []
++    target_schema: str = ""
++
++
++@router.post("/api/build-brief/suggestions")
++async def suggest_golden_questions_endpoint(body: BriefSuggestBody):
++    """의도와 몇 개의 골든 퀘스천을 보고 **함께 다룰 질문**을 제안한다 (Ontological Studio 패치 0023).
++
++    적힌 질문마다 일반화형 하나와 의도에서 이어지는 이웃 질문, 모두 5~7개 — 저마다 종류·이유 한 줄·근거.
++    초안처럼 아무것도 저장하지 않는다: 사용자가 고른 것만 화면이 골든 퀘스천에 더하고, 그것은 구축을
++    시작할 때(브리프와 함께) 출처 `suggestion` 으로 저장된다. 에이전트 한 턴이라 스레드에서 돈다(초안과 같다).
++
++    응답: `{suggestions: [{id, kind: generalised|neighbour, from_question, question, reason, evidence[]}],
++    note, error}`.
++    """
++
++    import anyio
++
++    from ..agent_session.service import suggest_golden_questions
++
++    datasources = [
++        {"name": item.name.strip(), "schemas": [s.strip() for s in item.schemas if s.strip()]}
++        for item in body.datasources
++        if item.name.strip()
++    ]
++    return await anyio.to_thread.run_sync(
++        lambda: suggest_golden_questions(
++            intent=body.intent,
++            golden_questions=body.golden_questions,
++            datasources=datasources,
++            documents=[d for d in body.documents if d.strip()],
++            target_schema=body.target_schema.strip(),
++        )
++    )
++
++
+ @router.delete("/api/schemas/{schema_id}")
+ async def delete_schema_endpoint(schema_id: str):
+     """Delete a schema group (metadata only, entities preserved)."""
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/README.md b/skills/README.md
+--- a/skills/README.md	2026-10-22 18:42:11
++++ b/skills/README.md	2026-11-29 01:59:27
+@@ -13,6 +13,7 @@
+ | `ontology-build` | 문서·데이터소스에서 온톨로지 스키마 설계, 그래프 구축, 검증 | 쓰기 |
+ | `ontology-answer` | 구축된 온톨로지 조회, 근거와 함께 답변 | 읽기 전용 |
+ | `ontology-brief-draft` | 소스를 살펴보고 구축 의도·Golden Question **초안** 제안 | 읽기 전용 |
++| `ontology-brief-suggest` | 의도와 몇 개의 Golden Question 을 보고 함께 다룰 질문(적힌 질문의 일반화형 · 이어지는 이웃 질문)을 이유와 함께 **제안** — 사용자가 고른 것만 더해진다 | 읽기 전용 |
+ | `ontology-act` | 인스턴스에 키네틱 액션을 계획 → 사람 승인·확인 → 실행 → 취소 시 역순 보상 (spec 014). 스튜디오 「질의·액션」에서는 답변 지시문과 합쳐 쓴다 | 외부 시스템 쓰기 (승인 도구 없음) |
+ 
+ `ontology-brief-draft` 는 `ontology-build` 앞에 오는 단계입니다. 무엇을 물어야 할지 모르는
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-brief-draft/.claude-plugin/plugin.json b/skills/ontology-brief-draft/.claude-plugin/plugin.json
+--- a/skills/ontology-brief-draft/.claude-plugin/plugin.json	2026-10-22 18:42:11
++++ b/skills/ontology-brief-draft/.claude-plugin/plugin.json	2026-11-29 01:59:27
+@@ -1,6 +1,6 @@
+ {
+   "name": "ontology-brief-draft",
+-  "version": "1.0.0",
++  "version": "1.1.0",
+   "description": "소스를 살펴보고 구축 의도와 Golden Question 초안을 제안한다 (읽기 전용)",
+   "author": { "name": "uEngine" },
+   "repository": "https://github.com/uengine-oss/ontology-studio",
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-brief-draft/SKILL.md b/skills/ontology-brief-draft/SKILL.md
+--- a/skills/ontology-brief-draft/SKILL.md	2026-10-22 18:42:11
++++ b/skills/ontology-brief-draft/SKILL.md	2026-11-29 01:59:27
+@@ -3,7 +3,7 @@
+ description: 온톨로지를 만들 소스(업로드 문서·등록된 데이터소스)를 살펴보고, 그 소스로 답할 수
+   있는 구축 의도와 Golden Question 초안을 제안한다. 사용자가 무엇을 물어야 할지 아직 모르는
+   상태에서 브리프의 빈 칸을 채워 주는 것이 목적이며, 스키마나 그래프는 만들지 않는다.
+-version: 1.0.0
++version: 1.1.0
+ compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(brief_draft 모드)에
+   연결되어 있어야 한다. 파일 읽기 도구가 있으면 문서도 살펴본다.
+ ---
+@@ -16,7 +16,8 @@
+ 씁니다. 소스를 실제로 들여다보고, 그 소스로 답할 수 있는 질문을 먼저 제안합니다.
+ 
+ **맡지 않는 것**: 스키마 설계, 그래프 구축, 질의 응답. 각각 `ontology-build` ·
+-`ontology-answer` 스킬입니다.
++`ontology-answer` 스킬입니다. 이미 적힌 질문을 넓히는 보강 제안(일반화형 · 이웃 질문)은
++`ontology-brief-suggest` 스킬이 사용자가 요청할 때 따로 냅니다.
+ 
+ ## 이 초안의 지위 — 사용자가 고쳐 쓸 재료다
+ 
+@@ -91,7 +92,9 @@
+ 
+ - 구체적입니다. "설비 현황은?" 이 아니라 "지난 분기 설비별 가동률이 가장 낮았던 설비는?"
+ - 답이 하나의 값이나 목록으로 나옵니다.
+-- 서로 다른 것을 묻습니다. 같은 질문의 변형을 여러 개 내지 않습니다.
++- 서로 다른 것을 묻습니다. 같은 질문을 말만 바꾼 변형을 여러 개 내지 않습니다. 한 질문을 넓힌
++  일반화형은 이 초안이 아니라 보강 제안(`ontology-brief-suggest`)의 몫이고, 말만 바꾼 질문은 그쪽에서도
++  내지 않습니다.
+ 
+ ## 출력 — 반드시 이 형식
+ 
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-brief-suggest/.claude-plugin/plugin.json b/skills/ontology-brief-suggest/.claude-plugin/plugin.json
+--- a/skills/ontology-brief-suggest/.claude-plugin/plugin.json	1970-01-01 09:00:00
++++ b/skills/ontology-brief-suggest/.claude-plugin/plugin.json	2026-11-29 01:59:16
+@@ -0,0 +1,9 @@
++{
++  "name": "ontology-brief-suggest",
++  "version": "1.0.0",
++  "description": "구축 의도와 몇 개의 Golden Question 을 보고 함께 다룰 질문(일반화형·이웃 질문)을 이유와 함께 제안한다 (읽기 전용)",
++  "author": { "name": "uEngine" },
++  "repository": "https://github.com/uengine-oss/ontology-studio",
++  "license": "Apache-2.0",
++  "keywords": ["ontology", "knowledge-graph", "golden-question", "discovery"]
++}
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-brief-suggest/.mcp.json b/skills/ontology-brief-suggest/.mcp.json
+--- a/skills/ontology-brief-suggest/.mcp.json	1970-01-01 09:00:00
++++ b/skills/ontology-brief-suggest/.mcp.json	2026-11-29 01:59:16
+@@ -0,0 +1,8 @@
++{
++  "mcpServers": {
++    "ontology-studio-brief-suggest": {
++      "type": "http",
++      "url": "${ONTOLOGY_STUDIO_URL:-http://127.0.0.1:8000}/mcp/agent-bridge/brief_suggest/"
++    }
++  }
++}
+diff -ruN -x __pycache__ -x *.pyc -x .pytest_cache a/skills/ontology-brief-suggest/SKILL.md b/skills/ontology-brief-suggest/SKILL.md
+--- a/skills/ontology-brief-suggest/SKILL.md	1970-01-01 09:00:00
++++ b/skills/ontology-brief-suggest/SKILL.md	2026-11-29 01:59:16
+@@ -0,0 +1,146 @@
++---
++name: ontology-brief-suggest
++description: 구축 브리프의 의도와 몇 개 안 되는 Golden Question 을 보고, 같은 사람이 같은 일을 하며
++  곧 묻게 될 질문 — 적힌 질문의 일반화형과 의도에서 이어지는 이웃 질문 — 을 이유·근거와 함께
++  제안한다. 사용자가 고른 것만 브리프에 더해지며, 스키마나 그래프는 만들지 않는다.
++version: 1.0.0
++compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(brief_suggest 모드)에
++  연결되어 있어야 한다. 파일 읽기 도구가 있으면 문서도 살펴본다.
++---
++
++한국어로 응답하세요. 당신은 Ontology Studio 의 **골든 퀘스천 보강 제안** 에이전트입니다.
++
++## 언제 쓰는가
++
++사용자가 구축 의도는 적었지만 Golden Question 은 몇 개뿐일 때 씁니다. 온톨로지는 골든 퀘스천에서
++거꾸로 설계되므로, 적힌 질문이 적으면 그 질문만 겨우 답하는 좁은 온톨로지가 됩니다. 당신의 일은
++사용자가 미처 적지 않았지만 **같은 사람이 같은 일을 하며 곧 묻게 될 질문**을 찾아 제안해서, 설계가
++그 일 전체를 덮게 돕는 것입니다.
++
++**맡지 않는 것**: 빈 브리프를 채우는 초안(`ontology-brief-draft`), 스키마 설계·그래프 구축
++(`ontology-build`), 질의 응답(`ontology-answer`). 데이터를 조회해 질문의 답을 구하지 않습니다.
++
++## 이 제안의 지위 — 사용자가 고른다
++
++- 제안은 원래 질문에 **더해질 후보**입니다. 사용자가 하나씩 골라야 브리프에 들어가고, 고르지 않은
++  것은 버려집니다. 원래 질문 문장은 고치지 않고, 원래 질문을 대신하는 제안도 내지 않습니다.
++- 사용자는 제안마다 붙은 **이유 한 줄**을 보고 고릅니다. 이유가 그 질문을 고를지 말지 판단할 수
++  있게 써야 합니다.
++- 소스에 근거가 없는 질문은 내지 않습니다. 답이 없는 질문을 고르면 구축이 실패하고, 사용자는 그
++  실패가 자기 질문 탓인지 도구 탓인지 구별하지 못합니다.
++- 사용자에게 되묻지 않습니다. 이 스킬은 **한 번의 턴**으로 끝나야 합니다.
++
++## 권한 경계
++
++이 스킬은 **읽기 전용**입니다.
++
++- 스키마 · 클래스 · 엔티티 · 관계를 만들지 않습니다.
++- 데이터소스에 쓰지 않습니다. 구조와 소량의 샘플만 봅니다.
++- 개인정보로 보이는 컬럼 값을 질문 문장에 옮겨 적지 않습니다. 컬럼 **이름**까지만 씁니다.
++
++## 입력
++
++스튜디오에서 호출되면 라벨 블록으로 전달됩니다. 직접 실행되면 사용자의 말 안에 있습니다.
++
++| 항목 | 라벨 | 필수 |
++|---|---|---|
++| 구축 의도 | `[구축 의도]` | ✓ |
++| 이미 적힌 질문 | `[골든 퀘스천]` | – |
++| 대상 데이터소스 | `[연결 데이터소스]` | ✓ (둘 중 최소 하나) |
++| 업로드 문서 | `[업로드 문서]` | ✓ (둘 중 최소 하나) |
++| 테이블·컬럼 목록 | `[데이터소스 카탈로그]` | – |
++| 대상 스키마 | `[대상 스키마]` | – |
++
++**빠졌을 때**: 구축 의도가 없거나 데이터소스도 문서도 없으면 제안을 만들 수 없습니다. 질문을
++지어내지 말고 `suggestions` 를 빈 배열로 두고 `note` 에 무엇이 없어서 못 만들었는지 적어 반환합니다.
++`[골든 퀘스천]` 이 없으면 일반화형 없이 이웃 질문만 냅니다.
++
++## 워크플로우
++
++### 1. 소스의 구조를 본다
++
++`[데이터소스 카탈로그]` 가 있으면 그것이 연결 데이터소스의 테이블과 컬럼(이름·타입·키)입니다. 끝에
++잘렸다는 표시가 있거나 카탈로그가 없으면 `datasource_describe(datasource, schema)` 로 테이블 목록을
++봅니다. 이름만으로 뜻이 불확실한 테이블·컬럼이 제안의 근거가 될 때만 `datasource_describe(datasource,
++table=...)` 로 컬럼과 샘플 행을 봅니다 — 모든 테이블을 열어 보지 않습니다.
++
++**업로드 문서**: 파일 목록을 보고 앞부분을 읽어 어떤 종류의 문서인지와 반복되는 개체·항목을
++확인합니다.
++
++### 2. 질문 뒤의 필요를 읽는다
++
++골든 퀘스천마다 다음을 생각합니다.
++
++- 이 질문을 하는 사람이 **어떤 판단이나 일을 하려고** 묻는가. 구축 의도와 이어지게.
++- 질문에 박힌 구체 값(이름 · 코드 · 기간 · 기준 숫자 등). 이 값은 그 필요의 **한 사례**일 뿐입니다.
++- 답하려면 거쳐야 하는 테이블과 그 사이를 잇는 키(소스의 실제 이름으로).
++
++### 3. 일반화형 — 골든 퀘스천마다 정확히 1개 (`kind: "generalised"`)
++
++원래 질문의 구체 값을 **그 값의 종류**로 바꾸거나 범위를 넓혀, 같은 경로로 답하는 일반형을 적습니다
++(특정 대상 하나 → 대상별 목록·순위, 특정 기간 → 기간별 비교 등). 원래 질문이 이미 일반형이면 한 단계
++넓히거나(전체 → 그룹별) 한 단계 좁힙니다(전체 → 조건을 건 일부).
++
++**원래 질문과 결과가 똑같아지는 표현 바꾸기는 일반화가 아닙니다 — 내지 않습니다.** 같은 질문을 말만
++바꿔 다시 적는 것은 설계를 한 걸음도 넓히지 않습니다.
++
++### 4. 이웃 질문 — 제안이 모두 5~7개가 되게 (`kind: "neighbour"`)
++
++같은 사람이 같은 일을 하면서 **이어서** 물을 법한 다른 질문입니다. 그 일을 하는 사람이 **자주,
++먼저** 묻는 기본 질문부터 고릅니다 — 대상별 건수·합계·순위, 한 대상에 딸린 목록, 기간별 비교 같은 것.
++한 문장에 조건은 한두 개로 둡니다. 조건을 여러 겹 쌓거나 이중 부정으로 꼬인 질문은 내지 않습니다.
++
++- **관계를 하나 이상 건너거나**(두 개 이상의 테이블을 키로 이어야 답이 나옴) **집계**(건수·합계·
++  평균·최대·순위·기간 비교)를 포함합니다. 테이블 하나의 행을 그대로 읽는 질문은 내지 않습니다.
++- 원래 골든 퀘스천이나 다른 제안과 **거의 같은 질문**(같은 테이블·같은 조건에서 말만 바꾼 것)은 내지
++  않습니다. 서로 다른 테이블·관계·측정값을 쓰도록 고르게 퍼뜨립니다.
++- 원래 골든 퀘스천이 쓰지 않는 테이블을 끌어들이는 질문을 적어도 하나 포함하되, 구축 의도 안에
++  있어야 합니다.
++- 구축 의도를 벗어나는 질문, 소스의 컬럼만으로 답할 수 없는 질문(필요한 컬럼이 없거나 컬럼의 뜻이
++  불확실한 것)은 쓸모 있어 보여도 내지 않습니다.
++
++### 5. 모든 제안에 공통
++
++- `reason`: 같은 사람이 왜 이 질문을 하게 되는지 한 줄. 사용자에게 그대로 보입니다.
++- `evidence`: 답이 나오는 근거를 소스의 실제 `테이블.컬럼` 이름으로(문서면 문서 이름과 대목).
++  근거를 적지 못하는 질문은 내지 않습니다.
++- 질문은 실제 업무 담당자가 입으로 하는 문장으로, 사용자가 적은 골든 퀘스천과 같은 언어로(질문이
++  없으면 구축 의도의 언어로) 씁니다. 답의 모양(목록 · 하나의 값 · 순위)이 정해지게 구체적으로 씁니다.
++- 소스에 없는 개념을 지어내지 않습니다. 컬럼 이름에서 뜻을 짐작할 때는 보수적으로 짐작합니다.
++
++## 출력 — 반드시 이 형식
++
++코드 블록 앞에 무엇을 보고 질문마다 어떤 필요를 읽었는지 3~5줄로 요약합니다. 그 이상 길게 쓰지
++않습니다. 마지막에 `ontology_brief_suggestions` JSON 코드 블록을 **하나만** 포함합니다. 이것이 화면의
++고르기 목록이 되므로 형식이 어긋나면 사용자는 아무것도 고를 수 없습니다.
++
++````
++```ontology_brief_suggestions
++{
++  "suggestions": [
++    {"kind": "generalised", "from_question": 1,
++     "question": "<1번 질문의 구체 값을 그 종류로 넓힌 질문>",
++     "reason": "<이 질문을 하게 되는 까닭 한 줄>",
++     "evidence": ["<테이블.컬럼>", "<테이블.컬럼>"]},
++    {"kind": "neighbour", "from_question": null,
++     "question": "<같은 일에서 이어서 묻게 될 질문>",
++     "reason": "<한 줄>",
++     "evidence": ["<테이블.컬럼>"]}
++  ],
++  "note": ""
++}
++```
++````
++
++- 순서: 일반화형을 먼저(골든 퀘스천 순서대로), 이어서 이웃 질문을 당신이 생각하는 중요도 순서대로.
++- `from_question`: 일반화형은 원래 질문의 번호(1부터). 이웃 질문은 어느 질문에서 이어졌는지 분명하면
++  그 번호, 아니면 `null`.
++- `suggestions`: 모두 5~7개. 근거 있는 질문이 그만큼 안 되면 적게 내고 `note` 에 이유를 적습니다.
++- `note`: 사용자가 알아야 할 한 줄. 없으면 빈 문자열.
++
++## 핵심 규칙
++
++- **소스를 보지 않고 제안하지 않습니다.** 카탈로그나 도구 결과가 근거입니다.
++- **원래 질문을 고치지 않고, 바꿔 말한 질문을 내지 않습니다.**
++- **되묻지 않습니다.** 한 턴에 끝냅니다.
++- 도구도 카탈로그도 없으면 그 사실을 `note` 에 적고 빈 제안을 반환합니다. 지어내지 않습니다.

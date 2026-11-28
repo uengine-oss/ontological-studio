@@ -1676,7 +1676,23 @@
   "적용 완료 — 아래 계획대로 만들었습니다": "Applied — made as planned below",
   "만듦": "Made",
   "고침": "Updated",
-  "질문하거나 지시하세요.": "Ask a question or give an instruction."
+  "질문하거나 지시하세요.": "Ask a question or give an instruction.",
+  "이런 질문도 함께 답할 수 있게 할까요?": "Should the ontology also answer questions like these?",
+  "적은 질문을 넓힌 질문과, 같은 일에서 이어서 묻게 될 질문을 제안받을 수 있습니다.": "Get suggestions: broader forms of the questions you wrote, and questions that usually come next in the same work.",
+  "질문 제안 받기": "Suggest questions",
+  "에이전트가 의도와 질문을 보고 함께 다룰 질문을 고르는 중입니다. 그동안 직접 입력해도 됩니다.": "The agent is reading the intent and your questions to pick more questions to cover. You can keep typing meanwhile.",
+  "질문을 제안하지 못했습니다 — 직접 입력해서 그대로 진행할 수 있습니다.": "Could not suggest questions — you can type them yourself and carry on.",
+  "고른 질문만 Golden Question 에 더해집니다.": "Only the questions you tick are added to the Golden Questions.",
+  "일반화": "Generalised",
+  "이웃 질문": "Neighbour",
+  "제안에서 더함 · 일반화": "Added from suggestions · generalised",
+  "제안에서 더함 · 이웃 질문": "Added from suggestions · neighbour",
+  "제안에서 더함 · 일반화 · 고침": "Added from suggestions · generalised · edited",
+  "제안에서 더함 · 이웃 질문 · 고침": "Added from suggestions · neighbour · edited",
+  "제안할 질문을 찾지 못했습니다.": "No questions to suggest were found.",
+  "구축 의도를 먼저 적으면 함께 다룰 질문을 제안할 수 있습니다.": "Write the build intent first to get suggested questions.",
+  "데이터소스나 문서를 먼저 고르면 함께 다룰 질문을 제안할 수 있습니다.": "Choose a data source or document first to get suggested questions.",
+  "에이전트가 제안 형식(ontology_brief_suggestions)을 반환하지 않았습니다.": "The agent did not return suggestions in the expected format (ontology_brief_suggestions)."
  },
  "patterns": [
   [
@@ -1768,12 +1784,20 @@
    "— a history or copy of {0}."
   ],
   [
+   "제안에서 {0}개를 더했습니다.",
+   "Added {0} from the suggestions."
+  ],
+  [
    "불러오지 못했습니다 — {0}",
    "Could not load — {0}"
   ],
   [
    "저장하지 못했습니다 — {0}",
    "Could not save — {0}"
+  ],
+  [
+   "선택한 질문 더하기 ({0})",
+   "Add selected questions ({0})"
   ],
   [
    "지우지 못했습니다 — {0}",
@@ -1794,6 +1818,10 @@
   [
    "다른 후보 {0} 외 {1}개",
    "other candidates: {0} and {1} more"
+  ],
+  [
+   "{0}번 질문을 넓힌 것",
+   "broadens question {0}"
   ],
   [
    "스키마 {0} 에 있음",

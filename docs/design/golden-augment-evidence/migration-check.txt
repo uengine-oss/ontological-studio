@@ -1,0 +1,4 @@
+# a session store made by the code before 0022 (chain 0001-0021), then opened by the code with 0022-0023
+old code: {"name": "예전 온톨로지"} ['created_at', 'description', 'golden_commands', 'golden_questions', 'id', 'intent', 'name', 'updated_at']
+new code: {"name": "예전 온톨로지", "intent": "예전 의도", "golden_questions": ["예전 질문 1", "예전 질문 2"], "golden_commands": ["예전 커맨드"], "golden_question_meta": [{"question": "예전 질문 1", "origin": "unrecorded"}, {"question": "예전 질문 2", "origin": "unrecorded"}]}
+columns: ['created_at', 'description', 'golden_commands', 'golden_question_meta', 'golden_questions', 'id', 'intent', 'name', 'updated_at']

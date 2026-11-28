@@ -1,0 +1,516 @@
+diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue	2026-11-29 02:03:48
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue	2026-11-29 02:05:09
+@@ -383,8 +383,87 @@
+                     v-if="briefDraft?.questionsAreDraft && draftEvidence(index)"
+                     class="golden-question-evidence"
+                   >근거: {{ draftEvidence(index) }}</p>
++                  <!-- 제안에서 더한 질문 — 평범한 골든 퀘스천이지만 어디서 왔는지는 보이게 둔다. -->
++                  <p v-if="suggestedLabel(question)" class="golden-question-evidence golden-question-origin">
++                    {{ suggestedLabel(question) }}
++                  </p>
+                 </div>
+               </div>
++
++              <!--
++                보강 제안. 질문이 적을 때(3개 미만)만 한 줄로 권하고, 누르기 전에는 아무것도 부르지 않는다.
++                제안은 체크한 것만 골든 퀘스천에 더해진다 — 미리 체크해 두지 않는다.
++              -->
++              <div
++                v-if="briefSuggest && (canSuggest || briefSuggest.status !== 'idle')"
++                class="brief-suggest"
++                :data-state="briefSuggest.status"
++                data-testid="brief-suggest"
++              >
++                <template v-if="briefSuggest.status === 'idle'">
++                  <div class="brief-suggest-row">
++                    <span class="brief-suggest-text">
++                      <span class="brief-suggest-title">이런 질문도 함께 답할 수 있게 할까요?</span>
++                      <span class="brief-suggest-sub">적은 질문을 넓힌 질문과, 같은 일에서 이어서 묻게 될 질문을 제안받을 수 있습니다.</span>
++                      <span v-if="briefSuggest.added" class="brief-suggest-sub">제안에서 {{ briefSuggest.added }}개를 더했습니다.</span>
++                    </span>
++                    <button
++                      type="button"
++                      class="btn-inline-add"
++                      data-testid="brief-suggest-open"
++                      :disabled="isStreaming"
++                      @click="$emit('request-suggestions')"
++                    >질문 제안 받기</button>
++                  </div>
++                </template>
++                <div v-else-if="briefSuggest.status === 'loading'" class="brief-suggest-row">
++                  <span class="brief-draft-icon" aria-hidden="true"></span>
++                  <span class="brief-suggest-text">
++                    에이전트가 의도와 질문을 보고 함께 다룰 질문을 고르는 중입니다. 그동안 직접 입력해도 됩니다.
++                  </span>
++                </div>
++                <div v-else-if="briefSuggest.status === 'error'" class="brief-suggest-row">
++                  <span class="brief-draft-icon" aria-hidden="true"></span>
++                  <span class="brief-suggest-text">
++                    질문을 제안하지 못했습니다 — 직접 입력해서 그대로 진행할 수 있습니다.
++                    <span class="brief-draft-why">{{ briefSuggest.error }}</span>
++                  </span>
++                  <button type="button" class="btn-inline-add" @click="$emit('request-suggestions')">다시 시도</button>
++                  <button type="button" class="btn-inline-remove" @click="$emit('dismiss-suggestions')">닫기</button>
++                </div>
++                <template v-else>
++                  <div class="brief-suggest-head">
++                    <span class="brief-suggest-title">이런 질문도 함께 답할 수 있게 할까요?</span>
++                    <span class="brief-suggest-sub">고른 질문만 Golden Question 에 더해집니다.</span>
++                  </div>
++                  <ul class="brief-suggest-list">
++                    <li v-for="s in briefSuggest.items" :key="s.id">
++                      <label class="brief-suggest-item" :data-testid="`brief-suggest-item-${s.id}`">
++                        <input v-model="picked[s.id]" type="checkbox" :disabled="isStreaming" />
++                        <span class="brief-suggest-body">
++                          <span class="brief-suggest-q">{{ s.question }}</span>
++                          <span class="brief-suggest-meta">
++                            <span class="brief-suggest-kind" :data-kind="s.kind">{{ kindLabel(s.kind) }}</span>
++                            <span v-if="s.kind === 'generalised' && s.from_question" class="brief-suggest-from">{{ s.from_question }}번 질문을 넓힌 것</span>
++                            <span class="brief-suggest-reason">{{ s.reason }}</span>
++                          </span>
++                        </span>
++                      </label>
++                    </li>
++                  </ul>
++                  <p v-if="briefSuggest.note" class="brief-draft-why">{{ briefSuggest.note }}</p>
++                  <div class="brief-suggest-actions">
++                    <button
++                      type="button"
++                      class="btn-inline-add"
++                      data-testid="brief-suggest-accept"
++                      :disabled="isStreaming || !pickedIds.length"
++                      @click="acceptPicked"
++                    >선택한 질문 더하기 ({{ pickedIds.length }})</button>
++                    <button type="button" class="btn-inline-remove" @click="$emit('dismiss-suggestions')">닫기</button>
++                  </div>
++                </template>
++              </div>
+             </div>
+ 
+             <!-- 골든 커맨드 (spec 014) — 선택. 이 온톨로지가 **실행**할 수 있어야 하는 지시. -->
+@@ -534,6 +613,21 @@
+     type: Object,
+     default: null,
+   },
++  /** 보강 제안 { status, items, note, error, added } — 없으면 UI 를 숨긴다. */
++  briefSuggest: {
++    type: Object,
++    default: null,
++  },
++  /** 제안을 권할 때인가 — 의도가 있고 질문이 3개 미만, 소스가 있다. */
++  canSuggest: {
++    type: Boolean,
++    default: false,
++  },
++  /** 질문 문장 → 출처 기록 { origin, kind?, edited? } 또는 null. */
++  questionOrigin: {
++    type: Function,
++    default: null,
++  },
+ })
+ 
+ const emit = defineEmits([
+@@ -546,6 +640,9 @@
+   'toggle-datasource-schema',
+   'import-questions',
+   'regenerate-draft',
++  'request-suggestions',
++  'accept-suggestions',
++  'dismiss-suggestions',
+   'remove-question',
+   'start-build',
+   'update:intent',
+@@ -587,6 +684,40 @@
+ 
+ function draftEvidence(index) {
+   return props.briefDraft?.evidence?.[index]?.evidence || ''
++}
++
++// ── 보강 제안 ─────────────────────────────────────────────────────────────
++// 체크 상태는 화면의 것이다. 새 제안 목록이 오면 비운다 — 앞 목록의 체크가 다른 질문에 옮겨 붙지 않게.
++const picked = reactive({})
++watch(
++  () => (props.briefSuggest?.items || []).map((s) => s.id).join(','),
++  () => {
++    for (const k of Object.keys(picked)) {
++      if (!(props.briefSuggest?.items || []).some((s) => s.id === k)) delete picked[k]
++    }
++  }
++)
++const pickedIds = computed(() =>
++  (props.briefSuggest?.items || []).filter((s) => picked[s.id]).map((s) => s.id)
++)
++
++function acceptPicked() {
++  const ids = pickedIds.value
++  if (!ids.length) return
++  emit('accept-suggestions', ids)
++  for (const id of ids) delete picked[id]
++}
++
++const KIND_LABELS = { generalised: '일반화', neighbour: '이웃 질문' }
++function kindLabel(kind) {
++  return KIND_LABELS[kind] || kind
++}
++
++function suggestedLabel(question) {
++  const record = props.questionOrigin ? props.questionOrigin(question) : null
++  if (!record || record.origin !== 'suggestion') return ''
++  const base = record.kind === 'generalised' ? '제안에서 더함 · 일반화' : '제안에서 더함 · 이웃 질문'
++  return record.edited ? `${base} · 고침` : base
+ }
+ 
+ /**
+diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
+--- a/src/host/AppShell.vue	2026-11-29 02:03:48
++++ b/src/host/AppShell.vue	2026-11-29 02:05:23
+@@ -258,7 +258,13 @@
+         :generate-from-catalog="generateFromCatalog"
+         :recommend-build-strategy="recommendBuildStrategy"
+         :brief-draft="briefDraft"
++        :brief-suggest="briefSuggest"
++        :can-suggest="canSuggestQuestions"
++        :question-origin="questionOrigin"
+         @regenerate-draft="requestBriefDraft({ force: true })"
++        @request-suggestions="requestQuestionSuggestions"
++        @accept-suggestions="acceptQuestionSuggestions"
++        @dismiss-suggestions="resetQuestionSuggestions"
+         @toggle-datasource="toggleBuildDatasource"
+         @toggle-datasource-schema="toggleBuildDatasourceSchema"
+         @add-question="addBuildGoldenQuestion"
+@@ -488,6 +494,12 @@
+   recommendBuildStrategy,
+   briefDraft,
+   requestBriefDraft,
++  briefSuggest,
++  canSuggestQuestions,
++  requestQuestionSuggestions,
++  acceptQuestionSuggestions,
++  resetQuestionSuggestions,
++  questionOrigin,
+   reverseBindPreview,
+   reverseBindApply,
+   causalDiscover,
+diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-11-29 02:03:48
++++ b/src/shared/hooks/useOntologyStudio.js	2026-11-29 02:04:38
+@@ -101,6 +101,10 @@
+     datasources: [],
+     // 서비스 레지스트리에 등록된 시스템 이름 — 골든 커맨드의 액션이 부를 곳.
+     systems: [],
++    // 골든 퀘스천 문장 → 어디서 왔는가 { origin: 'draft'|'suggestion'|'unrecorded', kind?, edited? }.
++    // 기록이 없는 문장은 사용자가 직접 적은 것('user')이다. 위치가 아니라 문장에 붙인다 — 순서를 바꾸거나
++    // 지워도 엉뚱한 질문에 출처가 붙지 않는다. 구축을 시작할 때 브리프와 함께 저장된다(백엔드 패치 0022).
++    questionOrigins: {},
+   }
+ }
+ 
+@@ -287,7 +291,9 @@
+       replaceItems(state.buildBrief.goldenCommands, [''])
+       replaceItems(state.buildBrief.datasources, [])
+       replaceItems(state.buildBrief.systems, [])
++      state.buildBrief.questionOrigins = {}
+       resetBriefDraft()
++      resetQuestionSuggestions()
+     }
+   }
+ 
+@@ -667,10 +673,46 @@
+     if (buildBrief.value.goldenQuestions[index] === undefined) {
+       return
+     }
++    moveQuestionOrigin(buildBrief.value.goldenQuestions[index], value)
+     buildBrief.value.goldenQuestions[index] = value
+     markBriefDraftEdited()
+   }
+ 
++  // ── 골든 퀘스천의 출처 ───────────────────────────────────────────────────
++  function setQuestionOrigin(question, record) {
++    const key = (question || '').trim()
++    if (key) buildBrief.value.questionOrigins = { ...buildBrief.value.questionOrigins, [key]: record }
++  }
++
++  /** 초안·제안에서 온 질문을 사용자가 고치면 출처는 그대로 두고 「고침」을 단다. 직접 적은 질문은 기록이 없다. */
++  function moveQuestionOrigin(before, after) {
++    const from = (before || '').trim()
++    const to = (after || '').trim()
++    const origins = buildBrief.value.questionOrigins || {}
++    const record = origins[from]
++    if (!record || from === to) return
++    const next = { ...origins }
++    delete next[from]
++    if (to && record.origin !== 'unrecorded') next[to] = { ...record, edited: true }
++    buildBrief.value.questionOrigins = next
++  }
++
++  function questionOrigin(question) {
++    return (buildBrief.value.questionOrigins || {})[(question || '').trim()] || null
++  }
++
++  /** 저장·구축에 보내는 출처 — 지금 질문의 것만, 그 순서로. 출처를 모르는 질문(불러온 스키마의 옛 질문)은 보내지 않는다. */
++  const buildGoldenQuestionMeta = computed(() =>
++    normalizedBuildGoldenQuestions.value
++      .map((question) => {
++        const record = questionOrigin(question)
++        if (!record) return { question, origin: 'user' }
++        if (record.origin === 'unrecorded') return null
++        return { question, origin: record.origin, ...(record.kind ? { kind: record.kind } : {}), ...(record.edited ? { edited: true } : {}) }
++      })
++      .filter(Boolean)
++  )
++
+   function addBuildGoldenQuestion() {
+     buildBrief.value.goldenQuestions.push('')
+     markBriefDraftEdited()
+@@ -903,6 +945,7 @@
+       const questions = (data.questions || []).map((q) => q.question).filter(Boolean)
+       if (questions.length && questionsFree) {
+         replaceItems(buildBrief.value.goldenQuestions, questions)
++        for (const q of questions) setQuestionOrigin(q, { origin: 'draft' })
+         draftQuestionsText = questionsKey(questions)
+         briefDraft.questionsAreDraft = true
+         briefDraft.evidence = data.questions
+@@ -947,6 +990,108 @@
+     }
+   }
+ 
++  // ── 골든 퀘스천 보강 제안 (백엔드 패치 0023) ────────────────────────────────
++  //
++  // 질문이 적으면(3개 미만) 「이런 질문도 함께 답할 수 있게 할까요?」를 조용히 권한다. 누르기 전에는
++  // 아무것도 부르지 않고, 제안이 와도 **사용자가 고른 것만** 골든 퀘스천에 더한다. 더한 질문은 평범한 골든
++  // 퀘스천이다(고치고 지울 수 있다) — 출처만 'suggestion' 과 종류로 남는다.
++  const SUGGEST_BELOW = 3
++  const briefSuggest = reactive({
++    status: 'idle', // idle | loading | ready | error
++    items: [], // [{ id, kind: 'generalised'|'neighbour', from_question, question, reason, evidence[] }]
++    note: '',
++    error: '',
++    added: 0,
++  })
++  let suggestAbort = null
++
++  const canSuggestQuestions = computed(
++    () =>
++      mode.value === 'build' &&
++      Boolean(buildIntent.value.trim()) &&
++      normalizedBuildGoldenQuestions.value.length < SUGGEST_BELOW &&
++      (uploadedFiles.value.length > 0 || buildDatasources.value.length > 0)
++  )
++
++  function resetQuestionSuggestions() {
++    suggestAbort?.abort()
++    suggestAbort = null
++    briefSuggest.status = 'idle'
++    briefSuggest.items = []
++    briefSuggest.note = ''
++    briefSuggest.error = ''
++    briefSuggest.added = 0
++  }
++
++  async function requestQuestionSuggestions() {
++    suggestAbort?.abort()
++    suggestAbort = new AbortController()
++    briefSuggest.status = 'loading'
++    briefSuggest.items = []
++    briefSuggest.note = ''
++    briefSuggest.error = ''
++    briefSuggest.added = 0
++    try {
++      const res = await fetch(`${API}/api/build-brief/suggestions`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        signal: suggestAbort.signal,
++        body: JSON.stringify({
++          intent: buildIntent.value,
++          golden_questions: normalizedBuildGoldenQuestions.value,
++          datasources: buildDatasources.value.map((item) => ({ name: item.name, schemas: [...(item.schemas || [])] })),
++          documents: uploadedFiles.value.map((f) => f.name || String(f)).filter(Boolean),
++          target_schema: targetSchema.value || newSchemaName.value || '',
++        }),
++      })
++      if (!res.ok) {
++        // 초안과 같은 이유로 HTTP 상태를 먼저 본다 — 404 본문에는 error 가 없어 「제안 0개」로 보인다.
++        const detail = await res.text().catch(() => '')
++        briefSuggest.status = 'error'
++        briefSuggest.error = `HTTP ${res.status}. ${detail.slice(0, 200)}`
++        return
++      }
++      const data = await res.json()
++      if (data.error) {
++        briefSuggest.status = 'error'
++        briefSuggest.error = data.error
++        return
++      }
++      const present = new Set(normalizedBuildGoldenQuestions.value)
++      briefSuggest.items = (data.suggestions || []).filter((s) => s.question && !present.has(s.question))
++      briefSuggest.note = data.note || ''
++      if (!briefSuggest.items.length) {
++        briefSuggest.status = 'error'
++        briefSuggest.error = data.note || '제안할 질문을 찾지 못했습니다.'
++        return
++      }
++      briefSuggest.status = 'ready'
++    } catch (err) {
++      if (err.name === 'AbortError') return
++      briefSuggest.status = 'error'
++      briefSuggest.error = String(err)
++    }
++  }
++
++  /** 고른 제안만 골든 퀘스천 끝에 더한다(빈 칸 하나뿐이면 그 자리에). 더한 것은 목록에서 빠진다. */
++  function acceptQuestionSuggestions(ids = []) {
++    const chosen = briefSuggest.items.filter((s) => ids.includes(s.id))
++    if (!chosen.length) return
++    const list = buildBrief.value.goldenQuestions
++    const present = new Set(normalizeGoldenQuestions(list))
++    const fresh = chosen.filter((s) => !present.has(s.question.trim()))
++    if (list.length === 1 && !list[0].trim()) list.splice(0, 1)
++    for (const s of fresh) {
++      list.push(s.question)
++      setQuestionOrigin(s.question, { origin: 'suggestion', kind: s.kind })
++    }
++    if (!list.length) list.push('')
++    markBriefDraftEdited()
++    briefSuggest.items = briefSuggest.items.filter((s) => !ids.includes(s.id))
++    briefSuggest.added += fresh.length
++    if (!briefSuggest.items.length) briefSuggest.status = 'idle'
++  }
++
+   function createBuildContext(reviewFeedback = []) {
+     const ctx = {
+       intent: buildIntent.value.trim(),
+@@ -956,6 +1101,9 @@
+     if (normalizedBuildGoldenCommands.value.length) {
+       ctx.golden_commands = [...normalizedBuildGoldenCommands.value]
+     }
++    if (buildGoldenQuestionMeta.value.length) {
++      ctx.golden_question_meta = buildGoldenQuestionMeta.value.map((m) => ({ ...m }))
++    }
+     if (buildSystems.value.length) {
+       ctx.systems = [...buildSystems.value]
+     }
+@@ -1363,6 +1511,13 @@
+       if (s.intent) brief.intent = s.intent
+       if (s.golden_questions?.length) {
+         brief.goldenQuestions.splice(0, brief.goldenQuestions.length, ...s.golden_questions)
++        // 저장된 출처를 그대로 이어받는다. 기록이 없던 질문(이 기능 이전)은 「모름」으로 두어 직접 입력으로 바꿔 적지 않는다.
++        const origins = {}
++        for (const m of s.golden_question_meta || []) {
++          if (!m?.question) continue
++          origins[m.question] = m.origin === 'user' ? null : { origin: m.origin, ...(m.kind ? { kind: m.kind } : {}), ...(m.edited ? { edited: true } : {}) }
++        }
++        brief.questionOrigins = Object.fromEntries(Object.entries(origins).filter(([, v]) => v))
+       }
+       if (s.golden_commands?.length) {
+         brief.goldenCommands.splice(0, brief.goldenCommands.length, ...s.golden_commands)
+@@ -1380,6 +1535,7 @@
+         intent: buildIntent.value.trim(),
+         golden_questions: normalizedBuildGoldenQuestions.value,
+         golden_commands: normalizedBuildGoldenCommands.value,
++        golden_question_meta: buildGoldenQuestionMeta.value,
+       }),
+     })
+   }
+@@ -1989,6 +2145,12 @@
+     buildIntent,
+     briefDraft,
+     requestBriefDraft,
++    briefSuggest,
++    canSuggestQuestions,
++    requestQuestionSuggestions,
++    acceptQuestionSuggestions,
++    resetQuestionSuggestions,
++    questionOrigin,
+     buildSessions,
+     answerSessions,
+     actSessions,
+diff -ruN a/src/styles.css b/src/styles.css
+--- a/src/styles.css	2026-11-29 02:03:48
++++ b/src/styles.css	2026-11-29 02:12:54
+@@ -3831,6 +3831,85 @@
+   word-break: break-word;
+ }
+ 
++/* ── 골든 퀘스천 보강 제안 ──────────────────────────────────────────────────
++   질문이 적을 때만 질문 목록 아래에 한 줄로 권한다 — 초안 줄과 같은 낮은 목소리(테두리·흐린 글).
++   고르기 전에는 아무것도 더해지지 않는다는 것이 목록 머리에 늘 보이게 둔다. */
++.brief-suggest {
++  margin-top: 10px;
++  padding: 10px 12px;
++  border: 1px dashed var(--border);
++  border-radius: 10px;
++  background: var(--surface);
++  font-size: 0.8rem;
++  color: var(--text-muted);
++}
++.brief-suggest[data-state='loading'] { border-style: solid; border-color: var(--accent); }
++.brief-suggest[data-state='loading'] .brief-draft-icon {
++  background: var(--accent);
++  animation: brief-draft-pulse 1.2s ease-in-out infinite;
++}
++.brief-suggest[data-state='error'] .brief-draft-icon { background: var(--yellow); }
++.brief-suggest[data-state='ready'] { border-style: solid; }
++
++.brief-suggest-row {
++  display: flex;
++  align-items: flex-start;
++  gap: 10px;
++}
++.brief-suggest-text { flex: 1; line-height: 1.5; }
++.brief-suggest-title { display: block; color: var(--text); font-weight: 600; }
++.brief-suggest-sub { display: block; margin-top: 2px; }
++.brief-suggest-head { margin-bottom: 8px; line-height: 1.5; }
++
++.brief-suggest-list {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++}
++.brief-suggest-item {
++  display: flex;
++  align-items: flex-start;
++  gap: 8px;
++  padding: 7px 8px;
++  border: 1px solid var(--border);
++  border-radius: 8px;
++  cursor: pointer;
++}
++.brief-suggest-item:hover { border-color: var(--accent); }
++/* `.build-brief-field input` 은 글 칸 모양(폭 100%·안쪽 여백)이다 — 체크 상자는 그 모양을 받지 않는다. */
++.build-brief-field .brief-suggest-item input[type='checkbox'] {
++  width: auto;
++  flex: none;
++  margin: 3px 0 0;
++  padding: 0;
++  border-radius: 3px;
++  box-shadow: none;
++}
++.brief-suggest-body { flex: 1; }
++.brief-suggest-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
++.brief-suggest-q { color: var(--text); line-height: 1.45; word-break: break-word; }
++.brief-suggest-meta { font-size: 0.72rem; line-height: 1.45; word-break: break-word; }
++.brief-suggest-kind {
++  display: inline-block;
++  margin-right: 6px;
++  padding: 0 6px;
++  border-radius: 999px;
++  border: 1px solid var(--border);
++  font-weight: 600;
++}
++.brief-suggest-kind[data-kind='generalised'] { border-color: var(--accent); color: var(--accent); }
++.brief-suggest-from { margin-right: 6px; }
++.brief-suggest-actions {
++  display: flex;
++  justify-content: flex-end;
++  gap: 6px;
++  margin-top: 8px;
++}
++.golden-question-origin { color: var(--accent); }
++
+ /* ── 접히는 워크스페이스 열 ─────────────────────────────────────────────────
+    세션 목록·초기화·파일 상태는 상시 보는 것이 아니라 가끔 확인하는 것이다. 기본을
+    접힘으로 두고, 완전히 감추지 않고 손잡이를 남긴다 — 사라지면 다시 여는 법을 못 찾는다. */
