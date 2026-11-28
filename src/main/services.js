@@ -215,7 +215,7 @@ async function startStudio(rt, dirs, ports, sec, kineticEnv) {
 function runStudioScript(rt, dirs, ports, sec, kineticEnv, script, log, input) {
   const env = studioEnv(rt, dirs, ports, sec, resolveAgent(readUserEnv(dirs.userEnv)), kineticEnv)
   return new Promise((resolve, reject) => {
-    const child = require('child_process').execFile(python(rt), [script], { cwd: dirs.userData, env, maxBuffer: 16 << 20, timeout: 300000 }, (err, stdout, stderr) => {
+    const child = require('child_process').execFile(python(rt), [script], { cwd: dirs.userData, env, maxBuffer: 16 << 20, timeout: 300000, windowsHide: true }, (err, stdout, stderr) => {
       if (stderr) for (const l of String(stderr).trim().split('\n').slice(-20)) log(`  ${path.basename(script)}: ${l}`)
       if (err) reject(new Error(String(stderr || err.message).trim().split('\n').slice(-3).join(' | ')))
       else resolve(stdout)
