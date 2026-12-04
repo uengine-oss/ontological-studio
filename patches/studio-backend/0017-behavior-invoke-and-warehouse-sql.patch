@@ -1,0 +1,964 @@
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -44,6 +44,7 @@
+     "ontology_graph_cypher",
+     "ontology_get_datasource_schema",
+     "ontology_query_datasource_sql",
++    "ontology_invoke_behavior",
+ )
+ 
+ #: 답변 모드가 **절대 등록하지 않는** MCP 도구. 이 도구가 답변 에이전트를 구동하므로,
+@@ -270,6 +271,23 @@
+     return _call("ontology_query_datasource_sql", sql=sql, limit=limit)
+ 
+ 
++def ontology_invoke_behavior(class_name: str, behavior_name: str, arguments: str = "{}",
++                             limit: int = 0, schema_name: str = "") -> str:
++    """발행된 behavior 하나를 인자로 실행한다 — 검토된 질의를 한 번에.
++
++    `ontology_get_datasource_schema` 의 `behaviors[]` 가운데 질문을 그대로 다루는 것이
++    있으면 SQL 을 새로 쓰지 말고 이것을 부른다. `arguments` 는 매개변수 이름을 키로 하는
++    JSON 객체 문자열이다. `LIMIT` 은 쓰지 말고 `limit` 으로 넘긴다.
++    """
++
++    try:
++        parsed = json.loads(arguments) if isinstance(arguments, str) and arguments.strip() else (arguments or {})
++    except ValueError:
++        parsed = {}
++    return _call("ontology_invoke_behavior", class_name=class_name, behavior_name=behavior_name,
++                 arguments=parsed, limit=limit, schema_name=schema_name)
++
++
+ #: MCP 표면 전체. 순서는 SKILL.md 의 단계 순서를 따른다.
+ ALL_TOOLS = (
+     ontology_graph_schema,
+@@ -279,6 +297,7 @@
+     ontology_resolve_entity,
+     ontology_graph_cypher,
+     ontology_get_datasource_schema,
++    ontology_invoke_behavior,
+     ontology_query_datasource_sql,
+ )
+ 
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -263,6 +263,7 @@
+ _DATASOURCE_CHIP_TOOLS = _DATASOURCE_TOOL_NAMES | {
+     "ontology_get_datasource_schema",
+     "ontology_query_datasource_sql",
++    "ontology_invoke_behavior",
+ }
+ 
+ #: 궤적(그래프 하이라이트)을 만드는 조회 도구.
+--- a/backend/src/modules/ontology/datasource_exec.py
++++ b/backend/src/modules/ontology/datasource_exec.py
+@@ -24,7 +24,9 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import re
++import time
+ from datetime import date, datetime
+ from typing import Any
+ 
+@@ -341,10 +343,14 @@
+ def allowed_tables(binding: dict) -> set[str]:
+     """Return every table this binding may touch, as bare lowercase names."""
+ 
+-    names = {str(binding.get("table_name") or "").strip().lower()}
++    names = {_bare_table_name(str(binding.get("table_name") or ""))}
+     for extra in binding.get("extra_tables") or []:
++        # `extra_tables` are often published with their schema ("kr_nms.och_route"), and
++        # `scope_from_bindings` wraps such a string as {"table": "kr_nms.och_route"}. The SQL
++        # side is compared by bare name, so this side must be too — otherwise a table bound
++        # only as an extra table was refused as "not bound" (och_route, tb_cbl_duct).
+         if isinstance(extra, dict):
+-            names.add(str(extra.get("table") or "").strip().lower())
++            names.add(_bare_table_name(str(extra.get("table") or "")))
+         else:
+             names.add(_bare_table_name(str(extra)))
+     return {name for name in names if name}
+@@ -580,6 +586,19 @@
+     return result
+ 
+ 
++def _timeout_message(seconds) -> str:
++    return (
++        f"조회가 시간 상한({int(seconds)}초)을 넘어 취소되었습니다. 데이터가 없는 것이 아닙니다 — "
++        "조건을 좁히거나(기간·대상), 원천에서 한 번에 처리되도록 조인·하위 질의를 줄여 다시 실행하세요."
++    )
++
++
++def _remote_sql_enabled() -> bool:
++    """DATASOURCE_REMOTE_SQL=false turns whole-statement runs on the warehouse off."""
++
++    return os.environ.get("DATASOURCE_REMOTE_SQL", "true").strip().lower() not in {"0", "false", "no", "off"}
++
++
+ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
+     """Execute read-only SQL through neo4j-text2sql.
+ 
+@@ -625,12 +644,71 @@
+     }
+     url = f"{settings.text2sql_base_url}/text2sql/direct-sql"
+ 
++    # Every table on one Databricks warehouse: run the statement whole there (remote_sql.py).
++    # Anything it cannot translate, or the warehouse refuses, runs below as before.
++    if _remote_sql_enabled():
++        from . import remote_sql
++
++        def post_remote(extra: dict) -> dict | None:
++            try:
++                with httpx.Client(
++                    timeout=httpx.Timeout(float(timeout_seconds) + 15.0, connect=5.0),
++                    limits=httpx.Limits(max_keepalive_connections=0),
++                ) as client:
++                    response = client.post(url, json={**payload, **extra})
++                return response.json() if response.status_code < 400 else None
++            except httpx.TimeoutException:
++                return {"status": "error", "error_message": "canceling statement due to statement timeout"}
++            except (httpx.HTTPError, ValueError) as exc:
++                logger.info("remote sql transport failure: %s", exc)
++                return None
++
++        started = time.monotonic()
++        body = remote_sql.try_remote(sql, datasource, settings.text2sql_base_url, post_remote)
++        if body is not None and body.get("timed_out"):
++            # the warehouse already spent the time; the foreign tables would only take longer
++            return {
++                "status": "error", "error": _timeout_message(timeout_seconds), "timed_out": True,
++                "columns": [], "rows": [], "row_count": 0, "sql": sql,
++            }
++        if body is not None:
++            columns = list(body.get("columns") or [])
++            rows = _rows_to_dicts(columns, body.get("rows") or [])
++            row_count = int(body.get("row_count") or len(rows))
++            logger.info("datasource query on %s ran on the warehouse, %d rows (%dms): %s",
++                        datasource, row_count, int((time.monotonic() - started) * 1000), sql)
++            return {
++                "status": "ok",
++                "columns": columns,
++                "rows": rows,
++                "row_count": row_count,
++                "elapsed_ms": int(body.get("execution_time_ms") or 0),
++                "truncated": row_count >= settings.datasource_max_rows,
++                "sql": sql,
++                "remote": True,
++                "remote_sql": body.get("remote_sql"),
++            }
++
+     try:
++        # The statement has `timeout_seconds` (statement_timeout at the bridge); the request
++        # waits longer, so the database's own "timed out" answer arrives instead of the
++        # transport giving up at the same moment ("cannot connect … timed out").
+         with httpx.Client(
+-            timeout=httpx.Timeout(float(settings.text2sql_timeout_seconds), connect=5.0),
++            timeout=httpx.Timeout(float(timeout_seconds) + 15.0, connect=5.0),
+             limits=httpx.Limits(max_keepalive_connections=0),
+         ) as client:
+             response = client.post(url, json=payload)
++    except httpx.TimeoutException as exc:
++        logger.warning("direct-sql timed out after %ss: %s", timeout_seconds, exc)
++        return {
++            "status": "error",
++            "error": _timeout_message(timeout_seconds),
++            "timed_out": True,
++            "columns": [],
++            "rows": [],
++            "row_count": 0,
++            "sql": sql,
++        }
+     except httpx.HTTPError as exc:
+         logger.warning("direct-sql transport failure: %s", exc)
+         return {
+@@ -665,9 +743,20 @@
+         }
+ 
+     if str(body.get("status") or "").lower() not in {"success", "ok"}:
++        message = str(body.get("error_message") or body.get("error") or "알 수 없는 실행 오류")
++        if "statement timeout" in message:
++            return {
++                "status": "error",
++                "error": _timeout_message(timeout_seconds),
++                "timed_out": True,
++                "columns": [],
++                "rows": [],
++                "row_count": 0,
++                "sql": sql,
++            }
+         return {
+             "status": "error",
+-            "error": str(body.get("error_message") or body.get("error") or "알 수 없는 실행 오류"),
++            "error": message,
+             "columns": [],
+             "rows": [],
+             "row_count": 0,
+--- a/backend/src/modules/ontology/remote_sql.py
++++ b/backend/src/modules/ontology/remote_sql.py
+@@ -0,0 +1,499 @@
++"""PostgreSQL → Databricks SQL, for a query whose tables are all on one Databricks warehouse.
++
++Queries reach the data fabric as PostgreSQL over foreign tables. databricks_fdw sends a scan,
++a join or an aggregate over one server's tables to the warehouse, but a grouped subquery joined
++to another table, `NOT IN` over a CTE, scalar subqueries or a recursive CTE are finished in
++PostgreSQL after every table is fetched: 16–77 s where the warehouse alone answers in 1–2 s
++(docs/br-nl-improvements.ko.md). The agent writes exactly those shapes.
++
++When every table of a query is a databricks_fdw table on the same server, this module
++translates the statement (sqlglot) and the fabric bridge runs it whole on the warehouse
++(`databricks_fdw_remote_query`). Anything it cannot translate faithfully — or that the warehouse
++refuses — returns None / an error and the caller runs the original query as before.
++
++What "faithfully" takes, beyond sqlglot's dialect rules:
++
++- **Time zone.** PostgreSQL here reads date-times in the bridge's zone
++  (FABRIC_BRIDGE_SQL_TIMEZONE, e.g. Asia/Seoul): `occur_dt >= '2026-10-01'`, `date_trunc`,
++  `::date`, `EXTRACT(HOUR …)` are all in that zone. The warehouse session is UTC. So every
++  `timestamp with time zone` column taken from a table is read as its wall-clock time in the
++  zone (`from_utc_timestamp(col, zone)`), `now()` likewise, and `AT TIME ZONE` is rewritten
++  for that frame. Results typed TIMESTAMP are turned back into instants on the way out, so rows
++  look the same as from PostgreSQL.
++- **Integer division** stays integer (sqlglot, with column types).
++- **`EXTRACT(EPOCH …)`, `DOW`, `ISODOW`** have different meanings or do not exist there.
++- **`WITH RECURSIVE`** sqlglot drops the keyword for Databricks; it is put back.
++- **Output column names** follow PostgreSQL's (`count`, `?column?`), not the warehouse's.
++"""
++
++from __future__ import annotations
++
++import logging
++import re
++import threading
++import time
++from datetime import datetime, timezone
++from zoneinfo import ZoneInfo
++
++logger = logging.getLogger(__name__)
++
++try:  # optional: without it every query takes the foreign-table path, as before
++    import sqlglot
++    from sqlglot import exp
++    from sqlglot.optimizer.annotate_types import annotate_types
++    from sqlglot.optimizer.qualify import qualify
++    from sqlglot.optimizer.scope import traverse_scope
++    from sqlglot.schema import MappingSchema
++except ImportError:  # pragma: no cover
++    sqlglot = None
++
++
++class Unsupported(Exception):
++    """The query is not translated; it runs on the foreign tables."""
++
++
++_CATALOG_TTL = 60.0
++_UNAVAILABLE_TTL = 300.0
++_lock = threading.Lock()
++_catalog: dict | None = None
++_catalog_at = 0.0
++
++_OFFSET_LITERAL = re.compile(
++    r"^\s*\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d(\.\d+)?)?\s*(Z|[+-]\d\d(:?\d\d)?)\s*$", re.IGNORECASE
++)
++_TZ_TYPES = ("timestamp with time zone",)
++
++
++def _load_catalog(base_url: str) -> dict | None:
++    """The bridge's databricks_fdw tables. None when the bridge has none or is not a bridge."""
++
++    global _catalog, _catalog_at
++    now = time.monotonic()
++    with _lock:
++        if _catalog is not None and now - _catalog_at < (
++            _CATALOG_TTL if _catalog.get("available") else _UNAVAILABLE_TTL
++        ):
++            return _catalog if _catalog.get("available") else None
++    import httpx
++
++    try:
++        with httpx.Client(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
++            response = client.get(f"{base_url}/text2sql/remote-catalog")
++        body = response.json() if response.status_code == 200 else {}
++    except Exception as exc:  # noqa: BLE001
++        logger.info("remote sql: no catalog (%s)", exc)
++        body = {}
++    tables: dict[tuple[str, str], dict] = {}
++    for row in body.get("tables") or []:
++        columns = {str(c[0]): str(c[1]) for c in row.get("columns") or [] if isinstance(c, list) and len(c) == 2}
++        remote = _parse_remote(str(row.get("remote") or ""))
++        if remote:
++            tables[(str(row["schema"]), str(row["table"]))] = {
++                "server": row["server"], "remote": remote, "columns": columns,
++            }
++    # the names the bridge's normalize respells, from every datasource (as there), plus these tables'
++    spellings: dict[str, set[str]] = {}
++    for name in [*(body.get("spellings") or []), *(n for (_, t), e in tables.items() for n in [t, *e["columns"]])]:
++        spellings.setdefault(str(name).lower(), set()).add(str(name))
++    catalog = {
++        "available": bool(body.get("available")) and bool(tables),
++        "timezone": str(body.get("timezone") or "UTC"),
++        "tables": tables,
++        "spellings": spellings,
++    }
++    with _lock:
++        _catalog, _catalog_at = catalog, now
++    return catalog if catalog["available"] else None
++
++
++def _parse_remote(text: str) -> tuple[str, str, str] | None:
++    """`` `cat`.`schema`.`tbl` `` → (cat, schema, tbl)."""
++
++    parts = re.findall(r"`((?:[^`]|``)*)`|([^.`]+)", text)
++    names = [(a or b).replace("``", "`") for a, b in parts]
++    return tuple(names) if len(names) == 3 else None  # type: ignore[return-value]
++
++
++# ---------------------------------------------------------------------------------- translate
++
++def _resolve_tables(tree, catalog: dict, datasource: str) -> dict:
++    """Give every base table its schema (search path: the datasource first). Returns the
++    catalog entries in use, keyed by (schema, table)."""
++
++    ctes = {c.alias_or_name for c in tree.find_all(exp.CTE)}
++    used: dict[tuple[str, str], dict] = {}
++    for table in tree.find_all(exp.Table):
++        if not isinstance(table.this, exp.Identifier):
++            raise Unsupported("table function")
++        if table.args.get("catalog"):
++            raise Unsupported("three-part table name")
++        name = table.name if table.this.quoted else table.name.lower()
++        schema = table.db if (table.args.get("db") and table.args["db"].quoted) else table.db.lower()
++        if not schema:
++            if name in ctes:
++                continue
++            candidates = [s for (s, t) in catalog["tables"] if t == name]
++            if datasource in candidates:
++                schema = datasource
++            elif len(candidates) == 1:
++                schema = candidates[0]
++            else:
++                raise Unsupported(f"table {name} not on the warehouse (or ambiguous)")
++            table.set("db", exp.to_identifier(schema))
++        entry = catalog["tables"].get((schema, name))
++        if not entry:
++            raise Unsupported(f"{schema}.{name} is not a databricks_fdw table")
++        used[(schema, name)] = entry
++    if not used:
++        raise Unsupported("no tables")
++    if len({e["server"] for e in used.values()}) != 1:
++        raise Unsupported("tables on more than one server")
++    return used
++
++
++def _respell(tree, catalog: dict) -> None:
++    """A bare column word spelled the way a source spells it, as the bridge does for the
++    foreign-table path (fabric-sql.js `normalize`, which looks at every source's names):
++    `CBL_SN` → "CBL_SN" when that is the only spelling, a word written exactly as some source
++    spells it stays as written."""
++
++    spellings = catalog.get("spellings") or {}
++    for column in tree.find_all(exp.Column):
++        ident = column.this
++        if not isinstance(ident, exp.Identifier) or ident.quoted:
++            continue
++        word = ident.this
++        found = spellings.get(word.lower()) or set()
++        exact = word if word in found else (next(iter(found)) if len(found) == 1 else None)
++        if exact and exact != exact.lower():
++            column.set("this", exp.to_identifier(exact, quoted=True))
++
++
++def _wall(text: str, zone: str) -> str:
++    raw = text.strip().replace(" ", "T", 1)
++    raw = re.sub(r"\s+", "", raw)
++    raw = raw[:-1] + "+00:00" if raw.upper().endswith("Z") else raw
++    m = re.search(r"([+-])(\d\d)(:?(\d\d))?$", raw)
++    if m and not m.group(3):
++        raw = raw[: m.start()] + f"{m.group(1)}{m.group(2)}:00"
++    try:
++        instant = datetime.fromisoformat(raw)
++    except ValueError as exc:
++        raise Unsupported(f"date-time literal {text!r}") from exc
++    return instant.astimezone(ZoneInfo(zone)).replace(tzinfo=None).isoformat(sep=" ")
++
++
++def _fn(name: str, *args):
++    return exp.Anonymous(this=name, expressions=list(args))
++
++
++def _pg_colname(e) -> str:
++    """PostgreSQL's FigureColname for an unaliased select item."""
++
++    if isinstance(e, exp.Column):
++        return e.name
++    if isinstance(e, exp.Cast):
++        inner = _pg_colname(e.this)
++        return inner if inner != "?column?" else e.to.sql("postgres").lower().split("(")[0]
++    if isinstance(e, exp.Case):
++        return "case"
++    if isinstance(e, exp.Anonymous):
++        return str(e.this).lower()
++    if isinstance(e, exp.Func):
++        return e.sql_name().lower()
++    return "?column?"
++
++
++def translate(sql: str, catalog: dict, datasource: str = "") -> tuple[str, str, list[str] | None]:
++    """(server, Databricks SQL, output column names) for `sql`, or Unsupported."""
++
++    if sqlglot is None:
++        raise Unsupported("sqlglot not installed")
++    try:
++        tree = sqlglot.parse_one(sql, read="postgres")
++    except Exception as exc:  # noqa: BLE001
++        raise Unsupported(f"parse: {exc}") from exc
++    if not isinstance(tree, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
++        raise Unsupported("not a query")
++    zone = catalog["timezone"]
++    # '2026-10-01 00:00:00+09' names an instant; in the zone's wall-clock frame below it is
++    # that instant's local time
++    for lit in list(tree.find_all(exp.Literal)):
++        if lit.is_string and _OFFSET_LITERAL.match(lit.this or ""):
++            lit.replace(exp.Literal.string(_wall(lit.this, zone)))
++    # output names before qualify: it aliases columns, not expressions
++    head = tree if isinstance(tree, exp.Select) else next(tree.find_all(exp.Select), None)
++    if head is not None:
++        for item in list(head.expressions):
++            if not isinstance(item, (exp.Alias, exp.Star, exp.Column)):
++                item.replace(exp.alias_(item.copy(), _pg_colname(item), quoted=True))
++
++    used = _resolve_tables(tree, catalog, datasource)
++    _respell(tree, catalog)
++    # before qualify, which quotes every alias
++    names = _respell_names(tree, output_names(tree), catalog)
++    schema = MappingSchema(_nest(used), dialect="postgres", normalize=False)
++    try:
++        tree = qualify(tree, schema=schema, dialect="postgres", validate_qualify_columns=True,
++                       quote_identifiers=True, identify=True)
++        tree = annotate_types(tree, schema=schema)
++    except Exception as exc:  # noqa: BLE001
++        raise Unsupported(f"qualify: {exc}") from exc
++
++    _recursive_types(tree)
++
++    # 1. zoned columns taken from a table → wall-clock time in the bridge's zone
++    wrapped: set[int] = set()
++    for scope in traverse_scope(tree):
++        for column in scope.columns:
++            source = scope.sources.get(column.table)
++            if not isinstance(source, exp.Table):
++                continue
++            entry = used.get((source.db, source.name))
++            if not entry or entry["columns"].get(column.name) not in _TZ_TYPES:
++                continue
++            node = _fn("from_utc_timestamp", column.copy(), exp.Literal.string(zone))
++            column.replace(node)
++            wrapped.add(id(node))
++
++    def is_zoned(node) -> bool:
++        return id(node) in wrapped or (
++            isinstance(node, exp.Cast) and node.to.this in (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
++        )
++
++    def is_plain_ts(node) -> bool:
++        if isinstance(node, exp.Cast):
++            return node.to.this in (exp.DataType.Type.TIMESTAMP, exp.DataType.Type.DATETIME, exp.DataType.Type.DATE)
++        return isinstance(node, exp.Literal) and node.is_string
++
++    # 2. AT TIME ZONE, innermost first
++    for node in reversed(list(tree.find_all(exp.AtTimeZone))):
++        target = node.args.get("zone")
++        if not (isinstance(target, exp.Literal) and target.is_string):
++            raise Unsupported("AT TIME ZONE with a computed zone")
++        z = target.this
++        x = node.this
++        if is_zoned(x):  # instant → wall-clock in z
++            new = x if z == zone else _fn(
++                "from_utc_timestamp", _fn("to_utc_timestamp", x, exp.Literal.string(zone)), exp.Literal.string(z))
++        elif is_plain_ts(x):  # wall-clock in z → instant (shown in the bridge's zone)
++            new = x if z == zone else _fn(
++                "from_utc_timestamp", _fn("to_utc_timestamp", x, exp.Literal.string(z)), exp.Literal.string(zone))
++        else:
++            raise Unsupported("AT TIME ZONE on an expression of unknown type")
++        node.replace(new)
++
++    # 3. casts to a zoned type: in this frame a plain timestamp. A bare NUMERIC is unbounded in
++    #    PostgreSQL but DECIMAL(10,0) there — ROUND(CAST(97.53 AS DECIMAL), 1) gave 98.
++    for cast in list(tree.find_all(exp.Cast)):
++        if cast.to.this in (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ):
++            cast.set("to", exp.DataType.build("TIMESTAMP"))
++        elif cast.to.this == exp.DataType.Type.DECIMAL and not cast.to.expressions:
++            cast.set("to", exp.DataType.build("DECIMAL(38, 18)"))
++
++    # 4. now() / current_date in the bridge's zone
++    for node in list(tree.find_all(exp.CurrentTimestamp)):
++        node.replace(_fn("from_utc_timestamp", _fn("current_timestamp"), exp.Literal.string(zone)))
++    for node in list(tree.find_all(exp.CurrentDate)):
++        node.replace(exp.cast(_fn("from_utc_timestamp", _fn("current_timestamp"), exp.Literal.string(zone)), "DATE"))
++
++    # 5. EXTRACT fields that differ
++    for node in list(tree.find_all(exp.Extract)):
++        unit = node.this.name.upper() if isinstance(node.this, (exp.Var, exp.Identifier)) else str(node.this).upper()
++        x = node.expression
++        if unit == "EPOCH":
++            inner = x.unnest() if isinstance(x, exp.Paren) else x
++            if isinstance(inner, exp.Sub):
++                new = exp.Paren(this=exp.Div(
++                    this=exp.Paren(this=exp.Sub(
++                        this=_fn("unix_micros", exp.cast(inner.this, "TIMESTAMP")),
++                        expression=_fn("unix_micros", exp.cast(inner.expression, "TIMESTAMP")))),
++                    expression=exp.Literal.number("1000000.0")))
++            elif id(inner) in wrapped:
++                new = exp.Paren(this=exp.Div(
++                    this=_fn("unix_micros", _fn("to_utc_timestamp", inner, exp.Literal.string(zone))),
++                    expression=exp.Literal.number("1000000.0")))
++            else:
++                raise Unsupported("EXTRACT(EPOCH) of this expression")
++            node.replace(new)
++        elif unit == "DOW":
++            node.replace(exp.Paren(this=exp.Sub(
++                this=exp.Extract(this=exp.var("DAYOFWEEK"), expression=x), expression=exp.Literal.number(1))))
++        elif unit == "ISODOW":
++            node.replace(exp.Extract(this=exp.var("DAYOFWEEK_ISO"), expression=x))
++
++    # 6. tables → their names on the warehouse
++    for table in list(tree.find_all(exp.Table)):
++        entry = used.get((table.db, table.name))
++        if not entry:
++            continue  # a CTE
++        cat, sch, tbl = entry["remote"]
++        alias = table.args.get("alias") or exp.TableAlias(this=exp.to_identifier(table.name, quoted=True))
++        table.replace(exp.Table(
++            this=exp.to_identifier(tbl, quoted=True), db=exp.to_identifier(sch, quoted=True),
++            catalog=exp.to_identifier(cat, quoted=True), alias=alias))
++
++    with_ = tree.args.get("with")
++    recursive = bool(with_ and with_.args.get("recursive"))
++    if any(w is not with_ and w.args.get("recursive") for w in tree.find_all(exp.With)):
++        raise Unsupported("nested WITH RECURSIVE")
++    try:
++        out = tree.sql(dialect="databricks", unsupported_level=sqlglot.ErrorLevel.RAISE)
++    except Exception as exc:  # noqa: BLE001
++        if recursive and "Recursive CTEs" in str(exc):
++            out = tree.sql(dialect="databricks")
++        else:
++            raise Unsupported(f"generate: {exc}") from exc
++    if recursive:
++        out = re.sub(r"^\s*WITH\b", "WITH RECURSIVE", out, count=1, flags=re.IGNORECASE)
++    server = next(iter(used.values()))["server"]
++    return server, out, names
++
++
++def output_names(sql_tree) -> list[str] | None:
++    head = sql_tree if isinstance(sql_tree, exp.Select) else next(sql_tree.find_all(exp.Select), None)
++    if head is None or any(isinstance(e, exp.Star) or e.find(exp.Star) for e in head.expressions):
++        return None
++    return [e.alias_or_name for e in head.expressions]
++
++
++def _respell_names(sql_tree, names: list[str] | None, catalog: dict) -> list[str] | None:
++    """The bridge's normalize respells every bare word, aliases too: `AS mh_no` comes back
++    from the foreign-table path as "MH_NO" when that is the only spelling a source has."""
++
++    if names is None:
++        return None
++    head = sql_tree if isinstance(sql_tree, exp.Select) else next(sql_tree.find_all(exp.Select), None)
++    spellings = catalog.get("spellings") or {}
++    out = []
++    for e, name in zip(head.expressions, names):
++        alias = e.args.get("alias") if isinstance(e, exp.Alias) else None
++        if isinstance(alias, exp.Identifier) and not alias.quoted:
++            found = spellings.get(name.lower()) or set()
++            exact = name if name in found else (next(iter(found)) if len(found) == 1 else None)
++            name = exact or name
++        out.append(name)
++    return out
++
++
++def _union_branches(node) -> list:
++    if isinstance(node, exp.Union):
++        return _union_branches(node.this) + _union_branches(node.expression)
++    return [node] if isinstance(node, exp.Select) else []
++
++
++def _recursive_types(tree) -> None:
++    """Recursive CTEs, where PostgreSQL and the warehouse type the rows differently.
++
++    - A decimal column grows there with each step (`p.total + e.len`: DECIMAL(10,1) then
++      (11,1) …) and the warehouse refuses to merge the steps; PostgreSQL's NUMERIC has no
++      precision to grow. Every branch's decimal column is cast to one type.
++    - `path || element` appends to an array in PostgreSQL; there `||` only joins two arrays.
++    """
++
++    decimals = {exp.DataType.Type.DECIMAL, exp.DataType.Type.BIGDECIMAL}
++    arrays: set[str] = set()
++    for cte in tree.find_all(exp.CTE):
++        with_ = cte.parent
++        if not (isinstance(with_, exp.With) and with_.args.get("recursive")):
++            continue
++        branches = _union_branches(cte.this)
++        if len(branches) < 2 or any(len(b.expressions) != len(branches[0].expressions) for b in branches):
++            continue
++        for i, item in enumerate(branches[0].expressions):
++            kind = getattr((item.this if isinstance(item, exp.Alias) else item).type, "this", None)
++            if kind == exp.DataType.Type.ARRAY:
++                arrays.add(item.alias_or_name)
++            if kind not in decimals:
++                continue
++            for branch in branches:
++                e = branch.expressions[i]
++                inner = e.this if isinstance(e, exp.Alias) else e
++                cast = exp.Cast(this=inner.copy(), to=exp.DataType.build("DECIMAL(38, 10)"))
++                if isinstance(e, exp.Alias):
++                    e.set("this", cast)
++                else:
++                    e.replace(exp.alias_(cast, e.alias_or_name, quoted=True))
++    if not arrays:
++        return
++    for node in list(tree.find_all(exp.DPipe)):
++        left, right = node.this, node.expression
++        if isinstance(left, exp.Column) and left.name in arrays and not (
++            isinstance(right, exp.Array) or getattr(right.type, "this", None) == exp.DataType.Type.ARRAY
++        ):
++            node.replace(_fn("array_append", left.copy(), right.copy()))
++
++
++def _nest(used: dict) -> dict:
++    nested: dict = {}
++    for (s, t), e in used.items():
++        nested.setdefault(s, {})[t] = dict(e["columns"])
++    return nested
++
++
++# ---------------------------------------------------------------------------------- results
++
++def _instant(value, zone: ZoneInfo):
++    """A wall-clock TIMESTAMP in the bridge's zone (as the warehouse prints it in UTC) → the
++    instant, written the way the PostgreSQL path writes a timestamptz."""
++
++    if not isinstance(value, str):
++        return value
++    try:
++        wall = datetime.fromisoformat(value.rstrip("Z").replace(" ", "T"))
++    except ValueError:
++        return value
++    utc = wall.replace(tzinfo=zone).astimezone(timezone.utc)
++    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
++
++
++def _plain(value):
++    if isinstance(value, str) and "T" in value:
++        return value.rstrip("Z").replace("T", " ")
++    return value
++
++
++def convert_rows(columns: list, types: list, rows: list, zone_name: str) -> list[list]:
++    zone = ZoneInfo(zone_name)
++    fixers = []
++    for ty in types or []:
++        t = str(ty).upper()
++        fixers.append((lambda v, z=zone: _instant(v, z)) if t == "TIMESTAMP" else _plain if t == "TIMESTAMP_NTZ" else None)
++    out = []
++    for row in rows:
++        vals = list(row) if isinstance(row, list) else [row]
++        out.append([f(v) if f and v is not None else v for f, v in zip(fixers + [None] * len(vals), vals)][: len(vals)])
++    return out
++
++
++def try_remote(sql: str, datasource: str, base_url: str, run) -> dict | None:
++    """Run `sql` whole on its warehouse when it can be. `run(payload)` posts to the bridge and
++    returns its JSON body. None → the caller runs `sql` as before."""
++
++    if sqlglot is None:
++        return None
++    catalog = _load_catalog(base_url)
++    if not catalog:
++        return None
++    try:
++        server, remote, names = translate(sql, catalog, datasource or "")
++    except Unsupported as exc:
++        logger.info("remote sql: not sent (%s)", exc)
++        return None
++    except Exception as exc:  # noqa: BLE001 — a translator bug must not break the query
++        logger.warning("remote sql: translation failed (%s)", exc)
++        return None
++    body = run({"remote": {"server": server, "sql": remote}})
++    if body and "statement timeout" in str(body.get("error_message") or ""):
++        return {"timed_out": True}
++    if not body or str(body.get("status") or "").lower() not in {"success", "ok"}:
++        logger.info("remote sql: warehouse refused, running on the foreign tables (%s)",
++                    (body or {}).get("error_message"))
++        return None
++    # the warehouse reports some names in lower case; the query's own names are PostgreSQL's
++    if names and len(names) == len(body.get("columns") or []):
++        body["columns"] = names
++    body["rows"] = convert_rows(body.get("columns") or [], body.get("column_types") or [],
++                                body.get("rows") or [], catalog["timezone"])
++    body["remote_sql"] = remote
++    return body
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
+@@ -154,7 +154,9 @@
+             "relationships": len(relationships),
+         },
+         "usage": "데이터성 질문은 ontology_get_datasource_schema(class_name) 로 그 클래스의 "
+-                 "컬럼을 먼저 확인한 뒤 ontology_query_datasource_sql 로 집계하세요.",
++                 "컬럼과 behavior 를 먼저 확인하세요. 질문에 맞는 behavior 가 있으면 "
++                 "ontology_invoke_behavior 로 실행하고, 없을 때 ontology_query_datasource_sql "
++                 "로 집계하세요.",
+     }
+ 
+ 
+@@ -435,7 +437,9 @@
+         "columns": columns,
+         "column_count": len(columns),
+         "behaviors": behaviors,
+-        "usage": "SQL 에는 property 가 아니라 column 값을 쓰세요. LIMIT 은 직접 쓰지 말고 "
++        "usage": ("behaviors 가운데 질문에 맞는 것이 있으면 SQL 을 쓰지 말고 "
++                  "ontology_invoke_behavior 로 실행하세요. " if behaviors else "")
++                 + "SQL 에는 property 가 아니라 column 값을 쓰세요. LIMIT 은 직접 쓰지 말고 "
+                  "limit 인자로 넘기세요.",
+     }
+ 
+@@ -482,4 +486,94 @@
+         "truncated": outcome.get("truncated", False),
+         "sql": prepared,
+         "source": {"datasource": datasource or "mindsdb"},
++        **({"executed_on": "warehouse"} if outcome.get("remote") else {}),
++    }
++
++
++# ---------------------------------------------------------------------------
++# ontology_invoke_behavior
++# ---------------------------------------------------------------------------
++
++def invoke_behavior(
++    class_name: str, behavior_name: str, arguments: dict | str | None = None,
++    limit: int = 0, schema_name: str = "",
++) -> dict:
++    """발행된 behavior 하나를 인자로 묶어 실행한다.
++
++    `ontology_get_datasource_schema` 가 behavior 를 보여 주면서도 실행할 도구가 없어서,
++    에이전트가 같은 질문을 SQL 로 다시 짜고(수십 초 LLM 왕복) 검증되지 않은 SQL 을 돌렸다.
++    여기서는 그래프에 발행된 템플릿을 그대로 묶는다 — 템플릿은 서버 밖으로 나가지 않고
++    (FR-021), 묶인 SQL 만 돌려준다 (`query_datasource_sql` 과 같은 수준).
++    """
++
++    gate = _datasource_gate()
++    if gate:
++        return gate
++
++    name = (class_name or "").strip()
++    wanted = (behavior_name or "").strip()
++    if not name or not wanted:
++        return {"error": "class_name 과 behavior_name 이 필요합니다."}
++
++    try:
++        binding = graph_schema.get_binding(name, schema_name.strip() or None)
++    except graph_schema.AmbiguousClass as exc:
++        return {"error": str(exc), "ambiguous": True, "schema_names": exc.schema_names}
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"그래프에서 바인딩을 읽을 수 없습니다: {exc}"}
++    if not binding:
++        return {"error": f"'{name}' 은 데이터소스에 바인딩된 클래스가 아닙니다."}
++
++    behavior = next((b for b in binding.get("behaviors") or [] if b.get("name") == wanted), None)
++    if not behavior:
++        return {
++            "error": f"'{name}' 클래스에 '{wanted}' behavior 가 없습니다.",
++            "behaviors": [b.get("name") for b in binding.get("behaviors") or []],
++        }
++
++    if isinstance(arguments, str):
++        try:
++            arguments = json.loads(arguments) if arguments.strip() else {}
++        except ValueError:
++            return {"error": "arguments 는 매개변수 이름을 키로 하는 JSON 객체여야 합니다."}
++    args = arguments if isinstance(arguments, dict) else {}
++
++    try:
++        sql = datasource_exec.bind_sql_template(
++            behavior["sql_template"],
++            behavior.get("parameters") or [],
++            args,
++            binding,
++            limit=limit or binding.get("default_limit") or 0,
++            max_rows=behavior.get("max_rows") or 0,
++        )
++    except datasource_exec.SqlBindError as exc:
++        return {
++            "error": str(exc),
++            "parameters": behavior.get("parameters") or [],
++        }
++
++    outcome = datasource_exec.run_direct_sql(sql, binding.get("datasource"))
++    if outcome.get("status") != "ok":
++        return {
++            "error": outcome.get("error", "실행에 실패했습니다."),
++            "sql": sql,
++            **({"disabled": True} if outcome.get("disabled") else {}),
++        }
++
++    cap = get_settings().datasource_agent_row_preview
++    rows = outcome["rows"]
++    return {
++        "status": "ok",
++        "class": binding.get("class_name"),
++        "behavior": wanted,
++        "arguments": args,
++        "columns": outcome["columns"],
++        "rows": rows[:cap],
++        "row_count": outcome["row_count"],
++        "truncated_for_agent": len(rows) > cap,
++        "truncated": outcome.get("truncated", False),
++        "elapsed_ms": outcome.get("elapsed_ms"),
++        "sql": sql,
++        **({"executed_on": "warehouse"} if outcome.get("remote") else {}),
+     }
+--- a/backend/src/modules/ontology_mcp/server.py
++++ b/backend/src/modules/ontology_mcp/server.py
+@@ -37,6 +37,7 @@
+     "ontology_graph_cypher",
+     "ontology_get_datasource_schema",
+     "ontology_query_datasource_sql",
++    "ontology_invoke_behavior",
+ )
+ 
+ 
+@@ -213,7 +214,7 @@
+ 
+         Each project is a separate workspace — its own graph, ontologies, data sources and
+         dashboards. Returns every project's `id`, `name`, `description`, whether it is
+-        `running` (a stopped one is started on first use — see `auto_start`), and which one this
++        `running` (a stopped one is started on first use in server mode), and which one this
+         server serves itself (`current`, used when no `project` is given). Pass a project's
+         `id` or `name` as the `project` argument of any other tool, or put `?project=<id>` on
+         the MCP URL to make it the connection's default.
+@@ -392,4 +393,27 @@
+             lambda: runtime_adapters.query_datasource_sql(sql, limit), ctx,
+         )
+ 
++    @mcp.tool()
++    async def ontology_invoke_behavior(
++        class_name: str, behavior_name: str, arguments: dict | None = None,
++        limit: int = 0, schema_name: str = "", project: ProjectArg = "", ctx: Context = None,
++    ) -> dict:
++        """Run one of a class's published behaviors with arguments.
++
++        `ontology_get_datasource_schema` lists each class's `behaviors[]` (name,
++        description, parameters, golden_question). When one of them answers the
++        question, call it here instead of writing SQL — it is a reviewed query
++        that runs in one step. `arguments` is an object keyed by parameter name;
++        omitted optional parameters take their defaults. Do not write LIMIT —
++        pass `limit`.
++        """
++
++        return await _scoped(
++            project, "ontology_invoke_behavior",
++            {"class_name": class_name, "behavior_name": behavior_name,
++             "arguments": arguments, "limit": limit, "schema_name": schema_name},
++            lambda: runtime_adapters.invoke_behavior(
++                class_name, behavior_name, arguments, limit, schema_name), ctx,
++        )
++
+     return mcp
+--- a/skills/ontologic-agentic-rag/SKILL.md
++++ b/skills/ontologic-agentic-rag/SKILL.md
+@@ -34,6 +34,8 @@
+   `ontology_get_datasource_schema`, `ontology_query_datasource_sql`
+ - `ontology_list_entities`, `ontology_list_schemas`, `ontology_get_schema` — 문서·개념
+   기반 조회용. 수치가 아니라 **무엇이 있는지**를 물을 때 여기서 시작합니다.
++- (있으면) `ontology_invoke_behavior` — 발행된 behavior 실행. 없는 서버도 있으니 이것이
++  없다고 멈추지는 않습니다.
+ 
+ **하나라도 없으면 추측하지 말고 다음을 알린 뒤 멈추세요:**
+ 
+@@ -65,12 +67,17 @@
+    질문이면 아래 단계로 내려가지 않습니다.
+ 1. `graph://schema` 를 **한 번** 읽어 어떤 클래스가 있고 어느 것이 데이터소스를 갖는지 봅니다
+ 2. 질문이 대상을 **이름으로** 부르면(`고정밀 베어링 A형`, `낙동강 유역`)
+-   `ontology_resolve_entity` 로 캐노니컬 키를 먼저 얻습니다 — 그래프 탐색은 키에서 시작합니다
++   `ontology_resolve_entity` 로 캐노니컬 키를 먼저 얻습니다 — 그래프 탐색은 키에서 시작합니다.
++   질문이 **키 값을 이미 주면**(`CBL_SN 1번`, `TKT-2610-00033080`) 부르지 않습니다 — 한 번에
++   수 초가 걸리고 얻는 것이 없습니다. 그 값을 그대로 조건에 씁니다
+ 3. 관계·토폴로지가 걸렸으면 `ontology_graph_cypher` 로 대상을 좁힙니다 — 응답의
+    `_datasource_refs` 가 다음에 갈 곳과 **조인 컬럼**을 알려 줍니다
+ 4. 수치가 필요하면 `ontology_get_datasource_schema(class_name)` 로 **그 클래스의** 컬럼을
+    받습니다
+-5. `ontology_query_datasource_sql` 로 **DB 가 집계하게** 합니다
++5. 4단계 응답의 `behaviors[]` 가운데 질문을 그대로 다루는 것이 있으면
++   `ontology_invoke_behavior(class_name, behavior_name, arguments)` 로 **그것을 실행**합니다.
++   검토된 질의라 SQL 을 새로 쓰는 것보다 빠르고 정확합니다. 매개변수만 질문에서 채웁니다
++6. 맞는 behavior 가 없을 때만 `ontology_query_datasource_sql` 로 **DB 가 집계하게** 합니다
+ 
+ ## 작업 경로
+ 
+@@ -96,6 +103,12 @@
+     수치인지 드러내세요. 원본 값을 인용하지 않고 결과만 적으면 검증할 수 없습니다.
+   - 한 번의 SQL 로 끝낼 수 있으면 SQL 에서 끝내는 편이 낫습니다.
+ - **`LIMIT` 을 SQL 에 직접 쓰지 마세요.** `limit` 인자로 넘기면 상한이 적용됩니다.
++- **SQL 은 한 문장으로, 하나씩.** 필요한 조인·집계를 한 SQL 에 담으면 원천이 한 번에
++  처리합니다. 같은 질문을 여러 SQL 로 쪼개 **동시에** 보내지 마세요 — 서로 느려집니다
++  (단독 1.5초가 동시 실행에서 9초). 앞 결과가 다음 SQL 의 조건이 될 때만 나눕니다.
++- **조건은 좁게.** 기간·대상을 질문에서 정할 수 있으면 `WHERE` 에 넣습니다. 여러 열에
++  걸친 `LIKE '%…%'` 검색은 조건을 하나라도 더 붙입니다. 시간 상한을 넘으면 조회는
++  취소되며, 그때는 "데이터가 없다"가 아니라 조건을 좁혀 다시 실행합니다.
+ - **근거를 밝히세요** — 그래프 근거는 노드 이름/번호로, 데이터 근거는
+   `datasource.table` 과 **행 수**로.
+ - `base_conditions` 가 있으면 그 클래스는 **항상 그 조건이 걸린 모집단**입니다. 답변에
+--- a/skills/ontologic-agentic-rag/references/two-step-retrieval.md
++++ b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
+@@ -24,7 +24,8 @@
+ ## 0.5단계: 이름을 키로 바꾼다 — `ontology_resolve_entity`
+ 
+ 질문이 대상을 **이름으로** 부를 때만. 그래프 탐색은 키 값(`PROD-001`)에서 시작하는데
+-사용자가 준 것은 이름(`고정밀 베어링 A형`)이다.
++사용자가 준 것은 이름(`고정밀 베어링 A형`)이다. 질문이 키 값을 이미 주면(`CBL_SN 1번`,
++`PROD-001`) 이 단계를 건너뛴다 — 한 번에 수 초가 걸리고 같은 값을 돌려받을 뿐이다.
+ 
+ ```
+ ontology_resolve_entity("고정밀 베어링 A형", class_name="MfgProduct")
+@@ -84,11 +85,26 @@
+   용어이고 SQL 에 넣으면 거부된다.
+ - `key_columns` — 조인·식별에 쓸 키.
+ - `base_conditions` — 이 클래스의 **모든** 조회에 항상 걸리는 조건. 모집단의 정의다.
+-- `behaviors[]` — 빌드 시점에 실데이터로 검증된 질의. 질문을 커버하면 그것을 우선한다.
++- `behaviors[]` — 빌드 시점에 실데이터로 검증된 질의. 질문을 커버하면 SQL 을 쓰지 말고
++  `ontology_invoke_behavior` 로 **그것을 실행**한다 (아래 「behavior 가 맞으면」).
+ 
+ **다른 클래스의 컬럼은 오지 않는다.** 두 클래스가 필요하면 두 번 부른다. 그래도 전체
+ 스키마를 받는 것보다 훨씬 싸다.
+ 
++## behavior 가 맞으면 — `ontology_invoke_behavior`
++
++`behaviors[]` 의 `description`·`golden_question`·`parameters` 를 질문과 맞춰 본다. 질문이
++behavior 가 다루는 것과 같으면(매개변수 값만 다르면) 그대로 실행한다.
++
++```
++ontology_invoke_behavior("TroubleTicket", "monthly_fault_count", {"year": 2024})
++```
++
++- `arguments` 는 매개변수 이름을 키로 하는 객체다. 선택 매개변수는 빼면 기본값이 쓰인다.
++- 응답의 `sql` 은 실제로 실행된 문장이다 — 근거로 인용할 수 있다.
++- 매개변수 오류가 오면 응답의 `parameters` 를 보고 고쳐서 한 번 더 부른다.
++- 질문이 behavior 보다 넓거나 다른 축을 물으면 behavior 를 억지로 쓰지 말고 3단계로 간다.
++
+ ## 3단계: DB 가 집계하게 한다 — `ontology_query_datasource_sql`
+ 
+ ```sql
+@@ -109,6 +125,15 @@
+ **행을 받아와 직접 계산하지 않는다.** 500행을 컨텍스트로 끌어와 평균 내는 것이 정확히 이
+ 설계가 피하려는 것이다. `AVG`·`MAX`·`GROUP BY` 를 SQL 에 쓴다.
+ 
++**한 문장으로 끝낸다.** 쓰는 테이블이 모두 같은 원천(예: 한 Databricks 웨어하우스)에 있으면
++문장 전체가 그 원천에서 한 번에 실행된다(응답의 `executed_on: "warehouse"`). 그러니 중간
++결과를 받아 다음 SQL 에 붙여 넣기보다 CTE·하위 질의로 한 문장에 담는다. 여러 SQL 을 동시에
++보내지 않는다 — 서로 느려진다.
++
++PostgreSQL 문법으로 쓴다. 날짜는 `occur_dt >= '2026-10-01'` 처럼 지역 시각 상수로 쓰면 된다
++(서버의 시간대로 해석된다). 시간 상한을 넘으면 조회가 취소되고 `timed_out` 이 온다 — "데이터가
++없다"가 아니라 조건(기간·대상)을 좁혀 다시 실행한다.
++
+ ## 4단계: 결합
+ 
+ 그래프 결과의 키(설비 ID·공정 ID·고객번호)를 SQL 의 `WHERE ... IN (...)` 에 넣어 두 결과를

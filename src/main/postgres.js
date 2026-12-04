@@ -33,8 +33,11 @@ function bin(rt, name) { return path.join(rt.pg, 'bin', name + EXE) }
 
 function run(cmd, args, env) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { env: { ...process.env, ...env }, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`${path.basename(cmd)} ${args.slice(-2).join(' ')}: ${stderr || err.message}`))
+    // windowsHide: initdb, psql and pg_isready are console programs — each would open a cmd window
+    execFile(cmd, args, { env: { ...process.env, ...env }, maxBuffer: 16 << 20, windowsHide: true }, (err, stdout, stderr) => {
+      // the exit code tells a missing DLL (3221225781 = 0xC0000135) from a process killed from outside (1, no output)
+      const exit = err && (err.signal ? `signal ${err.signal}` : `exit ${err.code}`)
+      if (err) reject(new Error(`${path.basename(cmd)} ${args.slice(-2).join(' ')} (${exit}): ${stderr || err.message}`))
       else resolve(stdout)
     })
   })
@@ -47,7 +50,13 @@ function psql(rt, port, password, db, sqlOrFile, { file = false } = {}) {
 }
 
 async function initdb(rt, dataDir, password, log) {
-  if (fs.existsSync(path.join(dataDir, 'PG_VERSION'))) return false
+  if (fs.existsSync(path.join(dataDir, 'global', 'pg_control'))) return false
+  // PG_VERSION without pg_control: an initdb killed half-way (security software on a corporate PC
+  // does this) — it had no time to clean up, and the server cannot start on what it left.
+  if (fs.existsSync(path.join(dataDir, 'PG_VERSION'))) {
+    log('initdb 가 끝나지 않은 데이터 폴더를 지우고 다시 만듭니다')
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const pw = path.join(path.dirname(dataDir), '.pwfile')
   fs.writeFileSync(pw, password, { mode: 0o600 })

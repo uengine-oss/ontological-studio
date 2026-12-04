@@ -1,0 +1,85 @@
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -2355,6 +2355,53 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++def _materialized_fetch(class_name: str, filters, limit, order_by: str = "", descending: bool = False) -> str:
++    """`entity_fetch` for a class whose instances are graph nodes: equality filters
++    (a list value means "one of"), optional sort, capped row count."""
++
++    try:
++        crit = json.loads(filters) if isinstance(filters, str) else (filters or {})
++    except (TypeError, ValueError):
++        return json.dumps({"error": "filters 는 JSON 객체여야 합니다."}, ensure_ascii=False)
++    if not isinstance(crit, dict):
++        return json.dumps({"error": "filters 는 JSON 객체여야 합니다."}, ensure_ascii=False)
++
++    def q(name: str) -> str:
++        return "`" + str(name).replace("`", "") + "`"
++
++    params: dict = {}
++    conditions = []
++    for i, (key, value) in enumerate(crit.items()):
++        params[f"p{i}"] = value
++        conditions.append(f"n.{q(key)} {'IN' if isinstance(value, list) else '='} $p{i}")
++    try:
++        cap = max(1, min(int(limit or 50), 1000))
++    except (TypeError, ValueError):
++        cap = 50
++    query = f"MATCH (n:_Entity:{q(class_name)})"
++    if conditions:
++        query += " WHERE " + " AND ".join(conditions)
++    query += " RETURN n"
++    if order_by:
++        query += f" ORDER BY n.{q(order_by)}{' DESC' if descending else ''}"
++    query += f" LIMIT {cap}"
++    try:
++        entities = [_node_to_dict(row["n"]) for row in _run_query(query, params)]
++    except Exception as exc:  # pragma: no cover - passthrough error handling
++        return json.dumps({"error": str(exc)}, ensure_ascii=False)
++    out = {
++        "status": "ok",
++        "class": class_name,
++        "binding_kind": "materialized",
++        "entities": entities,
++        "count": len(entities),
++    }
++    if not entities and not conditions:
++        out["hint"] = (f"클래스 '{class_name}'에 데이터 바인딩도 그래프 인스턴스도 없습니다. "
++                       "클래스 이름(스키마의 name)을 확인하세요.")
++    return json.dumps(out, ensure_ascii=False, default=str)
++
++
+ def entity_fetch(
+     class_name: str,
+     filters: str = "{}",
+@@ -2389,23 +2436,11 @@
+     try:
+         binding = find_binding_for_class(class_name)
+         if not binding:
+-            # Materialized class — delegate so the caller need not branch.
+-            raw = entity_search(class_name=class_name, criteria=filters or "{}", limit=limit)
+-            try:
+-                entities = json.loads(raw)
+-            except (TypeError, ValueError):
+-                entities = []
+-            return json.dumps(
+-                {
+-                    "status": "ok",
+-                    "class": class_name,
+-                    "binding_kind": "materialized",
+-                    "entities": entities if isinstance(entities, list) else [],
+-                    "count": len(entities) if isinstance(entities, list) else 0,
+-                },
+-                ensure_ascii=False,
+-                default=str,
+-            )
++            # Materialized class — read the graph here so the caller need not branch.
++            # (`entity_search` takes neither `criteria` nor `limit`, and answers nothing
++            # without a filter: calling it made every fetch of a class without a binding
++            # fail with "unexpected keyword argument 'criteria'".)
++            return _materialized_fetch(class_name, filters, limit, order_by, descending)
+ 
+         column_map = binding.get("column_map") or []
+         by_property = {str(m.get("property") or m.get("column")): m for m in column_map}

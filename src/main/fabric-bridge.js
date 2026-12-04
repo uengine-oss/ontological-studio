@@ -142,8 +142,10 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     mysql: { port: 3306, required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'user', 'password', 'timezone'] },
     oracle: { port: 1521, required: ['host', 'service', 'schema', 'user'], keys: ['host', 'port', 'service', 'schema', 'user', 'password', 'timezone'] },
     sqlserver: { port: 1433, schema: 'dbo', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password', 'timezone'] },
+    // Databricks SQL warehouse (databricks_fdw): schema is 'catalog.schema', user 'token', password the personal access token
+    databricks: { port: 443, required: ['host', 'warehouse_id', 'schema', 'user'], keys: ['host', 'port', 'warehouse_id', 'catalog', 'schema', 'user', 'password'] },
   }
-  const ENGINE_ALIAS = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver' }
+  const ENGINE_ALIAS = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver', databricks: 'databricks' }
   const statements = {
     createDatasource(b) {
       const name = dsName(b.name)
@@ -156,7 +158,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
       const port = Number(b.port || spec.port)
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad('포트는 1~65535 사이 정수여야 합니다.')
       // values go as Bolt parameters; only the keys this engine takes, in its order
-      const vals = { host: b.host, port, database: b.database, service: b.service, schema: b.schema || spec.schema, user: b.user, password: String(b.password || ''), timezone: b.timezone ? String(b.timezone).trim() : undefined }
+      const vals = { host: b.host, port, database: b.database, service: b.service, warehouse_id: b.warehouse_id, catalog: b.catalog, schema: b.schema || spec.schema, user: b.user, password: String(b.password || ''), timezone: b.timezone ? String(b.timezone).trim() : undefined }
       const keys = spec.keys.filter((k) => vals[k] !== undefined && vals[k] !== '')
       const params = Object.fromEntries(keys.map((k) => [k, k === 'port' ? neo4j.int(port) : vals[k]]))
       const head = `CREATE DATASOURCE ${name} WITH ENGINE = '${engine}', PARAMETERS = `
@@ -214,6 +216,8 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     [/^\/api\/datasources\/([^/]+)\/tables\/([^/]+)\/sample$/, async (m, u) => sample(m[1], m[2], Number(u.searchParams.get('limit') || 10))],
     [/^\/text2sql\/meta\/tables\/([^/]+)\/columns$/, async (m, u) => ({ columns: await columns(u.searchParams.get('datasource') || '', m[1]) })],
     [/^\/health$/, async () => ({ status: 'ok', engine: 'ontological-fabric' })],
+    // what Studio needs to run a query whole on a Databricks warehouse (fabric-sql.js remote())
+    [/^\/text2sql\/remote-catalog$/, async () => (sql ? sql.remoteCatalog() : { available: false })],
     // datasource tab
     [/^\/fabric\/overview$/, async () => overview()],
     [/^\/fabric\/engines$/, async () => ({ engines: engines || Object.keys(ENGINES) })],
@@ -268,7 +272,10 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     if (sql && req.method === 'POST' && u.pathname === '/text2sql/direct-sql') {
       try {
         const b = await readBody(req)
-        return send(200, { status: 'success', ...(await sql.query(b.sql, b.datasource || '', Number(b.max_sql_seconds) || 60)) })
+        const seconds = Number(b.max_sql_seconds) || 60
+        // `remote`: Databricks SQL for one warehouse, run whole there (Studio translated it)
+        const r = b.remote && b.remote.server ? await sql.remote(b.remote.server, b.remote.sql, seconds) : await sql.query(b.sql, b.datasource || '', seconds)
+        return send(200, { status: 'success', ...r })
       } catch (e) { return send(e.status === 413 ? 413 : 200, { status: 'error', error_message: engineMessage(e) }) }
     }
     if (sql && req.method === 'POST' && u.pathname === '/api/query') {

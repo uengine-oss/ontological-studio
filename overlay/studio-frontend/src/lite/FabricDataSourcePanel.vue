@@ -390,13 +390,13 @@
           <label class="span2">{{ engineForm.dbLabel }}
             <input v-model="connect.form[engineForm.db]" class="fds-mono" :placeholder="engineForm.dbHint" spellcheck="false" />
           </label>
-          <label>사용자
+          <label>사용자 <span v-if="engineForm.userHint" class="fds-hint">{{ engineForm.userHint }}</span>
             <input v-model="connect.form.user" class="fds-mono" spellcheck="false" autocomplete="off" />
           </label>
-          <label>비밀번호
+          <label>{{ engineForm.passwordLabel || '비밀번호' }}
             <input v-model="connect.form.password" class="fds-mono" type="password" autocomplete="new-password" />
           </label>
-          <label class="span2">원천 시간대 <span class="fds-hint">시간대 없는 날짜시각(MySQL DATETIME 등)을 이 시간대로 읽습니다. 비우면 UTC</span>
+          <label v-if="connect.form.engine !== 'databricks'" class="span2">원천 시간대 <span class="fds-hint">시간대 없는 날짜시각(MySQL DATETIME 등)을 이 시간대로 읽습니다. 비우면 UTC</span>
             <input v-model="connect.form.timezone" class="fds-mono" placeholder="Asia/Seoul" spellcheck="false" />
           </label>
         </div>
@@ -829,8 +829,9 @@ const ENGINE_FORM = {
   mysql: { label: 'MySQL · MariaDB', fdw: 'mysql_fdw', port: 3306, schema: null, db: 'database', dbLabel: '데이터베이스 (MySQL 에서는 이것이 스키마)', dbHint: '' },
   oracle: { label: 'Oracle', fdw: 'oracle_fdw', port: 1521, schema: '', schemaHint: '소유자, 보통 대문자 (예: HR)', db: 'service', dbLabel: '서비스 이름', dbHint: 'FREEPDB1 · ORCLPDB1 …' },
   sqlserver: { label: 'SQL Server · Azure SQL', fdw: 'tds_fdw', port: 1433, schema: 'dbo', schemaHint: '', db: 'database', dbLabel: '데이터베이스', dbHint: '' },
+  databricks: { label: 'Databricks SQL Warehouse', fdw: 'databricks_fdw', port: 443, schema: '', schemaHint: '카탈로그.스키마 (예: telecom_kr_100m.src_gis)', db: 'warehouse_id', dbLabel: 'SQL Warehouse ID', dbHint: 'HTTP path 끝부분 — /sql/1.0/warehouses/<ID>', user: 'token', userHint: '토큰 인증은 token', passwordLabel: '개인 액세스 토큰 (dapi…)' },
 }
-const ENGINE_KEY = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', mindsdb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver' }
+const ENGINE_KEY = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', mindsdb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver', databricks: 'databricks' }
 const fdwOf = (ds) => (ENGINE_FORM[ENGINE_KEY[String(ds?.engine || '').toLowerCase()]] || ENGINE_FORM.postgres).fdw
 const connect = reactive({ open: false, error: '', form: {} })
 // which connectors this installation carries (a Windows build may have fewer)
@@ -839,18 +840,19 @@ fetch('/fabric-bridge/fabric/engines').then((r) => r.json()).then((j) => { if (A
 const engineForm = computed(() => ENGINE_FORM[connect.form.engine] || ENGINE_FORM.postgres)
 function openConnect() {
   connect.error = ''
-  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', schema: 'public', user: '', password: '', timezone: '' }
+  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', warehouse_id: '', schema: 'public', user: '', password: '', timezone: '' }
   connect.open = true
 }
 function engineChanged() {
   const e = engineForm.value
   connect.form.port = e.port
   connect.form.schema = e.schema || ''
+  if (e.user) connect.form.user = e.user
 }
 const connectBody = computed(() => {
   const f = connect.form, e = engineForm.value
   if (!connect.open || !f.name || !f.host || !f[e.db] || !f.user) return null
-  if (f.engine === 'oracle' && !f.schema) return null
+  if ((f.engine === 'oracle' || f.engine === 'databricks') && !f.schema) return null
   const body = { ...f, name: f.name.trim() }
   if (e.schema === null) delete body.schema
   if (!String(f.timezone || '').trim()) delete body.timezone
