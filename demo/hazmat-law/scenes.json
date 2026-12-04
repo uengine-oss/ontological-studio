@@ -1,0 +1,170 @@
+[
+ {
+  "id": "S01",
+  "kind": "card",
+  "app": "studio",
+  "chapter": "오프닝",
+  "guess": 11,
+  "min": 6,
+  "card": {
+   "kind": "title",
+   "title": "법령에서 시작하는 온톨로지",
+   "sub": "Studio 에서 만들고, Platform 에서 씁니다",
+   "project": "위험물 관리 법률"
+  }
+ },
+ {
+  "id": "S02",
+  "kind": "card",
+  "app": "studio",
+  "chapter": "Studio — 만드는 곳",
+  "guess": 5,
+  "min": 4,
+  "card": {
+   "kind": "chapter",
+   "kicker": "PART 1 · ONTOLOGIC STUDIO",
+   "title": "만드는 곳",
+   "sub": "문서를 올리고, 질문으로 온톨로지를 만듭니다"
+  }
+ },
+ {
+  "id": "S03",
+  "kind": "capture",
+  "app": "studio",
+  "step": "프로젝트",
+  "guess": 14
+ },
+ {
+  "id": "S04",
+  "kind": "capture",
+  "app": "studio",
+  "step": "법령 등록",
+  "guess": 22
+ },
+ {
+  "id": "S06",
+  "kind": "capture",
+  "app": "studio",
+  "step": "온톨로지 구축",
+  "chapter": "Studio — 온톨로지 구축",
+  "guess": 28
+ },
+ {
+  "id": "S07",
+  "kind": "capture",
+  "app": "studio",
+  "step": "온톨로지 구축",
+  "guess": 22
+ },
+ {
+  "id": "S07B",
+  "kind": "capture",
+  "app": "studio",
+  "step": "온톨로지 구축",
+  "guess": 7
+ },
+ {
+  "id": "S08",
+  "kind": "capture",
+  "app": "studio",
+  "step": "온톨로지 구축",
+  "guess": 24
+ },
+ {
+  "id": "S09",
+  "kind": "capture",
+  "app": "studio",
+  "step": "질의",
+  "chapter": "Studio — 질의",
+  "guess": 28
+ },
+ {
+  "id": "S11",
+  "kind": "capture",
+  "app": "studio",
+  "step": "앱·에이전트",
+  "chapter": "Studio — 앱과 에이전트",
+  "guess": 20
+ },
+ {
+  "id": "S12",
+  "kind": "capture",
+  "app": "studio",
+  "step": "앱·에이전트",
+  "guess": 18
+ },
+ {
+  "id": "S13",
+  "kind": "capture",
+  "app": "studio",
+  "step": "앱·에이전트",
+  "guess": 18
+ },
+ {
+  "id": "S14",
+  "kind": "capture",
+  "app": "studio",
+  "step": "앱·에이전트",
+  "guess": 32
+ },
+ {
+  "id": "S15",
+  "kind": "capture",
+  "app": "studio",
+  "step": "발행",
+  "guess": 15
+ },
+ {
+  "id": "S16",
+  "kind": "card",
+  "app": "platform",
+  "chapter": "Platform — 쓰는 곳",
+  "guess": 5,
+  "min": 4,
+  "card": {
+   "kind": "chapter",
+   "kicker": "PART 2 · ONTOLOGIC PLATFORM",
+   "title": "쓰는 곳",
+   "sub": "발행된 프로젝트를 가져와, 조직의 사용자가 묻고 앱을 씁니다"
+  }
+ },
+ {
+  "id": "S17",
+  "kind": "capture",
+  "app": "platform",
+  "step": "프로젝트 가져오기",
+  "guess": 22
+ },
+ {
+  "id": "S19",
+  "kind": "capture",
+  "app": "platform",
+  "step": "질의",
+  "guess": 24
+ },
+ {
+  "id": "S20",
+  "kind": "capture",
+  "app": "platform",
+  "step": "앱 사용",
+  "guess": 24
+ },
+ {
+  "id": "S21",
+  "kind": "card",
+  "app": "platform",
+  "chapter": "정리",
+  "guess": 14,
+  "min": 8,
+  "card": {
+   "kind": "ending",
+   "lines": [
+    "Studio 에서 만들고, Platform 에서 씁니다",
+    "문서를 올리면 온톨로지가 됩니다",
+    "온톨로지는 질문에서 시작합니다",
+    "앱과 에이전트도 말로 만듭니다"
+   ],
+   "note": "데이터베이스와 업무 시스템을 연결하면 같은 온톨로지에서 원천 데이터 조회와 승인형 액션까지 이어집니다."
+  }
+ }
+]
