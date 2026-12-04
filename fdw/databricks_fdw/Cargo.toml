@@ -1,0 +1,46 @@
+[package]
+name = "databricks_fdw"
+version = "0.2.0"
+edition = "2021"
+description = "PostgreSQL foreign data wrapper for Databricks SQL warehouses (Statement Execution API)"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["pg16"]
+pg16 = ["pgrx/pg16", "supabase-wrappers/pg16"]
+pg_test = []
+
+[dependencies]
+pgrx = "=0.19.2"
+supabase-wrappers = { version = "=0.2.4", default-features = false }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+
+# supabase-wrappers 0.2.4 with these changes, all in fdw/vendor/supabase-wrappers-0.2.4.patch:
+# - src/upper.rs: aggregates inside expressions are not pushed down (they came back as NULLs or
+#   crashed the backend);
+# - src/scan.rs: an aggregate row is formed in the slot's memory context and the scan slot is
+#   cleared before the scan state goes — `SELECT count(*) … LIMIT 1` left the slot to pfree a
+#   tuple from a deleted context, and the corrupted heap crashed the backend on a later query;
+# - src/scan.rs, src/limit.rs: a LIMIT goes to the source only when the scan alone decides the
+#   rows (no join, every qual and the whole ORDER BY sent, no DISTINCT/window/SRF/set op) —
+#   `a JOIN b … LIMIT 5` joined the first 5 rows of each table (wrong rows, often none);
+# - src/scan.rs, src/lib.rs: `release_rel_state`, so a base rel planned inside a pushed-down
+#   join (src/pushdown.rs) does not leak its planning state.
+# - src/upper.rs, src/interface.rs: an aggregate goes to the source only when every restriction
+#   of the table was extracted and can be sent (`qual_pushable`) — `count(*) … WHERE a OR b`
+#   counted the whole table.
+[patch.crates-io]
+supabase-wrappers = { path = "../vendor/supabase-wrappers-0.2.4" }
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+panic = "unwind"

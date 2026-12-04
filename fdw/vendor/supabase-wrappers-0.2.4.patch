@@ -1,0 +1,215 @@
+--- a/src/interface.rs
++++ b/src/interface.rs
+@@ -1078,6 +1078,13 @@
+         false
+     }
+ 
++    /// Whether a restriction extracted while planning can be said exactly at the source.
++    /// An aggregate goes to the source only when every restriction of the table was
++    /// extracted and every one of them can: one left out would be counted over.
++    fn qual_pushable(_qual: &Qual) -> bool {
++        true
++    }
++
+     /// Estimate the size of aggregate query results for query planning.
+     ///
+     /// Called during query planning when aggregate pushdown is being considered.
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -331,6 +331,8 @@
+ ))]
+ mod upper;
+ 
++pub use scan::release_rel_state;
++
+ /// PgBox'ed `FdwRoutine`, used in [`fdw_routine`](interface::ForeignDataWrapper::fdw_routine)
+ pub type FdwRoutine<A = AllocatedByPostgres> = PgBox<pg_sys::FdwRoutine, A>;
+ 
+--- a/src/limit.rs
++++ b/src/limit.rs
+@@ -10,8 +10,18 @@
+     unsafe {
+         let parse = (*root).parse;
+ 
+-        // don't push down LIMIT if the query has a GROUP BY clause or aggregates
+-        if !(*parse).groupClause.is_null() || (*parse).hasAggs {
++        // don't push down LIMIT if anything between the scan and the LIMIT can change which
++        // rows come out: grouping, aggregates, DISTINCT, window functions, set-returning
++        // functions, set operations (the caller also checks joins, quals and ORDER BY)
++        if !(*parse).groupClause.is_null()
++            || (*parse).hasAggs
++            || !(*parse).groupingSets.is_null()
++            || !(*parse).havingQual.is_null()
++            || !(*parse).distinctClause.is_null()
++            || (*parse).hasWindowFuncs
++            || (*parse).hasTargetSRFs
++            || !(*parse).setOperations.is_null()
++        {
+             return None;
+         }
+ 
+--- a/src/scan.rs
++++ b/src/scan.rs
+@@ -190,6 +190,30 @@
+     drop(boxed_fdw_state);
+ }
+ 
++/// Drop the planning state `get_foreign_rel_size` left on a base rel whose scan is not
++/// planned on its own — the FDW pushed it down inside a join, so `get_foreign_plan` (which
++/// normally frees it) is never called for that rel. Without this the state, and the memory
++/// context it owns under the Wrappers root, outlive the query.
++///
++/// # Safety
++///
++/// `rel` must be a base rel of this FDW planned by [`get_foreign_rel_size`], and its state
++/// must not be used again (the field is cleared).
++pub unsafe fn release_rel_state<E: Into<ErrorReport>, W: ForeignDataWrapper<E>>(
++    rel: *mut pg_sys::RelOptInfo,
++) {
++    unsafe {
++        if rel.is_null()
++            || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
++            || (*rel).fdw_private.is_null()
++        {
++            return;
++        }
++        drop_fdw_state((*rel).fdw_private as *mut FdwState<E, W>);
++        (*rel).fdw_private = ptr::null_mut();
++    }
++}
++
+ /// This struct is a serializable state of the planning time data needed to
+ /// rebuild [`FdwState`] in the execution phase.
+ ///
+@@ -830,6 +854,22 @@
+             // extract limit
+             state.limit = extract_limit(root, baserel, foreigntableid);
+ 
++            // A LIMIT may go to the source only when this scan alone decides which rows the
++            // query returns: no other relation joined in, every restriction sent along (one we
++            // keep only for the local recheck would filter after the source stopped), and the
++            // whole ORDER BY sent along. Without this, `SELECT … FROM a JOIN b … LIMIT 200`
++            // joined the first 200 rows of a with the first 200 of b (ontological-studio,
++            // 2026-12-02).
++            if state.limit.is_some() {
++                let len = |l: *mut pg_sys::List| if l.is_null() { 0 } else { (*l).length as usize };
++                let alone = pg_sys::bms_num_members((*root).all_baserels) == 1;
++                let all_quals = state.quals.len() == len((*baserel).baserestrictinfo);
++                let all_sorts = state.sorts.len() == len((*root).query_pathkeys);
++                if !(alone && all_quals && all_sorts) {
++                    state.limit = None;
++                }
++            }
++
+             // get foreign table options
+             let ftable = pg_sys::GetForeignTable(foreigntableid);
+             state.opts = options_to_hashmap((*ftable).options).report_unwrap();
+@@ -1305,12 +1345,23 @@
+                     // by Sort) to re-read tts_values after zeroing tts_nvalid —
+                     // resulting in a SIGSEGV when a Sort node is present (ORDER BY).
+                     // Form a proper HeapTuple and use ExecStoreHeapTuple instead.
++                    //
++                    // The tuple is formed in the slot's own memory context, not in
++                    // tmp_ctx: the slot owns it (shouldFree) and frees it whenever it is
++                    // cleared — which can be after end_foreign_scan has deleted tmp_ctx.
++                    // With a LIMIT above the scan (`SELECT count(*) … LIMIT 1`) the
++                    // executor never asks for the next row, so the slot still holds the
++                    // tuple when ExecEndForeignScan clears it after EndForeignScan: a
++                    // pfree into a deleted context, which corrupts the heap and crashes
++                    // this backend on a later query (ontological-studio, 2026-12-01).
+                     let desc = (*slot).tts_tupleDescriptor;
+-                    let htup = pg_sys::heap_form_tuple(
+-                        desc,
+-                        state.values.as_mut_ptr(),
+-                        state.nulls.as_mut_ptr(),
+-                    );
++                    let htup = PgMemoryContexts::For((*slot).tts_mcxt).switch_to(|_| {
++                        pg_sys::heap_form_tuple(
++                            desc,
++                            state.values.as_mut_ptr(),
++                            state.nulls.as_mut_ptr(),
++                        )
++                    });
+                     pg_sys::ExecStoreHeapTuple(htup, slot, true);
+                 } else {
+                     (*slot).tts_values = state.values.as_mut_ptr();
+@@ -1371,6 +1422,12 @@
+         // drop the state by ourselves
+         let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
+         let result = state.end_scan();
++
++        // The scan slot may still hold the last row (a LIMIT above stopped asking):
++        // its values point into tmp_ctx and, for a plain scan, its tts_values into
++        // `state.values`. Let it go before both are freed, not after (PostgreSQL clears
++        // the slot only once EndForeignScan has returned).
++        polyfill::exec_clear_tuple((*node).ss.ss_ScanTupleSlot);
+         drop_fdw_state(state.as_ptr());
+         (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
+ 
+--- a/src/upper.rs
++++ b/src/upper.rs
+@@ -125,6 +125,14 @@
+         let mut aggregates = Vec::new();
+ 
+         for (resno, expr) in list_iter::<pg_sys::Node>(exprs).enumerate() {
++            // The remote query answers one column per output expression, by position. An
++            // aggregate inside a larger expression (COUNT(*) - COUNT(x), ROUND(AVG(x), 1), …)
++            // would leave its output column unanswered — NULLs at best, a crash at worst — so
++            // only plain aggregates and plain (grouping) columns are pushed down.
++            if (*expr).type_ != pg_sys::NodeTag::T_Aggref && (*expr).type_ != pg_sys::NodeTag::T_Var {
++                debug2!("Output expression is neither an aggregate nor a column, skipping pushdown");
++                return None;
++            }
+             if (*expr).type_ == pg_sys::NodeTag::T_Aggref {
+                 let aggref = expr as *mut pg_sys::Aggref;
+ 
+@@ -300,6 +308,21 @@
+ 
+         let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_private as _);
+ 
++        // The aggregate is computed at the source over the rows the quals select there. A
++        // restriction that was not extracted (an OR, a comparison of two columns, a function)
++        // or cannot be sent would only be checked here — on rows that no longer exist after
++        // grouping — so the source would count the whole table (ontological-studio, 2026-12-04:
++        // `count(*) … WHERE a >= 144 OR b = 'BB'` returned the table's 800000).
++        {
++            let len = |l: *mut pg_sys::List| if l.is_null() { 0 } else { (*l).length as usize };
++            if state.quals.len() != len((*input_rel).baserestrictinfo)
++                || !state.quals.iter().all(|q| q.param.is_none() && W::qual_pushable(q))
++            {
++                debug2!("Not every restriction goes to the source, skipping aggregate pushdown");
++                return;
++            }
++        }
++
+         // Check if FDW supports any aggregates
+         let supported = W::supported_aggregates();
+         if supported.is_empty() {
+@@ -332,6 +355,27 @@
+             );
+         }
+ 
++        // The scan returns the GROUP BY columns first, then the aggregates, and the executor
++        // reads them by position. Push down only when the output row has that same shape
++        // (SELECT count(*), a … GROUP BY a would put a count where `a` is expected and crash).
++        {
++            let exprs = (*(*output_rel).reltarget).exprs;
++            let n = group_by.len();
++            for (i, expr) in list_iter::<pg_sys::Node>(exprs).enumerate() {
++                let fits = if i < n {
++                    (*expr).type_ == pg_sys::NodeTag::T_Var
++                        && extract_column_from_var(root, expr as *mut pg_sys::Var)
++                            .is_some_and(|c| c.name == group_by[i].name)
++                } else {
++                    (*expr).type_ == pg_sys::NodeTag::T_Aggref
++                };
++                if !fits {
++                    debug2!("Output columns are not GROUP BY columns then aggregates, skipping pushdown");
++                    return;
++                }
++            }
++        }
++
+         // Check if GROUP BY is supported (if present)
+         if !group_by.is_empty() && !W::supports_group_by() {
+             debug2!("GROUP BY not supported, skipping pushdown");

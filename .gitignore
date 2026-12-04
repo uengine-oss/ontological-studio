@@ -4,6 +4,9 @@ node_modules/
 /runtime/
 dist/
 vendor/
+# fdw/vendor keeps only the patches over the downloaded crate sources
+!fdw/vendor/
+fdw/vendor/*/
 # demo recordings and narration audio (re-made by each demo's scripts)
 demo/*/capture/
 demo/*/out/
@@ -18,3 +21,8 @@ demo/*/out-en/
 src/renderer/i18n/*.lock
 # generated from the build by scripts/third-party-notices.py (THIRD_PARTY_NOTICES.md is kept)
 /legal/third-party/
+fdw/databricks_fdw/target/
+__pycache__/
+*.orig
+# raw screen recordings of a demo take (capture-<take>/)
+demo/*/capture-*/

@@ -1,0 +1,5 @@
+comment = 'Databricks SQL warehouse foreign data wrapper (Statement Execution API)'
+default_version = '@CARGO_VERSION@'
+module_pathname = '$libdir/databricks_fdw'
+relocatable = false
+superuser = true
