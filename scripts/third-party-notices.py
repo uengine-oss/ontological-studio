@@ -282,6 +282,16 @@ def npm():
         row(f"{pkg} (resources/codeapp/runtime/{fname})", ver, (src or {}).get("license", ""),
             "script file served to the code apps the app generates", f"https://www.npmjs.com/package/{pkg}/v/{ver}",
             folder)
+    # Leaflet: not in any lock file — the folder carries its own LICENSE
+    lf = os.path.join(cr, "leaflet")
+    if os.path.isfile(os.path.join(lf, "leaflet.js")):
+        m = re.search(r"Leaflet ([\d.]+)", read(os.path.join(lf, "leaflet.js"))[:400])
+        ver = m.group(1) if m else "?"
+        folder = f"codeapp-runtime/leaflet@{ver}"
+        copy_into(folder, [os.path.join(lf, "LICENSE")])
+        row("leaflet (resources/codeapp/runtime/leaflet)", ver, "BSD-2-Clause",
+            "script, stylesheet and images served to the code apps the app generates (maps)",
+            f"https://www.npmjs.com/package/leaflet/v/{ver}", folder)
 
 
 # ── PostgreSQL, extensions, FDWs and client libraries ────────────────────────────────────────────

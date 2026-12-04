@@ -17,13 +17,13 @@ let ctx = null // { ports, graph, project } once the services are up
 let booting = '' // the project whose services are starting (boot page subtitle)
 let seq = 0
 
-const STUDIO_VIEWS = { build: '온톨로지 구축', act: '질의·액션', board: '대시보드', quality: '품질 검수', datasources: '데이터소스', systems: '시스템 등록', browser: 'Ontological Portal' }
+const STUDIO_VIEWS = { build: '온톨로지 구축', act: '질의·액션', board: '앱 빌더', quality: '품질 검수', datasources: '데이터소스', systems: '시스템 등록', browser: 'Ontological Portal' }
 
 function shellUrl() { return `http://127.0.0.1:${ctx.ports.web}/lite-shell/` }
 function urlFor(t) {
   // the portal starts in the app's language; its 한/EN button can switch it (lite-i18n.js)
   if (t.kind === 'portal') return `http://127.0.0.1:${ctx.ports.portal}/?lang=${lang.lang}`
-  if (t.kind === 'app') return `http://127.0.0.1:${ctx.ports.web}/apps/${encodeURIComponent(t.app)}/`
+  if (t.kind === 'app') return `http://127.0.0.1:${ctx.ports.web}/apps/${encodeURIComponent(t.app)}/${t.theme ? `?theme=${t.theme}` : ''}`
   const q = new URLSearchParams()
   for (const k of ['view', 'session', 'ds']) if (t[k]) q.set(k, String(t[k]))
   const qs = q.toString()
@@ -35,7 +35,8 @@ function titleFor(t) {
   return t.title || (STUDIO_VIEWS[t.view] && tr(STUDIO_VIEWS[t.view])) || 'Ontological Studio'
 }
 const isStudio = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/`) && !url.includes('/lite-shell/') && !isApp(url)
-const isApp = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/apps/`)
+const isApprove = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/apps/_approve/`)
+const isApp = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.web}/apps/`) && !isApprove(url)
 const isPortal = (url) => !!ctx && url.startsWith(`http://127.0.0.1:${ctx.ports.portal}/`)
 
 class TabWindow {
@@ -73,6 +74,12 @@ class TabWindow {
 
   /** A link that wants a new window: ours becomes a tab, anything else goes to the browser. */
   routeOpen(url) {
+    // an app tab's act() (no Studio screen around it): Studio's approval page, as a real popup — it answers
+    // the app through window.opener. No preload: the page needs no shell API.
+    if (isApprove(url)) {
+      return { action: 'allow', overrideBrowserWindowOptions: { width: 780, height: 680, parent: this.win, autoHideMenuBar: true, backgroundColor: '#14171c',
+        webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } } }
+    }
     if (isPortal(url)) this.open({ kind: 'portal' })
     else if (isApp(url)) this.open({ kind: 'app', app: url.split('/apps/')[1].split('/')[0] })
     else if (isStudio(url)) this.open({ kind: 'studio' })
@@ -87,6 +94,7 @@ class TabWindow {
       t.app = String(target.app || '')
       if (!/^[a-z0-9-]{4,64}$/.test(t.app)) return null
       if (target.title) t.title = String(target.title)
+      if (target.theme === 'light' || target.theme === 'dark') t.theme = target.theme
     }
     if (t.kind === 'studio') {
       if (STUDIO_VIEWS[target.view]) t.view = target.view

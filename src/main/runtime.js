@@ -15,7 +15,17 @@ const { createBridge } = require('./fabric-bridge')
 const { createFabricSql } = require('./fabric-sql')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
-const { createCodeApps } = require('./codeapps')
+const { createCodeApps, parseMapHosts } = require('./codeapps')
+// studio.env CODEAPP_MAP_HOSTS → origins; a bad entry is logged once per value, not on every request
+let mapHostsSeen = null
+function mapHostsOf(value) {
+  const r = parseMapHosts(value)
+  if (r.rejected.length && mapHostsSeen !== value) {
+    mapHostsSeen = value
+    console.warn(`CODEAPP_MAP_HOSTS: 주소로 볼 수 없어 뺐습니다 — ${r.rejected.join(', ')} (형식: https://host 또는 https://*.host[:port])`)
+  }
+  return r.hosts
+}
 const { createPlatformPublish } = require('./platform-publish')
 
 /** Where the runtime lives: ROOT/runtime/* (built by scripts/build-all.sh) and the resources folder. */
@@ -27,7 +37,8 @@ function runtimePaths(ROOT, resources = path.join(ROOT, 'resources')) {
     portal: path.join(ROOT, 'runtime', 'portal'),
     studioPython: path.join(ROOT, 'runtime', 'studio', 'python'),
     studioApp: path.join(ROOT, 'runtime', 'studio', 'app'),
-    frontend: path.join(ROOT, 'runtime', 'frontend'),
+    // a build elsewhere (scripts/build-frontend.sh FRONTEND_OUT=…) — to try a screen change beside a Studio that is running
+    frontend: process.env.ONTOLOGICAL_STUDIO_FRONTEND ? path.resolve(process.env.ONTOLOGICAL_STUDIO_FRONTEND) : path.join(ROOT, 'runtime', 'frontend'),
     resources,
   }
 }
@@ -132,6 +143,13 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
       runtimeDir: path.join(rt.resources, 'codeapp', 'runtime'), templateDir: path.join(rt.resources, 'codeapp', 'template'),
       rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
       spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, s.kineticEnv, path.join(rt.resources, 'code_app_turn.py')),
+      // the identity act-mode Agents plan as (the chat agent's) — a plan they made is executed as its author
+      kineticAgent: () => {
+        const e = s.kineticEnv || services.readUserEnv(dirs.userEnv)
+        return e.KINETIC_URL && e.KINETIC_AGENT_TOKEN ? { url: e.KINETIC_URL, token: e.KINETIC_AGENT_TOKEN } : null
+      },
+      // map servers an app may load tiles from (studio.env CODEAPP_MAP_HOSTS) — read per request, so an edit applies without a restart
+      mapHosts: () => mapHostsOf(services.readUserEnv(dirs.userEnv).CODEAPP_MAP_HOSTS),
     })
     // publishing this project to Ontologic Platform, by Platform's own publisher (src/main/platform-publish.js)
     s.platformPublish = createPlatformPublish({ rt, dirs, ports, ready: () => s.phase === 'ready', log })
@@ -186,7 +204,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
   function fabricEngines() {
     const dirs_ = [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
     const has = (ext) => dirs_.some((d) => fs.existsSync(path.join(d, `${ext}.control`)))
-    return Object.entries({ postgres: 'postgres_fdw', mysql: 'mysql_fdw', oracle: 'oracle_fdw', sqlserver: 'tds_fdw' })
+    return Object.entries({ postgres: 'postgres_fdw', mysql: 'mysql_fdw', oracle: 'oracle_fdw', sqlserver: 'tds_fdw', databricks: 'databricks_fdw' })
       .filter(([, ext]) => has(ext)).map(([e]) => e)
   }
 

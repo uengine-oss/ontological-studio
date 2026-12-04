@@ -41,13 +41,15 @@ const tr = (s) => (lang === 'en' ? t.tr(s) : s)
 /** An HTML page from the local origin, with English mode turned on (served at /app/i18n/*). */
 function inject(html) {
   if (lang !== 'en') return html
-  const tags = '<script>window.OS_LANG="en"</script><script src="/app/i18n/dict.js"></script><script src="/app/i18n/translate.js"></script>'
+  // no inline script: code apps run under a CSP that allows scripts from this origin only
+  const tags = '<script src="/app/i18n/lang.js"></script><script src="/app/i18n/dict.js"></script><script src="/app/i18n/translate.js"></script>'
   return html.replace(/<head[^>]*>/i, (m) => m + tags)
 }
 
 /** /app/i18n/translate.js and /app/i18n/dict.js (the dictionary as a script); null for other paths. */
 function asset(url) {
   if (url === '/app/i18n/translate.js') return { type: 'text/javascript; charset=utf-8', body: fs.readFileSync(path.join(__dirname, '..', 'renderer', 'i18n', 'translate.js')) }
+  if (url === '/app/i18n/lang.js') return { type: 'text/javascript; charset=utf-8', body: 'window.OS_LANG="en"' }
   if (url === '/app/i18n/dict.js') return { type: 'text/javascript; charset=utf-8', body: `window.__osDict=${fs.readFileSync(DICT, 'utf8')}` }
   return null
 }

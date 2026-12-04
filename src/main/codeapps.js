@@ -10,18 +10,30 @@
 //   /codeapps/api/apps            GET list · POST create {name, text, resources}
 //   /codeapps/api/apps/<id>       GET (meta + files) · DELETE
 //   /codeapps/api/apps/<id>/turns POST {text, resources} — starts the agent
+//   /codeapps/api/apps/<id>/stop  POST (Studio's screen) — stops the running turn, the CLI and all it started; the files stay as they are
 //   /codeapps/api/apps/<id>/events?from=n   SSE: the running (or last) turn's events
 //   /codeapps/api/apps/<id>/file?path=      source of one file
+//   /codeapps/api/apps/<id>/launch          GET {url} — where the screen opens the app (server mode: a cap address)
 //   /codeapps/api/query           POST {cypher, params} → {columns, rows}
 //   /codeapps/api/fetch           POST {class, filters, limit, order_by, descending, group_by} → {rows, count}
 //                                 a virtual class (bound to a source table, no instances in the graph) through
 //                                 Studio's /api/schema/classes/<class>/fetch — Cypher sees 0 of them.
 //   /codeapps/api/schema          GET classes · properties · relationships
+//   /codeapps/api/agents · agent · agent-defs   the project's code app agents (codeapp-agents.js) —
+//                                 og.agents() lists them, og.agent() runs one on this project's backend.
 //   /codeapps/api/act/*           the ontology's actions, through Studio's action proxy (/api/act/*):
 //                                 actions · plans · plans/by-ids · plan · approve · execute · run · compensate.
-//                                 og.js act() renders the plan → approval → result → 취소 dialog.
-//   /apps/_runtime/*              og.js · og.css · vue.js · echarts.min.js
+//   /apps/_runtime/*              og.js · og-approve.js · og.css · vue.js · echarts.min.js
+//   /apps/_approve/               the approval page an app opened on its own (no screen around it) pops up
 //   /apps/<id>/*                  the app itself (preview iframe and app tabs)
+//
+// An app is code an agent wrote, so it runs sandboxed (CSP `sandbox`: an opaque origin — no cookies,
+// no storage, no reach into Studio's page) and the server tells it apart by its Origin (callerOf):
+//   app     Origin: null — reads (query · fetch · schema · agents · agent) and plans actions, nothing else
+//   person  Origin is this server — Studio's own screens: approving, executing and cancelling an action
+//           happen only here, in og-approve.js drawn by the screen around the app (CodeAppView) or by
+//           /apps/_approve/ — og.js act() asks for it with postMessage and gets the result back.
+//   tool    no Origin — local programs: the code app agent's og-api tool (resources/codeapp/og-api.py).
 const fs = require('fs')
 const path = require('path')
 const lang = require('./lang')
@@ -32,9 +44,23 @@ const REPLY_LANG = () => (lang.lang === 'en'
   : '진행 설명과 보고는 한국어로 씁니다.')
 const crypto = require('crypto')
 const neo4j = require('neo4j-driver')
+const { createAgentDefs } = require('./codeapp-agents')
+const { userOf } = require('./caller-user')
 
 const META = '.app.json'
 const HIDDEN = new Set([META, 'CLAUDE.md', 'AGENTS.md'])
+// Keys an app needs for an outside service (a map key, a client-side SDK key …).
+//   og-needs.json  the agent declares them: { keys: [{ name, label, help, link }] } — names and how to get one, never values
+//   .app.json      app_keys: { name: value } — a person types them on the app's screen; the source
+//   og-keys.json   { format, keys: [{ name, value }] } — the copy the app reads (og.js appKey) and that publishing carries
+//                  to Platform with the app's files, so Platform needs no setting of its own
+// Whatever the app reads, its viewer's browser can read: these are keys meant for a browser (bound to a domain), never a
+// server secret. The values file is a list of {name, value}, so a key's own name (`…-token`) does not trip the publisher's
+// secret scan (find_secrets looks at object keys) — the scan is for server secrets, which never go here.
+const KEYS_FILE = 'og-keys.json'
+const NEEDS_FILE = 'og-needs.json'
+const KEY_NAME = /^[a-z][a-z0-9-]{0,31}$/
+const KEY_VALUE = /^[A-Za-z0-9._~+/=:-]{1,500}$/
 const SYSTEM_PROPS = new Set(['_id', '_type', '_source_id', '_parent_source_id', 'created_at', 'updated_at', 'embedding'])
 const MAX_ROWS = 5000
 // a virtual class's rows per /fetch call (Studio caps it again at DATASOURCE_MAX_ROWS)
@@ -44,7 +70,82 @@ const MAX_FETCH_ROWS = 5000
 const MAX_EVENTS = 2000
 const MAX_ARG_CHARS = 2000
 const MAX_FILE_CHARS = 400000
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' }
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.geojson': 'application/geo+json', '.svg': 'image/svg+xml', '.png': 'image/png' }
+
+// ── who is calling ───────────────────────────────────────────────────
+// An app document is sandboxed (APP_CSP), so its requests carry `Origin: null`; a browser sends Origin
+// on every POST · PUT · DELETE and no page can forge it. Studio's own screens send this server's origin
+// (server mode: the public listener rewrites its own to this one). A same-origin GET carries no Origin: the
+// browser still says where it came from in Sec-Fetch-Site (a sandboxed app's is cross-site). Neither: a local program.
+function callerOf(req) {
+  const o = req.headers.origin
+  if (!o) {
+    const site = req.headers['sec-fetch-site']
+    return site === 'cross-site' || site === 'same-site' ? 'app' : site === 'same-origin' ? 'person' : 'tool'
+  }
+  if (o === 'null') return 'app'
+  try { if (new URL(o).host === req.headers.host) return 'person' } catch { /* 이상한 Origin */ }
+  return 'app' // another site: no more than an app
+}
+
+/** The /codeapps/api routes a code app may call (path without /codeapps/api). Approve · execute · compensate are not among them. */
+function appRoute(method, p) {
+  if (method === 'GET') return ['/schema', '/agents', '/act/health', '/act/actions'].includes(p) || /^\/act\/(plans|runs)\/[\w-]+$/.test(p)
+  if (method === 'POST') return ['/query', '/fetch', '/agent', '/act/plans', '/act/plans/by-ids'].includes(p)
+  return false
+}
+const APP_CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '600', vary: 'origin' }
+
+// An app document: opaque origin (no cookies, no storage, no reach into Studio), requests to this
+// server only, framed only by Studio. The same policy as Ontologic Platform (server/proxy/codeapps.js).
+// vue.js (full build) compiles string templates with Function, hence 'unsafe-eval'. Popups (act() on
+// an app opened on its own → /apps/_approve/) leave the sandbox so the approval page is Studio's own.
+//
+// Map servers are the one way out: a map app needs tiles (images) and, for vector layers or a WMS/WFS,
+// data from the map server. studio.env CODEAPP_MAP_HOSTS names the origins an app may load them from —
+// images and fetch only, never scripts (a map SDK that wants a <script> from its server stays out; the
+// app draws with the Leaflet this package ships, /apps/_runtime/leaflet/). Anything an app shows can
+// leave through those requests, so the list is the people running Studio's to make, not the agent's.
+// CARTO needs a key (without one its tiles carry an "API KEY REQUIRED" mark, 2026-12): a person puts it in per app
+// (app key `carto`), and og.js mapTiles draws VWorld instead while there is none.
+const DEFAULT_MAP_HOSTS = [
+  'https://api.vworld.kr', 'https://xdworld.vworld.kr', // VWorld (국토교통부 공간정보 오픈플랫폼) — Korean labels
+  'https://tile.openstreetmap.org', 'https://*.tile.openstreetmap.org', // OpenStreetMap
+  'https://basemaps.cartocdn.com', 'https://*.basemaps.cartocdn.com', // CARTO — with the app's key (?key=)
+]
+// an origin: scheme, host (optionally `*.` in front), port — no path, quote or space that could add to the policy
+const MAP_HOST = /^https?:\/\/(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/i
+/** studio.env CODEAPP_MAP_HOSTS → origins. Unset: the defaults. `none`: no map server. Bad entries are dropped and returned. */
+function parseMapHosts(value) {
+  if (value === undefined || value === null) return { hosts: DEFAULT_MAP_HOSTS.slice(), rejected: [] }
+  const words = String(value).split(/[\s,]+/).map((w) => w.trim().replace(/\/+$/, '')).filter(Boolean)
+  if (words.length === 1 && words[0].toLowerCase() === 'none') return { hosts: [], rejected: [] }
+  const hosts = []
+  const rejected = []
+  for (const w of words) {
+    if (w.toLowerCase() === 'default') hosts.push(...DEFAULT_MAP_HOSTS)
+    else if (MAP_HOST.test(w)) hosts.push(w.toLowerCase())
+    else rejected.push(w)
+  }
+  return { hosts: [...new Set(hosts)], rejected }
+}
+function appCsp(mapHosts = []) {
+  const extra = mapHosts.length ? ' ' + mapHosts.join(' ') : ''
+  return [
+    'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-forms',
+    "default-src 'self'", "script-src 'self' 'unsafe-eval'", "style-src 'self' 'unsafe-inline'",
+    `img-src 'self' data: blob:${extra}`, "font-src 'self' data:", `connect-src 'self'${extra}`,
+    "frame-ancestors 'self'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
+  ].join('; ')
+}
+const APP_CSP = appCsp()
+// The approval page is Studio's own (cookies in server mode) and is never framed — nobody can lay it under a click.
+const APPROVE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+const APPROVE_PAGE = `<!doctype html>
+<html lang="ko" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>액션 승인</title><link rel="stylesheet" href="/apps/_runtime/og.css"></head>
+<body><script type="module" src="/apps/_runtime/og-approve-page.js"></script></body></html>
+`
 
 // ── read-only Cypher ─────────────────────────────────────────────────
 // Writing clauses are refused before the query reaches the engine; string literals and comments
@@ -90,21 +191,64 @@ function slim(ev) {
   return { ...ev, args }
 }
 
-function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, log }) {
+/**
+ * Ends a turn's process and everything under it. code_app_turn.py runs the CLI in its own process group and,
+ * on SIGTERM, ends that group (og-api, node … included) and reports 'stopped'; SIGKILL if it has not gone
+ * in 10 s. Windows has no signals to catch: taskkill /T ends the tree at once.
+ */
+function killTree(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return
+  if (process.platform === 'win32') {
+    try { require('child_process').spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }) } catch { child.kill() }
+    return
+  }
+  child.kill('SIGTERM')
+  const hard = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') }, 10000)
+  hard.unref?.()
+  child.once('close', () => clearTimeout(hard))
+}
+
+function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, kineticAgent = () => null, mapHosts = () => [], log }) {
   fs.mkdirSync(dir, { recursive: true })
   const running = new Map() // id → { events: [], done, listeners: Set, child }
+  // the project's agents sit beside its code apps: <project>/agents (Platform's publisher reads them there)
+  const agents = createAgentDefs({ dir: path.join(path.dirname(dir), 'agents'), sessionsFile: path.join(dir, '.agent-sessions.json'), backendPort,
+    sandboxDir: path.join(path.dirname(dir), 'sandbox'), log: (m) => log(`code app agent: ${m}`) })
 
   const appDir = (id) => path.join(dir, id)
   const validId = (id) => /^[a-z0-9-]{4,64}$/.test(id) && fs.existsSync(path.join(appDir(id), META))
   const readMeta = (id) => JSON.parse(fs.readFileSync(path.join(appDir(id), META), 'utf8'))
   const writeMeta = (id, m) => fs.writeFileSync(path.join(appDir(id), META), JSON.stringify(m, null, 2))
 
+  /** og-keys.json from .app.json — after a person saves keys, and after every turn (the agent must not be the one to change it). */
+  function writeKeysFile(id, m = readMeta(id)) {
+    const file = path.join(appDir(id), KEYS_FILE)
+    const keys = m.app_keys && typeof m.app_keys === 'object' ? m.app_keys : {}
+    if (!Object.keys(keys).length) { fs.rmSync(file, { force: true }); return }
+    const list = Object.entries(keys).map(([name, value]) => ({ name, value }))
+    fs.writeFileSync(file, JSON.stringify({ format: 'og-keys/1', keys: list }, null, 2) + '\n')
+  }
+
+  /** The keys the app declares (og-needs.json) — a bad entry is left out, not fatal: the agent wrote this file. */
+  function keyNeeds(id) {
+    let raw
+    try { raw = JSON.parse(fs.readFileSync(path.join(appDir(id), NEEDS_FILE), 'utf8')) } catch { return [] }
+    const out = []
+    for (const k of Array.isArray(raw && raw.keys) ? raw.keys.slice(0, 20) : []) {
+      if (!k || !KEY_NAME.test(String(k.name || '')) || out.some((x) => x.name === k.name)) continue
+      const link = typeof k.link === 'string' && /^https:\/\/[^\s"'<>]{1,300}$/.test(k.link) ? k.link : ''
+      out.push({ name: k.name, label: String(k.label || k.name).slice(0, 60), help: String(k.help || '').slice(0, 300), link,
+                 optional: !!k.optional })
+    }
+    return out
+  }
+
   function files(id) {
     const root = appDir(id)
     const out = []
     const walk = (d) => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-        if (e.name.startsWith('.') || HIDDEN.has(e.name)) continue
+        if (e.name.startsWith('.') || HIDDEN.has(e.name) || (d === root && e.name === KEYS_FILE)) continue
         const p = path.join(d, e.name)
         if (e.isDirectory()) walk(p)
         else out.push({ path: path.relative(root, p).split(path.sep).join('/'), size: fs.statSync(p).size })
@@ -155,11 +299,20 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     const rels = (await read('MATCH (a)-[r]->(b) RETURN DISTINCT labels(a) AS a, type(r) AS t, labels(b) AS b LIMIT 200').catch(() => ({ rows: [] }))).rows
       .map((r) => ({ from: (r.a || []).find((l) => !l.startsWith('_')), type: r.t, to: (r.b || []).find((l) => !l.startsWith('_')) }))
       .filter((r) => r.from && r.to)
-    const desc = {}
-    for (const r of (await read('MATCH (r:_OntologyRelationship) RETURN r.name AS name, r.from_class AS f, r.to_class AS t, r.description AS d').catch(() => ({ rows: [] }))).rows) {
-      desc[`${r.f}|${r.name}|${r.t}`] = r.d
+    // The ontology's own relationships, edges or not: between virtual classes there are no edges in
+    // the graph, and the app joins their rows itself — by the join key the relationship carries.
+    const defs = (await read('MATCH (r:_OntologyRelationship) RETURN r.name AS name, r.from_class AS f, r.to_class AS t, r.description AS d, r.properties AS p').catch(() => ({ rows: [] }))).rows
+    const byKey = new Map(defs.map((r) => [`${r.f}|${r.name}|${r.t}`, r]))
+    for (const r of rels) r.description = (byKey.get(`${r.from}|${r.type}|${r.to}`) || {}).d || ''
+    const seen = new Set(rels.map((r) => `${r.from}|${r.type}|${r.to}`))
+    for (const [k, r] of byKey) {
+      if (seen.has(k) || !r.f || !r.t || !r.name) continue
+      let props = []
+      try { props = JSON.parse(r.p || '[]') } catch { /* 깨진 속성 */ }
+      const jk = Array.isArray(props) ? props.find((p) => p && p.name === 'join_key' && p.from_column && p.to_column) : null
+      rels.push({ from: r.f, type: r.name, to: r.t, description: r.d || '', edges: false,
+                  ...(jk ? { join: { from: jk.from_column, to: jk.to_column, ...(jk.condition ? { condition: jk.condition } : {}) } } : {}) })
     }
-    for (const r of rels) r.description = desc[`${r.from}|${r.type}|${r.to}`] || ''
     // A virtual class has no instances in the graph: its properties come from the binding's column map,
     // its example from one row of the source.
     const bound = (await read('MATCH (b:_OntologyBinding) RETURN b.class_name AS name, b.column_map AS map').catch(() => ({ rows: [] }))).rows
@@ -171,9 +324,14 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       c.virtual = true
       c.count = null
       c.properties = map.filter((m) => !m.pii).map((m) => m.property || m.column)
+      c.columnToProperty = Object.fromEntries(map.filter((m) => m.column).map((m) => [m.column, m.property || m.column]))
       const one = await fetchClass({ class: b.name, limit: 1 }).catch(() => null)
       c.example = one && one.rows[0] ? one.rows[0] : null
     }))
+    // a join key names source columns; fetchClass() rows are keyed by property
+    const propOf = (cls, col) => ((classes.find((x) => x.name === cls) || {}).columnToProperty || {})[col] || col
+    for (const r of rels) if (r.join) r.join = { ...r.join, from: propOf(r.from, r.join.from), to: propOf(r.to, r.join.to) }
+    for (const c of classes) delete c.columnToProperty
     return { graph, classes, relationships: rels }
   }
 
@@ -188,19 +346,43 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     })
     const out = await r.json().catch(() => ({}))
     if (!r.ok || out.error || out.detail) throw Object.assign(new Error(out.error || out.detail || `HTTP ${r.status}`), { status: 400 })
-    return { class: out.class, binding_kind: out.binding_kind, rows: out.entities || [], count: out.count || 0, ...(out.row_count >= 0 ? { row_count: out.row_count } : {}) }
+    return { class: out.class, binding_kind: out.binding_kind, rows: out.entities || [], count: out.count || 0, ...(out.row_count >= 0 ? { row_count: out.row_count } : {}), ...(out.hint ? { hint: out.hint } : {}) }
   }
 
   function schemaBlock(s, mentioned) {
     const lines = []
+    // a schema that could not be read is not an empty ontology — say so, or the agent reports "nothing published"
+    if (s.error) lines.push(`(온톨로지를 읽지 못했습니다: ${s.error} — og-api schema 로 다시 읽어 보세요.)`)
     for (const c of s.classes) {
       const ex = c.example ? Object.fromEntries(Object.entries(c.example).filter(([k]) => !k.startsWith('_')).slice(0, 8)) : null
       lines.push(`- ${c.name}${mentioned.has(c.name) ? ' ★' : ''} (${c.virtual ? '가상 클래스 — fetchClass() 로 읽는다, query() 로는 0건' : `${c.count ?? '?'}건`}) 속성: ${c.properties.join(', ')}`
         + (ex ? `\n    예: ${JSON.stringify(ex)}` : ''))
     }
     lines.push('', '관계:')
-    for (const r of s.relationships) lines.push(`- (:${r.from})-[:${r.type}]->(:${r.to})${r.description ? ` — ${r.description}` : ''}`)
+    for (const r of s.relationships) {
+      const join = r.join ? ` [간선 없음 — fetchClass 행을 ${r.from}.${r.join.from} = ${r.to}.${r.join.to}${r.join.condition ? ` (${r.join.condition})` : ''} 로 잇는다]`
+        : r.edges === false ? ' [간선 없음]' : ''
+      lines.push(`- (:${r.from})-[:${r.type}]->(:${r.to})${join}${r.description ? ` — ${r.description}` : ''}`)
+    }
     return lines.join('\n')
+  }
+
+  /** The map servers this Studio lets apps reach — the rules (AGENTS.md) say how to draw a map with them. */
+  function mapBlock() {
+    const hosts = mapHosts()
+    return hosts.length
+      ? ['', '## 지도 타일 서버 (CODEAPP_MAP_HOSTS) — 앱이 이미지·fetch 로 닿을 수 있는 유일한 외부 주소', ...hosts.map((h) => `- ${h}`), '']
+          .join('\n')
+      : '\n## 지도 타일 서버: 없음 (CODEAPP_MAP_HOSTS=none) — 외부 지도 배경 없이 좌표만으로 그린다\n'
+  }
+
+  /** Which keys the app declares and whether a person has put each in — names only; values never go to the agent. */
+  function keysBlock(id) {
+    const needs = keyNeeds(id)
+    if (!needs.length) return ''
+    const have = readMeta(id).app_keys || {}
+    return ['', '## 이 앱이 선언한 키 (og-needs.json) — 값은 사람이 Studio 화면에서 넣는다, appKey(name) 로 읽는다',
+      ...needs.map((k) => `- ${k.name} (${k.label})${k.optional ? ' · 선택' : ''}: ${have[k.name] ? '입력됨' : '아직 비어 있음'}`), ''].join('\n')
   }
 
   function resourceBlock(resources) {
@@ -223,8 +405,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
   // ── actions (kinetic) ────────────────────────────────────────────────
   // An app never reaches a business system itself. It asks Studio's action proxy — the same path as
   // the chat's plan card: plan (dry-run, policy per target) → a person's approval → execute →
-  // compensate. Only the routes below pass; approve · execute · compensate also need a browser's
-  // fetch (Sec-Fetch-Mode), so the coding agent's curl can look at actions and plans but not run them.
+  // compensate. Only the routes below pass; approve · execute · compensate (the last column) only from
+  // Studio's own screen (callerOf 'person'): neither the app's code nor the code app agent can.
   const ACT = [
     ['GET', /^\/act\/health$/, () => '/api/act/health', false],
     ['GET', /^\/act\/actions$/, (u) => `/api/act/actions${u.searchParams.get('class') ? `?class_name=${encodeURIComponent(u.searchParams.get('class'))}` : ''}`, false],
@@ -249,7 +431,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return list.map((a) => ({ ...a, golden_command: golden[`${a.class}.${a.action}`] || '' }))
   }
 
-  async function act(req, res, url) {
+  async function act(req, res, url, who) {
     if (url.pathname === '/act/actions' && req.method === 'GET') {
       const cls = url.searchParams.get('class') || ''
       return json(res, 200, (await actionList()).filter((a) => !cls || a.class === cls))
@@ -257,8 +439,25 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     for (const [method, re, to, person] of ACT) {
       const m = re.exec(url.pathname)
       if (!m || req.method !== method) continue
-      if (person && !req.headers['sec-fetch-mode']) return json(res, 403, { error: '승인·실행·취소는 앱 화면에서 사람이 눌러야 합니다.' })
+      if (person && who !== 'person') return json(res, 403, { error: '승인·실행·취소는 Studio 화면의 승인 창에서 사람이 합니다.', code: 'host_only' })
       if (!backendPort) return json(res, 503, { error: '액션 실행기에 연결되지 않았습니다.' })
+      // A plan an act-mode Agent made (og.agent → out.plans) is the Agent's: kinetic-action runs a plan only for
+      // its author. The person who called that Agent presses 「실행」 here, so it runs as the Agent — as in chat,
+      // where the agent executes its plan once the person says so. Approval stays the person's (above, as before).
+      const exec = /\/execute$/.test(url.pathname) && m[1]
+      const ka = exec && agents.plannedFor(m[1], userOf(req)) && kineticAgent()
+      if (ka) {
+        try {
+          const base = ka.url.replace(/\/+$/, '')
+          const r = await fetch(`${base}${/\/api\/kinetic$/.test(base) ? '' : '/api/kinetic'}/plans/${encodeURIComponent(m[1])}/execute`,
+            { method: 'POST', headers: { authorization: `Bearer ${ka.token}`, accept: 'application/json' } })
+          log(`code app action: Agent plan ${m[1]} executed for ${userOf(req)?.sub} → ${r.status}`)
+          res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8' })
+          return res.end(await r.text())
+        } catch (e) {
+          return json(res, 502, { error: `액션 실행기에 닿지 못했습니다: ${e.message}` })
+        }
+      }
       const init = { method, headers: { 'content-type': 'application/json' } }
       if (method === 'POST') init.body = JSON.stringify(await body(req))
       try {
@@ -293,16 +492,19 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return lines.join('\n') + '\n'
   }
 
+  /** The rules, fresh for every turn — an app made before a rule changed gets the new one (e.g. og-api for curl). */
+  function writeRules(root) {
+    const rules = fs.readFileSync(rulesFile, 'utf8')
+    fs.writeFileSync(path.join(root, 'CLAUDE.md'), rules)   // Claude Code reads it from the working folder
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), rules)   // Codex too
+  }
+
   async function create({ name, text, resources }) {
     const id = `app-${crypto.randomBytes(4).toString('hex')}`
     const root = appDir(id)
     fs.mkdirSync(root, { recursive: true })
     for (const f of fs.readdirSync(templateDir)) fs.copyFileSync(path.join(templateDir, f), path.join(root, f))
-    const rules = fs.readFileSync(rulesFile, 'utf8').replace(/\{\{QUERY_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/query`)
-      .replace(/\{\{FETCH_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/fetch`)
-      .replace(/\{\{ACTIONS_URL\}\}/g, `http://127.0.0.1:${webPort}/codeapps/api/act/actions`)
-    fs.writeFileSync(path.join(root, 'CLAUDE.md'), rules)   // Claude Code reads it from the working folder
-    fs.writeFileSync(path.join(root, 'AGENTS.md'), rules)   // Codex too
+    writeRules(root)
     const now = new Date().toISOString()
     const title = (name || '').trim() || (text || '').replace(/@/g, '').trim().slice(0, 28) || lang.tr('새 앱')
     writeMeta(id, { id, name: title, prompt: text, resources: resources || [], created_at: now, updated_at: now,
@@ -314,6 +516,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     if (running.get(id) && !running.get(id).done) throw Object.assign(new Error('에이전트가 아직 일하는 중입니다.'), { status: 409 })
     const meta = readMeta(id)
     const first = meta.turns.length === 0
+    writeRules(appDir(id))
     // The turn is registered and answered at once: the prompt needs the ontology's schema and
     // actions, which can take seconds on a large graph, and until the reply the screen cannot
     // tell a request on its way from one that was lost. Progress and failure arrive as events.
@@ -326,30 +529,42 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       if (turn.events.length > MAX_EVENTS) turn.dropped += turn.events.splice(1, turn.events.length - MAX_EVENTS).length
       for (const fn of turn.listeners) fn(ev)
     }
+    turn.push = push
     push({ kind: 'user', text, resources: resources || [] })
     push({ kind: 'status', phase: 'preparing' })
     const finish = (code, final, stderr) => {
-      if (code !== 0 && !turn.events.some((e) => e.kind === 'error')) push({ kind: 'error', message: `에이전트 실행이 끝나지 못했습니다 (exit ${code}) ${(stderr || '').slice(-300)}` })
+      if (turn.done) return
+      if (!fs.existsSync(appDir(id))) { // deleted while it ran — nothing to record
+        turn.done = true
+        if (running.get(id) === turn) running.delete(id)
+        turn.listeners.clear(); turn.events = []; turn.child = null
+        return
+      }
+      const stopped = !!turn.stopping
+      if (stopped && !turn.events.some((e) => e.kind === 'stopped')) push({ kind: 'stopped' })
+      if (!stopped && code !== 0 && !turn.events.some((e) => e.kind === 'error')) push({ kind: 'error', message: `에이전트 실행이 끝나지 못했습니다 (exit ${code}) ${(stderr || '').slice(-300)}` })
       const m = readMeta(id)
       // only the last turn is replayed (events()); older turns keep their report, not their events
       for (const t of m.turns) delete t.events
       m.turns.push({ text, resources: resources || [], started_at: turn.started_at, finished_at: new Date().toISOString(),
-                     ok: code === 0, report: final ? final.text : '', events: turn.events.filter((e) => e.kind !== 'status' && (e.kind !== 'token' || e.text)).slice(-400) })
+                     ok: !stopped && code === 0, ...(stopped ? { stopped: true } : {}), report: final ? final.text : '', events: turn.events.filter((e) => e.kind !== 'status' && (e.kind !== 'token' || e.text)).slice(-400) })
       m.updated_at = new Date().toISOString()
       writeMeta(id, m)
+      try { writeKeysFile(id, m) } catch (e) { log(`code app ${id}: ${KEYS_FILE} — ${e.message}`) }
       turn.done = true
-      push({ kind: 'done', ok: code === 0 })
+      push({ kind: 'done', ok: !stopped && code === 0, ...(stopped ? { stopped: true } : {}) })
       // the turn is in .app.json now: free its events (a later events() replays from there)
       if (running.get(id) === turn) running.delete(id)
       turn.listeners.clear(); turn.events = []; turn.child = null
-      log(`code app ${id}: turn ${m.turns.length} ${code === 0 ? 'ok' : 'failed'} (${Math.round((Date.now() - Date.parse(turn.started_at)) / 1000)} s)`)
+      log(`code app ${id}: turn ${m.turns.length} ${stopped ? 'stopped' : code === 0 ? 'ok' : 'failed'} (${Math.round((Date.now() - Date.parse(turn.started_at)) / 1000)} s)`)
     }
     Promise.all([schema().catch((e) => ({ classes: [], relationships: [], error: e.message })), actionList()]).then(([s, actions]) => {
       const prompt = first
         ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources),
-           '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), '',
-           '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 curl 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
-        : [text, resourceBlock(resources), '', '(같은 앱을 고칩니다. 바뀐 질의는 curl 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
+           '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), agents.block(), mapBlock(), keysBlock(id), '',
+           '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 og-api 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
+        : [text, resourceBlock(resources), mapBlock(), keysBlock(id), '(같은 앱을 고칩니다. 바뀐 질의는 og-api 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
+      if (turn.stopping) return finish(130, null, '') // stopped while the prompt was being made
       const child = spawnTurn()
       turn.child = child
       let buf = ''
@@ -374,7 +589,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       child.on('error', (e) => { stderr += String(e.message || e) })
       child.on('close', (code) => finish(code, [...turn.events].reverse().find((e) => e.kind === 'final'), stderr))
       child.stdin.on('error', () => {})
-      child.stdin.end(JSON.stringify({ prompt, cwd: appDir(id), session_id: meta.session_id, resume: !first }))
+      child.stdin.end(JSON.stringify({ prompt, cwd: appDir(id), session_id: meta.session_id, resume: !first, api_base: `http://127.0.0.1:${webPort}/codeapps/api` }))
       push({ kind: 'status', phase: 'started' })
     }).catch((e) => {
       if (turn.done) return
@@ -384,13 +599,26 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     return { started: true, started_at: turn.started_at }
   }
 
+  /** The person's 「멈춤」: ends the running turn (finish() records it as stopped, not failed). */
+  function stopTurn(id) {
+    const turn = running.get(id)
+    if (!turn || turn.done) throw Object.assign(new Error('멈출 작업이 없습니다.'), { status: 409 })
+    if (!turn.stopping) {
+      turn.stopping = true
+      turn.push({ kind: 'status', phase: 'stopping' })
+      if (turn.child) killTree(turn.child)
+    }
+    return { stopping: true }
+  }
+
   // ── HTTP ─────────────────────────────────────────────────────────────
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)) }
-  const body = (req) => new Promise((resolve, reject) => {
+  const fromApp = (who, url, method) => who === 'app' && !appRoute(method, url.pathname)
+  const body = (req, max = 1 << 20) => new Promise((resolve, reject) => {
     let s = ''
     req.on('data', (d) => {
       s += d
-      if (s.length > 1 << 20) { s = ''; req.destroy(); reject(Object.assign(new Error('요청 본문이 너무 큽니다.'), { status: 413 })) }
+      if (s.length > max) { s = ''; req.destroy(); reject(Object.assign(new Error('요청 본문이 너무 큽니다.'), { status: 413 })) }
     })
     req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}) } catch { resolve({}) } })
   })
@@ -402,7 +630,13 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     if (!turn) {
       // nothing in memory (the app was restarted): replay the last stored turn
       const last = readMeta(id).turns.slice(-1)[0]
-      if (last) { send({ kind: 'user', text: last.text, resources: last.resources }); for (const e of last.events || []) send(e) }
+      // the stored events start with the request unless the 400-event slice cut it — send it once either way
+      if (last) {
+        const evs = last.events || []
+        const request = evs[0] && evs[0].kind === 'user' ? evs[0] : { kind: 'user', text: last.text, resources: last.resources }
+        send(request)
+        for (const e of evs) if (e !== request) send(e)
+      }
       send({ kind: 'done', ok: last ? last.ok : true, replay: true })
       return res.end()
     }
@@ -417,6 +651,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
   async function handle(req, res, u) {
     const url = new URL(u, 'http://x')
     const parts = url.pathname.split('/').filter(Boolean) // ['apps', id, 'turns'] …
+    const who = callerOf(req)
+    // a sandboxed app reaches its routes cross-origin (CORS); the rest of /codeapps/api is not for it
+    if (who === 'app') for (const [k, v] of Object.entries(APP_CORS)) res.setHeader(k, v)
+    if (req.method === 'OPTIONS') { res.writeHead(204, appRoute('POST', url.pathname) || appRoute('GET', url.pathname) ? APP_CORS : {}); return res.end() }
+    if (fromApp(who, url, req.method)) return json(res, 403, { error: '앱에서는 쓸 수 없는 경로입니다.', code: 'app_forbidden' })
     try {
       if (url.pathname === '/query' && req.method === 'POST') {
         const { cypher, params } = await body(req)
@@ -430,7 +669,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         try { return json(res, 200, await fetchClass(b)) } catch (e) { return json(res, e.status || 400, { error: String(e.message || e).slice(0, 600) }) }
       }
       if (url.pathname === '/schema') return json(res, 200, await schema())
-      if (url.pathname.startsWith('/act/')) return act(req, res, url)
+      if (url.pathname.startsWith('/act/')) return act(req, res, url, who)
+      if (await agents.handle(req, res, url, { json, body, who })) return
       if (parts[0] !== 'apps') return json(res, 404, { error: 'not found' })
       if (parts.length === 1) {
         if (req.method === 'POST') {
@@ -440,7 +680,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         const list = fs.readdirSync(dir).filter(validId).map((id) => {
           const m = readMeta(id)
           const t = running.get(id)
-          return { id, name: m.name, updated_at: m.updated_at, turns: m.turns.length, running: !!(t && !t.done), ok: m.turns.length ? m.turns[m.turns.length - 1].ok : null }
+          const last = m.turns[m.turns.length - 1]
+          return { id, name: m.name, updated_at: m.updated_at, turns: m.turns.length, running: !!(t && !t.done), ok: last ? last.ok : null, stopped: !!(last && last.stopped) }
         }).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
         return json(res, 200, { apps: list })
       }
@@ -448,21 +689,44 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       if (!validId(id)) return json(res, 404, { error: '그 앱이 없습니다.' })
       if (parts.length === 2) {
         if (req.method === 'DELETE') {
-          const t = running.get(id); if (t && t.child && !t.done) t.child.kill()
+          const t = running.get(id); if (t && !t.done) { t.stopping = true; killTree(t.child) }
           running.delete(id)
           fs.rmSync(appDir(id), { recursive: true, force: true })
           return json(res, 200, { deleted: true })
         }
         const m = readMeta(id)
         const t = running.get(id)
-        return json(res, 200, { ...m, turns: m.turns.map((x) => ({ text: x.text, resources: x.resources, ok: x.ok, report: x.report, started_at: x.started_at, finished_at: x.finished_at })),
+        return json(res, 200, { ...m, key_needs: keyNeeds(id), turns: m.turns.map((x) => ({ text: x.text, resources: x.resources, ok: x.ok, stopped: !!x.stopped, report: x.report, started_at: x.started_at, finished_at: x.finished_at })),
                                 running: !!(t && !t.done), running_since: t && !t.done ? t.started_at : null, files: files(id), url: `/apps/${id}/` })
+      }
+      if (parts[2] === 'keys' && req.method === 'PUT') {
+        if (who !== 'person') return json(res, 403, { error: '키는 Studio 화면에서 사람이 넣습니다.' })
+        const b = await body(req)
+        const keys = {}
+        for (const [k, v] of Object.entries(b && typeof b.keys === 'object' && b.keys ? b.keys : {})) {
+          const val = String(v ?? '').trim()
+          if (!val) continue
+          if (!KEY_NAME.test(k)) return json(res, 400, { error: `키 이름이 올바르지 않습니다: ${k}` })
+          if (!KEY_VALUE.test(val)) return json(res, 400, { error: `${k} 에 쓸 수 없는 글자가 있습니다(영문·숫자·. _ ~ + / = : - 만, 500자 이하).` })
+          keys[k] = val
+        }
+        const m = readMeta(id)
+        if (Object.keys(keys).length) m.app_keys = keys
+        else delete m.app_keys
+        writeMeta(id, m)
+        writeKeysFile(id, m)
+        return json(res, 200, { app_keys: keys, key_needs: keyNeeds(id) })
+      }
+      if (parts[2] === 'stop' && req.method === 'POST') {
+        if (who !== 'person') return json(res, 403, { error: '멈춤은 Studio 화면에서 사람이 합니다.' })
+        return json(res, 200, stopTurn(id))
       }
       if (parts[2] === 'turns' && req.method === 'POST') {
         const b = await body(req)
         if (!b.text || !String(b.text).trim()) return json(res, 400, { error: '무엇을 만들지 적어 주세요.' })
         return json(res, 200, await startTurn(id, { text: String(b.text), resources: b.resources || [] }))
       }
+      if (parts[2] === 'launch') return json(res, 200, { url: `/apps/${id}/` })
       if (parts[2] === 'events') return events(req, res, id, Number(url.searchParams.get('from') || 0))
       if (parts[2] === 'file') {
         const rel = url.searchParams.get('path') || ''
@@ -481,6 +745,10 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     const p = decodeURIComponent(new URL(u, 'http://x').pathname)
     const m = /^\/([^/]+)(\/.*)?$/.exec(p)
     if (!m) { res.writeHead(404); return res.end() }
+    if (m[1] === '_approve') {
+      res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store', 'content-security-policy': APPROVE_CSP, 'x-frame-options': 'DENY' })
+      return res.end(lang.inject(APPROVE_PAGE))
+    }
     let root
     if (m[1] === '_runtime') root = runtimeDir
     else if (validId(m[1])) root = appDir(m[1])
@@ -491,7 +759,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     if (!file.startsWith(root + path.sep) || HIDDEN.has(path.basename(file)) || path.basename(file).startsWith('.') || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('없는 파일입니다.')
     }
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': m[1] === '_runtime' ? 'max-age=3600' : 'no-store' })
+    const runtime = m[1] === '_runtime'
+    // modules load in CORS mode from the app's opaque origin, hence ACAO; the SDK revalidates (it changes with Studio)
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'access-control-allow-origin': '*',
+      'cache-control': runtime ? (/^\/og[\w-]*\.(js|css)$/.test(rel) ? 'no-cache' : 'max-age=3600') : 'no-store',
+      ...(runtime ? {} : { 'content-security-policy': appCsp(mapHosts()), 'x-content-type-options': 'nosniff' }) })
     // English mode: the SDK's dialogs and any Korean the app shows go through the translator
     if (path.extname(file) === '.html' && lang.lang === 'en') return res.end(lang.inject(fs.readFileSync(file, 'utf8')))
     fs.createReadStream(file).pipe(res)
@@ -506,9 +778,9 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     } finally { fs.closeSync(fd) }
   }
 
-  function stopAll() { for (const t of running.values()) if (t.child && !t.done) t.child.kill() }
+  function stopAll() { for (const t of running.values()) if (!t.done) { t.stopping = true; killTree(t.child) } }
 
   return { handle, serve, stopAll, schema, isWrite }
 }
 
-module.exports = { createCodeApps, isWrite }
+module.exports = { createCodeApps, isWrite, callerOf, appRoute, APP_CSP, appCsp, parseMapHosts, DEFAULT_MAP_HOSTS }

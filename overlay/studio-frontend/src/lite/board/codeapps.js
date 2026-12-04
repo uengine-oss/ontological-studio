@@ -26,8 +26,64 @@ export const createApp = (name, text, resources) =>
 // 서버는 턴을 등록하자마자 답한다 — 이 시간 안에 답이 없으면 보내졌는지 앱 상태로 확인한다
 export const startTurn = (id, text, resources) =>
   call(`/apps/${encodeURIComponent(id)}/turns`, { method: 'POST', body: JSON.stringify({ text, resources }), timeout: 15000 })
+/** 진행 중인 턴을 멈춘다 — 에이전트(CLI)와 그것이 띄운 것까지. 파일은 멈춘 때 그대로 */
+export const stopTurn = (id) => call(`/apps/${encodeURIComponent(id)}/stop`, { method: 'POST', timeout: 15000 })
 export const deleteApp = (id) => call(`/apps/${encodeURIComponent(id)}`, { method: 'DELETE' })
 export const readFile = (id, path) => call(`/apps/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`)
+// 앱을 여는 주소 — 데스크톱 /apps/<id>/, 서버 모드 /apps/c/<열쇠>/ (샌드박스 앱은 쿠키가 없어 열쇠로 인증한다)
+export const saveKeys = (id, keys) => call(`/apps/${encodeURIComponent(id)}/keys`, { method: 'PUT', body: JSON.stringify({ keys }) })
+export const launchApp = (id) => call(`/apps/${encodeURIComponent(id)}/launch`).then((b) => b.url)
+/**
+ * Agent 를 한 번 부른다 — 앱의 og.agent(…, { onEvent }) 와 같은 길(AG-UI 이벤트 스트림, src/main/codeapp-agent-run.js).
+ * onEvent(e) 로 답·도구·대기를 받고, 끝나면 { text, tools, plans, session }. signal 로 멈추면 Agent 도 멈춘다.
+ */
+export async function runAgent(agent, input, { onEvent = () => {}, signal } = {}) {
+  let res
+  try {
+    res = await fetch(`${API}/agent`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream' }, body: JSON.stringify({ agent, input }), signal })
+  } catch (e) {
+    throw Object.assign(new Error(e.name === 'AbortError' ? '멈췄습니다.' : '서버에 닿지 못했습니다.'), { network: true })
+  }
+  if (!/text\/event-stream/.test(res.headers.get('content-type') || '')) {
+    let body = {}
+    try { body = await res.json() } catch { /* 본문 없음 */ }
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    return body
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buf = ''; let result = null
+  const take = (block) => {
+    const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n')
+    if (!data) return
+    const e = JSON.parse(data)
+    if (e.type === 'RUN_ERROR') throw new Error(e.message)
+    if (e.type === 'RUN_FINISHED') result = e.result
+    onEvent(e)
+  }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += value.replace(/\r\n/g, '\n')
+      let i
+      while ((i = buf.indexOf('\n\n')) >= 0) { take(buf.slice(0, i)); buf = buf.slice(i + 2) }
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('멈췄습니다.')
+    throw e
+  }
+  if (buf.trim()) take(buf)
+  if (!result) throw new Error('답이 중간에 끊겼습니다.')
+  return result
+}
+/** Agent 사용 이력 — 내 것, all 이면 모두(관리자·데스크톱) → { items, total, me } */
+export const agentRuns = ({ all = false, agent = '', offset = 0 } = {}) =>
+  call(`/agent-runs?limit=50&offset=${offset}${all ? '&all=1' : ''}${agent ? `&agent=${encodeURIComponent(agent)}` : ''}`)
+
+// 코드 앱 Agent 정의 (src/main/codeapp-agents.js) — 실행은 이 프로젝트의 에이전트(Studio)·보는 사람의 이름(Platform)
+export const listAgentDefs = () => call('/agent-defs')
+export const saveAgent = (id, def) => call(`/agent-defs/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(def) })
+export const deleteAgent = (id) => call(`/agent-defs/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
 /**
  * 진행 중인(없으면 마지막) 턴의 이벤트를 받는다. 돌려주는 함수로 끊는다.

@@ -15,6 +15,7 @@
     "notices": "python3 scripts/third-party-notices.py",
     "pack": "python3 scripts/third-party-notices.py && electron-builder --dir --config electron-builder.yml",
     "dist": "python3 scripts/third-party-notices.py && electron-builder --config electron-builder.yml",
+    "test": "node --test 'test/*.test.js'",
     "e2e": "node scripts/e2e.js",
     "measure": "bash scripts/measure.sh",
     "icon": "env -u ELECTRON_RUN_AS_NODE electron scripts/make-icon.js"

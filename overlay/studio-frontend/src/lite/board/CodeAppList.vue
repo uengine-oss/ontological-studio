@@ -1,7 +1,8 @@
 <script setup>
-/** 갤러리의 코드 앱 목록. 누르면 코드 앱 화면(대화 · 미리보기 · 파일)으로 간다. */
+/** 갤러리의 코드 앱 목록. 누르면 코드 앱 화면(대화 · 미리보기 · 파일)으로 간다. 아래에 앱들이 함께 쓰는 Agent 목록. */
 import { onMounted, ref, watch } from 'vue'
 import { deleteApp, listApps } from './codeapps.js'
+import AgentList from './AgentList.vue'
 
 const props = defineProps({ refresh: { type: Number, default: 0 } })
 const emit = defineEmits(['open'])
@@ -28,6 +29,7 @@ watch(() => props.refresh, load)
 </script>
 
 <template>
+  <div>
   <section v-if="apps.length" class="cl" data-testid="codeapp-list">
     <h4 class="cl-head">코드 앱 <span>{{ apps.length }}</span></h4>
     <ul class="cl-list">
@@ -36,7 +38,7 @@ watch(() => props.refresh, load)
           <span class="cl-name">{{ a.name }}</span>
           <span class="cl-meta">
             <b class="cl-badge">코드</b>
-            {{ a.running ? '에이전트 작업 중' : (a.ok === false ? '마지막 작업 실패' : `수정 ${a.turns}회`) }} · {{ when(a.updated_at) }}
+            {{ a.running ? '에이전트 작업 중' : (a.stopped ? '마지막 작업 멈춤' : a.ok === false ? '마지막 작업 실패' : `수정 ${a.turns}회`) }} · {{ when(a.updated_at) }}
           </span>
         </div>
         <button class="cl-del" title="삭제" @click.stop="pending = a">×</button>
@@ -52,6 +54,8 @@ watch(() => props.refresh, load)
       </div>
     </div>
   </section>
+  <AgentList />
+  </div>
 </template>
 
 <style scoped>

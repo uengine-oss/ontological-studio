@@ -13,7 +13,7 @@ const UD = process.env.I18N_USER_DATA
 if (!UD) throw new Error('I18N_USER_DATA must point at a (new) data folder')
 const dev = process.argv.includes('--dev')
 const APP = path.join(ROOT, 'dist', process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Ontological Studio.app', 'Contents', 'MacOS', 'Ontological Studio')
-const CARDS = ['Build Ontology', 'Ask & Act', 'Data Sources', 'Ontological Portal', 'Ontology Apps', 'Quality Review', 'Systems']
+const CARDS = ['Build Ontology', 'Ask & Act', 'Data Sources', 'Ontological Portal', 'App Builder', 'Quality Review', 'Systems']
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const HANGUL = /[가-힣]/
 

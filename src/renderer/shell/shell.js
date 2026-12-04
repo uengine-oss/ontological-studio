@@ -42,7 +42,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 const $ = (id) => document.getElementById(id)
 
 const C = { teal: '#18b6a0', blue: '#4c8bf5', amber: '#e0a33e', violet: '#8d8ff5', pink: '#e06c9f', green: '#3fbf86', slate: '#93a1b3' }
-const VIEW_LABEL = { build: '온톨로지 구축', act: '질의·액션', board: '대시보드', quality: '품질 검수', datasources: '데이터소스', systems: '시스템 등록', browser: 'Ontological Portal' }
+const VIEW_LABEL = { build: '온톨로지 구축', act: '질의·액션', board: '앱 빌더', quality: '품질 검수', datasources: '데이터소스', systems: '시스템 등록', browser: 'Ontological Portal' }
 const LABEL_VIEW = Object.fromEntries(Object.entries(VIEW_LABEL).map(([k, v]) => [v, k]))
 
 const CARDS = [
@@ -50,7 +50,7 @@ const CARDS = [
   { title: '질의·액션', desc: '온톨로지에 묻고, 지시하면 액션을 계획·실행합니다.', icon: 'act', c: 'blue', target: { kind: 'studio', view: 'act' }, llm: true },
   { title: '데이터소스', desc: '원천 DB 를 연결하고 가상 노드로 노출합니다.', icon: 'datasources', c: 'amber', target: { kind: 'studio', view: 'datasources' } },
   { title: 'Ontological Portal', desc: 'Cypher 콘솔 · 스키마 지도 · 시점 조회.', icon: 'browser', c: 'green', target: { kind: 'portal' } },
-  { title: '온톨로지 앱', desc: '대시보드나 코드 앱을 말로 만듭니다.', icon: 'board', c: 'violet', target: { kind: 'studio', view: 'board' } },
+  { title: '앱 빌더', desc: '대시보드나 코드 앱을 말로 만듭니다.', icon: 'board', c: 'violet', target: { kind: 'studio', view: 'board' } },
   { title: '품질 검수', desc: '구축이 남긴, 사람이 판단할 것.', icon: 'quality', c: 'pink', target: { kind: 'studio', view: 'quality' } },
   { title: '시스템 등록', desc: '키네틱 액션이 부를 서비스.', icon: 'systems', c: 'slate', target: { kind: 'studio', view: 'systems' }, kinetic: true },
   { title: '설정', desc: 'studio.env — 에이전트 · LLM 키.', icon: 'gear', c: 'slate', action: 'settings' },
@@ -73,7 +73,11 @@ let query = ''
 function openTarget(target) {
   if (S) return S.openTab(target)
   if (target.kind === 'portal') return getJSON('/app/portal-info').then((i) => i && window.open(i.url, '_blank'))
-  if (target.kind === 'app') return void (location.href = `/apps/${encodeURIComponent(target.app)}/`)
+  // a code app runs sandboxed (no cookies) — the server gives the address to open it at (server mode: a signed key)
+  if (target.kind === 'app') {
+    return getJSON(`/codeapps/api/apps/${encodeURIComponent(target.app)}/launch`)
+      .then((l) => { location.href = `${(l && l.url) || `/apps/${encodeURIComponent(target.app)}/`}?theme=${document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'}` })
+  }
   const q = new URLSearchParams()
   for (const k of ['view', 'session', 'ds']) if (target[k]) q.set(k, target[k])
   location.href = `/?${q}`

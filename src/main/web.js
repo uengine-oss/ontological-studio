@@ -7,6 +7,7 @@ const http = require('http')
 const fs = require('fs')
 const path = require('path')
 const lang = require('./lang')
+const { appRoute } = require('./codeapps')
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.webm': 'video/webm', '.map': 'application/json' }
 
@@ -73,6 +74,12 @@ function createHandler({ frontend, ports, graph, bridge, status, kineticOn, jwks
       if (!a) { res.writeHead(404); return res.end() }
       res.writeHead(200, { 'content-type': a.type, 'cache-control': 'no-cache', 'access-control-allow-origin': '*' })
       return res.end(a.body)
+    }
+    // A code app is sandboxed (codeapps.js APP_CSP) and may reach its own routes only — nothing else of this origin
+    if (codeapps && (req.headers.origin === 'null' || req.headers['sec-fetch-site'] === 'cross-site') && !u.startsWith('/apps/')
+        && !(u.startsWith('/codeapps/api/') && (req.method === 'OPTIONS' || appRoute(req.method, u.slice('/codeapps/api'.length).split('?')[0])))) {
+      res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' })
+      return res.end(JSON.stringify({ error: '앱에서는 쓸 수 없는 경로입니다.', code: 'app_forbidden' }))
     }
     if (u === '/app/status') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(status())) }
     if (u.startsWith('/fabric-bridge/')) return bridge(req, res, u.slice('/fabric-bridge'.length))

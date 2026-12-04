@@ -28,6 +28,8 @@ const [userData, projectId] = process.argv.slice(2)
 let opt = {}
 try { opt = JSON.parse(process.env.OG_WORKER || '{}') } catch {}
 delete process.env.OG_WORKER
+// server mode: the key the gateway signs the calling person with (caller-user.js) — kept out of the environment
+if (opt.userKey) require('../main/caller-user').setKey(opt.userKey)
 // Electron's binary runs this file as Node; the services started here get the environment the app's own get
 if (process.versions.electron) delete process.env.ELECTRON_RUN_AS_NODE
 if (opt.lang) {
