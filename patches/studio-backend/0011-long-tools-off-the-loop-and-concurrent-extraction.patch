@@ -1,0 +1,413 @@
+Long-running tools: sync bridge tools run off the event loop with progress notifications; extraction calls the model concurrently
+
+FastMCP calls a sync tool function directly on the event loop, so one slow tool froze the whole backend
+(other tool calls, REST, reading the agent's output). Building an ontology from statutes, extract_triples
+took 772 s for a 2-chunk excerpt (2 chunks x 3 samples, one CLI agent turn each, in sequence); meanwhile
+quality_report and graph_stats timed out, and Claude Code dropped the call after 300 s
+("sent no response or progress for 300s; aborting") while the extraction kept running behind it.
+
+- agent_bridge_mcp/server.py: every sync tool runs in a worker thread (tool name, description and argument
+  schema unchanged) and sends an MCP progress notification every AGENT_BRIDGE_HEARTBEAT_SECONDS (20) —
+  what the tool reported through shared.progress.report(), or "실행 중". The CLI resets its idle timer on progress.
+  When the caller cancels, the tool can see it (shared.progress.cancelled()).
+- shared/progress.py (new): the channel between a tool and whoever called it (contextvar; no-op when nobody listens).
+- quality/extraction.py: the model calls (chunk x sample) run QUALITY_EXTRACT_CONCURRENCY (4) at a time; merging
+  and the pipeline stay in chunk order, so results equal the sequential run. Reports progress per chunk, stops
+  queuing calls once the caller is gone (stats: cancelled, chunks_done), and says when max_chunks cut the
+  document (stats: truncated, chunks_total, chars_processed, chars_total) instead of dropping the rest silently.
+- quality/tools.py: extract_triples tells the agent about the 50-chunk limit and what to do when truncated.
+
+Check: test/backend/long_tools_check.py (npm test).
+
+diff -ruN a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules/agent_bridge_mcp/server.py
+--- a/backend/src/modules/agent_bridge_mcp/server.py	2026-10-27 01:33:13.759847150 +0000
++++ b/backend/src/modules/agent_bridge_mcp/server.py	2026-11-23 15:58:02.516738215 +0000
+@@ -17,6 +17,11 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
++import os
++import time
++
++from ...shared import progress
+ from ..agent_session.service import (
+     AgentMode,
+     _BRIEF_DRAFT_TOOLS,
+@@ -59,4 +64,101 @@
+     mcp = FastMCP(f"ontology-studio-agent-bridge-{mode}", streamable_http_path="/")
+     for tool in tools_for(mode):
+         mcp.add_tool(tool)
++    run_off_the_loop(mcp)
+     return mcp
++
++
++# ── 동기 도구는 작업 스레드에서, 살아 있다는 알림과 함께 (Ontological Studio 패치) ──────────
++#
++# FastMCP 는 동기 함수 도구를 **이벤트 루프 위에서 그대로** 부른다. 도구가 오래 걸리면 그동안
++# 이 백엔드 전체(다른 도구 호출·REST·에이전트 출력 읽기)가 멈춘다. 실제로 `extract_triples` 가
++# 3개 조문짜리 발췌본에 772초 걸렸고, 그동안 `quality_report`·`graph_stats` 가 시간 초과로 끝났다.
++# 게다가 Claude Code CLI 는 MCP 도구가 300초 동안 응답도 진행 알림도 없으면 호출을 버린다
++# ("sent no response or progress for 300s; aborting") — 도구는 뒤에서 계속 도는데 에이전트는
++# 결과를 받지 못한다. 그래서 동기 도구를 스레드로 옮기고, 도는 동안 진행 알림을 보낸다:
++# 도구가 `shared.progress.report()` 로 알린 내용이 있으면 그 말을, 없으면 "실행 중" 을.
++
++#: 진행 알림 간격(초). CLI 의 무응답 제한(기본 300초, 최소 30초)보다 충분히 짧아야 한다.
++HEARTBEAT_SECONDS = float(os.environ.get("AGENT_BRIDGE_HEARTBEAT_SECONDS", "") or 20)
++
++_CTX_KWARG = "_bridge_ctx"
++
++
++def _threaded(fn, own_ctx_kwarg: str | None):
++    """동기 도구 `fn` 을 스레드에서 돌리는 코루틴 함수. 인자 검증은 FastMCP 가 원래 서명으로 한다."""
++
++    async def call(**kwargs):
++        ctx = kwargs.pop(_CTX_KWARG, None)
++        if own_ctx_kwarg:
++            kwargs[own_ctx_kwarg] = ctx
++        loop = asyncio.get_running_loop()
++        wake = asyncio.Event()
++        latest: dict = {"message": None}
++
++        def on_report(done, total=None, message=None):  # 작업 스레드에서 불린다
++            latest["message"] = message or (f"{done:g}/{total:g}" if total else f"{done:g}")
++            loop.call_soon_threadsafe(wake.set)
++
++        run = progress.bind(on_report)
++        started = time.monotonic()
++        try:
++            work = asyncio.ensure_future(asyncio.to_thread(fn, **kwargs))
++        finally:
++            progress.release(run)  # 스레드는 위에서 컨텍스트를 복사해 갔다
++        work.add_done_callback(_retrieve)
++        try:
++            while True:
++                waiter = asyncio.ensure_future(wake.wait())
++                try:
++                    await asyncio.wait({work, waiter}, timeout=HEARTBEAT_SECONDS,
++                                       return_when=asyncio.FIRST_COMPLETED)
++                finally:
++                    waiter.cancel()
++                if work.done():
++                    return work.result()
++                wake.clear()
++                await _alive(ctx, time.monotonic() - started, latest["message"])
++        except asyncio.CancelledError:
++            # 부른 쪽이 떠났다. 스레드는 멈출 수 없지만 도구가 `progress.cancelled()` 를 보고 그만둘 수 있다.
++            run.cancel()
++            raise
++
++    call.__name__ = getattr(fn, "__name__", "tool")
++    call.__doc__ = fn.__doc__
++    return call
++
++
++def _retrieve(task) -> None:
++    """버려진 호출의 예외가 "never retrieved" 로 남지 않게 한다."""
++
++    if not task.cancelled():
++        task.exception()
++
++
++async def _alive(ctx, elapsed: float, message: str | None) -> None:
++    """진행 알림 하나. progress 값은 흐른 초 — MCP 규약대로 항상 늘어난다."""
++
++    if ctx is None:
++        return
++    try:
++        await ctx.report_progress(round(elapsed, 1), None, message or f"실행 중 ({int(elapsed)}초)")
++    except Exception:  # noqa: BLE001 — 알림을 못 보내도 도구는 계속 돈다
++        pass
++
++
++def run_off_the_loop(mcp) -> int:
++    """`mcp` 에 등록된 동기 도구를 스레드 실행으로 바꾼다. 바꾼 개수를 돌려준다.
++
++    함수를 감싸서 다시 등록하지 않고 등록된 `Tool` 의 실행 함수만 바꾼다 — 이름·설명·인자 스키마는
++    원래 함수에서 만들어진 그대로여야 하기 때문이다(에이전트가 보는 도구 정의가 달라지면 안 된다).
++    """
++
++    changed = 0
++    for tool in mcp._tool_manager.list_tools():
++        if tool.is_async:
++            continue
++        tool.fn = _threaded(tool.fn, tool.context_kwarg)
++        tool.is_async = True
++        tool.context_kwarg = _CTX_KWARG
++        changed += 1
++    return changed
+diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/quality/extraction.py
+--- a/backend/src/modules/quality/extraction.py	2026-11-13 06:20:16.543081424 +0000
++++ b/backend/src/modules/quality/extraction.py	2026-11-23 16:00:36.145197593 +0000
+@@ -15,9 +15,11 @@
+ import os
+ import re
+ from collections.abc import Callable
++from concurrent.futures import Future, ThreadPoolExecutor, wait
+ from dataclasses import dataclass
+ from typing import Any
+ 
++from ...shared import progress
+ from ...shared.kernel.settings import get_settings
+ from . import codes, confidence, pipeline, store
+ from .policy import QualityPolicy
+@@ -30,6 +32,19 @@
+ HEADER_CHARS = int(os.environ.get("QUALITY_HEADER_CHARS", "400"))
+ 
+ 
++def extract_workers() -> int:
++    """동시에 띄우는 모델 호출 수 (`QUALITY_EXTRACT_CONCURRENCY`, 기본 4, 1~16).
++
++    호출 하나가 CLI 에이전트 한 턴(1~2분)이라, 차례로 부르면 청크 2개 × 표본 3회에 10분이 넘는다.
++    """
++
++    try:
++        n = int(os.environ.get("QUALITY_EXTRACT_CONCURRENCY", "") or 4)
++    except ValueError:
++        n = 4
++    return max(1, min(16, n))
++
++
+ @dataclass
+ class Chunk:
+     chunk_id: str
+@@ -330,17 +345,47 @@
+     return f"{s.get('name')} ({s.get('class')})"
+ 
+ 
+-def extract_chunk(chunk: Chunk, *, schema: dict, feedback: list[dict], skill_body: str,
+-                  samples: int, llm: LLM, doc: str, header: str = "") -> tuple[list[dict], list[str]]:
+-    """청크 하나를 M 번 추출해 합친다. (후보 목록, 파싱 오류 목록)."""
++def draw_samples(chunk: Chunk, *, schema: dict, feedback: list[dict], skill_body: str,
++                 samples: int, llm: LLM, header: str = "",
++                 pool: ThreadPoolExecutor | None = None) -> list[Future]:
++    """청크 하나의 모델 호출 M 개를 건다. `pool` 이 있으면 거기에 맡기고(동시 실행), 없으면 그 자리에서 부른다."""
+ 
+     user = build_values(schema, feedback, chunk, header)
+     want_lp = logprobs_enabled()
++    draws: list[Future] = []
++    for _ in range(max(1, samples)):
++        if pool is not None:
++            draws.append(pool.submit(llm, skill_body, user, want_lp))
++            continue
++        done: Future = Future()
++        try:
++            done.set_result(llm(skill_body, user, want_lp))
++        except Exception as exc:  # noqa: BLE001
++            done.set_exception(exc)
++        draws.append(done)
++    return draws
++
++
++def extract_chunk(chunk: Chunk, *, schema: dict, feedback: list[dict], skill_body: str,
++                  samples: int, llm: LLM, doc: str, header: str = "",
++                  draws: list[Future] | None = None) -> tuple[list[dict], list[str]]:
++    """청크 하나를 M 번 추출해 합친다. (후보 목록, 파싱 오류 목록).
++
++    `draws` 는 미리 걸어 둔 모델 호출(`draw_samples`)이다 — 없으면 여기서 차례로 부른다.
++    합치는 순서는 호출을 건 순서라, 동시에 돌려도 결과는 차례로 부른 것과 같다.
++    """
++
++    if draws is None:
++        draws = draw_samples(chunk, schema=schema, feedback=feedback, skill_body=skill_body,
++                             samples=samples, llm=llm, header=header)
+     agg: dict[str, dict] = {}
+     errors: list[str] = []
+-    for _ in range(max(1, samples)):
++    for draw in draws:
++        if draw.cancelled():
++            errors.append("LLM 호출 실패: 취소됨")
++            continue
+         try:
+-            completion = llm(skill_body, user, want_lp)
++            completion = draw.result()
+         except Exception as exc:  # noqa: BLE001 — 한 샘플 실패는 빈도를 낮출 뿐이다
+             errors.append(f"LLM 호출 실패: {str(exc)[:200]}")
+             continue
+@@ -444,8 +489,15 @@
+                    samples: int | None = None, llm: LLM | None = None,
+                    embed: Callable[[list[str]], list[list[float]]] | None = None,
+                    deps: pipeline.Deps | None = None, max_chunks: int = 200,
+-                   on_progress: Callable[[int, int], None] | None = None) -> dict:
+-    """문서 텍스트 → 청크 → 후보 → 게이트·점수 → 분기. 실행 통계를 돌려준다."""
++                   on_progress: Callable[[int, int], None] | None = None,
++                   workers: int | None = None) -> dict:
++    """문서 텍스트 → 청크 → 후보 → 게이트·점수 → 분기. 실행 통계를 돌려준다.
++
++    모델 호출(청크 × 표본)은 `workers` 개씩 동시에 돈다(기본 `extract_workers()`). 후보를 합치고
++    그래프·검수 큐에 넣는 일은 청크 순서대로 이 스레드에서 한다 — 결과는 차례로 돌린 것과 같다.
++    문서가 `max_chunks` 보다 길면 앞부분만 처리하고 통계에 `truncated`·`chunks_total` 로 알린다.
++    부른 쪽이 떠나면(`shared.progress.cancelled()`) 남은 호출을 걸지 않고 `cancelled` 로 끝낸다.
++    """
+ 
+     from ..agent_session import session_store
+     from ..ontology.embedding import embed_texts
+@@ -460,16 +512,60 @@
+     feedback = store.recent_feedback(schema_id, limit=8)
+     skill_body = _skill_body()
+ 
+-    chunks = chunk_text(text, doc)[:max_chunks]
++    all_chunks = chunk_text(text, doc)
++    chunks = all_chunks[:max_chunks]
+     # 문서 머리말(제목·상품명) — "본 증권" 같은 지시어를 정식 이름으로 풀 단서다. 값이지 지시문이 아니다.
+     header = f"문서: {doc}\n" + re.sub(r"[ \t]{2,}", " ", text[:HEADER_CHARS]).strip()
+     run_id = store.start_run(schema_id, "llm_extract", doc, policy, actor or pipeline.AUTO_ACTOR)
+     totals = {"chunks": len(chunks), "samples": m, "total": 0, "auto_ingested": 0, "pending": 0,
+               "dlq": 0, "preserved": 0, "write_failed": 0, "parse_errors": 0, "by_reason": {}}
++    if len(all_chunks) > len(chunks):
++        totals["truncated"] = True
++        totals["chunks_total"] = len(all_chunks)
++        totals["chars_processed"] = chunks[-1].end if chunks else 0
++        totals["chars_total"] = len(text)
++    n_workers = max(1, workers if workers is not None else extract_workers())
++    pool = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="extract") if n_workers > 1 else None
++    ahead: dict[int, list[Future]] = {}
++    try:
++        if pool is not None:
++            # 전부 미리 건다 — 풀이 n_workers 개씩 차례로 꺼내 돌린다. 청크 경계에서 쉬는 호출이 없다.
++            for index, chunk in enumerate(chunks):
++                ahead[index] = draw_samples(chunk, schema=schema, feedback=feedback,
++                                            skill_body=skill_body, samples=m, llm=llm,
++                                            header=header, pool=pool)
++        done = _run_chunks(schema_id, chunks, ahead, totals, run_id=run_id, schema=schema,
++                           feedback=feedback, skill_body=skill_body, samples=m, llm=llm, doc=doc,
++                           header=header, embed=embed, policy=policy, deps=deps,
++                           on_progress=on_progress)
++    finally:
++        if pool is not None:
++            pool.shutdown(wait=False, cancel_futures=True)
++    if done < len(chunks):
++        totals["cancelled"] = True
++        totals["chunks_done"] = done
++    store.finish_run(run_id, totals)
++    return {"run_id": run_id, **totals}
++
++
++def _run_chunks(schema_id: str, chunks: list[Chunk], ahead: dict[int, list[Future]], totals: dict,
++                *, run_id: str, schema: dict, feedback: list[dict], skill_body: str, samples: int,
++                llm: LLM, doc: str, header: str, embed, policy: QualityPolicy,
++                deps: pipeline.Deps | None, on_progress) -> int:
++    """청크를 순서대로 합쳐 파이프라인에 넣는다. 끝낸 청크 수를 돌려준다(취소되면 그보다 적다)."""
++
++    m = samples
+     for index, chunk in enumerate(chunks):
++        if progress.cancelled():
++            return index
++        draws = ahead.get(index)
++        if draws is not None:
++            while wait(draws, timeout=2).not_done:
++                if progress.cancelled():
++                    return index
+         candidates, errors = extract_chunk(chunk, schema=schema, feedback=feedback,
+                                            skill_body=skill_body, samples=m, llm=llm, doc=doc,
+-                                           header=header)
++                                           header=header, draws=draws)
+         if errors and not candidates and len(errors) >= m:
+             call_failed = all(e.startswith("LLM 호출 실패") for e in errors)
+             store.add_dlq(schema_id, stage="extract",
+@@ -488,5 +584,5 @@
+             totals["by_reason"][code] = totals["by_reason"].get(code, 0) + n
+         if on_progress:
+             on_progress(index + 1, len(chunks))
+-    store.finish_run(run_id, totals)
+-    return {"run_id": run_id, **totals}
++        progress.report(index + 1, len(chunks), f"추출 중 — 청크 {index + 1}/{len(chunks)}")
++    return len(chunks)
+diff -ruN a/backend/src/modules/quality/tools.py b/backend/src/modules/quality/tools.py
+--- a/backend/src/modules/quality/tools.py	2026-10-27 01:33:13.767741225 +0000
++++ b/backend/src/modules/quality/tools.py	2026-11-23 15:58:39.508858289 +0000
+@@ -16,7 +16,8 @@
+ def extract_triples(source: str, schema_name: str, samples: int = 0) -> str:
+     """문서 텍스트(또는 /workspace/ 아래 파일 경로)에서 스키마 제약을 지키는 엔터티·관계·속성 후보를
+     LLM 으로 추출한다. 결과는 바로 그래프에 쓰이지 않는다: 신뢰도 S_c ≥ 0.85 는 자동 적재,
+-    0.60~0.85 는 사람 검수 큐, 그 미만이나 스키마 위반은 DLQ 로 간다. 실행 통계를 돌려준다."""
++    0.60~0.85 는 사람 검수 큐, 그 미만이나 스키마 위반은 DLQ 로 간다. 실행 통계를 돌려준다.
++    한 번에 앞에서부터 50청크(약 9만 자)까지만 처리한다 — 통계에 truncated 가 있으면 문서를 나눠 다시 부른다."""
+ 
+     from . import extraction
+ 
+@@ -40,6 +41,9 @@
+                                           samples=samples or None, max_chunks=50)
+         stats["note"] = ("검수 대기(pending)와 DLQ 항목은 사용자가 품질 화면에서 판단합니다. "
+                          "대신 승인하거나 재처리하지 마세요.")
++        if stats.get("truncated"):
++            stats["note"] += (f" 문서가 길어 {stats['chunks_total']}청크 가운데 앞 {stats['chunks']}청크"
++                              f"({stats['chars_processed']}자)만 처리했습니다 — 나머지는 파일을 나눠 다시 부르세요.")
+         return json.dumps(stats, ensure_ascii=False, default=str)
+     except Exception as exc:  # noqa: BLE001
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+diff -ruN a/backend/src/shared/progress.py b/backend/src/shared/progress.py
+--- a/backend/src/shared/progress.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/shared/progress.py	2026-11-23 15:57:42.371876431 +0000
+@@ -0,0 +1,71 @@
++"""오래 걸리는 도구가 진행 상황을 알리고, 부른 쪽이 그만두었는지 묻는 통로 (Ontological Studio 패치).
++
++도구(`quality.tools.extract_triples` 등)는 누가 자기를 불렀는지 모른다 — MCP 브리지일 수도,
++내장 에이전트일 수도, 시험일 수도 있다. 그래서 도구는 `report()` 만 부르고, 듣는 쪽이 있으면
++(agent-bridge 가 `bind()` 로 건다) 그리로 전해진다. 듣는 쪽이 없으면 아무 일도 없다.
++
++`contextvars` 를 쓴다: `asyncio.to_thread` 가 호출 시점의 컨텍스트를 작업 스레드로 복사하므로
++브리지가 건 통로가 그 도구 호출에만 보인다(동시에 도는 다른 도구 호출과 섞이지 않는다).
++"""
++
++from __future__ import annotations
++
++import threading
++from collections.abc import Callable
++from contextvars import ContextVar, Token
++from dataclasses import dataclass, field
++
++Reporter = Callable[[float, float | None, str | None], None]
++
++
++@dataclass
++class Run:
++    """도구 호출 하나의 통로."""
++
++    on_report: Reporter
++    gone: threading.Event = field(default_factory=threading.Event)
++    token: Token | None = None
++
++    def cancel(self) -> None:
++        """부른 쪽이 기다리기를 그만두었다 — 도구가 `cancelled()` 로 알아챈다."""
++
++        self.gone.set()
++
++
++_current: ContextVar[Run | None] = ContextVar("tool_progress", default=None)
++
++
++def bind(on_report: Reporter) -> Run:
++    """지금 컨텍스트에 통로를 건다. 끝나면 `release()`."""
++
++    run = Run(on_report)
++    run.token = _current.set(run)
++    return run
++
++
++def release(run: Run) -> None:
++    if run.token is not None:
++        try:
++            _current.reset(run.token)
++        except ValueError:  # 다른 컨텍스트에서 풀려고 했다 — 그 컨텍스트는 어차피 버려진다
++            pass
++        run.token = None
++
++
++def report(done: float, total: float | None = None, message: str | None = None) -> None:
++    """진행 상황을 알린다. 알림이 실패해도 도구의 일은 계속된다."""
++
++    run = _current.get()
++    if run is None:
++        return
++    try:
++        run.on_report(done, total, message)
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def cancelled() -> bool:
++    """부른 쪽이 이 호출을 버렸는가 — 긴 반복문이 다음 단계를 시작하기 전에 묻는다."""
++
++    run = _current.get()
++    return bool(run and run.gone.is_set())

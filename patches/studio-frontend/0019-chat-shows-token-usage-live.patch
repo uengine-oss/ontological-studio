@@ -1,0 +1,90 @@
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
+@@ -1745,6 +1745,21 @@
+       scrollBottom()
+     })
+ 
++    // Token use, live: this reply (turn) and the whole conversation so far (session).
++    // Kept on the reply, so it stays with the transcript after the page is reloaded.
++    on('usage', (event) => {
++      const data = JSON.parse(event.data)
++      const aiMsg = getAiMsg()
++      aiMsg.usage = {
++        turn: data.turn || null,
++        session: data.session || null,
++        calls: data.calls || 0,
++        costUsd: typeof data.cost_usd === 'number' ? data.cost_usd : (aiMsg.usage?.costUsd ?? null),
++        model: data.model || aiMsg.usage?.model || '',
++        final: !!data.final,
++      }
++    })
++
+     // The agent is asking the user to decide before it goes further.
+     on('ask_user', (event) => {
+       const data = JSON.parse(event.data)
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -171,6 +171,21 @@
+               </button>
+             </div>
+ 
++            <!-- 토큰 사용량 — 응답이 오는 동안 실시간으로 늘어난다 (Claude Code 에이전트). -->
++            <div
++              v-if="msg.usage?.turn"
++              class="msg-usage"
++              :class="{ live: !msg.usage.final && isStreaming && index === messages.length - 1 }"
++              :title="usageTitle(msg.usage)"
++            >
++              <span class="msg-usage-dot"></span>
++              <span>이 응답 <strong>{{ fmtTokens(usageTotal(msg.usage.turn)) }}</strong> 토큰</span>
++              <span>입력 {{ fmtTokens(msg.usage.turn.input_tokens + msg.usage.turn.cache_creation_input_tokens) }}</span>
++              <span>캐시 {{ fmtTokens(msg.usage.turn.cache_read_input_tokens) }}</span>
++              <span>출력 {{ fmtTokens(msg.usage.turn.output_tokens) }}</span>
++              <span v-if="msg.usage.session" class="msg-usage-session">세션 누적 <strong>{{ fmtTokens(usageTotal(msg.usage.session)) }}</strong><template v-if="msg.usage.costUsd != null"> · ${{ msg.usage.costUsd.toFixed(3) }}</template></span>
++            </div>
++
+             <!-- The agent stopped to ask. Answering feeds the same running
+                  turn, so it continues rather than starting over. -->
+             <div v-if="msg.askUser" class="ask-user">
+@@ -514,6 +529,30 @@
+   return ''
+ }
+ 
++// 토큰 수 표시: 1,234 → 1.2K, 3,400,000 → 3.4M
++function fmtTokens(n) {
++  n = Number(n) || 0
++  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`
++  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}K`
++  return String(n)
++}
++
++function usageTotal(u) {
++  if (!u) return 0
++  return (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0)
++}
++
++function usageTitle(usage) {
++  const t = usage.turn || {}
++  const s = usage.session || {}
++  const row = (u) => `입력 ${(u.input_tokens || 0).toLocaleString()} · 캐시 생성 ${(u.cache_creation_input_tokens || 0).toLocaleString()} · 캐시 읽기 ${(u.cache_read_input_tokens || 0).toLocaleString()} · 출력 ${(u.output_tokens || 0).toLocaleString()}`
++  return [
++    `이 응답 (${usage.calls || 0}회 호출${usage.model ? ', ' + usage.model : ''}): ${row(t)}`,
++    `세션 누적: ${row(s)}`,
++    usage.costUsd != null ? `세션 누적 비용(Claude Code 추정, API 단가 기준): $${usage.costUsd.toFixed(4)}` : '',
++  ].filter(Boolean).join('\n')
++}
++
+ function getTextContent(msg) {
+   return msg.steps
+     .filter((s) => s.type === 'token')
+@@ -765,4 +804,10 @@
+ .build-commands-note { font-size: 0.7rem; color: var(--text-muted); }
+ .build-commands-ok { color: var(--green); white-space: nowrap; }
+ .build-commands-no { color: var(--yellow); white-space: nowrap; }
++.msg-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; cursor: default; }
++.msg-usage strong { color: var(--text); font-weight: 600; }
++.msg-usage-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); opacity: .6; }
++.msg-usage.live .msg-usage-dot { background: var(--accent, #3b82f6); opacity: 1; animation: msg-usage-pulse 1s ease-in-out infinite; }
++.msg-usage-session { margin-left: auto; }
++@keyframes msg-usage-pulse { 50% { opacity: .3; } }
+ </style>

@@ -1,0 +1,141 @@
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -84,7 +84,7 @@
+ class TurnEvent:
+     """One thing that happened during a turn, in agent-neutral form.
+ 
+-    `kind` is one of: "token", "tool_start", "tool_result", "error".
++    `kind` is one of: "token", "tool_start", "tool_result", "error", "usage".
+     """
+ 
+     kind: str
+@@ -192,6 +192,87 @@
+     }, ensure_ascii=False) + "\n"
+ 
+ 
++
++# -- token usage -----------------------------------------------------------
++#: Claude Code's per-message usage fields, in the order the UI shows them.
++USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
++
++
++def _usage_of(raw) -> dict:
++    raw = raw if isinstance(raw, dict) else {}
++    return {k: int(raw.get(k) or 0) for k in USAGE_KEYS}
++
++
++def _usage_sum(*parts: dict) -> dict:
++    return {k: sum(p.get(k, 0) for p in parts) for k in USAGE_KEYS}
++
++
++def _session_usage(session_id: str, env: dict) -> dict:
++    """What a Claude Code session used before this turn, from its own transcript.
++
++    Claude Code writes one JSONL per session under ``<config>/projects/<cwd>/`` (plus
++    ``<session>/subagents/*.jsonl`` for Task subagents); every assistant line carries the
++    API usage of its message. One message is split over several lines with the same id,
++    so the last line per id counts. Unreadable or missing: zeros, never an error.
++    """
++    if not session_id:
++        return _usage_of(None)
++    cfg = Path(env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
++    files = list(cfg.glob(f"projects/*/{session_id}.jsonl")) + list(cfg.glob(f"projects/*/{session_id}/subagents/*.jsonl"))
++    per_msg: dict[str, dict] = {}
++    for f in files:
++        try:
++            with open(f, encoding="utf-8", errors="ignore") as fh:
++                for line in fh:
++                    if '"usage"' not in line:
++                        continue
++                    ev = _parse_json_line(line)
++                    msg = (ev or {}).get("message") or {}
++                    if ev and ev.get("type") == "assistant" and isinstance(msg.get("usage"), dict):
++                        per_msg[msg.get("id") or f"{f}:{len(per_msg)}"] = _usage_of(msg["usage"])
++        except OSError:
++            continue
++    return _usage_sum(*per_msg.values()) if per_msg else _usage_of(None)
++
++
++class _UsageMeter:
++    """Running token count of one turn, reported as `usage` TurnEvents.
++
++    stream-json repeats a message's usage on every content block of that message (and
++    the counts can grow between them), so each message id replaces its previous figure
++    instead of adding to it.
++    """
++
++    def __init__(self, before: dict) -> None:
++        self.before = before
++        self.per_msg: dict[str, dict] = {}
++        self.cost_usd: float | None = None
++        self.model = ""
++
++    def add(self, message: dict) -> bool:
++        usage = message.get("usage")
++        if not isinstance(usage, dict):
++            return False
++        mid = message.get("id") or f"m{len(self.per_msg)}"
++        cur = _usage_of(usage)
++        if self.per_msg.get(mid) == cur:
++            return False
++        self.per_msg[mid] = cur
++        self.model = message.get("model") or self.model
++        return True
++
++    def event(self, final: bool = False) -> "TurnEvent":
++        turn = _usage_sum(*self.per_msg.values())
++        return TurnEvent("usage", {
++            "turn": turn,
++            "session": _usage_sum(self.before, turn),
++            "calls": len(self.per_msg),
++            "cost_usd": self.cost_usd,
++            "model": self.model,
++            "final": final,
++        })
++
++
+ def _claude_code_turn(ctx: "_TurnContext"):
+     """Claude Code: `stream-json` in *both* directions.
+ 
+@@ -233,6 +314,8 @@
+         argv += ["--session-id", new_session]
+         yield TurnEvent("session", {"session_id": new_session})
+ 
++    # Token use so far in this conversation (its earlier turns), then live per message.
++    meter = _UsageMeter(_session_usage(ctx.session_id, ctx.env))
+     proc = _run(argv, ctx.workspace, ctx.env)
+     ctx.procs.append(proc)
+     try:
+@@ -251,6 +334,8 @@
+                 continue
+             kind = event.get("type")
+             if kind == "assistant":
++                if meter.add(event.get("message") or {}):
++                    yield meter.event()
+                 for block in event.get("message", {}).get("content", []) or []:
+                     if not isinstance(block, dict):
+                         continue
+@@ -286,6 +371,10 @@
+                         "content": _as_text(block.get("content")),
+                     })
+             elif kind == "result":
++                # Claude Code's own price of the whole session so far (it carries over on --resume).
++                if isinstance(event.get("total_cost_usd"), (int, float)):
++                    meter.cost_usd = float(event["total_cost_usd"])
++                yield meter.event(final=True)
+                 if event.get("is_error"):
+                     if interrupted:
+                         # An interrupt we asked for reports as an error result.
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -2445,6 +2445,10 @@
+                 # over mid-run; show it so the transcript explains the pivot.
+                 yield _format_sse("steered", {"text": payload.get("text", "")})
+ 
++            elif kind == "usage":
++                # Token use of this turn and of the whole conversation, live (Claude Code only).
++                yield _format_sse("usage", {k: payload.get(k) for k in ("turn", "session", "calls", "cost_usd", "model", "final")})
++
+             elif kind == "ask_user":
+                 yield _format_sse("ask_user", {
+                     "tool_call_id": payload.get("tool_call_id", ""),

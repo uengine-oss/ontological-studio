@@ -274,3 +274,23 @@ a.nav-rail-brand:hover .nav-rail-brand-mark { opacity: .8; }
    Korean — let it wrap inside the card instead of pushing Refresh past the edge */
 .kplan-head { flex-wrap: wrap; row-gap: 6px; }
 .kplan-title, .kplan-badge { white-space: nowrap; }
+
+/* sign-in session ended (auth-session.js) */
+.og-session-ended {
+  position: fixed; inset: 0; z-index: 10000;
+  display: grid; place-items: center; padding: 16px;
+  background: rgba(0, 0, 0, 0.45);
+}
+.og-session-card {
+  max-width: 420px; width: 100%; box-sizing: border-box;
+  padding: 24px; border-radius: 12px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3);
+}
+.og-session-card h2 { margin: 0 0 8px; font-size: 1.05rem; }
+.og-session-card p { margin: 6px 0; }
+.og-session-card .og-session-sub { color: var(--text-muted); font-size: 0.85rem; }
+.og-session-card button {
+  margin-top: 16px; width: 100%; padding: 9px 14px; border: 0; border-radius: 8px;
+  background: var(--accent, #13a08d); color: #fff; font-weight: 600; cursor: pointer;
+}

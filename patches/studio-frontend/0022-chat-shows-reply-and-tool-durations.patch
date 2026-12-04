@@ -1,0 +1,171 @@
+diff -ruN fa/src/features/chat/ChatPanel.vue fb/src/features/chat/ChatPanel.vue
+--- a/src/features/chat/ChatPanel.vue	2026-12-02 08:22:45.955572065 +0000
++++ b/src/features/chat/ChatPanel.vue	2026-12-02 08:23:40.320839955 +0000
+@@ -103,8 +103,11 @@
+                       {{ tool.datasource }}{{ tool.table ? '.' + tool.table : '' }}
+                       <template v-if="tool.rowCount !== null"> · {{ tool.rowCount }}건</template>
+                     </span>
+-                    <span v-if="!tool.done" class="tool-running">실행 중...</span>
+-                    <span v-else class="tool-done-icon">&#10003;</span>
++                    <span v-if="!tool.done" class="tool-running">실행 중...<template v-if="tool.startedAt && isStreaming"> {{ fmtDuration(now - tool.startedAt) }}</template></span>
++                    <template v-else>
++                      <span v-if="tool.durationMs != null" class="tool-duration" title="도구 실행 소요시간">{{ fmtDuration(tool.durationMs) }}</span>
++                      <span class="tool-done-icon">&#10003;</span>
++                    </template>
+                   </div>
+                   <div v-if="tool.description" class="tool-description">
+                     {{ tool.description }}
+@@ -179,19 +182,22 @@
+               작업이 중간에 끊겼습니다 — 여기까지가 저장된 진행 내역입니다. 「이어서 진행해」로 계속할 수 있습니다.
+             </div>
+ 
+-            <!-- 토큰 사용량 — 응답이 오는 동안 실시간으로 늘어난다 (Claude Code 에이전트). -->
++            <!-- 응답 소요시간과 토큰 사용량 — 토큰은 응답이 오는 동안 실시간으로 늘어난다 (Claude Code 에이전트). -->
+             <div
+-              v-if="msg.usage?.turn"
++              v-if="msg.usage?.turn || msg.elapsedMs != null"
+               class="msg-usage"
+-              :class="{ live: !msg.usage.final && isStreaming && index === messages.length - 1 }"
+-              :title="usageTitle(msg.usage)"
++              :class="{ live: msg.usage && !msg.usage.final && isStreaming && index === messages.length - 1 }"
++              :title="msg.usage?.turn ? usageTitle(msg.usage) : ''"
+             >
+               <span class="msg-usage-dot"></span>
+-              <span>이 응답 <strong>{{ fmtTokens(usageTotal(msg.usage.turn)) }}</strong> 토큰</span>
+-              <span>입력 {{ fmtTokens(msg.usage.turn.input_tokens + msg.usage.turn.cache_creation_input_tokens) }}</span>
+-              <span>캐시 {{ fmtTokens(msg.usage.turn.cache_read_input_tokens) }}</span>
+-              <span>출력 {{ fmtTokens(msg.usage.turn.output_tokens) }}</span>
+-              <span v-if="msg.usage.session" class="msg-usage-session">세션 누적 <strong>{{ fmtTokens(usageTotal(msg.usage.session)) }}</strong><template v-if="msg.usage.costUsd != null"> · ${{ msg.usage.costUsd.toFixed(3) }}</template></span>
++              <span v-if="msg.elapsedMs != null" title="질문을 보낸 때부터 답이 끝날 때까지">응답 소요 <strong>{{ fmtDuration(msg.elapsedMs) }}</strong></span>
++              <template v-if="msg.usage?.turn">
++                <span>이 응답 <strong>{{ fmtTokens(usageTotal(msg.usage.turn)) }}</strong> 토큰</span>
++                <span>입력 {{ fmtTokens(msg.usage.turn.input_tokens + msg.usage.turn.cache_creation_input_tokens) }}</span>
++                <span>캐시 {{ fmtTokens(msg.usage.turn.cache_read_input_tokens) }}</span>
++                <span>출력 {{ fmtTokens(msg.usage.turn.output_tokens) }}</span>
++                <span v-if="msg.usage.session" class="msg-usage-session">세션 누적 <strong>{{ fmtTokens(usageTotal(msg.usage.session)) }}</strong><template v-if="msg.usage.costUsd != null"> · ${{ msg.usage.costUsd.toFixed(3) }}</template></span>
++              </template>
+             </div>
+ 
+             <!-- The agent stopped to ask. Answering feeds the same running
+@@ -457,6 +463,8 @@
+         args: step.args || null,
+         description: step.description || '',
+         done: step.done,
++        startedAt: step.startedAt || null,
++        durationMs: step.startedAt && step.endedAt ? Math.max(0, step.endedAt - step.startedAt) : null,
+         result: null,
+         datasource: '',
+         table: '',
+@@ -549,6 +557,15 @@
+   return ''
+ }
+ 
++// 소요시간 표시: 420 → 0.4초, 12,345 → 12초, 83,000 → 1분 23초
++function fmtDuration(ms) {
++  ms = Math.max(0, Number(ms) || 0)
++  if (ms < 10000) return `${(ms / 1000).toFixed(1)}초`
++  const sec = Math.round(ms / 1000)
++  if (sec < 60) return `${sec}초`
++  return `${Math.floor(sec / 60)}분 ${sec % 60}초`
++}
++
+ // 토큰 수 표시: 1,234 → 1.2K, 3,400,000 → 3.4M
+ function fmtTokens(n) {
+   n = Number(n) || 0
+@@ -833,5 +850,7 @@
+ .msg-usage-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); opacity: .6; }
+ .msg-usage.live .msg-usage-dot { background: var(--accent, #3b82f6); opacity: 1; animation: msg-usage-pulse 1s ease-in-out infinite; }
+ .msg-usage-session { margin-left: auto; }
++.tool-duration { margin-left: auto; font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
++.tool-duration + .tool-done-icon { margin-left: 6px; }
+ @keyframes msg-usage-pulse { 50% { opacity: .3; } }
+ </style>
+diff -ruN fa/src/shared/hooks/useOntologyStudio.js fb/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-12-02 08:22:45.951311770 +0000
++++ b/src/shared/hooks/useOntologyStudio.js	2026-12-02 08:23:40.318269245 +0000
+@@ -1196,9 +1196,9 @@
+       if (last?.role !== 'user') {
+         state.messages.push({ role: 'user', text: run.prompt, mode: run.mode })
+       }
+-      state.messages.push({ role: 'assistant', steps: [], files: [], mode: run.mode })
+-      state.streaming = true
+       state.runningSince = Math.round((run.started_at || 0) * 1000) || Date.now()
++      state.messages.push({ role: 'assistant', steps: [], files: [], mode: run.mode, startedAt: state.runningSince })
++      state.streaming = true
+       followRun({ currentMode: run.mode, prompt: run.prompt, url: attachUrl(run.mode, 0) })
+     }
+   }
+@@ -1690,9 +1690,9 @@
+     persistMessages(currentMode)
+     scrollBottom()
+ 
+-    state.messages.push({ role: 'assistant', steps: [], files: [], mode: currentMode })
+-    state.streaming = true
+     state.runningSince = Date.now()
++    state.messages.push({ role: 'assistant', steps: [], files: [], mode: currentMode, startedAt: state.runningSince })
++    state.streaming = true
+     followRun({ currentMode, prompt, url: buildStreamUrl(prompt, currentMode, buildContext) })
+     fetchServerRuns()
+   }
+@@ -1730,9 +1730,17 @@
+       handler(event)
+       saveProgress()
+     })
+-    const finish = () => {
++    // 응답 소요시간: 서버가 이벤트마다 찍은 시각(`at`, ms)으로 잰다 — 다시 붙어 버퍼를 한꺼번에
++    // 받아도 실제 걸린 시간이 남는다. 시각이 없는 이벤트는 받은 때로 본다.
++    const atOf = (data) => (typeof data?.at === 'number' ? data.at : Date.now())
++    const stamp = (ai, at) => {
++      if (ai?.role !== 'assistant' || !ai.startedAt || at == null) return
++      ai.elapsedMs = Math.max(0, at - ai.startedAt)
++    }
++    const finish = (at = Date.now()) => {
+       const ai = getAiMsg()
+       if (ai?.role === 'assistant') delete ai.partial
++      stamp(ai, at)
+       getModeState(currentMode).streaming = false
+       if (liveStreams[currentMode] === live) delete liveStreams[currentMode]
+       es.close()
+@@ -1759,6 +1767,7 @@
+         args: data.args || {},
+         description: data.description || '',
+         done: false,
++        startedAt: atOf(data),
+       })
+       scrollBottom()
+     })
+@@ -1769,6 +1778,7 @@
+       for (let index = aiMsg.steps.length - 1; index >= 0; index -= 1) {
+         if (aiMsg.steps[index].type === 'tool_start' && !aiMsg.steps[index].done) {
+           aiMsg.steps[index].done = true
++          aiMsg.steps[index].endedAt = atOf(data)
+           break
+         }
+       }
+@@ -1924,7 +1934,7 @@
+         aiMsg.files = data.files
+       }
+ 
+-      finish()
++      finish(atOf(data))
+       persistMessages(currentMode)
+       claimRun(followedSession, currentMode)
+       autoUpdateSessionTitle(currentMode, prompt)
+@@ -1936,7 +1946,7 @@
+     on('error_event', (event) => {
+       const data = JSON.parse(event.data)
+       getAiMsg().steps.push({ type: 'token', text: `\n오류: ${data.message}` })
+-      finish()
++      finish(atOf(data))
+       persistMessages(currentMode)
+       // id 가 없는 오류는 턴을 시작하지도 못한 거절이다 — 그때 붙잡혀 있는 턴은 남의 것이다.
+       if (event.lastEventId !== '') claimRun(followedSession, currentMode)
+@@ -1950,7 +1960,7 @@
+       if (aiMsg?.role === 'assistant' && !aiMsg.steps.length) {
+         aiMsg.steps.push({ type: 'token', text: '진행 중이던 작업을 찾지 못했습니다. 다시 보내 주세요.' })
+       }
+-      finish()
++      finish(null) // 언제 끝났는지 모른다 — 소요시간을 남기지 않는다
+       persistMessages(currentMode)
+       fetchServerRuns()
+     })

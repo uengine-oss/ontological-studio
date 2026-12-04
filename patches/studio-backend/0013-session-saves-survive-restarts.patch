@@ -1,0 +1,149 @@
+--- a/backend/src/modules/agent_session/session_store.py
++++ b/backend/src/modules/agent_session/session_store.py
+@@ -24,7 +24,8 @@
+     conn = getattr(_local, "conn", None)
+     if conn is None:
+         _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+-        conn = sqlite3.connect(str(_DB_PATH), check_same_thread=False)
++        # Wait for another writer rather than failing after the 5 s default ("database is locked").
++        conn = sqlite3.connect(str(_DB_PATH), check_same_thread=False, timeout=30)
+         conn.execute("PRAGMA journal_mode=WAL")
+         conn.execute("PRAGMA foreign_keys=ON")
+         _local.conn = conn
+@@ -135,12 +136,17 @@
+         return existing
+     now = time.time()
+     conn = _get_conn()
+-    conn.execute(
+-        "INSERT INTO sessions (id, title, mode, schema_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+-        (session_id, title, mode, schema_name, now, now),
+-    )
+-    conn.commit()
+-    return {"id": session_id, "title": title, "mode": mode, "schema_name": schema_name, "created_at": now, "updated_at": now}
++    try:
++        # OR IGNORE: the page's first save and the turn's own ensure_session can race.
++        conn.execute(
++            "INSERT OR IGNORE INTO sessions (id, title, mode, schema_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
++            (session_id, title, mode, schema_name, now, now),
++        )
++        conn.commit()
++    except Exception:
++        conn.rollback()
++        raise
++    return get_session(session_id) or {"id": session_id, "title": title, "mode": mode, "schema_name": schema_name, "created_at": now, "updated_at": now}
+ 
+ 
+ def update_session_title(session_id: str, title: str) -> None:
+@@ -327,20 +333,34 @@
+ def save_frontend_state(session_id: str, mode: str, state_json: str) -> None:
+     """Save (upsert) serialised frontend messages for a session+mode."""
+ 
++    # The page saves the user's message before the turn that creates the session row starts
++    # (and `default` is never POSTed): make the row here, or the foreign key rejects the save.
++    first_user = ""
++    try:
++        first_user = next((m.get("text", "") for m in json.loads(state_json) if m.get("role") == "user"), "")
++    except Exception:
++        pass
++    ensure_session(session_id, title=str(first_user)[:80], mode=mode)
+     conn = _get_conn()
+     now = time.time()
+-    conn.execute(
+-        "INSERT INTO frontend_state (session_id, mode, state_json, updated_at) "
+-        "VALUES (?, ?, ?, ?) "
+-        "ON CONFLICT(session_id, mode) DO UPDATE SET state_json = excluded.state_json, "
+-        "updated_at = excluded.updated_at",
+-        (session_id, mode, state_json, now),
+-    )
+-    conn.execute(
+-        "UPDATE sessions SET updated_at = ? WHERE id = ?",
+-        (now, session_id),
+-    )
+-    conn.commit()
++    try:
++        conn.execute(
++            "INSERT INTO frontend_state (session_id, mode, state_json, updated_at) "
++            "VALUES (?, ?, ?, ?) "
++            "ON CONFLICT(session_id, mode) DO UPDATE SET state_json = excluded.state_json, "
++            "updated_at = excluded.updated_at",
++            (session_id, mode, state_json, now),
++        )
++        conn.execute(
++            "UPDATE sessions SET updated_at = ? WHERE id = ?",
++            (now, session_id),
++        )
++        conn.commit()
++    except Exception:
++        # A failed statement leaves this thread's connection inside an open write
++        # transaction, which then locks every other writer ("database is locked").
++        conn.rollback()
++        raise
+ 
+ 
+ def load_frontend_state(session_id: str, mode: str) -> str | None:
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -193,6 +193,36 @@
+ 
+ 
+ 
++# -- agent session ids, across restarts ------------------------------------
++def _cli_sessions_file() -> Path:
++    from ...shared.kernel.settings import get_session_db_path
++
++    return Path(get_session_db_path()).with_name("cli-sessions.json")
++
++
++def _load_cli_sessions() -> dict[str, str]:
++    try:
++        data = json.loads(_cli_sessions_file().read_text(encoding="utf-8"))
++        return {str(k): str(v) for k, v in data.items() if v} if isinstance(data, dict) else {}
++    except (OSError, ValueError):
++        return {}
++
++
++def _update_cli_sessions(set_: dict[str, str] | None = None, drop_prefix: str = "") -> None:
++    """Change some entries of the file (one adapter per mode shares it: never write a whole map)."""
++    f = _cli_sessions_file()
++    try:
++        data = _load_cli_sessions()
++        if drop_prefix:
++            data = {k: v for k, v in data.items() if not k.startswith(drop_prefix)}
++        data.update(set_ or {})
++        tmp = f.with_suffix(f".{os.getpid()}.tmp")
++        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++        tmp.replace(f)
++    except OSError as e:
++        SmartLogger.log("WARNING", "CLI agent session ids not saved", category="agent_backend", params={"error": str(e)})
++
++
+ # -- token usage -----------------------------------------------------------
+ #: Claude Code's per-message usage fields, in the order the UI shows them.
+ USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+@@ -690,7 +720,9 @@
+         self._runner = _RUNNERS[self.agent_id]
+         self._prepared: set[str] = set()
+         self._last_text: dict[str, str] = {}
+-        self._cli_sessions: dict[str, str] = {}
++        #: thread → the agent's own session id. Kept on disk too, so a restarted
++        #: backend resumes the conversation (`--resume`) instead of starting over.
++        self._cli_sessions: dict[str, str] = _load_cli_sessions()
+         #: Per-thread inbox for messages typed while a turn is running.
+         self._steering: dict[str, queue.Queue] = {}
+         #: Threads with a turn in flight — a steering message only has somewhere
+@@ -847,6 +879,7 @@
+             for event in self._runner(ctx):
+                 if event.kind == "session":
+                     self._cli_sessions[thread_id] = event.data["session_id"]
++                    _update_cli_sessions({thread_id: event.data["session_id"]})
+                     continue
+                 if event.kind == "final":
+                     collected.append(event.data["text"])
+@@ -941,6 +974,7 @@
+         for store in (self._cli_sessions, self._last_text):
+             for thread_id in [k for k in store if k.startswith(prefix)]:
+                 store.pop(thread_id, None)
++        _update_cli_sessions(drop_prefix=prefix)
+         # `_prepared` 도 함께 비운다. 잊은 세션이 다시 오면 워크스페이스를 다시 준비하는
+         # 것이 맞고(emit 은 멱등이다), 무엇보다 **일회용 세션을 쓰는 호출자**
+         # (`draft_build_brief`)가 매번 새 thread_id 를 만들기 때문에 지우지 않으면

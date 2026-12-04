@@ -1,0 +1,516 @@
+diff -ruN a/src/features/files/FilePanel.vue b/src/features/files/FilePanel.vue
+--- a/src/features/files/FilePanel.vue	2026-10-27 01:33:13.772741212 +0000
++++ b/src/features/files/FilePanel.vue	2026-11-25 06:33:32.654612050 +0000
+@@ -15,8 +15,16 @@
+         <span class="fi-icon fi-upload">U</span>
+         <span class="file-name">{{ file.name }}</span>
+         <span class="file-size">{{ file.size }}</span>
++        <FileRoleToggle
++          v-if="setFileRole"
++          compact
++          :file="file"
++          :busy="roleBusy === file.name"
++          @change="changeRole(file.name, $event)"
++        />
+         <button class="file-delete-btn" title="삭제" @click.stop="$emit('delete-file', file.name)">&times;</button>
+       </div>
++      <p v-if="roleError" class="file-role-error" role="alert">{{ roleError }}</p>
+       <div
+         v-for="file in outputFiles"
+         :key="'o-' + file.name"
+@@ -34,8 +42,9 @@
+ 
+ <script setup>
+ import { ref } from 'vue'
++import FileRoleToggle from '../../lite/FileRoleToggle.vue'
+ 
+-defineProps({
++const props = defineProps({
+   outputFiles: {
+     type: Array,
+     required: true,
+@@ -44,6 +53,11 @@
+     type: Array,
+     required: true,
+   },
++  /** (name, role) => Promise<{ ok, error }> — 업로드 파일의 역할(적재 대상/참고 자료)을 바꾼다. 없으면 전환을 숨긴다. */
++  setFileRole: {
++    type: Function,
++    default: null,
++  },
+ })
+ 
+ defineEmits(['delete-file', 'download', 'open-file'])
+@@ -52,4 +66,26 @@
+ const isViewable = (name) => /\.(md|markdown|txt|csv|json|sql|ya?ml)$/i.test(name || '')
+ 
+ const open = ref(true)
++
++const roleBusy = ref('')
++const roleError = ref('')
++async function changeRole(name, role) {
++  roleBusy.value = name
++  roleError.value = ''
++  try {
++    const result = await props.setFileRole(name, role)
++    if (!result?.ok) roleError.value = result?.error || '역할을 변경하지 못했습니다.'
++  } finally {
++    roleBusy.value = ''
++  }
++}
+ </script>
++
++<style scoped>
++.file-role-error {
++  margin: 4px 4px 0;
++  font-size: 11px;
++  line-height: 1.4;
++  color: var(--og-err, #e74c3c);
++}
++</style>
+diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue	2026-11-25 06:31:26.307485405 +0000
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue	2026-11-25 06:34:08.903191000 +0000
+@@ -47,29 +47,77 @@
+               적재하고, 데이터소스는 복제하지 않고 조회 시점에 데이터를 가져옵니다.
+             </p>
+ 
+-            <div class="build-brief-field">
+-              <span>문서</span>
++            <!--
++              문서는 두 가지 역할로 쓴다 (lite/file-roles.js): 적재 대상은 인스턴스의 원천이고,
++              참고 자료는 표준·메타모델 문서라 이름·구조를 정할 때만 읽는다. 칸마다 그 역할로 올라가며,
++              올린 뒤에도 파일마다 역할을 바꿀 수 있다.
++            -->
++            <div class="build-brief-field" data-testid="brief-documents">
++              <span>문서 (적재 대상)</span>
+               <div
+                 class="build-upload-zone"
+-                :class="{ 'drag-active': dragOver }"
+-                @dragover.prevent="dragOver = true"
+-                @dragleave="dragOver = false"
+-                @drop.prevent="handleDrop"
++                :class="{ 'drag-active': dragOver === 'source' }"
++                @dragover.prevent="dragOver = 'source'"
++                @dragleave="dragOver = ''"
++                @drop.prevent="handleDrop($event, 'source')"
+                 @click="docFileInput?.click()"
+               >
+-                <input ref="docFileInput" type="file" hidden multiple @change="handleDocSelect" />
+-                <div v-if="!uploadedFiles.length" class="build-upload-placeholder">
++                <input ref="docFileInput" type="file" hidden multiple @change="handleDocSelect($event, 'source')" />
++                <div v-if="!sourceFiles.length" class="build-upload-placeholder">
+                   + 파일 업로드 (드래그 앤 드롭 가능)
+                 </div>
+                 <div v-else class="build-upload-file-list">
+-                  <span v-for="f in uploadedFiles" :key="f.name" class="build-upload-chip">
++                  <span v-for="f in sourceFiles" :key="f.name" class="build-upload-chip">
+                     {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
++                    <FileRoleToggle
++                      v-if="setFileRole"
++                      class="build-upload-role"
++                      :file="f"
++                      :busy="roleBusy === f.name"
++                      :disabled="isStreaming"
++                      @change="changeRole(f.name, $event)"
++                    />
+                   </span>
+                   <span class="build-upload-add">+ 추가</span>
+                 </div>
+               </div>
+             </div>
+ 
++            <div class="build-brief-field" data-testid="brief-references">
++              <span>참고 자료 <em class="build-brief-optional">선택</em></span>
++              <p class="build-brief-subhint build-brief-subhint-tight">
++                표준·메타모델 문서 — 클래스와 관계의 이름·구조를 정할 때 참고하며, 인스턴스로 적재하지 않습니다.
++              </p>
++              <div
++                class="build-upload-zone build-upload-zone-reference"
++                :class="{ 'drag-active': dragOver === 'reference' }"
++                @dragover.prevent="dragOver = 'reference'"
++                @dragleave="dragOver = ''"
++                @drop.prevent="handleDrop($event, 'reference')"
++                @click="refFileInput?.click()"
++              >
++                <input ref="refFileInput" type="file" hidden multiple @change="handleDocSelect($event, 'reference')" />
++                <div v-if="!referenceFiles.length" class="build-upload-placeholder">
++                  + 참고 자료 업로드 (예: TM Forum 규격, 업계 표준 모델)
++                </div>
++                <div v-else class="build-upload-file-list">
++                  <span v-for="f in referenceFiles" :key="f.name" class="build-upload-chip reference">
++                    {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
++                    <FileRoleToggle
++                      v-if="setFileRole"
++                      class="build-upload-role"
++                      :file="f"
++                      :busy="roleBusy === f.name"
++                      :disabled="isStreaming"
++                      @change="changeRole(f.name, $event)"
++                    />
++                  </span>
++                  <span class="build-upload-add">+ 추가</span>
++                </div>
++              </div>
++              <p v-if="roleError" class="ds-message error" role="alert">{{ roleError }}</p>
++            </div>
++
+             <div v-if="datasourceAvailable && datasources.length" class="build-brief-field">
+               <span>데이터소스</span>
+               <div class="datasource-picker">
+@@ -457,6 +505,8 @@
+ <script setup>
+ import { computed, onMounted, reactive, ref, watch } from 'vue'
+ import { useKineticApi } from '../kinetic/useKineticApi.js'
++import FileRoleToggle from '../../lite/FileRoleToggle.vue'
++import { isReferenceFile, isSourceFile } from '../../lite/file-roles.js'
+ 
+ const STEPS = [
+   { no: 1, label: '소스' },
+@@ -485,6 +535,11 @@
+     type: Array,
+     default: () => [],
+   },
++  /** (name, role) => Promise<{ ok, error }> — 업로드 파일의 역할(적재 대상/참고 자료)을 바꾼다. */
++  setFileRole: {
++    type: Function,
++    default: null,
++  },
+   schemas: {
+     type: Array,
+     default: () => [],
+@@ -572,7 +627,27 @@
+ const shortcutError = ref(false)
+ const fileInputRef = ref(null)
+ const docFileInput = ref(null)
+-const dragOver = ref(false)
++const refFileInput = ref(null)
++// 끌어다 놓는 중인 칸 — 'source' | 'reference' | ''
++const dragOver = ref('')
++
++// 적재 대상만 소스다. 참고 자료는 구축 시작 조건·전략 추천에 들어가지 않는다.
++const sourceFiles = computed(() => props.uploadedFiles.filter(isSourceFile))
++const referenceFiles = computed(() => props.uploadedFiles.filter(isReferenceFile))
++
++const roleBusy = ref('')
++const roleError = ref('')
++async function changeRole(name, role) {
++  if (!props.setFileRole) return
++  roleBusy.value = name
++  roleError.value = ''
++  try {
++    const result = await props.setFileRole(name, role)
++    if (!result?.ok) roleError.value = result?.error || '역할을 변경하지 못했습니다.'
++  } finally {
++    roleBusy.value = ''
++  }
++}
+ // datasource name -> its DB schemas, fetched lazily on first selection.
+ const schemaOptions = reactive({})
+ 
+@@ -632,12 +707,12 @@
+   if (!props.recommendBuildStrategy) return
+   const target = selectedSchemaTargets.value[0] || null
+   // With no inputs at all there is nothing to advise on yet.
+-  if (!props.uploadedFiles.length && !target) {
++  if (!sourceFiles.value.length && !target) {
+     strategy.value = null
+     return
+   }
+   const result = await props.recommendBuildStrategy({
+-    hasDocuments: props.uploadedFiles.length > 0,
++    hasDocuments: sourceFiles.value.length > 0,
+     datasource: target?.datasource || '',
+     schema: target?.schema || '',
+     intent: props.intent || '',
+@@ -646,7 +721,7 @@
+ }
+ 
+ watch(
+-  () => [props.uploadedFiles.length, selectedSchemaTargets.value, props.intent],
++  () => [sourceFiles.value.length, selectedSchemaTargets.value, props.intent],
+   refreshStrategy,
+   { immediate: true, deep: true },
+ )
+@@ -712,7 +787,8 @@
+ function isStepValid(no) {
+   if (no === 1) {
+     // 등록 시스템만으로도 구축할 수 있다 — 인스턴스를 시스템 조회 API 에서 적재한다 (spec 014 §9.2)
+-    return props.uploadedFiles.length > 0 || props.selectedDatasources.length > 0 || props.selectedSystems.length > 0
++    // 참고 자료만으로는 안 된다 — 인스턴스를 가져올 곳이 없다.
++    return sourceFiles.value.length > 0 || props.selectedDatasources.length > 0 || props.selectedSystems.length > 0
+   }
+   if (no === 2) return true
+   return Boolean(props.intent.trim()) && answeredQuestions.value > 0
+@@ -722,7 +798,8 @@
+ function stepSummary(no) {
+   if (no === 1) {
+     const parts = []
+-    if (props.uploadedFiles.length) parts.push(`문서 ${props.uploadedFiles.length}개`)
++    if (sourceFiles.value.length) parts.push(`문서 ${sourceFiles.value.length}개`)
++    if (referenceFiles.value.length) parts.push(`참고 자료 ${referenceFiles.value.length}개`)
+     if (props.selectedDatasources.length) {
+       parts.push(props.selectedDatasources.map((item) => item.name).join(', '))
+     }
+@@ -740,7 +817,11 @@
+ }
+ 
+ const stepHint = computed(() => {
+-  if (step.value === 1 && !isStepValid(1)) {
++  const needsSource = !isStepValid(1)
++  if (needsSource && referenceFiles.value.length && (step.value === 1 || step.value === 3)) {
++    return '참고 자료만으로는 구축할 수 없습니다. 적재 대상 문서나 데이터소스를 추가하세요.'
++  }
++  if (step.value === 1 && needsSource) {
+     return '문서·데이터소스·시스템 중 1개 이상 선택하세요.'
+   }
+   if (step.value === 3 && !props.canStart) {
+@@ -778,23 +859,28 @@
+   }
+ }
+ 
+-function handleDocSelect(event) {
++// 참고 자료 칸에서 올리면 role=reference 로 올린다. 적재 대상은 백엔드 기본값이라 따로 보내지 않는다.
++function uploadOptions(role) {
++  return role === 'reference' ? { role: 'reference' } : {}
++}
++
++function handleDocSelect(event, role = 'source') {
+   const files = event.target.files
+   if (files?.length) {
+     // Copy files before clearing input — FileList is a live reference
+     const copied = Array.from(files)
+     event.target.value = ''
+-    emit('upload', copied)
++    emit('upload', copied, uploadOptions(role))
+   } else {
+     event.target.value = ''
+   }
+ }
+ 
+-function handleDrop(event) {
+-  dragOver.value = false
++function handleDrop(event, role = 'source') {
++  dragOver.value = ''
+   const files = event.dataTransfer?.files
+   if (files?.length) {
+-    emit('upload', Array.from(files))
++    emit('upload', Array.from(files), uploadOptions(role))
+   }
+ }
+ 
+@@ -821,3 +907,36 @@
+   event.target.value = ''
+ }
+ </script>
++
++<style scoped>
++/* 참고 자료 칸 — 적재 대상과 구분되도록 보조색(보라)으로 표시한다. */
++.build-brief-optional {
++  font-style: normal;
++  font-weight: 400;
++  font-size: 0.7rem;
++  color: var(--text-muted);
++  margin-left: 4px;
++}
++.build-brief-subhint-tight {
++  margin: -4px 0 0;
++}
++.build-upload-chip {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++}
++.build-upload-chip .build-upload-size {
++  margin-left: 0;
++}
++.build-upload-chip.reference {
++  background: color-mix(in srgb, var(--purple) 10%, transparent);
++  border-color: color-mix(in srgb, var(--purple) 35%, transparent);
++}
++.build-upload-zone-reference:hover {
++  border-color: var(--purple);
++}
++.build-upload-zone-reference.drag-active {
++  border-color: var(--purple);
++  background: color-mix(in srgb, var(--purple) 8%, transparent);
++}
++</style>
+diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
+--- a/src/host/AppShell.vue	2026-11-25 06:31:26.354786835 +0000
++++ b/src/host/AppShell.vue	2026-11-25 06:33:32.655449170 +0000
+@@ -211,6 +211,7 @@
+       <FilePanel
+         :uploaded-files="uploadedFiles"
+         :output-files="outputFiles"
++        :set-file-role="setFileRole"
+         @delete-file="handleDeleteFile"
+         @download="downloadFile"
+         @open-file="openFile"
+@@ -253,6 +254,7 @@
+         :intent="buildIntent"
+         :is-streaming="isStreaming"
+         :uploaded-files="uploadedFiles"
++        :set-file-role="setFileRole"
+         :schemas="schemas"
+         :target-schema="targetSchema"
+         :new-schema-name="newSchemaName"
+@@ -529,6 +531,7 @@
+   deleteSession,
+   deleteUploadFile,
+   doUploadAndNotify,
++  setFileRole,
+   downloadFile,
+   fileUrl,
+   effectiveInputPlaceholder,
+diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-11-25 06:31:26.348055235 +0000
++++ b/src/shared/hooks/useOntologyStudio.js	2026-11-25 06:33:06.688175342 +0000
+@@ -1,5 +1,6 @@
+ import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
+ import { ensureSignedIn, takeUnsentDraft } from '../../lite/auth-session.js'
++import { isSourceFile, splitDocuments } from '../../lite/file-roles.js'
+ 
+ // `??` 이지 `||` 가 아니다: 데스크톱 셸(Electron)은 앱 origin 포트를 런타임에 정하므로
+ // 빌드 시점에 절대 URL 을 구울 수 없다. `VITE_API_BASE=` (빈 문자열)로 빌드하면 여기가
+@@ -172,6 +173,8 @@
+   // 서버가 진행 중이라고 알려 준 턴들 (`<session>:<mode>`) — 목록·레일의 「진행 중」 표시용.
+   const serverRuns = ref([])
+   const uploadedFiles = ref([])
++  // 적재 대상 문서만 「소스」다 — 참고 자료(표준·메타모델 문서)는 구축을 시작할 근거가 되지 않는다 (lite/file-roles.js)
++  const sourceFiles = computed(() => uploadedFiles.value.filter(isSourceFile))
+   const outputFiles = ref([])
+   const sessionId = ref('default')
+   const sessions = ref([])
+@@ -239,11 +242,12 @@
+   )
+   const buildSystems = computed(() => buildBrief.value.systems)
+   // A datasource-only ontology needs no documents: the tables are the source.
++  // Reference files (role "reference") are not a source: they only guide naming and structure.
+   const isBuildBriefReady = computed(
+     () =>
+       Boolean(buildIntent.value.trim()) &&
+       normalizedBuildGoldenQuestions.value.length > 0 &&
+-      (uploadedFiles.value.length > 0 || buildDatasources.value.length > 0 || buildSystems.value.length > 0)
++      (sourceFiles.value.length > 0 || buildDatasources.value.length > 0 || buildSystems.value.length > 0)
+   )
+   const canSend = computed(() => {
+     if (isStreaming.value) {
+@@ -876,7 +880,8 @@
+       return
+     }
+ 
+-    const documents = uploadedFiles.value.map((f) => f.name || String(f)).filter(Boolean)
++    // 초안의 근거는 적재 대상 문서뿐이다 — 참고 자료는 보내지 않는다.
++    const { documents } = splitDocuments(uploadedFiles.value)
+     const datasources = buildDatasources.value.map((item) => ({
+       name: item.name,
+       schemas: [...(item.schemas || [])],
+@@ -1020,10 +1025,14 @@
+       ctx.systems = [...buildSystems.value]
+     }
+     // 올린 문서 이름 — 구축 지시문에 적어 두지 않으면 에이전트가 업로드 폴더를 보지 않고 「소스가 없다」고 묻는다(실측)
+-    const documents = uploadedFiles.value.map((f) => f.name || String(f)).filter(Boolean)
++    // 참고 자료는 따로 싣는다 — 에이전트는 이름·구조를 정할 때만 읽고 인스턴스로 적재하지 않는다.
++    const { documents, references } = splitDocuments(uploadedFiles.value)
+     if (documents.length) {
+       ctx.documents = documents
+     }
++    if (references.length) {
++      ctx.reference_documents = references
++    }
+     if (buildDatasources.value.length) {
+       ctx.datasources = buildDatasources.value.map((item) => ({
+         name: item.name,
+@@ -1354,7 +1363,7 @@
+     ])
+   }
+ 
+-  async function uploadFiles(fileList) {
++  async function uploadFiles(fileList, { role = '' } = {}) {
+     if (!fileList?.length) {
+       return []
+     }
+@@ -1366,25 +1375,28 @@
+       names.push(file.name)
+     }
+     fd.append('session_id', sessionId.value)
++    // 역할을 정해 올릴 때만 보낸다 (이 요청의 모든 파일에 적용). 없으면 백엔드 기본값 — 적재 대상.
++    if (role) fd.append('role', role)
+     await fetch(`${API}/api/upload`, { method: 'POST', body: fd })
+     await refreshFiles()
+     return names
+   }
+ 
+-  async function doUploadAndNotify(fileList) {
++  async function doUploadAndNotify(fileList, { role = '' } = {}) {
+     if (!currentModeMeta.value.allowsFiles) {
+       return
+     }
+ 
+     await ensureSessionOnServer()
+-    const names = await uploadFiles(fileList)
+-    // 문서도 소스다. 고른 즉시 초안을 뽑아 3단계 빈 칸을 채운다.
+-    if (names.length) scheduleBriefDraft()
++    const names = await uploadFiles(fileList, { role })
++    const asReference = role === 'reference'
++    // 문서도 소스다. 고른 즉시 초안을 뽑아 3단계 빈 칸을 채운다. 참고 자료는 초안의 근거가 아니다.
++    if (names.length && !asReference) scheduleBriefDraft()
+     const shouldNotifyInChat = mode.value !== 'build' || getModeState().messages.length > 0
+     if (names.length && shouldNotifyInChat) {
+       getModeState().messages.push({
+         role: 'user',
+-        text: `파일 업로드: ${names.join(', ')}`,
++        text: asReference ? `참고 자료 업로드: ${names.join(', ')}` : `파일 업로드: ${names.join(', ')}`,
+         files: names,
+       })
+       scrollBottom()
+@@ -1407,6 +1419,40 @@
+     )
+   }
+ 
++  /**
++   * 업로드 파일의 역할을 바꾼다 — 화면에는 바로 반영하고, 서버가 거절하면 되돌린다.
++   * 반환: 성공이면 `{ ok: true }`, 실패면 `{ ok: false, error }` (화면에 보여 줄 문구).
++   */
++  async function setFileRole(name, role) {
++    const index = uploadedFiles.value.findIndex((f) => f.name === name)
++    if (index < 0) return { ok: false, error: `파일을 찾을 수 없습니다: ${name}` }
++    const before = uploadedFiles.value[index]
++    if ((before.role || 'source') === role) return { ok: true }
++    const replaceRole = (value) => {
++      const i = uploadedFiles.value.findIndex((f) => f.name === name)
++      if (i >= 0) uploadedFiles.value.splice(i, 1, { ...uploadedFiles.value[i], role: value })
++    }
++    replaceRole(role)
++    let error = ''
++    try {
++      const res = await fetch(
++        `${API}/api/files/${encodeURIComponent(name)}/role?session_id=${encodeURIComponent(sessionId.value)}`,
++        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }) },
++      )
++      const data = await res.json().catch(() => ({}))
++      if (!res.ok) error = data.detail || data.error || `HTTP ${res.status}`
++      else if (data.status === 'not_found') error = `파일을 찾을 수 없습니다: ${name}`
++      else if (data.status !== 'ok') error = data.error || '역할을 변경하지 못했습니다.'
++    } catch (err) {
++      error = String(err?.message || err)
++    }
++    if (error) {
++      replaceRole(before.role)
++      return { ok: false, error: `역할 변경 실패 — ${error}` }
++    }
++    return { ok: true }
++  }
++
+   async function deleteUploadFile(name) {
+     await fetch(
+       `${API}/api/files/${encodeURIComponent(name)}?session_id=${encodeURIComponent(sessionId.value)}`,
+@@ -2129,6 +2175,7 @@
+     deleteRelationship,
+     deleteUploadFile,
+     doUploadAndNotify,
++    setFileRole,
+     downloadFile,
+     fileUrl,
+     effectiveInputPlaceholder,

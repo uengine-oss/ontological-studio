@@ -1,0 +1,15 @@
+diff -ruN ba/backend/src/modules/agent_session/service.py bb/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-12-02 08:22:45.958023954 +0000
++++ b/backend/src/modules/agent_session/service.py	2026-12-02 08:23:40.323935985 +0000
+@@ -1709,6 +1709,11 @@
+ 
+ 
+ def _format_sse(event: str, data: dict) -> str:
++    # When it happened, by the server's clock (epoch ms). A turn's events are buffered as these
++    # strings and replayed to a page that comes back later, so the page cannot time them itself;
++    # the chat shows how long the reply and each tool call took from it.
++    if isinstance(data, dict) and "at" not in data:
++        data = {**data, "at": int(time.time() * 1000)}
+     encoded = json.dumps(data, ensure_ascii=False)
+     return f"event: {event}\ndata: {encoded}\n\n"
+ 

@@ -1,0 +1,542 @@
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index 978681b..3d12737 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -281,6 +281,38 @@ _QA_NODE_TOOLS = {
+     "ontology_resolve_entity",
+ }
+ 
++#: 답변 에이전트가 「온톨로지에 없어서 답할 수 없다」고 판정할 때 끝에 붙이는 표식 (ontology-answer ·
++#: ontologic-agentic-rag SKILL). 화면은 이것으로 「구축에 이 질문 추가」를 띄운다.
++_SCHEMA_GAP_PATTERN = re.compile(r"```ontology_schema_gap\s*(\{.*?\})\s*```", re.S)
++
++
++def _extract_schema_gap(text: str) -> tuple[str, dict | None]:
++    """답변 끝의 ```ontology_schema_gap``` 블록을 떼어 구조로 돌려준다. 없거나 깨졌으면 None."""
++
++    match = _SCHEMA_GAP_PATTERN.search(text or "")
++    if not match:
++        return text, None
++    cleaned = _SCHEMA_GAP_PATTERN.sub("", text).strip()
++    try:
++        payload = json.loads(match.group(1))
++    except json.JSONDecodeError:
++        return cleaned, None
++    if not isinstance(payload, dict):
++        return cleaned, None
++    schemas = payload.get("schemas") or []
++    if isinstance(schemas, str):
++        schemas = [schemas]
++    gap = {
++        "question": _clean_text(payload.get("question")),
++        "golden_question": _clean_text(payload.get("golden_question") or payload.get("question")),
++        "missing": _clean_text(payload.get("missing")),
++        "schemas": [_clean_text(x) for x in schemas if _clean_text(x)],
++    }
++    if not gap["golden_question"]:
++        return cleaned, None
++    return cleaned, gap
++
++
+ _BUILD_REPORT_PATTERN = re.compile(
+     r"```ontology_build_report\s*(\{.*?\})\s*```",
+     re.DOTALL,
+@@ -384,6 +416,7 @@ def _parse_build_context(raw_context: str | None) -> dict[str, Any]:
+         "reference_documents": [],
+         "golden_commands": [],
+         "systems": [],
++        "linked_schemas": [],
+     }
+     if not raw_context:
+         return default_context
+@@ -472,9 +505,64 @@ def _parse_build_context(raw_context: str | None) -> dict[str, Any]:
+             )
+             if name
+         ],
++        # 새 스키마가 관계를 맺을 기존 스키마 이름. 새 스키마로만 의미가 있다 — 대상 스키마(추가
++        # 인제스천)는 이미 그 스키마 안이다. 클래스는 건드리지 않고 관계만 맺는다(SKILL 참조).
++        "linked_schemas": [
++            name
++            for name in dict.fromkeys(
++                _clean_text(item.get("name") if isinstance(item, dict) else item)
++                for item in payload.get("linked_schemas", []) or []
++            )
++            if name
++        ],
+     }
+ 
+ 
++def _linked_schema_lines(names: list[str]) -> str:
++    """`[연결 스키마]` 본문 — 스키마마다 클래스 이름(가상이면 표시). 관계의 조인 키는 schema_get 이 준다."""
++
++    from .session_store import get_schema_by_name
++
++    lines = []
++    for name in names:
++        schema = get_schema_by_name(name, exact=True)
++        if not schema:
++            lines.append(f"- {name} (찾을 수 없음)")
++            continue
++        classes = ", ".join(
++            c["class_name"] + (" (virtual)" if c.get("binding_kind") == "virtual" else "")
++            for c in schema.get("classes", [])
++        )
++        lines.append(f"- {name}: {classes or '클래스 없음'}")
++    return "\n".join(lines)
++
++
++def _persist_build_sources(build_context: dict) -> None:
++    """브리프가 고른 소스와 연결 스키마를 구축 대상 스키마에 남긴다.
++
++    다음에 이 스키마를 대상으로(또는 연결 스키마로) 고르면 소스 단계를 이것으로 채운다.
++    새 스키마는 에이전트가 구축 중에 만들므로 시작 때는 아직 없을 수 있다 — 있을 때만 쓴다
++    (구축이 끝날 때 다시 부른다).
++    """
++
++    name = build_context.get("target_schema") or build_context.get("new_schema_name")
++    if not name:
++        return
++    try:
++        from .session_store import get_schema_by_name, set_schema_build_sources
++
++        schema = get_schema_by_name(name, exact=True)
++        if schema:
++            set_schema_build_sources(
++                schema["id"],
++                datasources=build_context.get("datasources") or [],
++                systems=build_context.get("systems") or [],
++                linked_schemas=[] if build_context.get("target_schema") else build_context.get("linked_schemas") or [],
++            )
++    except Exception:  # noqa: BLE001 - 소스 기록은 구축 진행과 무관하다
++        pass
++
++
+ def _apply_upload_roles(build_context: dict[str, Any], session_id: str) -> dict[str, Any]:
+     """대화 폴더에 기억된 역할로 문서 목록을 바로잡는다.
+ 
+@@ -575,6 +663,8 @@ def _compose_build_prompt(prompt: str, build_context: dict[str, Any]) -> str:
+         sections.append(f"[대상 스키마]\n{build_context['target_schema']}")
+     elif build_context.get("new_schema_name"):
+         sections.append(f"[새 스키마 이름]\n{build_context['new_schema_name']}")
++        if build_context.get("linked_schemas"):
++            sections.append(f"[연결 스키마]\n{_linked_schema_lines(build_context['linked_schemas'])}")
+ 
+     if build_context["golden_questions"]:
+         golden_question_lines = "\n".join(
+@@ -724,6 +814,10 @@ def _compose_continuation_prompt(
+         sections.append("[연결 시스템]\n" + "\n".join(
+             f"{i}. {name}" for i, name in enumerate(build_context["systems"], 1)
+         ))
++    if build_context.get("new_schema_name") and not build_context.get("target_schema"):
++        sections.append(f"[새 스키마 이름]\n{build_context['new_schema_name']}")
++        if build_context.get("linked_schemas"):
++            sections.append(f"[연결 스키마]\n{_linked_schema_lines(build_context['linked_schemas'])}")
+     if build_context.get("golden_commands"):
+         sections.append("[골든 커맨드]\n" + "\n".join(
+             f"{i}. {c}" for i, c in enumerate(build_context["golden_commands"], 1)
+@@ -905,6 +999,7 @@ def _extract_build_report(
+     if commands:
+         report["golden_commands"] = commands
+     _persist_golden_commands(build_context)
++    _persist_build_sources(build_context)
+     return cleaned_text, report
+ 
+ 
+@@ -2127,6 +2222,7 @@ async def generate_sse(
+ 
+     if mode == "build":
+         build_context = _apply_upload_roles(build_context, session_id)
++        _persist_build_sources(build_context)
+ 
+     is_continuation = has_checkpoint
+     if mode == "build" and not is_continuation:
+@@ -2564,6 +2660,9 @@ async def generate_sse(
+             pass
+ 
+     build_report = None
++    schema_gap = None
++    if mode in ("answer", "answer_nods"):
++        final_text, schema_gap = _extract_schema_gap(final_text)
+     if mode == "build":
+         final_text, build_report = _extract_build_report(final_text, build_context)
+         if build_report is not None:
+@@ -2645,5 +2744,6 @@ async def generate_sse(
+             "files": all_files,
+             "text": final_text,
+             "build_report": build_report,
++            "schema_gap": schema_gap,
+         },
+     )
+diff --git a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+index d30ca2a..4b0af50 100644
+--- a/backend/src/modules/agent_session/session_store.py
++++ b/backend/src/modules/agent_session/session_store.py
+@@ -615,6 +615,15 @@ def _ensure_schema_tables() -> None:
+             "ALTER TABLE class_behaviors ADD COLUMN behavior_type TEXT NOT NULL "
+             "DEFAULT 'sql'"
+         )
++    # Migrate: 구축에 쓴 소스와 연결 스키마. 브리프는 대화 단위로만 저장돼 다음 구축이
++    # 덮어쓰므로, 스키마를 다시 대상으로 고를 때 소스를 처음부터 다시 골라야 했다.
++    # 기존 행은 '{}' — 읽을 때 바인딩·액션에서 도출한 것으로 채운다(`schema_build_sources`).
++    try:
++        conn.execute("SELECT build_sources FROM ontology_schemas LIMIT 1")
++    except Exception:
++        conn.execute(
++            "ALTER TABLE ontology_schemas ADD COLUMN build_sources TEXT NOT NULL DEFAULT '{}'"
++        )
+     conn.commit()
+ 
+ 
+@@ -709,6 +718,8 @@ def list_schemas() -> list[dict[str, Any]]:
+             "id": s[0], "name": s[1], "description": s[2],
+             "intent": s[3] or "", "golden_questions": json.loads(s[4]) if s[4] else [],
+             "golden_commands": _golden_commands(s[0]),
++            # 다시 대상으로 고를 때 소스 단계를 채우는 값 (구축 때 고른 것 + 바인딩·액션에서 도출)
++            "build_sources": schema_build_sources(s[0]),
+             "created_at": s[5], "updated_at": s[6],
+             "classes": [
+                 {"class_name": c[0], "description": c[1],
+@@ -789,6 +800,146 @@ def get_schema_by_name(name: str, exact: bool = False) -> dict[str, Any] | None:
+     return get_schema(row[0])
+ 
+ 
++def _merge_datasources(*lists: list) -> list[dict[str, Any]]:
++    """[{name, schemas}] 목록들을 이름으로 합친다 — 앞 목록의 순서, 스키마는 합집합."""
++
++    merged: dict[str, list[str]] = {}
++    for items in lists:
++        for item in items or []:
++            if not isinstance(item, dict):
++                continue
++            name = str(item.get("name") or "").strip()
++            if not name:
++                continue
++            schemas = merged.setdefault(name, [])
++            for s in item.get("schemas") or []:
++                if s and s not in schemas:
++                    schemas.append(s)
++    return [{"name": n, "schemas": s} for n, s in merged.items()]
++
++
++def schema_build_sources(schema_id: str) -> dict[str, Any]:
++    """그 스키마를 구축할 때 쓴 소스 — 다시 대상으로 고를 때 1단계를 미리 채우는 데 쓴다.
++
++    저장된 값(구축 때 브리프가 고른 것)에 **실제로 쓰인 것**을 더한다: 데이터소스는 클래스
++    바인딩에서, 시스템은 액션(단계 포함)에서. 저장된 값이 없는 예전 스키마도 이것으로 채워진다.
++    바인딩의 `source_schema` 는 패브릭 쪽 로컬 이름일 수 있어 브리프의 DB 스키마로 옮기지 않는다.
++
++    반환: {datasources: [{name, schemas}], systems: [..], linked_schemas: [..], derived: bool}
++    """
++
++    _ensure_schema_tables()
++    conn = _get_conn()
++    row = conn.execute(
++        "SELECT build_sources FROM ontology_schemas WHERE id = ?", (schema_id,)
++    ).fetchone()
++    stored = _json_load(row[0] if row else None, {}) or {}
++    if not isinstance(stored, dict):
++        stored = {}
++
++    bound = [
++        {"name": r[0], "schemas": []}
++        for r in conn.execute(
++            "SELECT DISTINCT datasource FROM class_datasource_bindings "
++            "WHERE schema_id = ? AND datasource <> '' ORDER BY datasource",
++            (schema_id,),
++        ).fetchall()
++    ]
++    systems: list[str] = [s for s in stored.get("systems") or [] if isinstance(s, str) and s]
++    for action in list_actions_for_schema(schema_id):
++        for name in [action.get("system")] + [
++            (step or {}).get("system") for step in action.get("steps") or [] if isinstance(step, dict)
++        ]:
++            if name and name not in systems:
++                systems.append(name)
++
++    return {
++        "datasources": _merge_datasources(stored.get("datasources"), bound),
++        "systems": systems,
++        "linked_schemas": [s for s in stored.get("linked_schemas") or [] if isinstance(s, str) and s],
++        "derived": not stored,
++    }
++
++
++def set_schema_build_sources(
++    schema_id: str,
++    datasources: list | None = None,
++    systems: list | None = None,
++    linked_schemas: list | None = None,
++) -> None:
++    """구축 때 고른 소스를 스키마에 남긴다. 이전 값과 합친다 — 추가 구축이 앞의 소스를 지우지 않게."""
++
++    _ensure_schema_tables()
++    conn = _get_conn()
++    row = conn.execute(
++        "SELECT build_sources FROM ontology_schemas WHERE id = ?", (schema_id,)
++    ).fetchone()
++    if not row:
++        return
++    stored = _json_load(row[0], {}) or {}
++    if not isinstance(stored, dict):
++        stored = {}
++
++    def union(old, new):
++        out = [x for x in old or [] if isinstance(x, str) and x]
++        for x in new or []:
++            if isinstance(x, str) and x and x not in out:
++                out.append(x)
++        return out
++
++    data = {
++        "datasources": _merge_datasources(stored.get("datasources"), datasources),
++        "systems": union(stored.get("systems"), systems),
++        "linked_schemas": union(stored.get("linked_schemas"), linked_schemas),
++    }
++    conn.execute(
++        "UPDATE ontology_schemas SET build_sources = ? WHERE id = ?",
++        (json.dumps(data, ensure_ascii=False), schema_id),
++    )
++    conn.commit()
++
++
++def cross_schema_references(class_names: list[str], exclude_schema_id: str = "") -> list[dict[str, Any]]:
++    """다른 스키마의 관계 중 이 클래스들을 가리키는 것.
++
++    관계의 양끝은 클래스 이름이고 스키마를 검사하지 않으므로, 새 스키마가 기존 스키마의
++    클래스와 관계를 맺을 수 있다. 그 클래스(또는 스키마)를 지우면 관계가 가리킬 곳 없이
++    남는다 — 지우기 전에 경고하려고 찾는다. 관계를 가진 스키마에 그 클래스가 함께 있으면
++    (같은 스키마 안의 관계) 넣지 않는다. `exclude_schema_id` 의 관계는 뺀다(스키마 삭제 때 자기 것).
++    """
++
++    names = [n for n in dict.fromkeys(class_names or []) if n]
++    if not names:
++        return []
++    _ensure_schema_tables()
++    conn = _get_conn()
++    marks = ",".join("?" for _ in names)
++    rows = conn.execute(
++        "SELECT r.schema_id, s.name, r.name, r.from_class, r.to_class "
++        "FROM schema_relationships r JOIN ontology_schemas s ON s.id = r.schema_id "
++        f"WHERE (r.from_class IN ({marks}) OR r.to_class IN ({marks})) "
++        "ORDER BY s.name, r.name",
++        (*names, *names),
++    ).fetchall()
++    out = []
++    for sid, sname, rname, frm, to in rows:
++        if exclude_schema_id and sid == exclude_schema_id:
++            continue
++        own = {
++            c[0] for c in conn.execute(
++                "SELECT class_name FROM schema_classes WHERE schema_id = ?", (sid,)
++            ).fetchall()
++        }
++        referenced = [c for c in (frm, to) if c in names and c not in own]
++        if not referenced:
++            continue
++        out.append({
++            "schema_id": sid, "schema_name": sname, "relationship": rname,
++            "from_class": frm, "to_class": to, "referenced_classes": referenced,
++        })
++    return out
++
++
+ def delete_schema(schema_id: str) -> None:
+     """Delete an ontology schema and its class/relationship metadata (CASCADE)."""
+ 
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index daae0d9..fd91313 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -131,6 +131,17 @@ async def delete_class(class_name: str):
+     return json.loads(result)
+ 
+ 
++@router.get("/api/schema/class-references/{class_name:path}")
++async def class_references(class_name: str):
++    """다른 스키마의 관계 중 이 클래스를 가리키는 것 — 삭제 전 경고용.
++
++    클래스를 지워도 그 관계들은 지워지지 않고 가리킬 곳 없이 남는다.
++    """
++    from ..agent_session.session_store import cross_schema_references
++
++    return {"class_name": class_name, "references": cross_schema_references([class_name])}
++
++
+ @router.put("/api/schema/relationships")
+ async def upsert_relationship(body: RelationshipBody):
+     """Create or update a relationship type."""
+@@ -345,6 +356,21 @@ async def draft_build_brief_endpoint(body: BriefDraftBody):
+     )
+ 
+ 
++@router.get("/api/schemas/{schema_id}/references")
++async def schema_references(schema_id: str):
++    """다른 스키마의 관계 중 이 스키마의 클래스를 가리키는 것 — 스키마 삭제 전 경고용."""
++    from ..agent_session.session_store import cross_schema_references, get_schema
++
++    schema = get_schema(schema_id)
++    if not schema:
++        return {"error": "스키마를 찾을 수 없습니다.", "references": []}
++    names = [c["class_name"] for c in schema.get("classes", [])]
++    return {
++        "schema_id": schema_id,
++        "references": cross_schema_references(names, exclude_schema_id=schema_id),
++    }
++
++
+ @router.delete("/api/schemas/{schema_id}")
+ async def delete_schema_endpoint(schema_id: str):
+     """Delete a schema group (metadata only, entities preserved)."""
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 57f9ca4..2a2d416 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -323,9 +323,11 @@ def schema_create_relationship_type(
+ def schema_delete_class(name: str) -> str:
+     """Delete an ontology class from SQLite and its entity instances from Neo4j."""
+ 
+-    from ..agent_session.session_store import remove_class_from_all_schemas
++    from ..agent_session.session_store import cross_schema_references, remove_class_from_all_schemas
+ 
+     try:
++        # 다른 스키마의 관계가 이 클래스를 가리키면 지운 뒤 가리킬 곳 없이 남는다 — 결과에 알린다.
++        references = cross_schema_references([name])
+         # Delete entity instances from Neo4j
+         count_rows = _run_readonly_query(
+             f"MATCH (n:_Entity:{name}) RETURN count(n) AS cnt",
+@@ -337,10 +339,14 @@ def schema_delete_class(name: str) -> str:
+ 
+         # Remove from SQLite (source of truth)
+         remove_class_from_all_schemas(name)
+-        return json.dumps(
+-            {"status": "ok", "deleted": name, "entities_deleted": entity_count},
+-            ensure_ascii=False,
+-        )
++        result: dict[str, Any] = {"status": "ok", "deleted": name, "entities_deleted": entity_count}
++        if references:
++            result["warning"] = (
++                f"다른 스키마의 관계 {len(references)}개가 이 클래스를 가리키고 있어 끊긴 채 남습니다: "
++                + ", ".join(f"{r['schema_name']}.{r['relationship']}" for r in references)
++            )
++            result["broken_references"] = references
++        return json.dumps(result, ensure_ascii=False)
+     except Exception as exc:
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+diff --git a/backend/src/modules/ontology_mcp/adapters.py b/backend/src/modules/ontology_mcp/adapters.py
+index 2402314..7a38e2d 100644
+--- a/backend/src/modules/ontology_mcp/adapters.py
++++ b/backend/src/modules/ontology_mcp/adapters.py
+@@ -268,7 +268,13 @@ def ontology_query(question: str, schema_hint: str = "") -> dict:
+         meta = {"session_id": session_id, "referenced_node_count": len(sources)}
+         if not sources:
+             meta["note"] = "no node provenance captured"
+-        return {"answer": _final_text(messages), "sources": sources, "meta": meta}
++        # 답할 수 없을 때 답변 끝에 붙는 구축 요청 표식은 화면용이다 — 본문에서 떼어 메타로.
++        from ..agent_session.service import _extract_schema_gap
++
++        answer, gap = _extract_schema_gap(_final_text(messages))
++        if gap:
++            meta["schema_gap"] = gap
++        return {"answer": answer, "sources": sources, "meta": meta}
+     except Exception as exc:  # pragma: no cover - runtime/model failures
+         return {"error": str(exc)}
+     finally:
+diff --git a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+index d762665..1fbbc02 100644
+--- a/skills/ontologic-agentic-rag/SKILL.md
++++ b/skills/ontologic-agentic-rag/SKILL.md
+@@ -104,8 +104,28 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ - 조회가 오류를 반환하면 "데이터가 없다"고 하지 말고 **조회에 실패했다**고 말하세요.
+   데이터소스 스키마가 바뀌었을 수 있습니다.
+ 
++## 온톨로지가 모자라 답할 수 없을 때 — 구축 요청 표식
++
++답할 수 없는 이유가 **온톨로지에 필요한 클래스·관계·바인딩이 없어서**라면(예: 두 클래스를 잇는 관계가
++없다, 질문의 대상이 어느 클래스에도 없다), 이유를 설명한 답변의 **맨 끝**에 아래 블록을 붙이세요.
++화면은 이 블록으로 「구축에 이 질문 추가」를 띄워, 사용자가 이 질문을 골든 퀘스천으로 삼아 기존
++스키마에 연결된 새 스키마를 구축하게 합니다.
++
++```ontology_schema_gap
++{"question": "<사용자가 물은 원문>",
++ "golden_question": "<구축에 보낼 골든 퀘스천 — 원문을 답할 수 있는 형태로 다듬은 한 문장>",
++ "schemas": ["<이 질문과 관련된 기존 스키마 이름>"],
++ "missing": "<무엇이 없어서 못 답하는지 한 줄 — 예: Engineer 와 ServiceCircuit 을 잇는 관계 없음>"}
++```
++
++다음 경우에는 붙이지 **마세요** — 구축으로 풀리지 않습니다.
++- 조회가 오류를 냈거나 시간이 초과됐다 (조회 실패로 답하세요).
++- 온톨로지에는 있는데 **데이터가 0건**이다.
++- 관계·조인 키는 있는데 질의 방식이 감당하지 못한다 (예: 깊은 경로 탐색이 너무 커진다).
++- 질문에 답했다.
++
+ ## 완료 기준
+ 
+ - 답이 **실제 조회 결과에 근거**한다.
+ - 그래프 근거와 데이터 근거가 **함께** 제시된다.
+-- 답할 수 없으면 "없다"가 아니라 **왜 답할 수 없는지**를 말한다.
++- 답할 수 없으면 "없다"가 아니라 **왜 답할 수 없는지**를 말한다. 온톨로지가 모자란 탓이면 구축 요청 표식을 붙인다.
+diff --git a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+index 0609351..1ca0a5e 100644
+--- a/skills/ontology-answer/SKILL.md
++++ b/skills/ontology-answer/SKILL.md
+@@ -92,8 +92,28 @@ allowed-tools: mcp__ontology-studio-answer Read Grep Glob
+   말하세요 (데이터소스 스키마가 바뀌었을 수 있습니다).
+ - 참조 자료를 읽지 못했다면 그 사실을 알리세요.
+ 
++## 온톨로지가 모자라 답할 수 없을 때 — 구축 요청 표식
++
++답할 수 없는 이유가 **온톨로지에 필요한 클래스·관계·바인딩이 없어서**라면(예: 두 클래스를 잇는 관계가
++없다, 질문의 대상이 어느 클래스에도 없다), 이유를 설명한 답변의 **맨 끝**에 아래 블록을 붙이세요.
++화면은 이 블록으로 「구축에 이 질문 추가」를 띄워, 사용자가 이 질문을 골든 퀘스천으로 삼아 기존
++스키마에 연결된 새 스키마를 구축하게 합니다.
++
++```ontology_schema_gap
++{"question": "<사용자가 물은 원문>",
++ "golden_question": "<구축에 보낼 골든 퀘스천 — 원문을 답할 수 있는 형태로 다듬은 한 문장>",
++ "schemas": ["<이 질문과 관련된 기존 스키마 이름>"],
++ "missing": "<무엇이 없어서 못 답하는지 한 줄 — 예: Engineer 와 ServiceCircuit 을 잇는 관계 없음>"}
++```
++
++다음 경우에는 붙이지 **마세요** — 구축으로 풀리지 않습니다.
++- 조회가 오류를 냈거나 시간이 초과됐다 (조회 실패로 답하세요).
++- 온톨로지에는 있는데 **데이터가 0건**이다.
++- 관계·조인 키는 있는데 질의 방식이 감당하지 못한다 (예: 깊은 경로 탐색이 너무 커진다).
++- 질문에 답했다.
++
+ ## 완료 기준
+ 
+ - 질문에 대한 답이 **실제 조회 결과에 근거**한다.
+ - 근거(노드 번호/이름, 또는 데이터소스·테이블·행 수)가 답변에 함께 제시된다.
+-- 답할 수 없으면 "없다" 가 아니라 **왜 답할 수 없는지**를 말한다.
++- 답할 수 없으면 "없다" 가 아니라 **왜 답할 수 없는지**를 말한다. 온톨로지가 모자란 탓이면 구축 요청 표식을 붙인다.
+diff --git a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
+index 5ef660b..08df8cf 100644
+--- a/skills/ontology-build/SKILL.md
++++ b/skills/ontology-build/SKILL.md
+@@ -61,6 +61,7 @@ Neo4j 지식그래프를 구축합니다. 검증 후 부족하면 반복합니
+ | 대상 소스 | `[연결 데이터소스]` · 업로드 파일 · `[인스턴스 원천]` | ✓ (최소 하나) |
+ | 전략 | `[전략]` | – |
+ | 대상 스키마 | `[대상 스키마]` | – |
++| 연결 스키마 | `[연결 스키마]` | – (`[새 스키마 이름]` 과 함께 — 관계를 맺을 기존 스키마) |
+ | 검토 피드백 | `[검토 피드백]` | – |
+ | 골든 커맨드 | `[골든 커맨드]` | – (있으면 Phase 2.5) |
+ | 연결 시스템 | `[연결 시스템]` | – (골든 커맨드가 쓸 등록 시스템) |
+@@ -229,6 +230,17 @@ FAIL 이 있으면 Phase 1 또는 2 로 돌아갑니다. 최대 3회 반복합
+ - `[대상 스키마]` 가 지정된 경우: 해당 스키마의 기존 클래스만 사용하여 엔티티를 생성하고, 새로운
+   클래스를 추가하지 마세요.
+ - `[새 스키마 이름]`: 그 이름의 새 그룹을 만든다 (묻지 말 것).
++- `[연결 스키마]` 가 있으면 (`[새 스키마 이름]` 과 함께 온다): 이 구축은 기존 스키마가 답하지 못한
++  골든 퀘스천을 **새 스키마로 보태는** 일입니다.
++  - 연결 스키마의 클래스·관계·바인딩·behavior 는 **고치거나 지우지 마세요.** 그 스키마의 골든
++    퀘스천을 지키는 구조입니다.
++  - 연결 스키마에 이미 있는 클래스와 **같은 이름의 클래스를 새로 만들지 마세요.** 클래스 이름은
++    프로젝트 전체에서 하나라 인스턴스·바인딩이 섞입니다. 같은 사물이면 그 클래스를 그대로 씁니다.
++  - 새 클래스는 골든 퀘스천에 필요한 것만 만들고, 연결 스키마의 클래스와 잇는 관계를
++    `schema_create_relationship_type(..., schema_name=<새 스키마 이름>)` 으로 **새 스키마에** 선언하세요.
++    한쪽 끝이 연결 스키마의 클래스여도 됩니다. 조인 키는 다른 관계처럼 `properties` 의 `join_key` 로 적습니다.
++  - 필요한 것이 클래스가 아니라 기존 클래스 사이의 새 관계뿐이면, 그 관계만 새 스키마에 선언하면 됩니다.
++  - 검증은 새 골든 퀘스천으로 하되, 답이 연결 스키마의 클래스를 거쳐야 하면 그 경로로 실제 실행하세요.
+ 
+ ## 핵심 도구
+ 

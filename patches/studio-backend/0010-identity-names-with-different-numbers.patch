@@ -1,0 +1,61 @@
+Identity resolution: names whose numbers differ are different entities; one-character siblings are never auto-linked
+
+The pairwise fuzzy match linked statute nodes that differ only by number (…제22조제1호 ↔ …제25조제1호,
+fuzzy 0.96) or by one enumerating letter (…제2호가목 ↔ …제2호나목) as SAME_AS, automatically. Building an
+ontology from 19 statutes (9,500 article/paragraph/item nodes) wrote 15,000+ false SAME_AS edges and
+quality_checkup did not finish (20+ minutes, still going); with numbers fixed, 1,594 sub-item pairs remained.
+Now: the digits in the two normalized names must be the same sequence before the fuzzy ratio counts, and
+equal-length names that differ in one character are capped below the auto threshold (review proposal at most).
+normalize_name is cached (the pair loop calls it twice per pair — 12.5M pairs for a 5,000-node class).
+
+diff -ruN a/backend/src/modules/quality/identity.py b/backend/src/modules/quality/identity.py
+--- a/backend/src/modules/quality/identity.py	2026-11-23 11:15:08.699626499 +0000
++++ b/backend/src/modules/quality/identity.py	2026-11-23 11:15:08.702227639 +0000
+@@ -13,6 +13,7 @@
+ from __future__ import annotations
+ 
+ import difflib
++import functools
+ import re
+ from collections.abc import Callable
+ from typing import Any
+@@ -25,11 +26,22 @@
+                     re.IGNORECASE)
+ 
+ 
++_NUMBER = re.compile(r"\d+")
++#: 한 글자만 다른 이름의 점수 상한 — 자동 연결 기준(identity_auto, 기본 0.95) 아래.
++_SIBLING_CAP = 0.90
++
++
++@functools.lru_cache(maxsize=65536)
+ def normalize_name(name: str) -> str:
+     text = _LEGAL.sub("", name or "")
+     return re.sub(r"[\s\-_.,·()\[\]]+", "", text).lower()
+ 
+ 
++@functools.lru_cache(maxsize=65536)
++def _numbers(normalized: str) -> tuple[str, ...]:
++    return tuple(_NUMBER.findall(normalized))
++
++
+ def identifier_props(cls: dict) -> list[str]:
+     """식별 속성: 선언에 `identifier: true` 가 있거나 이름이 사업자번호·코드류인 것."""
+ 
+@@ -74,6 +86,16 @@
+         return 0.0, "none"
+     if na == nb:
+         return 0.97, "name"
++    # 이름의 번호가 다르면 다른 대상이다 — "…제22조제1호"·"…제25조제1호", "3호기"·"4호기", "2024년 …"·"2025년 …".
++    # 글자는 거의 같아도 번호가 식별자라서, 글자 유사도로 묶으면 안 된다. (법령 19종 구축 실측: 조·항·호 9,750개가
++    # 서로 fuzzy 0.95~0.97 로 '같은 대상'이 되어 SAME_AS 가 1만 5천 건 넘게 자동으로 생기고 점검이 끝나지 않았다.)
++    if _numbers(na) != _numbers(nb):
++        return 0.0, "number_mismatch"
++    # 길이가 같고 한 글자만 다른 이름은 나란히 놓인 다른 대상인 경우가 대부분이다 — "…제2호가목"·"…제2호나목", "A동"·"B동".
++    # 표기만 다른 같은 대상(「주식회사」·띄어쓰기·괄호)은 글자가 빠지거나 붙어 길이가 달라진다. 자동으로 잇지 않고
++    # 사람이 볼 수 있게 검수 제안까지만 간다. (같은 구축에서 목 1,594쌍이 fuzzy 0.95+ 로 SAME_AS 가 됐다.)
++    if len(na) == len(nb) and sum(x != y for x, y in zip(na, nb)) == 1:
++        return min(_SIBLING_CAP, difflib.SequenceMatcher(None, na, nb).ratio()), "fuzzy_one_char"
+     return difflib.SequenceMatcher(None, na, nb).ratio(), "fuzzy"
+ 
+ 

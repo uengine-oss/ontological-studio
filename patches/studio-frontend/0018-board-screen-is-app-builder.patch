@@ -1,0 +1,24 @@
+--- a/src/features/board/BoardGallery.vue	2026-11-25 09:10:10.115922488 +0000
++++ b/src/features/board/BoardGallery.vue	2026-11-25 09:15:28.683729314 +0000
+@@ -2,8 +2,8 @@
+   <div class="gallery" data-testid="board-gallery">
+     <header class="gl-head">
+       <div>
+-        <h3>온톨로지 앱</h3>
+-        <p class="gl-sub">발행된 온톨로지로 만든 화면들입니다.</p>
++        <h3>앱 빌더</h3>
++        <p class="gl-sub">발행된 온톨로지로 화면을 만들고 관리합니다.</p>
+       </div>
+       <div class="gl-actions">
+         <button class="gl-btn" data-testid="gallery-new" @click="$emit('new')">
+--- a/src/host/AppShell.vue	2026-11-25 09:10:10.157268837 +0000
++++ b/src/host/AppShell.vue	2026-11-25 09:11:04.779505441 +0000
+@@ -707,7 +707,7 @@
+   // 액션 지시문을 합친 에이전트가 질문에는 답하고, 지시에는 계획·승인·실행·취소를 한다.
+   // 백엔드 `answer` 모드는 MCP·agent-bridge·외부 클라이언트용으로 그대로 남는다.
+   { id: 'act', label: '질의·액션', icon: '💬', conversational: true },
+-  { id: 'board', label: '대시보드', icon: '📊' },
++  { id: 'board', label: '앱 빌더', icon: '📊' },
+   { id: 'quality', label: '품질 검수', icon: '✅' },
+   { id: 'datasources', label: '데이터소스', icon: '🗄' },
+   { id: 'systems', label: '시스템 등록', icon: '🔌' },

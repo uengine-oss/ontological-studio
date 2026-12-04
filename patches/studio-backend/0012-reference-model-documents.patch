@@ -1,0 +1,810 @@
+Reference models: uploads can be marked as reference documents (standards, metamodels) that guide schema design and are never ingested
+
+Users want to give the builder standards and metamodel documents (a TM Forum spec, an IETF RFC, an OWL/YANG
+file) to consult when naming and structuring classes and relationships. Until now every upload was an ingestion
+source. Phase 1: only documents the user uploads are used, no schema storage change, golden questions still decide.
+
+- files/workspace.py: per-upload role (UPLOAD_ROLES = source | reference) kept in upload_roles.json OUTSIDE the
+  uploads folder (the conversation folder in local mode, the host cache dir in docker mode), written atomically;
+  only "reference" is stored, missing means source. write_upload(..., role) sets the role on every upload, so
+  re-uploading a name takes the role given this time (default source); delete_upload and clear_workspace drop
+  roles. list_uploads() items carry "role". Names are NFC throughout, as on disk.
+- files/api.py: POST /api/upload takes form field `role` (unknown role -> per-file error, nothing written: silently
+  falling back to source would ingest a reference document). PUT /api/files/{filename}/role?session_id= with
+  {"role"} -> {"status":"ok","name","role"} | {"status":"not_found","filename"} | {"status":"error","error"}.
+- document_indexing/service.py: reference uploads are not indexed.
+- agent_session/service.py: build context reads `reference_documents` (NFC, de-duplicated) and drops those names
+  from `documents`; the build and continuation prompts carry a `[참고 모델]` block (values only). Before composing
+  a build prompt the roles remembered for the conversation are applied (_apply_upload_roles): for files that exist
+  in the conversation folder the role table decides, both ways (reference -> reference_documents, source ->
+  documents); names not in the folder are left alone. A follow-up turn runs on the context saved at the first turn
+  and a client that does not know roles sends every file as a document. The corrected lists are not written back
+  to the saved context; they are derived again every turn. When nothing moves, the context is returned as given,
+  so payloads without reference_documents in a conversation with no reference uploads produce exactly the prompts
+  they did before.
+- skills/ontology-build: input label `[참고 모델]`, Phase 1 step 5 (reference cards + alignment) ->
+  references/reference-models.md (new), `alignments` / `reference_gaps` in _schema_design.json, reference files
+  are not sources in Phase 2 and source-types.md, rule + completion criterion, report section in validation.md.
+  Version 1.3.0. skills/ontology-brief-draft: look only at `[업로드 문서]` files (1.0.1). skills/README.md.
+
+diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+--- a/backend/src/modules/agent_session/service.py	2026-11-25 06:28:21.750943351 +0000
++++ b/backend/src/modules/agent_session/service.py	2026-11-25 06:43:15.876238117 +0000
+@@ -8,6 +8,7 @@
+ import threading
+ import time
+ import traceback
++import unicodedata
+ import uuid
+ from pathlib import Path
+ from typing import Any, Literal
+@@ -380,6 +381,7 @@
+         "target_schema": "",
+         "new_schema_name": "",
+         "documents": [],
++        "reference_documents": [],
+         "golden_commands": [],
+         "systems": [],
+     }
+@@ -425,6 +427,15 @@
+             "schemas": [_clean_text(s) for s in item.get("schemas", []) if _clean_text(s)],
+         })
+ 
++    reference_documents: list[str] = []
++    for name in payload.get("reference_documents") or []:
++        if not isinstance(name, str) or not _clean_text(name):
++            continue
++        # 디스크의 이름은 NFC 다(`workspace.write_upload`). 같은 이름을 두 번 적지 않는다.
++        cleaned = unicodedata.normalize("NFC", _clean_text(name).replace("/", ""))
++        if cleaned not in reference_documents:
++            reference_documents.append(cleaned)
++
+     return {
+         "intent": _clean_text(payload.get("intent")),
+         "golden_questions": golden_questions,
+@@ -436,11 +447,15 @@
+         # 새로 만들 스키마의 이름 — 대상 스키마(기존 것에 추가)와 뜻이 정반대라 키를 나눈다.
+         "new_schema_name": _clean_text(payload.get("new_schema_name")),
+         # 업로드 문서 이름 — 경로는 샌드박스 기준 `/workspace/uploads/<이름>`.
++        # 참고 자료로 지정된 것은 여기서 뺀다 — `[업로드 문서]` 에 섞여 나가면 적재 대상이 된다.
+         "documents": [
+             _clean_text(name).replace("/", "")
+             for name in (payload.get("documents") or [])
+             if isinstance(name, str) and _clean_text(name)
++            and unicodedata.normalize("NFC", _clean_text(name).replace("/", "")) not in reference_documents
+         ],
++        # 참고 자료(표준·메타모델 문서) — 적재하지 않고 스키마 설계 때 참고만 한다. `[참고 모델]` 로 나간다.
++        "reference_documents": reference_documents,
+         # 골든 커맨드 (spec 014) — 이 온톨로지가 **실행할 수 있어야 하는** 지시문. 골든 퀘스천과
+         # 같은 규칙으로 정리한다(원문 유지, 빈 줄 제거).
+         "golden_commands": [
+@@ -460,6 +475,63 @@
+     }
+ 
+ 
++def _apply_upload_roles(build_context: dict[str, Any], session_id: str) -> dict[str, Any]:
++    """대화 폴더에 기억된 역할로 문서 목록을 바로잡는다.
++
++    역할의 원천은 업로드 API 가 기억한 표(`files.workspace.upload_roles`)이고, 폼이 보낸 목록은 그
++    사본이라 어긋날 수 있다: 후속 턴은 첫 턴에 저장된 문맥으로 돌므로 대화 중에 올렸거나 역할을 바꾼
++    파일이 반영돼 있지 않고, 역할을 모르는 화면은 모든 파일을 `documents` 로 보낸다.
++
++    대화 폴더에 **실제로 있는** 파일은 표를 따른다 — 표에서 reference 면 `reference_documents` 로,
++    표에 없거나 source 면 `documents` 로 옮긴다. 폴더에 없는 이름은 건드리지 않는다. 제자리에 남는
++    것은 받은 순서대로, 옮겨 간 것은 그 뒤에 원래 순서대로, 표에만 있는 참고 자료는 맨 뒤에 붙인다.
++    옮길 것이 없으면 받은 것을 그대로 돌려준다.
++
++    바로잡은 값은 DB 의 저장된 문맥에 쓰지 않는다 — 턴마다 표에서 다시 정한다.
++    """
++
++    try:
++        from ..files import workspace
++
++        with workspace.session_scope(session_id):
++            present = {p.name for p in workspace.list_local_upload_files()}
++            stored = workspace.list_reference_upload_names()
++    except Exception:  # noqa: BLE001 — 역할 표를 못 읽어도 구축은 폼이 보낸 대로 돈다
++        return build_context
++
++    reference_set = set(stored)
++    documents_in = list(build_context.get("documents") or [])
++    references_in = list(build_context.get("reference_documents") or [])
++
++    def nfc(name: str) -> str:
++        return unicodedata.normalize("NFC", name)
++
++    def is_reference(name: str) -> bool | None:
++        """표가 정한 역할 — 폴더에 없는 이름이면 None(건드리지 않는다)."""
++        key = nfc(name)
++        if key not in present:
++            return None
++        return key in reference_set
++
++    # 제자리에 남는 것은 받은 순서 그대로, 옮겨 가는 것은 그 뒤에 원래 순서대로 붙인다.
++    documents = [n for n in documents_in if is_reference(n) is not True]
++    references = [n for n in references_in if is_reference(n) is not False]
++    seen = {nfc(n) for n in documents + references}
++    moves = (
++        [(references, n) for n in documents_in if is_reference(n) is True]
++        + [(documents, n) for n in references_in if is_reference(n) is False]
++        + [(references, n) for n in stored]
++    )
++    for target, name in moves:
++        if nfc(name) not in seen:
++            seen.add(nfc(name))
++            target.append(name)
++
++    if documents == documents_in and references == references_in:
++        return build_context
++    return {**build_context, "documents": documents, "reference_documents": references}
++
++
+ def _compose_build_prompt(prompt: str, build_context: dict[str, Any]) -> str:
+     """Label the values the form collected. Nothing more.
+ 
+@@ -493,6 +565,12 @@
+             + "\n".join(f"- /workspace/uploads/{name}" for name in build_context["documents"])
+         )
+ 
++    if build_context.get("reference_documents"):
++        sections.append(
++            "[참고 모델]\n"
++            + "\n".join(f"- /workspace/uploads/{name}" for name in build_context["reference_documents"])
++        )
++
+     if build_context.get("target_schema"):
+         sections.append(f"[대상 스키마]\n{build_context['target_schema']}")
+     elif build_context.get("new_schema_name"):
+@@ -661,6 +739,12 @@
+             )
+         sections.append("[검토 피드백]\n" + "\n".join(feedback_lines))
+ 
++    if build_context.get("reference_documents"):
++        sections.append(
++            "[참고 모델]\n"
++            + "\n".join(f"- /workspace/uploads/{name}" for name in build_context["reference_documents"])
++        )
++
+     # 3. Previous session summary
+     summary = _summarize_previous_session(session_id, mode)
+     if summary:
+@@ -2041,6 +2125,9 @@
+             build_context = _parse_build_context(saved)
+             has_build_context = True
+ 
++    if mode == "build":
++        build_context = _apply_upload_roles(build_context, session_id)
++
+     is_continuation = has_checkpoint
+     if mode == "build" and not is_continuation:
+         # First request — full build prompt with intent, golden questions
+diff -ruN a/backend/src/modules/document_indexing/service.py b/backend/src/modules/document_indexing/service.py
+--- a/backend/src/modules/document_indexing/service.py	2026-10-27 01:33:13.762456770 +0000
++++ b/backend/src/modules/document_indexing/service.py	2026-11-25 06:29:58.364173888 +0000
+@@ -81,16 +81,24 @@
+ 
+         return [
+             path
+-            for path in list_local_upload_files()
++            for path in self._source_uploads()
+             if path.suffix.lower() == ".pdf" and path.is_file()
+         ]
+ 
++    @staticmethod
++    def _source_uploads() -> list[Path]:
++        """적재 대상 업로드만 — 참고 자료(표준·메타모델 문서)는 색인하지 않는다."""
++        from ..files import workspace
++
++        reference = set(workspace.list_reference_upload_names())
++        return [path for path in list_local_upload_files() if path.name not in reference]
++
+     def list_uploaded_document_paths(self) -> list[Path]:
+         """Return all uploaded documents available for indexing."""
+ 
+         return [
+             path
+-            for path in list_local_upload_files()
++            for path in self._source_uploads()
+             if path.is_file() and (
+                 path.suffix.lower() in _SUPPORTED_EXTENSIONS
+                 or self._is_likely_text_file(path)
+diff -ruN a/backend/src/modules/files/api.py b/backend/src/modules/files/api.py
+--- a/backend/src/modules/files/api.py	2026-10-27 01:33:13.762741237 +0000
++++ b/backend/src/modules/files/api.py	2026-11-25 06:35:26.847395087 +0000
+@@ -2,11 +2,21 @@
+ 
+ from __future__ import annotations
+ 
++import unicodedata
++
+ from fastapi import APIRouter, File, Form, UploadFile
+ from fastapi.responses import FileResponse
++from pydantic import BaseModel
+ 
+-from .service import clear_workspace_files, copy_output_file, delete_upload_file, list_workspace_files, save_uploads
+-from .workspace import set_session
++from .service import (
++    clear_workspace_files,
++    copy_output_file,
++    delete_upload_file,
++    list_workspace_files,
++    save_uploads,
++    set_upload_role,
++)
++from .workspace import UPLOAD_ROLES, set_session
+ 
+ router = APIRouter(tags=["files"])
+ 
+@@ -15,17 +25,44 @@
+ async def upload_files(
+     files: list[UploadFile] = File(...),
+     session_id: str = Form(""),
++    role: str = Form("source"),
+ ):
+-    """Upload user files into the sandbox workspace."""
++    """Upload user files into the sandbox workspace.
++
++    `role=reference` 로 올리면 참고 자료(표준·메타모델 문서)다 — 적재하지 않고 스키마 설계 때 참고만 한다.
++    """
+ 
+     # 대화마다 폴더가 갈린다 — 한 폴더를 모두가 쓰면 앞 대화의 산출물이 다음 대화의
+     # 파일 목록에 섞인다(`workspace._local_root` 참조). 프론트는 이미 이 값을 보내고
+     # 있었고, 여기서 버려지고 있었다.
+     set_session(session_id)
+-    uploaded = await save_uploads(files)
++    role = (role or "").strip() or "source"
++    if role not in UPLOAD_ROLES:
++        # 모르는 역할을 조용히 source 로 바꾸면 참고 자료가 적재 대상이 된다 — 저장하지 않고 알린다.
++        error = f"role 은 {' | '.join(UPLOAD_ROLES)} 중 하나입니다: {role}"
++        return {"uploaded": [{"name": f.filename or "unknown", "error": error} for f in files]}
++    uploaded = await save_uploads(files, role)
+     return {"uploaded": uploaded}
+ 
+ 
++class UploadRoleBody(BaseModel):
++    role: str
++
++
++# `DELETE /api/files/{filename:path}` 와 경로 모양이 겹치지만 메서드가 달라 서로 가로채지 않는다
++# (PUT 은 이 경로만, `…/role` 로 끝나는 이름의 DELETE 는 아래 경로가 받는다).
++@router.put("/api/files/{filename:path}/role")
++async def put_file_role(filename: str, body: UploadRoleBody, session_id: str = ""):
++    """올린 파일의 역할을 바꾼다 — source(적재 대상) / reference(참고 자료)."""
++    if body.role not in UPLOAD_ROLES:
++        return {"status": "error", "error": f"role 은 {' | '.join(UPLOAD_ROLES)} 중 하나입니다."}
++    set_session(session_id)
++    name = unicodedata.normalize("NFC", filename)
++    if set_upload_role(name, body.role):
++        return {"status": "ok", "name": name, "role": body.role}
++    return {"status": "not_found", "filename": filename}
++
++
+ @router.get("/api/files")
+ async def list_files(session_id: str = ""):
+     """List uploaded and generated files."""
+diff -ruN a/backend/src/modules/files/service.py b/backend/src/modules/files/service.py
+--- a/backend/src/modules/files/service.py	2026-10-27 01:33:13.762741237 +0000
++++ b/backend/src/modules/files/service.py	2026-11-25 06:29:58.363774468 +0000
+@@ -25,17 +25,21 @@
+     ws.ensure_workspace_dirs()
+ 
+ 
+-async def save_uploads(files: list[UploadFile]) -> list[dict]:
+-    """Copy uploaded files into the active workspace."""
++async def save_uploads(files: list[UploadFile], role: str = "source") -> list[dict]:
++    """Copy uploaded files into the active workspace. `role`: 적재 대상(source) / 참고 자료(reference)."""
+ 
+     ws.ensure_workspace_dirs()
+     uploaded: list[dict] = []
+     for uploaded_file in files:
+         content = await uploaded_file.read()
+-        uploaded.append(ws.write_upload(uploaded_file.filename or "unknown", content))
++        uploaded.append(ws.write_upload(uploaded_file.filename or "unknown", content, role))
+     return uploaded
+ 
+ 
++def set_upload_role(filename: str, role: str) -> bool:
++    return ws.set_upload_role(filename, role)
++
++
+ def list_workspace_files() -> dict:
+     return {"uploads": ws.list_uploads(), "output": ws.list_outputs()}
+ 
+diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/workspace.py
+--- a/backend/src/modules/files/workspace.py	2026-10-27 01:33:13.762741237 +0000
++++ b/backend/src/modules/files/workspace.py	2026-11-25 06:35:35.592480532 +0000
+@@ -13,6 +13,7 @@
+ 
+ from __future__ import annotations
+ 
++import json
+ import re
+ import subprocess
+ import unicodedata
+@@ -144,12 +145,89 @@
+     return "0 B"
+ 
+ 
+-def write_upload(filename: str, content: bytes) -> dict:
++#: 올린 파일의 역할.
++#:   source     적재 대상 — 인스턴스·관계를 뽑아 그래프에 넣는다 (기본값, 예전부터의 뜻)
++#:   reference  참고 자료 — 표준·메타모델 문서. 클래스·관계의 이름과 구조를 정할 때 **참고만** 하고
++#:              적재하지 않는다 (스킬 `ontology-build` 의 `[참고 모델]`, references/reference-models.md)
++UPLOAD_ROLES = ("source", "reference")
++
++
++def _roles_path() -> Path:
++    """역할 표를 두는 곳 — 업로드 폴더 **밖**이다.
++
++    업로드 폴더 안에 두면 에이전트가 파일을 훑을 때 이 표를 문서로 읽고, 파일 목록에도 뜬다.
++    대화 폴더(로컬) 또는 호스트 캐시(Docker) 바로 아래에 둔다.
++    """
++    if _is_local():
++        return _local_root() / "upload_roles.json"
++    return _DOCKER_LOCAL_UPLOAD_ROOT.parent / "upload_roles.json"
++
++
++def upload_roles() -> dict[str, str]:
++    """파일 이름 → 역할. 표에 없으면 `source` 다(그래서 `reference` 만 적는다)."""
++    try:
++        data = json.loads(_roles_path().read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {}
++    if not isinstance(data, dict):
++        return {}
++    return {str(k): v for k, v in data.items() if v in UPLOAD_ROLES and v != "source"}
++
++
++def _write_roles(roles: dict[str, str]) -> None:
++    path = _roles_path()
++    if not roles:
++        path.unlink(missing_ok=True)
++        return
++    path.parent.mkdir(parents=True, exist_ok=True)
++    # 임시 파일에 쓰고 바꿔 끼운다 — 쓰는 도중에 읽는 쪽(색인·구축 요청)이 반쯤 쓴 표를 보면
++    # 표 전체를 버리고(`upload_roles`) 참고 자료가 모두 적재 대상으로 보인다.
++    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
++    tmp.write_text(json.dumps(roles, ensure_ascii=False, indent=1), encoding="utf-8")
++    tmp.replace(path)
++
++
++def upload_role(filename: str) -> str:
++    return upload_roles().get(unicodedata.normalize("NFC", filename or ""), "source")
++
++
++def set_upload_role(filename: str, role: str) -> bool:
++    """올린 파일의 역할을 바꾼다. 그 이름의 파일이 없으면 False (표에 유령 항목을 남기지 않는다)."""
++    if role not in UPLOAD_ROLES:
++        raise ValueError(f"role 은 {' | '.join(UPLOAD_ROLES)} 중 하나입니다: {role!r}")
++    name = unicodedata.normalize("NFC", filename or "")
++    if not any(p.name == name for p in list_local_upload_files()):
++        return False
++    roles = upload_roles()
++    if role == "source":
++        roles.pop(name, None)
++    else:
++        roles[name] = role
++    _write_roles(roles)
++    return True
++
++
++def list_reference_upload_names() -> list[str]:
++    """참고 자료로 지정된 업로드 파일 이름 (실제로 있는 파일만)."""
++    roles = upload_roles()
++    return [p.name for p in list_local_upload_files() if roles.get(p.name) == "reference"]
++
++
++def write_upload(filename: str, content: bytes, role: str = "source") -> dict:
+     """Persist an uploaded file to the active backend's uploads location.
+ 
+     Returns the per-file response shape used by `/api/upload`.
++    `role` 은 UPLOAD_ROLES — 같은 이름으로 다시 올리면 이번에 준 역할로 바뀐다.
+     """
+ 
++    out = _write_upload(filename, content)
++    if "error" not in out:
++        set_upload_role(out["name"], role if role in UPLOAD_ROLES else "source")
++        out["role"] = upload_role(out["name"])
++    return out
++
++
++def _write_upload(filename: str, content: bytes) -> dict:
+     name = unicodedata.normalize("NFC", filename or "unknown")
+     container_path = f"/workspace/uploads/{name}"
+ 
+@@ -225,8 +303,9 @@
+ 
+ 
+ def list_uploads() -> list[dict]:
++    roles = upload_roles()
+     return [
+-        {"name": p.name, "size": _format_file_size(p.stat().st_size)}
++        {"name": p.name, "size": _format_file_size(p.stat().st_size), "role": roles.get(p.name, "source")}
+         for p in list_local_upload_files()
+     ]
+ 
+@@ -306,6 +385,9 @@
+ 
+ def delete_upload(filename: str) -> bool:
+     name = unicodedata.normalize("NFC", filename)
++    roles = upload_roles()
++    if roles.pop(name, None):          # 지운 파일의 역할이 같은 이름의 다음 파일에 붙지 않게
++        _write_roles(roles)
+ 
+     if _is_local():
+         target = _local_root() / "uploads" / name
+@@ -335,6 +417,7 @@
+ 
+ 
+ def clear_workspace() -> None:
++    _write_roles({})
+     if _is_local():
+         for sub in ("uploads", "output"):
+             target = _local_root() / sub
+diff -ruN a/skills/README.md b/skills/README.md
+--- a/skills/README.md	2026-10-27 01:33:13.776318630 +0000
++++ b/skills/README.md	2026-11-25 06:38:15.912367374 +0000
+@@ -170,7 +170,7 @@
+ ```
+ 
+ `SKILL.md` 는 "언제 쓰는가 / 전제 / 권한 경계 / 입력 / 작업 경로 / 워크플로우 / 완료 기준" 을 담고,
+-길어지는 세부(인제스천 패턴, 파서 규칙, 소스 타입별 가이드, 검증 절차)는 `references/` 에 있습니다.
++길어지는 세부(인제스천 패턴, 파서 규칙, 소스 타입별 가이드, 참고 모델 정합, 검증 절차)는 `references/` 에 있습니다.
+ 본문이 각 참조 자료를 **언제 읽을지** 지목합니다.
+ 
+ 스킬을 추가하려면 이 폴더에 같은 구조의 폴더를 하나 만들면 됩니다. 코드 변경은 필요 없습니다 —
+diff -ruN a/skills/ontology-brief-draft/.claude-plugin/plugin.json b/skills/ontology-brief-draft/.claude-plugin/plugin.json
+--- a/skills/ontology-brief-draft/.claude-plugin/plugin.json	2026-10-27 01:33:13.778044360 +0000
++++ b/skills/ontology-brief-draft/.claude-plugin/plugin.json	2026-11-25 06:38:24.011066006 +0000
+@@ -1,6 +1,6 @@
+ {
+   "name": "ontology-brief-draft",
+-  "version": "1.0.0",
++  "version": "1.0.1",
+   "description": "소스를 살펴보고 구축 의도와 Golden Question 초안을 제안한다 (읽기 전용)",
+   "author": { "name": "uEngine" },
+   "repository": "https://github.com/uengine-oss/ontology-studio",
+diff -ruN a/skills/ontology-brief-draft/SKILL.md b/skills/ontology-brief-draft/SKILL.md
+--- a/skills/ontology-brief-draft/SKILL.md	2026-10-27 01:33:13.778044360 +0000
++++ b/skills/ontology-brief-draft/SKILL.md	2026-11-25 06:38:15.892789464 +0000
+@@ -3,7 +3,7 @@
+ description: 온톨로지를 만들 소스(업로드 문서·등록된 데이터소스)를 살펴보고, 그 소스로 답할 수
+   있는 구축 의도와 Golden Question 초안을 제안한다. 사용자가 무엇을 물어야 할지 아직 모르는
+   상태에서 브리프의 빈 칸을 채워 주는 것이 목적이며, 스키마나 그래프는 만들지 않는다.
+-version: 1.0.0
++version: 1.0.1
+ compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(brief_draft 모드)에
+   연결되어 있어야 한다. 파일 읽기 도구가 있으면 문서도 살펴본다.
+ ---
+@@ -74,7 +74,8 @@
+ 
+ **업로드 문서**: 파일 목록을 보고 앞부분을 읽어 어떤 종류의 문서인지(약관·보고서·명세·대장
+ 등)와 반복되는 개체·항목을 확인합니다. 전부 읽지 않습니다 — 초안에 필요한 것은 주제와
+-반복 구조이지 내용 전체가 아닙니다.
++반복 구조이지 내용 전체가 아닙니다. `[업로드 문서]` 가 있으면 거기 적힌 파일만 봅니다 — 업로드
++폴더의 다른 파일(참고 자료로 올린 표준 문서 등)은 소스가 아니므로 질문의 근거로 쓰지 않습니다.
+ 
+ ### 2. 의도를 한 문단으로 적는다
+ 
+diff -ruN a/skills/ontology-build/.claude-plugin/plugin.json b/skills/ontology-build/.claude-plugin/plugin.json
+--- a/skills/ontology-build/.claude-plugin/plugin.json	2026-10-27 01:33:13.778227780 +0000
++++ b/skills/ontology-build/.claude-plugin/plugin.json	2026-11-25 06:38:24.008440583 +0000
+@@ -1,6 +1,6 @@
+ {
+   "name": "ontology-build",
+-  "version": "1.2.0",
++  "version": "1.3.0",
+   "description": "문서·데이터소스에서 온톨로지와 지식그래프를 구축한다",
+   "author": { "name": "uEngine" },
+   "repository": "https://github.com/uengine-oss/ontology-studio",
+diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
+--- a/skills/ontology-build/SKILL.md	2026-10-27 01:33:13.778227780 +0000
++++ b/skills/ontology-build/SKILL.md	2026-11-25 06:36:46.756008696 +0000
+@@ -4,7 +4,7 @@
+   설계하고 Neo4j 지식그래프를 구축한다. 사용자가 온톨로지 구축, 지식그래프 생성, 골든 퀘스천에
+   답할 스키마 설계, 문서에서 엔티티·관계 추출, 데이터소스를 가상 클래스로 바인딩하는 일,
+   골든 커맨드를 등록 시스템의 API 로 실행하는 키네틱 액션(다단계·보상) 정의를 요청할 때 사용한다.
+-version: 1.2.0
++version: 1.3.0
+ compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(build 모드)에
+   연결되어 있어야 한다. 파일 읽기·쓰기·코드 실행 도구가 필요하다.
+ ---
+@@ -64,10 +64,15 @@
+ | 검토 피드백 | `[검토 피드백]` | – |
+ | 골든 커맨드 | `[골든 커맨드]` | – (있으면 Phase 2.5) |
+ | 연결 시스템 | `[연결 시스템]` | – (골든 커맨드가 쓸 등록 시스템) |
++| 참고 모델 | `[참고 모델]` | – (있으면 Phase 1 의 정합 단계) |
+ 
+ **라벨의 존재가 아니라 정보의 존재로 판정하세요.** "설비별 가동률을 알고 싶다" 는 라벨이 없어도
+ 골든 퀘스천입니다.
+ 
++**`[참고 모델]` 의 파일은 대상 소스가 아닙니다.** 표준·메타모델 문서는 이름과 구조를 정할 때
++참고만 합니다. 소스를 점검할 때도, `build_strategy_recommend` 의 `has_documents` 를 정할 때도
++세지 않습니다 — 참고 자료만 있고 소스가 없으면 소스를 물으세요.
++
+ ### 절차
+ 
+ 1. 받은 것을 점검합니다.
+@@ -113,9 +118,13 @@
+    → **`references/datasource-binding.md` 를 읽으세요.** 추측하지 말고 실제 컬럼을 보고 설계합니다.
+ 4. 소스의 성격에 따라 인제스천 패턴을 고릅니다.
+    → **`references/ingestion-patterns.md` 를 읽으세요.**
+-5. `schema_group_create` 로 스키마 그룹을 만들고, `schema_create_class` /
++5. **`[참고 모델]` 이 있으면 스키마를 만들기 전에 참고 카드를 만들고, 도출한 클래스·관계를 하나씩
++   참고 모델과 맞춰 봅니다(정합).** 참고 모델은 이름·정의·방향의 근거이지 클래스를 늘리는 근거가
++   아닙니다 — 골든 퀘스천과 소스가 요구하지 않는 개념은 표준에 있어도 만들지 않습니다.
++   → **`references/reference-models.md` 를 읽으세요.**
++6. `schema_group_create` 로 스키마 그룹을 만들고, `schema_create_class` /
+    `schema_create_relationship_type` 으로 스키마를 생성합니다.
+-6. 각 질문별 예상 탐색/조회 경로를 설계하고 출력 디렉터리의 `_schema_design.json` 에 저장합니다:
++7. 각 질문별 예상 탐색/조회 경로를 설계하고 출력 디렉터리의 `_schema_design.json` 에 저장합니다:
+ 
+ ```json
+ {"classes": [{"name": "...", "binding_kind": "materialized|virtual",
+@@ -124,9 +133,17 @@
+  "relationships": [],
+  "question_paths": [{"question": "Q", "resolution": "graph|behavior|hybrid",
+                      "path": "A-[REL]->B", "behavior": "SalesOrder.orders_by_customer",
+-                     "required_classes": []}]}
++                     "required_classes": []}],
++ "alignments": [{"element": "class:IpLink", "reference": {"file": "", "concept": "", "locator": ""},
++                 "match": "exact|close|broader|narrower|none",
++                 "decision": "adopted_name|adopted_definition|kept_own|none", "reason": ""}],
++ "reference_gaps": [{"concept": "", "reference": {"file": "", "locator": ""}, "why_relevant": "",
++                     "missing": "no_source_data|not_required_by_questions", "suggestion": ""}]}
+ ```
+ 
++`alignments` · `reference_gaps` 는 `[참고 모델]` 이 있을 때만 씁니다. 채우는 법은 5번의
++`references/reference-models.md`.
++
+ ### Phase 2: 소스별 실행 (Data-Driven)
+ 
+ **적재는 반드시 신뢰도 게이트를 지나는 도구로 합니다.** 게이트는 근거가 약하거나 스키마를 어기는
+@@ -149,6 +166,10 @@
+ ```
+ 엑셀은 먼저 CSV 로 바꿔 출력 디렉터리에 두고 그 경로를 넘깁니다.
+ 
++**`[참고 모델]` 의 파일은 소스가 아닙니다.** 업로드 디렉터리에 함께 있어도 파서를 쓰지 않고,
++`extract_triples` · `table_ingest` · `batch_ingest` 에 넘기지 않으며, 그 내용으로 인스턴스·관계를
++만들거나 어떤 노드의 `content` 도 채우지 않습니다. 아래의 "모든 업로드 파일" 에서도 뺍니다.
++
+ **문서 구조 소스(materialized 클래스)**: 모든 업로드 파일을 탐색하고, 파일별 파서를 작성·실행한 뒤
+ `batch_ingest` 로 적재합니다.
+ → 파서를 쓰기 **직전에 `references/parser-rules.md` 를 반드시 읽으세요.** content 수집 규칙을
+@@ -239,6 +260,9 @@
+ 
+ - **골든 퀘스천이 모든 것을 결정** — 스키마, 파싱 전략, 검증 기준
+ - **모든 업로드 파일을 탐색한 후** 전략을 수립 (한 파일에 매몰되지 말 것)
++- **`[참고 모델]` 은 설계의 근거이지 적재 대상이 아닙니다.** 그 파일로 파서·인스턴스·관계·`content`
++  를 만들지 마세요. 표준에 있다는 이유만으로 클래스를 만들지 말고, `_reference_cards.json` 에 없는
++  표준 이름·개념·조항 번호를 인용하지 마세요 (기억으로 아는 표준은 근거가 아닙니다)
+ - **검증 시 반드시 실제 실행.** graph 질문은 Cypher, behavior 질문은 `behavior_invoke` 로 실제 행을
+   확인하세요
+ - **virtual 클래스는 인스턴스를 적재하지 않습니다.** `batch_ingest` / `entity_create` 금지
+@@ -269,3 +293,6 @@
+ - 리포트의 `question` 은 사용자가 입력한 골든 퀘스천과 **동일한 문장**을 유지하세요.
+ - 골든 커맨드가 있으면 커맨드마다 액션(다단계면 단계와 보상)이 있고 dry-run 으로 검증됐어야
+   합니다. 리포트 `golden_commands` 에 커맨드 → 액션 → 단계 → 검증 여부를 적습니다.
++- `[참고 모델]` 이 있었으면 만든 클래스·관계마다 `_schema_design.json` 의 `alignments` 항목이
++  있어야 합니다 — 맞는 개념이 없으면 `"match": "none"` 으로 그렇다고 적습니다. 최종 리포트에는
++  「참고 모델 정합」 절이 있어야 합니다 (`references/validation.md` 6절).
+diff -ruN a/skills/ontology-build/references/reference-models.md b/skills/ontology-build/references/reference-models.md
+--- a/skills/ontology-build/references/reference-models.md	1970-01-01 00:00:00.000000000 +0000
++++ b/skills/ontology-build/references/reference-models.md	2026-11-25 06:43:50.666347998 +0000
+@@ -0,0 +1,159 @@
++# 참고 모델 — 표준·메타모델 문서와 정합 (Phase 1 의 5번)
++
++`[참고 모델]` 이 있을 때만 합니다. 사용자가 올린 표준·메타모델 문서(예: TM Forum 규격, IETF RFC,
++OWL·YANG 파일, 용어집)를 보고, Phase 1 에서 도출한 클래스·관계의 **이름·정의·방향**을 표준에
++맞춥니다.
++
++## 지위 — 근거이지 원천이 아니다
++
++- 참고 자료는 설계의 근거일 뿐 **적재 대상이 아닙니다.** 인스턴스·관계·`content` 의 원천은
++  `[업로드 문서]` · `[연결 데이터소스]` · `[인스턴스 원천]` 뿐입니다.
++- **골든 퀘스천이 여전히 스키마를 결정합니다.** 골든 퀘스천과 소스가 요구하지 않는 개념은 표준에
++  있어도 만들지 않습니다. 표준 전체를 옮기지 마세요 — 표준을 옮겨 적은 스키마는 질문에 답하지
++  못하는 빈 클래스로 가득 찹니다.
++- 쓰는 것은 사용자가 올린 문서뿐입니다. 웹을 찾아보거나 기억하는 표준으로 채우지 않습니다.
++
++경로는 `[업로드 문서]` 와 같이 읽습니다: `/workspace/uploads/<이름>` 이고, `[환경]` 블록이 있으면
++그 업로드 경로 아래의 같은 이름입니다.
++
++## 1. 참고 카드 — `_reference_cards.json`
++
++정합은 기억이 아니라 카드를 보고 합니다. 먼저 출력 디렉터리에 `_reference_cards.json` 을 씁니다:
++
++```json
++{"sources": [{"file": "TMF632_Party.pdf", "title": "TMF632 Party Management API",
++              "kind": "standard|metamodel|ontology|glossary|other", "format": "pdf",
++              "sha256": "...", "concepts_total": 420, "concepts_taken": 38}],
++ "concepts": [{"id": "TMF632:PartyRole", "name": "PartyRole",
++               "kind": "class|relationship|attribute|rule",
++               "definition": "...", "attributes": ["name", "status"],
++               "relations": [{"name": "engagedParty", "to": "Party"}],
++               "source": {"file": "TMF632_Party.pdf", "locator": "p.34 §5.2"},
++               "quote": "PartyRole is a role played by a Party in a given context."}]}
++```
++
++- **`locator` 는 반드시 채웁니다** — 페이지, 절 번호, 줄 번호, 요소 id 중 원문에서 다시 찾을 수
++  있는 것. 못 찾으면 그 개념은 카드에 넣지 않습니다.
++- **`quote` 는 원문을 그대로 옮긴 짧은 발췌(200자 이내)** 입니다. 사람이 원문과 대조할 자리이므로
++  고쳐 쓰거나 요약하지 마세요.
++- `id` 는 카드 안에서 겹치지 않는 값이면 됩니다 (예: `<파일 약칭>:<개념 이름>`).
++- `sha256` 은 파일 내용의 해시입니다. 6절에서 같은 파일인지 가리는 데 씁니다.
++
++뽑는 방법은 형식에 따라 다릅니다:
++
++| 형식 | 방법 |
++|---|---|
++| OWL·RDF·Turtle, YANG, JSON Schema, OpenAPI, XSD, CSV·엑셀 용어집 | **스크립트로 기계적으로** 뽑습니다. 클래스·속성·관계·정의를 파일의 구조에서 그대로 읽고, `locator` 는 요소 id 나 줄 번호 |
++| PDF, Word, Markdown | 목차와 관련 절을 읽고 뽑습니다. `locator` 는 페이지·절 번호 |
++
++- **구축 의도와 골든 퀘스천에 관련된 개념만** 넣습니다. 150개는 넘지 않는 선이지 채울 목표가
++  아닙니다 — 관련 있는 것이 5개면 5개만 넣습니다. 전체가 대략 몇 개였고 몇 개를 뽑았는지(`concepts_total`, `concepts_taken`) 적어 두고 리포트에
++  밝힙니다.
++- 읽지 못한 파일(스캔 PDF, 깨진 파일 등)은 지어내지 말고 사용자에게 알린 뒤 그 파일 없이 진행하고,
++  리포트에 적습니다.
++
++## 2. 정합 — 클래스·관계마다 하나씩
++
++Phase 1 에서 도출한 **모든** 클래스와 관계를 카드에서 찾아 보고, `_schema_design.json` 에 적습니다:
++
++```json
++"alignments": [{"element": "class:IpLink", "reference": {"file": "", "concept": "", "locator": ""},
++                "match": "exact|close|broader|narrower|none",
++                "decision": "adopted_name|adopted_definition|kept_own|none", "reason": ""}],
++"reference_gaps": [{"concept": "", "reference": {"file": "", "locator": ""}, "why_relevant": "",
++                    "missing": "no_source_data|not_required_by_questions", "suggestion": ""}]
++```
++
++검증(Phase 3) 뒤 Phase 1 로 돌아와 클래스·관계를 더하면 그것도 정합합니다.
++`element` 는 `class:<클래스명>` 또는 `relationship:<관계명>` 입니다. 대응하는 개념이 없어도 항목을
++만들고 `"reference": null, "match": "none", "decision": "none"` 으로 적습니다 — 빠진 항목은 "보지
++않았다" 와 구별되지 않습니다.
++
++| match | 뜻 | 설명에 쓰는 말 |
++|---|---|---|
++| `exact` | 같은 개념 — 정의가 같다 | 같음 |
++| `close` | 같은 대상이지만 정의·범위가 조금 다르다 | 비슷함 |
++| `broader` | 참고 개념이 이 요소보다 **넓다** (이 요소는 그 일부) | 넓음 |
++| `narrower` | 참고 개념이 이 요소보다 **좁다** | 좁음 |
++| `none` | 대응하는 개념이 없다 | (적지 않음) |
++
++넓음·좁음은 **참고 개념 쪽에서 본** 말입니다. 아래 이름은 방향을 보이려는 설명용이고 실제 표준의
++인용이 아닙니다:
++
++- 우리 클래스 `IpLink`, 참고 개념 `Link`(모든 계층의 링크) → 참고 개념이 더 넓다 = `broader`
++- 우리 클래스 `Cable`, 참고 개념 `SubmarineCable` → 참고 개념이 더 좁다 = `narrower`
++
++| decision | 뜻 |
++|---|---|
++| `adopted_name` | 표준 용어를 이름에 썼다 (정의도 표준을 따른다) |
++| `adopted_definition` | 이름은 그대로 두고 정의를 표준에서 가져왔다 |
++| `kept_own` | 대응은 있지만 우리 이름·정의를 유지했다 — `reason` 필수 |
++| `none` | 대응이 없다 |
++
++규칙:
++
++- **`exact` · `close` 면 표준 용어를 씁니다.** 이름 규칙은 그대로입니다 — 클래스명은 영문
++  PascalCase, 관계 유형명은 영문 UPPER_SNAKE_CASE. 표준 용어가 이 규칙에 자연스럽게 들어가면
++  이름에 쓰고(`Party Role` → `PartyRole`), 어색하면 `adopted_definition` 으로 두되 **표준 용어는
++  언제나 설명에 씁니다.**
++- **`broader` · `narrower` 면 표준 이름을 그대로 쓰지 않습니다.** 같은 이름이 다른 범위를 뜻하게
++  됩니다. 차이를 설명에 적습니다.
++- 방향·다중도·구조가 표준과 다르면 (관계 방향을 뒤집었다, 표준의 속성을 별도 클래스로 뺐다 등)
++  **`reason` 에 이유를 적습니다.** 이유는 대개 골든 퀘스천의 탐색 경로나 소스의 실제 모양입니다.
++- 의도에 비추어 중요한데 소스로 채울 수 없는 개념(`no_source_data`), 또는 어떤 골든 퀘스천도
++  요구하지 않는 개념(`not_required_by_questions`)은 `reference_gaps` 에 적고 **사용자에게
++  알립니다.** 빈 클래스를 조용히 만들지 마세요. 10개는 넘지 않는 선이지 채울 목표가 아닙니다 — 사용자가
++  알아야 할 것이 2개면 2개만, 없으면 비워 둡니다.
++- 참고 자료끼리 어긋나면 `[참고 모델]` 에 먼저 적힌 파일을 **임시로** 따르고, 그 항목의 `reason`
++  에 충돌을 적습니다 (예: `"충돌: A.pdf §3 은 X, B.yang 은 Y — 임시로 A 를 따름"`). 그 순서는
++  파일 목록 순서일 뿐 사용자가 정한 우선순위가 아닙니다. 그래서 최종 리포트의 「참고 자료 간 충돌」
++  목록에 올려 **사용자가 정하게** 합니다 (`references/validation.md` 6절).
++- `[대상 스키마]` 가 있으면 기존 클래스의 이름을 바꾸지 않습니다. 정합은 `_schema_design.json` 과
++  리포트에만 남깁니다.
++
++## 3. 근거 없는 표준 인용 금지
++
++- **`_reference_cards.json` 에 없는 표준 이름·개념·조항 번호를 인용하지 않습니다.** 정합의
++  `reference` 는 반드시 카드의 개념입니다.
++- 기억으로 아는 표준 지식은 "참고 자료에 근거 없음" 이라고 밝혀서 말할 수만 있고, 정합의 근거로
++  쓰지 않습니다. 그럴듯한 조항 번호는 사용자가 원문에서 찾지 못하는 순간 리포트 전체의 신뢰를
++  무너뜨립니다.
++
++## 4. 스키마에 남기기
++
++정합 결과를 담는 별도 칸은 아직 없습니다. 사람이 스키마 화면에서 볼 수 있도록, 정합된 클래스·관계의
++**설명 마지막 줄**에 한 줄을 붙입니다:
++
++```
++정합: <파일명> · <개념> (같음|비슷함|넓음|좁음)
++```
++
++예: `정합: TMF632_Party.pdf · PartyRole (같음)`. `none` 이면 아무것도 붙이지 않습니다. 대응이 여럿이면
++따른 것 하나만 씁니다.
++
++이 줄은 **설명을 쓰는 언어를 따릅니다.** 답변 언어 지시(영어 모드에서는 맨 앞의 `LANGUAGE: English`)
++에 따라 설명을 영어로 쓰면 `Aligned to: <file> · <concept> (same|similar|broader|narrower)` 로
++씁니다. `_schema_design.json` · `_reference_cards.json` 의 키와 enum 값(`exact`, `adopted_name` 등)은
++언어와 무관하게 그대로입니다.
++
++## 5. 보고
++
++최종 리포트에 「참고 모델 정합」 절을 씁니다. 형식은 **`references/validation.md` 6절**에 있습니다.
++
++## 6. 후속 턴
++
++출력 디렉터리에 `_reference_cards.json` 이 이미 있으면:
++
++- `[참고 모델]` 의 파일 목록이 카드의 `sources[].file` 과 같고 `sha256` 도 같으면 **다시 만들지 않고
++  씁니다.**
++- 목록이나 내용이 바뀌었으면 바뀐 파일의 카드만 다시 만들고, 빠진 파일의 개념은 지운 뒤, 정합(2절)을
++  모든 클래스·관계에 대해 다시 합니다.
++
++## 금지
++
++- 참고 자료를 파싱해 인스턴스·관계로 적재하는 것 (`batch_ingest` · `extract_triples` ·
++  `table_ingest` 어느 것으로도)
++- 참고 자료의 글을 어떤 노드의 `content` 에 넣는 것
++- 카드에 없는 인용을 지어내는 것
++- 표준에 맞추려고 골든 퀘스천 문장을 고치는 것
++- 표준에 있다는 이유만으로 클래스·관계를 만드는 것
+diff -ruN a/skills/ontology-build/references/source-types.md b/skills/ontology-build/references/source-types.md
+--- a/skills/ontology-build/references/source-types.md	2026-10-27 01:33:13.778741197 +0000
++++ b/skills/ontology-build/references/source-types.md	2026-11-25 06:36:51.896442484 +0000
+@@ -8,7 +8,8 @@
+ 
+ ## 문서 소스 처리 순서 (materialized 클래스)
+ 
+-1. 업로드된 **모든 파일**을 탐색합니다 (ls → execute 로 샘플 추출).
++1. 업로드된 **모든 파일**을 탐색합니다 (ls → execute 로 샘플 추출). `[참고 모델]` 의 파일은
++   소스가 아니므로 뺍니다 — `references/reference-models.md`.
+ 2. 각 파일별로 판단합니다:
+    - 파일 타입과 내부 구조 (PDF 계층? Excel 컬럼? Shapefile 레이어?)
+    - 어떤 패턴(A/B/C)이 적합한지 — `references/ingestion-patterns.md`
+diff -ruN a/skills/ontology-build/references/validation.md b/skills/ontology-build/references/validation.md
+--- a/skills/ontology-build/references/validation.md	2026-10-27 01:33:13.778741197 +0000
++++ b/skills/ontology-build/references/validation.md	2026-11-25 06:43:50.666452628 +0000
+@@ -88,5 +88,40 @@
+ 
+ `golden_commands` 는 골든 커맨드가 주어졌을 때만 넣습니다 (`references/golden-commands.md`).
+ 
++### 참고 모델 정합 (`[참고 모델]` 이 있을 때만)
++
++사람이 읽는 요약에 「참고 모델 정합」 절을 넣습니다. **JSON 블록에는 넣지 않습니다** — 화면은
++그 블록에서 정해진 키만 읽으므로 다른 키는 버려집니다. 내용은 `_schema_design.json` 의
++`alignments` · `reference_gaps` 와 같아야 합니다 (`references/reference-models.md`).
++
++```
++## 참고 모델 정합
++
++| 요소 | 참고 개념 | 일치 | 결정 | 근거 위치 |
++|---|---|---|---|---|
++| class:PartyRole | TMF632_Party.pdf · PartyRole | 같음 | 표준 이름 채택 | p.34 §5.2 |
++| relationship:SUPPORTED_BY | – | 없음 | – | – |
++
++빠진 것 (참고 모델에는 있으나 만들지 않은 개념)
++- Agreement (TMF632_Party.pdf p.51) — 소스에 계약 데이터가 없음. 계약서를 올리면 추가할 수 있음
++
++참고 자료 간 충돌 (어느 쪽을 따를지 정해 주세요)
++| 요소 | 파일별 내용 | 임시로 따른 쪽 |
++|---|---|---|
++| relationship:SUPPORTED_BY | A.pdf §3: Link → Device / B.yang l.120: Device → Link | A.pdf |
++
++집계: 클래스 6개 중 4개·관계 5개 중 2개 정합 · 참고 개념 약 420개 중 38개를 카드로 뽑음
++```
++
++- 일치는 같음·비슷함·넓음·좁음·없음, 결정은 표준 이름 채택·표준 정의 채택·자체 유지·– 로 씁니다.
++- 「참고 자료 간 충돌」은 충돌이 있을 때만 냅니다. 임시로 따른 쪽은 `[참고 모델]` 에 먼저 적힌
++  파일이지만, 그 순서는 사용자가 정한 우선순위가 아니므로 사용자에게 고르게 합니다.
++- 리포트를 영어로 쓰면(영어 모드) 절 제목·표 머리·용어도 영어로 씁니다: `## Reference model
++  alignment`, `Element · Reference concept · Match · Decision · Source location`, 일치 `same ·
++  similar · broader · narrower · none`, 결정 `adopted name · adopted definition · kept own · –`,
++  `Missing`, `Conflicts between references`. JSON 의 키와 enum 값은 그대로입니다.
++- `kept_own` 이나 방향·구조가 다른 항목은 표 아래에 이유를 한 줄씩 적습니다.
++- 읽지 못한 참고 파일이 있으면 여기에 적습니다.
++
+ **`question` 은 사용자가 입력한 골든 퀘스천과 동일한 문장을 유지하세요.** 다듬으면 사용자는 자기
+ 질문이 검증됐는지 알 수 없습니다.

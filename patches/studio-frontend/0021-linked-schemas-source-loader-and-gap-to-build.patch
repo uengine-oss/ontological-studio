@@ -1,0 +1,453 @@
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 3cdc6a9..a9fd1b5 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -247,6 +247,18 @@
+               <button type="button" class="build-quality-btn" data-testid="build-report-open-review"
+                       @click="$emit('open-review', msg.buildReport.quality.schema_id)">검수 탭에서 보기</button>
+             </div>
++            <!-- 질의 답변이 「온톨로지에 없어서 답할 수 없다」고 판정한 질문 → 연결된 새 스키마로 구축 -->
++            <div v-if="msg.schemaGap" class="schema-gap" data-testid="schema-gap">
++              <div class="schema-gap-text">
++                <b>온톨로지에 없어 답하지 못한 질문입니다.</b>
++                <span v-if="msg.schemaGap.missing"> 부족한 것: {{ msg.schemaGap.missing }}</span>
++                <span v-if="msg.schemaGap.schemas?.length" class="schema-gap-schemas">
++                  · 연결할 스키마: {{ msg.schemaGap.schemas.join(', ') }}</span>
++              </div>
++              <button type="button" class="build-quality-btn" data-testid="schema-gap-to-build"
++                      :disabled="isStreaming"
++                      @click="$emit('add-gap-to-build', msg.schemaGap)">구축에 이 질문 추가</button>
++            </div>
+           </div>
+         </div>
+       </template>
+@@ -390,7 +402,7 @@ const props = defineProps({
+ 
+ const emit = defineEmits([
+   'download', 'send', 'send-example', 'stop', 'submit-build-feedback', 'upload',
+-  'answer-ask-user', 'open-review',
++  'answer-ask-user', 'open-review', 'add-gap-to-build',
+ ])
+ 
+ const now = ref(Date.now())
+@@ -801,6 +813,9 @@ async function onSendWithFiles() {
+   cursor: default;
+ }
+ .build-quality { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; margin-top: 10px; padding: 10px 12px; border: 1px solid var(--yellow); border-radius: 10px; font-size: 13.5px; }
++.schema-gap { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; margin-top: 10px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 10px; font-size: 13.5px; }
++.schema-gap-text { flex: 1 1 260px; }
++.schema-gap-schemas { color: var(--text-muted); }
+ .build-quality-btn { background: var(--accent); color: var(--bg); border: none; border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 13px; font-weight: 600; }
+ .build-commands {
+   margin: 8px 0;
+diff --git a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+index c9454f1..43792cf 100644
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue
+@@ -47,6 +47,25 @@
+               적재하고, 데이터소스는 복제하지 않고 조회 시점에 데이터를 가져옵니다.
+             </p>
+ 
++            <!-- 기존 스키마를 구축할 때 쓴 소스를 그대로 불러온다 — 추가 구축 때 처음부터 다시 고르지 않게 -->
++            <div v-if="schemasWithSources.length" class="build-brief-field" data-testid="brief-load-sources">
++              <span>기존 스키마의 소스 불러오기 <em class="build-brief-optional">선택</em></span>
++              <select
++                class="build-brief-select"
++                :disabled="isStreaming"
++                :value="''"
++                @change="onLoadSchemaSources($event)"
++              >
++                <option value="">스키마 선택…</option>
++                <option v-for="s in schemasWithSources" :key="s.id" :value="s.name">
++                  {{ s.name }} — {{ sourceCountLabel(s) }}
++                </option>
++              </select>
++              <p v-if="sourcesLoadedFrom" class="build-brief-subhint build-brief-subhint-tight">
++                「{{ sourcesLoadedFrom }}」의 소스를 불러왔습니다. 아래에서 빼거나 더할 수 있습니다.
++              </p>
++            </div>
++
+             <!--
+               문서는 두 가지 역할로 쓴다 (lite/file-roles.js): 적재 대상은 인스턴스의 원천이고,
+               참고 자료는 표준·메타모델 문서라 이름·구조를 정할 때만 읽는다. 칸마다 그 역할로 올라가며,
+@@ -265,7 +284,9 @@
+             <p class="brief-step-question">어느 스키마에 담을까요?</p>
+             <p class="build-brief-subhint">
+               기존 스키마를 고르면 그 스키마의 클래스만 사용해 추가 인제스천합니다.
+-              이름을 비워 두면 구축 의도에 맞춰 새로 만듭니다.
++              이름을 비워 두면 구축 의도에 맞춰 새로 만듭니다. 기존 스키마가 답하지 못하는 질문을
++              보태려면 새 스키마를 만들고 아래에서 연결할 스키마를 고르세요 — 기존 스키마는 그대로 두고,
++              새 스키마가 그 클래스와 관계를 맺습니다.
+             </p>
+ 
+             <div class="build-brief-field">
+@@ -288,6 +309,28 @@
+                 @input="$emit('update:newSchemaName', $event.target.value)"
+               />
+             </div>
++
++            <div v-if="!targetSchema && schemas.length" class="build-brief-field" data-testid="brief-linked-schemas">
++              <span>연결할 기존 스키마 <em class="build-brief-optional">선택</em></span>
++              <div class="datasource-picker">
++                <div v-for="s in schemas" :key="s.id" class="datasource-picker-item">
++                  <button
++                    type="button"
++                    class="datasource-chip"
++                    :class="{ selected: linkedSchemas.includes(s.name) }"
++                    :disabled="isStreaming"
++                    :title="(s.classes || []).map((c) => c.class_name).join(', ')"
++                    @click="$emit('toggle-linked-schema', s.name)"
++                  >
++                    {{ s.name }}
++                    <span class="datasource-chip-engine">클래스 {{ (s.classes || []).length }}</span>
++                  </button>
++                </div>
++              </div>
++              <p class="build-brief-subhint build-brief-subhint-tight">
++                고른 스키마의 클래스는 수정하지 않고, 새 스키마의 관계로 연결합니다. 고르면 그 스키마의 소스를 1단계에 더합니다.
++              </p>
++            </div>
+           </div>
+ 
+           <!-- ── 3. 의도 ────────────────────────────────────────────────── -->
+@@ -584,6 +627,16 @@ const props = defineProps({
+     type: Array,
+     default: () => [],
+   },
++  /** 새 스키마가 관계를 맺을 기존 스키마 이름 */
++  linkedSchemas: {
++    type: Array,
++    default: () => [],
++  },
++  /** 소스 단계를 기존 스키마의 소스로 채웠으면 그 스키마 이름 */
++  sourcesLoadedFrom: {
++    type: String,
++    default: '',
++  },
+   /** { status, note, error, intentIsDraft, questionsAreDraft, evidence } — 없으면 UI 를 숨긴다. */
+   briefDraft: {
+     type: Object,
+@@ -597,6 +650,8 @@ const emit = defineEmits([
+   'remove-command',
+   'update:command',
+   'toggle-system',
++  'toggle-linked-schema',
++  'load-schema-sources',
+   'toggle-datasource',
+   'toggle-datasource-schema',
+   'import-questions',
+@@ -808,7 +863,8 @@ function stepSummary(no) {
+   }
+   if (no === 2) {
+     if (props.targetSchema) return `${props.targetSchema} (추가)`
+-    return props.newSchemaName ? `새 스키마 「${props.newSchemaName}」` : '새 스키마 생성'
++    const base = props.newSchemaName ? `새 스키마 「${props.newSchemaName}」` : '새 스키마 생성'
++    return props.linkedSchemas.length ? `${base} · 연결: ${props.linkedSchemas.join(', ')}` : base
+   }
+   if (!props.intent.trim()) return ''
+   const commands = props.goldenCommands.filter((c) => c.trim()).length
+@@ -852,6 +908,40 @@ function isSchemaSelected(name, schemaName) {
+   return Boolean(entry && entry.schemas.includes(schemaName))
+ }
+ 
++/** 구축 때 쓴 소스가 있는 스키마 — 소스 단계에서 불러올 수 있는 것 */
++const schemasWithSources = computed(() =>
++  props.schemas.filter((s) => {
++    const src = s.build_sources
++    return src && ((src.datasources || []).length || (src.systems || []).length)
++  })
++)
++
++function sourceCountLabel(s) {
++  const src = s.build_sources || {}
++  const parts = []
++  if ((src.datasources || []).length) parts.push(`데이터소스 ${src.datasources.length}`)
++  if ((src.systems || []).length) parts.push(`시스템 ${src.systems.length}`)
++  return parts.join(' · ')
++}
++
++function onLoadSchemaSources(event) {
++  const name = event.target.value
++  event.target.value = ''
++  if (name) emit('load-schema-sources', name)
++}
++
++// 미리 채워진 데이터소스(기존 스키마에서 불러옴)도 DB 스키마 칩이 보이게 목록을 읽어 둔다
++watch(
++  () => props.selectedDatasources.map((item) => item.name),
++  async (names) => {
++    if (!props.loadSchemas) return
++    for (const name of names) {
++      if (!schemaOptions[name]) schemaOptions[name] = await props.loadSchemas(name)
++    }
++  },
++  { immediate: true }
++)
++
+ async function onToggleDatasource(name) {
+   emit('toggle-datasource', name)
+   if (!schemaOptions[name] && props.loadSchemas) {
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 44ad6d4..5ea85c7 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -282,6 +282,10 @@
+         @update:question="setBuildGoldenQuestion"
+         @update:targetSchema="selectTargetSchema($event)"
+         @update:newSchemaName="newSchemaName = $event"
++        :linked-schemas="buildLinkedSchemas"
++        :sources-loaded-from="sourcesLoadedFrom"
++        @toggle-linked-schema="toggleLinkedSchema"
++        @load-schema-sources="applySchemaSources"
+         @upload="doUploadAndNotify"
+       />
+ 
+@@ -308,6 +312,7 @@
+         @submit-build-feedback="submitBuildFeedback"
+         @answer-ask-user="answerAskUser"
+         @open-review="openReview"
++        @add-gap-to-build="handleAddGapToBuild"
+       />
+     </main>
+ 
+@@ -565,6 +570,12 @@ const {
+   saveClass,
+   saveRelationship,
+   selectTargetSchema,
++  toggleLinkedSchema,
++  applySchemaSources,
++  buildLinkedSchemas,
++  sourcesLoadedFrom,
++  addGapToBuild,
++  confirmSchemaDeletion,
+   send,
+   sessionId,
+   sessions,
+@@ -943,6 +954,8 @@ function handleRebuildSchema(schemaId) {
+ }
+ 
+ async function handleDeleteSchemaFull(schemaId) {
++  // 다른 스키마의 관계가 이 스키마의 클래스를 가리키면 경고하고 묻는다
++  if (!(await confirmSchemaDeletion(schemaId))) return
+   await deleteSchemaEntities(schemaId)
+   await fetch(`${apiBase}/api/schemas/${encodeURIComponent(schemaId)}`, { method: 'DELETE' })
+   await refreshAll()
+@@ -959,6 +972,12 @@ function formatSessionDate(timestamp) {
+   return d.toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' })
+ }
+ 
++// 질의 답변의 「구축에 이 질문 추가」 — 브리프를 채운 뒤 구축 화면으로 간다
++async function handleAddGapToBuild(gap) {
++  await addGapToBuild(gap)
++  view.value = 'build'
++}
++
+ async function handleNewSession() {
+   await createNewSession()
+ }
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index bab4948..9e206c4 100644
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
+@@ -106,6 +106,8 @@ function createBuildBrief() {
+     datasources: [],
+     // 서비스 레지스트리에 등록된 시스템 이름 — 골든 커맨드의 액션이 부를 곳.
+     systems: [],
++    // 새 스키마가 관계를 맺을 기존 스키마 이름. 새 스키마를 만들 때만 보낸다.
++    linkedSchemas: [],
+   }
+ }
+ 
+@@ -221,6 +223,8 @@ export function useOntologyStudio() {
+   const actSessions = computed(() => sessions.value.filter(s => s.mode === 'act'))
+   const targetSchema = ref('')
+   const newSchemaName = ref('')
++  // 소스 단계를 기존 스키마의 소스로 채웠을 때 그 스키마 이름 — 화면에 알리려고.
++  const sourcesLoadedFrom = ref('')
+   const buildBrief = computed(() => modeState.build.buildBrief)
+   const buildIntent = computed({
+     get: () => buildBrief.value.intent,
+@@ -241,6 +245,7 @@ export function useOntologyStudio() {
+     normalizeGoldenQuestions(buildBrief.value.goldenCommands || [])
+   )
+   const buildSystems = computed(() => buildBrief.value.systems)
++  const buildLinkedSchemas = computed(() => buildBrief.value.linkedSchemas)
+   // A datasource-only ontology needs no documents: the tables are the source.
+   // Reference files (role "reference") are not a source: they only guide naming and structure.
+   const isBuildBriefReady = computed(
+@@ -352,6 +357,8 @@ export function useOntologyStudio() {
+       replaceItems(state.buildBrief.goldenCommands, [''])
+       replaceItems(state.buildBrief.datasources, [])
+       replaceItems(state.buildBrief.systems, [])
++      replaceItems(state.buildBrief.linkedSchemas, [])
++      sourcesLoadedFrom.value = ''
+       resetBriefDraft()
+     }
+   }
+@@ -1024,6 +1031,10 @@ export function useOntologyStudio() {
+     if (buildSystems.value.length) {
+       ctx.systems = [...buildSystems.value]
+     }
++    // 연결 스키마 — 새 스키마일 때만. 대상 스키마(추가 인제스천)는 이미 그 스키마 안이다.
++    if (!targetSchema.value && buildLinkedSchemas.value.length) {
++      ctx.linked_schemas = [...buildLinkedSchemas.value]
++    }
+     // 올린 문서 이름 — 구축 지시문에 적어 두지 않으면 에이전트가 업로드 폴더를 보지 않고 「소스가 없다」고 묻는다(실측)
+     // 참고 자료는 따로 싣는다 — 에이전트는 이름·구조를 정할 때만 읽고 인스턴스로 적재하지 않는다.
+     const { documents, references } = splitDocuments(uploadedFiles.value)
+@@ -1474,9 +1485,41 @@ export function useOntologyStudio() {
+     await refreshSchema()
+   }
+ 
++  /** 다른 스키마의 관계가 가리키는 클래스·스키마를 지우기 전 경고 문구. 참조가 없으면 ''. */
++  function referenceWarning(subject, references) {
++    if (!references?.length) return ''
++    const lines = references.slice(0, 8).map(
++      (r) => `· ${r.schema_name} 의 ${r.relationship} (${r.from_class} → ${r.to_class})`
++    )
++    if (references.length > 8) lines.push(`· 외 ${references.length - 8}개`)
++    return `⚠ 다른 스키마의 관계 ${references.length}개가 ${subject}을(를) 가리킵니다.\n`
++      + `${lines.join('\n')}\n\n삭제하면 이 관계들은 가리킬 대상 없이 남아, 그 스키마의 질의가 이 경로로 답하지 못합니다.\n그래도 삭제하시겠습니까?`
++  }
++
++  async function fetchReferences(url) {
++    try {
++      const res = await fetch(url)
++      if (!res.ok) return []
++      return (await res.json()).references || []
++    } catch {
++      return []
++    }
++  }
++
++  /** 스키마를 지워도 되는지 — 다른 스키마가 그 클래스를 참조하면 경고하고 묻는다. */
++  async function confirmSchemaDeletion(schemaId) {
++    const refs = await fetchReferences(`${API}/api/schemas/${encodeURIComponent(schemaId)}/references`)
++    const warning = referenceWarning('이 스키마의 클래스', refs)
++    return !warning || confirm(warning)
++  }
++
+   async function deleteClass(className) {
++    const refs = await fetchReferences(`${API}/api/schema/class-references/${encodeURIComponent(className)}`)
++    const warning = referenceWarning(`클래스 "${className}"`, refs)
++    if (warning && !confirm(warning)) return false
+     await fetch(`${API}/api/schema/classes/${encodeURIComponent(className)}`, { method: 'DELETE' })
+     await refreshSchema()
++    return true
+   }
+ 
+   async function saveRelationship({ name, from_class, to_class, description, properties, schema_name }) {
+@@ -1488,9 +1531,55 @@ export function useOntologyStudio() {
+     await refreshSchema()
+   }
+ 
++  /**
++   * 기존 스키마를 구축할 때 쓴 소스(데이터소스·스키마·시스템)를 소스 단계에 더한다. 이미 고른 것은
++   * 그대로 두고 빠진 것만 보탠다. 값은 백엔드가 스키마마다 준다 — 구축 때 고른 것 + 바인딩·액션에서
++   * 도출한 것(`build_sources`). 더한 개수를 돌려준다.
++   */
++  function applySchemaSources(schemaName) {
++    const s = schemas.value.find((sc) => sc.name === schemaName)
++    const src = s?.build_sources
++    if (!src) return 0
++    const brief = modeState.build.buildBrief
++    let added = 0
++    for (const ds of src.datasources || []) {
++      const known = datasources.value.length === 0 || datasources.value.some((d) => d.name === ds.name)
++      if (!known) continue // 지금 등록돼 있지 않은 데이터소스는 고를 수 없다
++      const entry = brief.datasources.find((item) => item.name === ds.name)
++      if (!entry) {
++        brief.datasources.push({ name: ds.name, schemas: [...(ds.schemas || [])] })
++        added += 1
++      } else {
++        for (const sch of ds.schemas || []) if (!entry.schemas.includes(sch)) entry.schemas.push(sch)
++      }
++    }
++    for (const name of src.systems || []) {
++      if (!brief.systems.includes(name)) {
++        brief.systems.push(name)
++        added += 1
++      }
++    }
++    if (added) sourcesLoadedFrom.value = schemaName
++    return added
++  }
++
++  function toggleLinkedSchema(schemaName) {
++    const list = modeState.build.buildBrief.linkedSchemas
++    const at = list.indexOf(schemaName)
++    if (at >= 0) {
++      list.splice(at, 1)
++      return
++    }
++    list.push(schemaName)
++    applySchemaSources(schemaName)
++  }
++
+   function selectTargetSchema(schemaName) {
+     targetSchema.value = schemaName
+     if (!schemaName) return
++    // 추가 인제스천은 그 스키마 안이라 연결 스키마가 뜻이 없다
++    replaceItems(modeState.build.buildBrief.linkedSchemas, [])
++    applySchemaSources(schemaName)
+     // Load intent + golden questions from the selected schema
+     const s = schemas.value.find(sc => sc.name === schemaName)
+     if (s) {
+@@ -1505,6 +1594,33 @@ export function useOntologyStudio() {
+     }
+   }
+ 
++  /**
++   * 질의 답변이 「온톨로지에 없어서 답할 수 없다」고 판정한 질문을 구축으로 넘긴다.
++   * 기존 스키마는 고치지 않고, 그 스키마에 **연결된 새 스키마**를 만드는 브리프로 채운다:
++   * 연결 스키마 = 답변이 짚은 스키마, 소스 = 그 스키마의 소스, 골든 퀘스천 = 이 질문.
++   * 구축 대화가 이미 진행 중이면 새 대화로 시작한다(그 대화는 기록에 남는다).
++   */
++  async function addGapToBuild(gap) {
++    if (!gap) return
++    if (mode.value !== 'build') setMode('build')
++    if (modeState.build.messages.length > 0) await createNewSession() // 브리프는 빈 구축 대화에서 보인다
++    const known = (gap.schemas || []).filter((name) => schemas.value.some((sc) => sc.name === name))
++    targetSchema.value = ''
++    const brief = modeState.build.buildBrief
++    replaceItems(brief.linkedSchemas, [])
++    for (const name of known) toggleLinkedSchema(name)
++    if (!newSchemaName.value.trim() && known.length) newSchemaName.value = `${known[0]} 확장`
++    const question = gap.golden_question || gap.question || ''
++    if (question) importBuildGoldenQuestions([question])
++    if (!brief.intent.trim()) {
++      brief.intent = known.length
++        ? `「${known.join('」·「')}」가 답하지 못한 질문에 답할 수 있도록, 기존 스키마는 그대로 두고 연결된 새 스키마로 보탭니다.`
++          + (gap.missing ? ` 부족한 것: ${gap.missing}` : '')
++        : (gap.missing ? `답하지 못한 질문을 보탭니다. 부족한 것: ${gap.missing}` : '')
++    }
++    scrollBottom()
++  }
++
+   async function saveSchemaBrief(schemaName) {
+     const s = schemas.value.find(sc => sc.name === schemaName)
+     if (!s) return
+@@ -1800,6 +1916,10 @@ export function useOntologyStudio() {
+       if (data.build_report) {
+         aiMsg.buildReport = createBuildReport(data.build_report)
+       }
++      // 답변 에이전트가 「온톨로지에 없어서 못 답한다」고 판정한 질문 — 「구축에 이 질문 추가」
++      if (data.schema_gap) {
++        aiMsg.schemaGap = data.schema_gap
++      }
+       if (data.files?.length) {
+         aiMsg.files = data.files
+       }
+@@ -2273,6 +2393,12 @@ export function useOntologyStudio() {
+     saveRelationship,
+     saveSchemaBrief,
+     selectTargetSchema,
++    confirmSchemaDeletion,
++    toggleLinkedSchema,
++    applySchemaSources,
++    buildLinkedSchemas,
++    sourcesLoadedFrom,
++    addGapToBuild,
+     schema,
+     schemas,
+     selectedSchema,
