@@ -20,7 +20,16 @@
 //   /platform-publish/api/status     GET → the settings + { ontologies, unpublished, last, job, error }
 //   /platform-publish/api/publish    POST { exclude?, key?, full? }
 //                                    → { unchanged } | { sequence, kind, object, size, counts, … } · 4xx { error, code }
-//   /platform-publish/api/job        GET → { job: { stage, started_at } | null } — the publish in progress
+//   /platform-publish/api/job        GET → { job: { stage, started_at } | null } — the publish or pull in progress
+//   /platform-publish/api/remote     GET → { head, local, behind, pull, steps } — what is on Storage that this PC has not taken
+//   /platform-publish/api/pull       POST { prefer?: 'remote' | 'local' } → { applied, conflicts, … } | { unchanged }
+//                                    409 { code: 'conflicts', conflicts, count } — ask which side to keep, then send prefer
+//
+// The chain on Storage has two writers now: this app, and Ontologic Platform, which adds data-only steps of
+// its own (a scheduled agent that keeps law texts current, say — Platform specs/012). Before publishing, the
+// steps Platform added have to be merged into this project's graph ("Platform 에서 받아오기",
+// resources/platform-publish/studio_pull.py); publishing without them is refused (code `behind`), because it
+// would upload this PC's older values over Platform's.
 //
 // The token belongs to one address: saving another Supabase address without a token forgets the
 // saved one, so a key is never sent to a server it was not typed for.
@@ -206,9 +215,10 @@ function createPlatformPublish({ rt, dirs, ports, ready = () => true, log }) {
       ontologies: res.published ? res.published.map((o) => ({ ...o, excluded: st.exclude.includes(o.schema_id) || st.exclude.includes(o.name) })) : null,
       unpublished: res.unpublished || [],
       // the object name and size are this app's own note of the upload; the rest is the publisher's state
-      last: head ? { sequence: head.sequence, kind: head.kind, at: head.created_at, by: head.published_by, hash: head.hash, counts: head.counts,
+      // `origin: 'platform'` — the head is a step Platform published and this PC pulled, not one this PC published
+      last: head ? { sequence: head.sequence, kind: head.kind, at: head.created_at, by: head.published_by, hash: head.hash, counts: head.counts, origin: head.origin || 'studio',
                      ...(saved && saved.hash === head.hash ? { object: saved.object, size: saved.size } : {}) } : null,
-      job: job ? { stage: job.stage, started_at: job.started_at } : null,
+      job: job ? { stage: job.stage, kind: job.kind || 'publish', started_at: job.started_at } : null,
       error: r.ok ? (res.error ? res.error.message : null) : r.message,
     }
   }
@@ -230,7 +240,8 @@ function createPlatformPublish({ rt, dirs, ports, ready = () => true, log }) {
         { token: secret, onStage: (m) => { if (job) job.stage = m.stage }, timeoutMs: PUBLISH_TIMEOUT })
       if (!r.ok) {
         log(`Platform 발행 실패 (${projectId} → ${key}): ${r.code}`)
-        throw fail(400, r.message, r.code)
+        // behind: Platform added steps this PC has not taken — the screen offers to pull them (r.remote says which)
+        throw Object.assign(fail(r.code === 'behind' ? 409 : 400, r.message, r.code), r.remote ? { extra: { remote: r.remote } } : {})
       }
       const out = r.result
       if (out.unchanged) {
@@ -243,6 +254,47 @@ function createPlatformPublish({ rt, dirs, ports, ready = () => true, log }) {
       writeJson(projectFile, { ...readJson(projectFile), last })
       log(`Platform 발행 (${projectId} → ${key}): s${out.sequence} ${out.kind} ${out.size} bytes → ${BUCKET}/${object}`)
       return { ...last, files: out.files, ...(out.notes ? { notes: out.notes } : {}) }
+    } finally {
+      job = null
+    }
+  }
+
+  const storageArgs = (st) => ['--key', st.key, '--supabase-url', st.supabase_url]
+
+  /** What Storage has that this PC has not taken: the steps since this PC's last publish or pull. No engine needed. */
+  async function remote() {
+    const st = settings()
+    const secret = st.supabase_url && token(st.supabase_url)
+    if (!secret || !st.key) return { configured: false, head: null, behind: 0, pull: false, steps: [] }
+    const r = await runTool('remote', storageArgs(st), { token: secret, timeoutMs: STATUS_TIMEOUT })
+    if (!r.ok) throw fail(400, r.message, r.code)
+    return { configured: true, ...r.result }
+  }
+
+  /** Merge the steps Platform added into this project's graph. prefer: which side wins where both changed the same thing. */
+  async function pull(b) {
+    if (job) throw fail(409, '이미 발행하거나 받아오는 중입니다.', 'busy')
+    const st = settings()
+    if (!st.supabase_url) throw fail(400, 'Supabase 주소를 먼저 넣으세요.', 'no_settings')
+    const secret = token(st.supabase_url)
+    if (!secret) throw fail(400, '토큰이 없습니다 — Supabase 키를 넣으세요.', 'no_token')
+    if (!st.key) throw fail(400, '프로젝트 키를 넣으세요.', 'no_key')
+    const prefer = b.prefer === 'remote' || b.prefer === 'local' ? b.prefer : null
+    job = { stage: 'start', kind: 'pull', started_at: new Date().toISOString() }
+    try {
+      const r = await runTool('pull', [...storageArgs(st), ...st.exclude.flatMap((x) => ['--exclude', x]), ...(prefer ? ['--prefer', prefer] : [])],
+        { token: secret, onStage: (m) => { if (job) job.stage = m.stage }, timeoutMs: PUBLISH_TIMEOUT })
+      if (!r.ok) {
+        const { ok: _ok, message, code, ...extra } = r
+        log(`Platform 에서 받아오기 (${projectId} ← ${st.key}): ${code}${extra.count ? ` ${extra.count}건` : ''}`)
+        throw Object.assign(fail(code === 'conflicts' ? 409 : 400, message, code), { extra })
+      }
+      const out = r.result
+      if (out.unchanged) return { unchanged: true, head: out.head }
+      const a = out.applied || {}
+      log(`Platform 에서 받아오기 (${projectId} ← ${st.key}): s${out.head.sequence} 까지 — 노드 +${a.create || 0} ~${a.update || 0} -${a.delete || 0}, 관계 +${a.link || 0} ~${a.relink || 0} -${a.unlink || 0}` +
+        (out.conflicts ? `, 충돌 ${out.conflicts}건(${out.prefer === 'remote' ? 'Platform 것으로' : '이 PC 것을 둠'})` : ''))
+      return out
     } finally {
       job = null
     }
@@ -280,20 +332,22 @@ function createPlatformPublish({ rt, dirs, ports, ready = () => true, log }) {
       if (req.method !== 'GET' && !fromStudio(req)) throw fail(403, 'Platform 발행은 Studio 화면에서만 할 수 있습니다.')
       if (p === '/settings' && req.method === 'GET') return json(res, 200, settings())
       if (p === '/settings' && req.method === 'POST') { save(await body(req)); return json(res, 200, settings()) }
-      if (p === '/job' && req.method === 'GET') return json(res, 200, { job: job ? { stage: job.stage, started_at: job.started_at } : null })
-      if (p !== '/status' && p !== '/publish') return json(res, 404, { error: 'not found' })
+      if (p === '/job' && req.method === 'GET') return json(res, 200, { job: job ? { stage: job.stage, kind: job.kind || 'publish', started_at: job.started_at } : null })
+      if (p === '/remote' && req.method === 'GET') return json(res, 200, await remote())
+      if (p !== '/status' && p !== '/publish' && p !== '/pull') return json(res, 404, { error: 'not found' })
       if (!ready()) throw fail(503, '아직 시작하는 중입니다.')
       if (p === '/status' && req.method === 'GET') return json(res, 200, await status())
       if (p === '/publish' && req.method === 'POST') return json(res, 200, await publish(await body(req)))
+      if (p === '/pull' && req.method === 'POST') return json(res, 200, await pull(await body(req)))
       return json(res, 405, { error: 'GET, POST' })
     } catch (e) {
-      return json(res, e.status || 500, { error: e.message, ...(e.code ? { code: e.code } : {}) })
+      return json(res, e.status || 500, { error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.extra || {}) })
     }
   }
 
   function stopAll() { for (const c of children) c.kill() }
 
-  return { handle, stopAll, settings, status }
+  return { handle, stopAll, settings, status, remote, pull }
 }
 
 module.exports = { createPlatformPublish, toolEnv, toolDir }

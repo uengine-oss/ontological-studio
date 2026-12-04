@@ -7,12 +7,20 @@
   python studio_publish.py publish --studio-data D --project P --state-dir S [--key K] [--exclude X …] [--full] [--published-by NAME]
                                    --supabase-url U                          (토큰은 환경 변수 OGP_PUBLISH_TOKEN 으로만)
                                    | -o FILE                                 (올리지 않고 파일로만)
+  python studio_publish.py remote  --studio-data D --project P --state-dir S --key K --supabase-url U
+                                   Storage 의 체인 머리와 이 PC 가 아직 받지 않은 단계 (Platform 이 낸 데이터 갱신 등)
+  python studio_publish.py pull    --studio-data D --project P --state-dir S --key K --supabase-url U [--exclude X …] [--prefer remote|local]
+                                   그 단계들을 이 프로젝트의 그래프에 합친다 (studio_pull.py — 3방향 병합, 충돌이면 --prefer 를 묻는다)
+
+체인은 한 줄이다. Platform 도 그 체인에 단계를 잇기 때문에(Platform specs/012), 이 PC 가 받지 않은 Platform 단계가 있으면 publish 는
+올리지 않고 code "behind" 로 끝난다 — 받지 않고 올리면 이 PC 의 옛 값이 Platform 이 갱신한 값을 덮는다.
 
 로그인은 없다. 토큰(Supabase 키)은 앱이 환경 변수로만 건네고, 도구가 읽으면서 환경에서 지운다. 여기서 내는 줄에는 싣지 않는다.
 
 stdout — 줄마다 JSON:
-  {"stage": "chain" | "package" | "upload"}                                       진행
-  {"ok": true, "result": {…}} | {"ok": false, "code": "…", "message": "…"}       마지막 줄. 실패면 exit 1
+  {"stage": "chain" | "package" | "upload" | "download" | "read" | "merge" | "write"}   진행
+  {"ok": true, "result": {…}} | {"ok": false, "code": "…", "message": "…", …}    마지막 줄. 실패면 exit 1
+                                                                                  (pull 의 conflicts · write_failed 는 목록을 함께 싣는다)
 환경: OGP_STUDIO_RUNTIME(psql 이 있는 runtime 폴더) · OGP_STUDIO_PORTS(지금 떠 있는 엔진의 포트 JSON — ports.json 대신) ·
       OGP_STUDIO_PROJECT_NAME(앱이 아는 프로젝트 이름 — projects.json 대신) · OGP_STUDIO_VERSION · OGP_STUDIO_SRC(ogp_publish/package.py studio_info)
 """
@@ -34,6 +42,7 @@ from pathlib import Path
 
 import ogp_publish.__main__ as cli
 import ogp_publish.package as package
+import studio_pull
 from ogp_export.studio_source import StudioProject
 from ogp_import.validate import BundleError
 
@@ -50,9 +59,12 @@ if os.environ.get("OGP_STUDIO_PROJECT_NAME"):
 
 
 class Fail(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, **extra):
         super().__init__(message)
-        self.code, self.message = code, message
+        self.code, self.message, self.extra = code, message, extra
+
+
+BEHIND = "Platform 에서 갱신한 데이터가 있습니다(s{seq}) — 먼저 「받아오기」로 이 프로젝트에 합친 뒤 발행하세요."
 
 
 def emit(obj: dict) -> None:
@@ -107,6 +119,8 @@ def http_fail(text: str) -> Fail:
 def classify(e: BaseException) -> Fail:
     if isinstance(e, Fail):
         return e
+    if isinstance(e, studio_pull.PullError):
+        return Fail(e.code, e.message, **e.extra)
     if isinstance(e, SystemExit):
         if not isinstance(e.code, str):
             return Fail("failed", f"발행 도구가 끝나지 못했습니다 (exit {e.code})")
@@ -144,8 +158,20 @@ def classify(e: BaseException) -> Fail:
 
 # ── 도구에 단계 알림을 건다 — 일은 도구의 함수가 그대로 한다 ─────────────────
 
-def hook() -> None:
-    chain, build, http = cli.storage_chain, cli.build_package, cli._http
+def hook(a) -> None:
+    chain, build, http, base = cli.storage_chain, cli.build_package, cli._http, cli.storage_base
+
+    def _base(base_url, apikey, token, objects, local):
+        """도구는 Storage 의 머리가 이 PC 의 것과 다르면 체인을 받아 「지난 발행 상태」만 다시 맞춘다 — 그래프는 그대로다. 그 사이에
+        Platform 이 낸 단계가 있으면 그대로 올리는 순간 그 갱신이 지워지므로, 여기서 멈추고 받아오게 한다."""
+        if objects and not (local and any(local[0]["hash"].split(":")[1][:12] == x["hash12"]
+                                         for x in objects if x["sequence"] == max(o["sequence"] for o in objects))):
+            replayed = studio_pull.remote_chain(base_url, token, a.key, cli.state_dir(a, a.key) / "chain")
+            info = studio_pull.remote_info(replayed, local)
+            if info["pull"]:
+                seqs = [s["sequence"] for s in info["steps"] if s["origin"] == "platform"]
+                raise Fail("behind", BEHIND.format(seq=", s".join(map(str, seqs))), remote=info)
+        return base(base_url, apikey, token, objects, local)
 
     def _chain(*a, **k):
         emit({"stage": "chain"})
@@ -166,7 +192,7 @@ def hook() -> None:
         except ValueError:  # http(s) 가 아닌 주소, JSON 이 아닌 응답 — Supabase 가 아니다
             raise Fail("bad_url", NOT_SUPABASE) from None
 
-    cli.storage_chain, cli.build_package, cli._http = _chain, _build, _http
+    cli.storage_chain, cli.build_package, cli._http, cli.storage_base = _chain, _build, _http, _base
 
 
 def publish(a) -> dict:
@@ -189,7 +215,7 @@ def publish(a) -> dict:
         if not a.key:  # 도구는 없으면 Studio 프로젝트 id 를 쓴다 — 키 폴더는 그 버킷에서 하나뿐이어야 하니 정해서 넘긴다
             raise Fail("no_key", "프로젝트 키를 넣으세요.")
         argv += ["--supabase-url", a.supabase_url]
-    hook()
+    hook(a)
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         cli.main(argv)
@@ -221,12 +247,14 @@ def ontologies(a) -> dict:
 def status(a) -> dict:
     key = a.key or ""  # 아직 키를 정하지 않은 프로젝트 — 지난 발행도 없다
     out: dict = {"key": key, "head": None}
-    base = cli.local_base(cli.state_dir(a, key)) if key else None  # 이 PC 에서 마지막으로 발행한 것 (다음 발행을 이것과 비교한다)
+    base = cli.local_base(cli.state_dir(a, key)) if key else None  # 이 PC 에서 마지막으로 발행했거나 받아 온 것 (다음 발행을 이것과 비교한다)
     if base:
         m = base[0]
         c = m.get("chain") or {}
         out["head"] = {"sequence": c.get("sequence"), "kind": c.get("kind"), "created_at": m.get("created_at"), "hash": m.get("hash"),
                        "published_by": m.get("published_by") or "", "counts": m.get("counts") or {},
+                       # 이 PC 가 낸 것인가, 받아 온 것인가(Platform 이 낸 단계 — studio_pull)
+                       "origin": (m.get("origin") or {}).get("kind") or "studio",
                        "ontologies": [o.get("name") for o in m.get("ontologies") or []], "excluded": m.get("excluded") or []}
     try:
         out.update(ontologies(a))
@@ -236,9 +264,50 @@ def status(a) -> dict:
     return out
 
 
+def _storage_args(a) -> None:
+    if not a.supabase_url:
+        raise Fail("no_settings", "Supabase 주소를 먼저 넣으세요.")
+    if not _token:
+        raise Fail("no_token", "토큰이 없습니다 — Supabase 키를 넣으세요.")
+    if not a.key:
+        raise Fail("no_key", "프로젝트 키를 넣으세요.")
+
+
+def _storage_http() -> None:
+    """Storage 가 거절한 것을 화면의 문장으로 (publish 의 hook 과 같은 번역)"""
+    http = cli._http
+
+    def _http(method, url, headers, body=None):
+        try:
+            return http(method, url, headers, body)
+        except SystemExit as e:
+            raise http_fail(str(e.code)) from None
+        except ValueError:
+            raise Fail("bad_url", NOT_SUPABASE) from None
+
+    cli._http = _http
+
+
+def remote(a) -> dict:
+    """Storage 의 체인 머리와 이 PC 가 아직 받지 않은 단계 — 엔진은 읽지 않는다"""
+    _storage_args(a)
+    _storage_http()
+    token = cli.publish_token()
+    sdir = cli.state_dir(a, a.key)
+    return studio_pull.remote_info(studio_pull.remote_chain(a.supabase_url.rstrip("/"), token, a.key, sdir / "chain"), cli.local_base(sdir))
+
+
+def pull(a) -> dict:
+    _storage_args(a)
+    _storage_http()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):  # 엔진에 없는 데이터 소스 같은 도구의 알림은 화면 줄에 섞지 않는다
+        return studio_pull.pull(a, cli.publish_token(), emit, package.build_state)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="studio-publish", description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=["status", "publish"])
+    ap.add_argument("mode", choices=["status", "publish", "remote", "pull"])
     ap.add_argument("--studio-data", required=True)
     ap.add_argument("--project", default="default")
     ap.add_argument("--state-dir", required=True)
@@ -248,13 +317,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--published-by")
     ap.add_argument("--supabase-url")
     ap.add_argument("-o", "--output")
+    ap.add_argument("--prefer", choices=["remote", "local"], help="pull: 충돌(양쪽이 같은 것을 다르게 고침)이면 어느 쪽을 둘지")
     a = ap.parse_args(argv)
     try:
-        emit({"ok": True, "result": status(a) if a.mode == "status" else publish(a)})
+        emit({"ok": True, "result": {"status": status, "publish": publish, "remote": remote, "pull": pull}[a.mode](a)})
         return 0
     except (Exception, SystemExit) as e:
         f = classify(e)
-        emit({"ok": False, "code": f.code, "message": f.message})
+        emit({"ok": False, "code": f.code, "message": f.message, **getattr(f, "extra", {})})
         return 1
 
 

@@ -14,7 +14,7 @@ async function call(path, options = {}) {
   }
   let body = {}
   try { body = await res.json() } catch { /* 본문 없음 */ }
-  if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { code: body.code || '' })
+  if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { code: body.code || '', body })
   return body
 }
 
@@ -26,3 +26,13 @@ export const saveSettings = (settings) => call('/settings', { method: 'POST', bo
 export const publish = (request) => call('/publish', { method: 'POST', body: JSON.stringify(request) })
 /** 진행 중인 발행의 단계 ({ job: { stage, started_at } | null }) */
 export const publishJob = () => call('/job')
+/**
+ * Storage 의 체인에서 이 PC 가 아직 받지 않은 단계 — Platform 이 낸 데이터 갱신 등.
+ * → { configured, head: { sequence, at, by } | null, local, behind, pull(받아야 발행할 수 있다), steps: [{ sequence, at, by, origin, job?, classes }] }
+ */
+export const remoteStatus = () => call('/remote')
+/**
+ * 그 단계들을 이 프로젝트의 그래프에 합친다. { prefer?: 'remote' | 'local' } → { unchanged } | { head, applied, conflicts, kept_local, … }
+ * 양쪽이 같은 것을 다르게 고쳤으면 409 code 'conflicts' (e.body.conflicts · count) — 어느 쪽을 둘지 골라 prefer 로 다시 부른다.
+ */
+export const pullRemote = (request = {}) => call('/pull', { method: 'POST', body: JSON.stringify(request) })

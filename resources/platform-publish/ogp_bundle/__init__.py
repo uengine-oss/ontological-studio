@@ -31,6 +31,49 @@ DS_IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 INTERNAL_PROPS = {"_id", "_type", "_src", "_dst", "_source_id", "_parent_source_id", "embedding", "created_at", "updated_at"}
 
 
+# 코드 앱 Agent 정의 (specs/010) — Studio 프로젝트의 agents/<id>.json, 패키지의 agents/agents.json(배열)
+AGENT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+AGENT_MODES = ("answer", "act")
+AGENT_LIMITS = {"name": 80, "description": 500, "instructions": 6000, "input_hint": 200}
+AGENT_KEYS = {"format", "id", "name", "description", "mode", "instructions", "input_hint", "created_at", "updated_at"}
+
+
+def agent_problems(agents: Any) -> list[str]:
+    """Agent 정의 목록의 문제 (빈 목록이면 통과)."""
+    if not isinstance(agents, list):
+        return ["agents 는 배열이어야 합니다"]
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, a in enumerate(agents):
+        where = f"[{i}]"
+        if not isinstance(a, dict):
+            out.append(f"{where}: 객체가 아닙니다")
+            continue
+        aid = a.get("id")
+        where = f"{aid or where}"
+        if not isinstance(aid, str) or not AGENT_ID.match(aid):
+            out.append(f"{where}: id 는 영문 소문자·숫자·- 로 63자 이하입니다")
+        elif aid in seen:
+            out.append(f"{where}: id 가 겹칩니다")
+        else:
+            seen.add(aid)
+        if a.get("format", 1) != 1:
+            out.append(f"{where}: format 은 1 입니다")
+        if a.get("mode") not in AGENT_MODES:
+            out.append(f"{where}: mode 는 answer 또는 act 입니다")
+        if not str(a.get("name") or "").strip():
+            out.append(f"{where}: name 이 비어 있습니다")
+        if not str(a.get("instructions") or "").strip():
+            out.append(f"{where}: instructions 가 비어 있습니다")
+        for k, n in AGENT_LIMITS.items():
+            if a.get(k) is not None and (not isinstance(a[k], str) or len(a[k]) > n):
+                out.append(f"{where}: {k} 는 {n}자 이하 문자열입니다")
+        extra = sorted(set(a) - AGENT_KEYS)
+        if extra:
+            out.append(f"{where}: 모르는 키 {', '.join(extra)}")
+    return out
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

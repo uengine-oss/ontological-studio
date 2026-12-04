@@ -2,7 +2,7 @@
 # The Platform publisher that ships in the app: resources/platform-publish/ogp_* = Ontologic Platform's
 # tools/ (ogp_publish and what it imports — the packaging, hash and chain rules Platform validates
 # against), copied as they are, + patches/platform-publish. The checkout is only read.
-# studio_publish.py and SOURCE.md in that folder are this package's own and stay.
+# studio_publish.py, studio_pull.py and SOURCE.md in that folder are this package's own and stay.
 #   bash scripts/fetch-platform-publish.sh    then update the table in resources/platform-publish/SOURCE.md
 set -euo pipefail
 source "$(dirname "$0")/env.sh"

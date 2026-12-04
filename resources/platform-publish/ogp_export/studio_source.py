@@ -132,6 +132,19 @@ class StudioProject:
                 apps.append(d.name)
         return boards, apps
 
+    def agents(self) -> list[dict]:
+        """코드 앱 Agent 정의 (specs/010) — agents/<id>.json, id 순"""
+        adir = self.dir / "agents"
+        if not adir.is_dir():
+            return []
+        out = []
+        for f in sorted(adir.glob("*.json")):
+            try:
+                out.append(json.loads(f.read_text(encoding="utf-8")))
+            except ValueError:
+                raise SystemExit(f"Error: Agent 정의를 읽을 수 없습니다: {f}")
+        return sorted(out, key=lambda a: str(a.get("id", "")))
+
     def codeapp_dir(self, app_id: str) -> Path:
         d = self.dir / "codeapps" / app_id
         if not d.is_dir():

@@ -57,6 +57,52 @@
             <p v-if="plainHttp" class="pp-warn"><LiteIcon name="alert" /><span>암호화되지 않은 주소(http)입니다 — 토큰이 그대로 전송됩니다. 믿을 수 있는 내부망에서만 쓰세요.</span></p>
           </section>
 
+          <section v-if="remote && remote.behind" data-testid="pp-remote">
+            <h3><span>Platform 에서 바뀐 것</span></h3>
+            <p v-if="remote.pull" class="pp-note">Platform 이 이 프로젝트의 데이터를 갱신해 발행했습니다. 이 프로젝트에 받아온 뒤에 이어서 작업하고 발행하세요 — 받지 않고 발행하면 이 PC 의 예전 값이 Platform 의 새 값을 덮기 때문에 발행이 막힙니다.</p>
+            <p v-else class="pp-note">다른 곳에서 올린 발행이 있습니다. 받아오면 그 데이터가 이 프로젝트의 그래프에 합쳐집니다.</p>
+            <ul class="pp-list pp-steps">
+              <li v-for="s in remote.steps" :key="s.sequence">
+                <span class="pp-step"><b>s{{ s.sequence }}</b><span class="pp-tag">{{ s.origin === 'platform' ? 'Platform' : 'Studio' }}</span><span class="pp-name">{{ s.job || s.by }}</span></span>
+                <small>{{ s.classes.join(', ') }} · {{ when(s.at) }}</small>
+              </li>
+            </ul>
+            <div v-if="conflict" class="pp-box pp-conflict" data-testid="pp-conflict">
+              <b>Platform 과 이 PC 가 같은 것을 다르게 고쳤습니다 — {{ conflict.count }}건</b>
+              <p v-if="conflict.no_base" class="pp-hint">이 PC 에는 지난 발행 기록이 없어, 양쪽에 다 있으면서 값이 다른 것은 모두 여기에 나옵니다.</p>
+              <ul class="pp-conf">
+                <li v-for="(c, i) in conflict.conflicts.slice(0, 8)" :key="i">
+                  <code v-if="c.kind === 'node'">{{ c.class }} · {{ c.name || c.id }}</code>
+                  <code v-else>{{ c.from.id }} -{{ c.type }}→ {{ c.to.id }}</code>
+                  <small>Platform: {{ sideText(c.remote) }} · 이 PC: {{ sideText(c.local) }}</small>
+                </li>
+                <li v-if="conflict.count > 8" class="pp-dim">… 그 밖에 {{ conflict.count - 8 }}건</li>
+              </ul>
+              <div class="pp-actions">
+                <button class="pp-btn" :disabled="busy" data-testid="pp-pull-remote" @click="runPull('remote')">Platform 것으로 받기</button>
+                <button class="pp-btn" :disabled="busy" data-testid="pp-pull-local" @click="runPull('local')">내 것을 두고 받기</button>
+              </div>
+              <p class="pp-hint">「내 것을 두고 받기」는 충돌한 것만 이 PC 의 값을 두고 나머지는 받습니다 — 둔 값은 다음 발행 때 Platform 으로 올라갑니다.</p>
+            </div>
+            <div v-else class="pp-actions">
+              <button class="pp-btn pp-btn-primary" :disabled="busy" data-testid="pp-pull" @click="runPull()"><LiteIcon name="download" /><span>받아오기</span></button>
+            </div>
+          </section>
+          <div v-if="pulled" class="pp-result pp-box" data-testid="pp-pulled">
+            <b v-if="pulled.unchanged">이미 최신입니다 — 받아올 것이 없습니다.</b>
+            <template v-else>
+              <b>Platform 의 s{{ pulled.head.sequence }} 까지 받아왔습니다.</b>
+              <div class="pp-counts"><span v-for="c in pulledCounts" :key="c.label">{{ c.label }} <b>{{ c.n }}</b></span><span v-if="!pulledCounts.length">이 프로젝트의 그래프는 이미 같았습니다</span></div>
+              <p v-if="pulled.conflicts" class="pp-hint">충돌 {{ pulled.conflicts }}건은 {{ pulled.prefer === 'remote' ? 'Platform 의 값으로 바꿨습니다' : '이 PC 의 값을 두었습니다 — 다음 발행 때 올라갑니다' }}.</p>
+              <p v-if="pulled.skipped && pulled.skipped.length" class="pp-hint">이 프로젝트가 발행하지 않는 것은 받지 않았습니다: {{ pulled.skipped.join(', ') }}</p>
+              <p class="pp-hint">새로 받은 노드는 의미 검색(임베딩)에는 다음 적재 때 들어갑니다.</p>
+            </template>
+          </div>
+          <div v-if="pullFailed" class="pp-err pp-box" data-testid="pp-pull-failed">
+            <b>{{ pullFailed.message }}</b>
+            <ul class="pp-conf"><li v-for="(f, i) in pullFailed.failed.slice(0, 8)" :key="i"><code>{{ f.class || f.type }} · {{ f.id }}</code><small>{{ f.error }}</small></li></ul>
+          </div>
+
           <section>
             <h3><span>올라가는 것</span></h3>
             <div v-if="st.error" class="pp-err">{{ st.error }}</div>
@@ -78,11 +124,13 @@
             <h3><span>지난 발행</span></h3>
             <div v-if="st.last" class="pp-last" data-testid="pp-last">
               <b>s{{ st.last.sequence }}</b>
-              <span class="pp-tag">{{ kindText(st.last.kind) }}</span>
+              <span v-if="st.last.origin === 'platform'" class="pp-tag">Platform 에서 받아옴</span>
+              <span v-else class="pp-tag">{{ kindText(st.last.kind) }}</span>
               <span>{{ when(st.last.at) }}</span>
               <span v-if="st.last.by" class="pp-dim">{{ st.last.by }}</span>
             </div>
             <div v-else class="pp-note">아직 발행한 적이 없습니다. 처음에는 전체를 올리고, 다음부터는 바뀐 것만 올립니다.</div>
+            <p v-if="st.last && st.last.origin === 'platform'" class="pp-hint">이 프로젝트는 Platform 이 낸 s{{ st.last.sequence }} 까지 받아 온 상태입니다. 다음 발행은 그 뒤에 이 PC 에서 바꾼 것만 올립니다.</p>
             <label class="pp-check">
               <input v-model="form.full" type="checkbox" :disabled="busy" data-testid="pp-full" />
               <span>전체 다시 올리기</span>
@@ -108,7 +156,7 @@
         <footer v-if="st">
           <button class="pp-btn pp-btn-primary" :disabled="busy || !canPublish" data-testid="pp-publish" @click="run"><LiteIcon name="upload" /><span>발행</span></button>
           <button class="pp-btn" :disabled="busy" @click="close">닫기</button>
-          <span v-if="!busy && !result && missing" class="pp-dim">{{ missing }}</span>
+          <span v-if="!busy && !result && (missing || mustPull)" class="pp-dim">{{ missing || '먼저 Platform 에서 바뀐 것을 받아오세요.' }}</span>
         </footer>
       </div>
     </div>
@@ -118,7 +166,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import LiteIcon from './LiteIcon.vue'
-import { publish, publishJob, publishStatus, saveSettings } from './platform-publish.js'
+import { publish, publishJob, publishStatus, pullRemote, remoteStatus, saveSettings } from './platform-publish.js'
 
 const emit = defineEmits(['close'])
 
@@ -134,6 +182,10 @@ const busy = ref(false)
 const stage = ref('')
 const error = ref('')
 const result = ref(null)
+const remote = ref(null) // /remote: what Storage has that this PC has not taken (Platform's data updates)
+const conflict = ref(null) // a pull that needs an answer: { conflicts, count, no_base }
+const pulled = ref(null) // the last pull's outcome
+const pullFailed = ref(null) // { message, failed } — some of it could not be written
 let poll = null
 
 const STAGES = {
@@ -141,7 +193,13 @@ const STAGES = {
   chain: 'Platform 에 올라가 있는 지난 발행을 확인하는 중…',
   package: '발행본을 만드는 중…',
   upload: '올리는 중…',
+  download: 'Platform 이 올린 발행본을 받는 중…',
+  read: '이 프로젝트의 그래프를 읽는 중…',
+  merge: '바뀐 것을 견주는 중…',
+  write: '이 프로젝트의 그래프에 쓰는 중…',
 }
+const SIDE = { changed: '고침', deleted: '지움', exists: '있음(값이 다름)' }
+const sideText = (x) => SIDE[x] || x
 const stageText = computed(() => STAGES[stage.value] || STAGES.start)
 const kindText = (kind) => (kind === 'full' ? '전체' : '바뀐 것만')
 const keyOk = computed(() => /^[A-Za-z0-9_-]{1,64}$/.test(form.key))
@@ -161,7 +219,14 @@ const destMissing = computed(() => {
   return ''
 })
 const missing = computed(() => destMissing.value || (chosen.value.length ? '' : '올릴 온톨로지가 없습니다.'))
-const canPublish = computed(() => !missing.value)
+// Platform added steps this PC has not taken — the app refuses to publish over them
+const mustPull = computed(() => !!remote.value && remote.value.pull)
+const canPublish = computed(() => !missing.value && !mustPull.value)
+const pulledCounts = computed(() => {
+  const a = (pulled.value && pulled.value.applied) || {}
+  return [['노드 추가', a.create], ['노드 변경', a.update], ['노드 삭제', a.delete], ['관계 추가', a.link], ['관계 변경', a.relink], ['관계 삭제', a.unlink]]
+    .filter(([, n]) => n).map(([label, n]) => ({ label, n }))
+})
 const counts = computed(() => {
   const c = (result.value && result.value.counts) || {}
   return [['온톨로지', c.ontologies], ['클래스', c.classes], ['그래프 노드', c.instances], ['그래프 관계', c.edges], ['대시보드', c.boards], ['코드 앱', c.codeapps]]
@@ -242,10 +307,44 @@ async function load(keep = false) {
     for (const o of s.ontologies || []) if (!keep || !(o.schema_id in include)) include[o.schema_id] = !o.excluded
     // a publish started before this dialog was (re)opened is still running in the app
     if (s.job && !busy.value) follow()
+    else if (!busy.value || keep) checkRemote()
   } catch (e) {
     if (!keep) { st.value = null; loadError.value = e.message }
   } finally {
     loading.value = false
+  }
+}
+
+/** Ask Storage what this PC has not taken. Quiet when it cannot be asked (no token yet, offline): publishing says so itself. */
+async function checkRemote() {
+  try {
+    const r = await remoteStatus()
+    remote.value = r.configured ? r : null
+  } catch { remote.value = null }
+}
+
+/** Merge what Platform published into this project's graph. prefer answers a conflict: 'remote' | 'local'. */
+async function runPull(prefer) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  result.value = null
+  pulled.value = null
+  pullFailed.value = null
+  stage.value = 'chain'
+  watchJob()
+  try {
+    pulled.value = await pullRemote(prefer ? { prefer } : {})
+    conflict.value = null
+    remote.value = null
+    await load(true)
+  } catch (e) {
+    if (e.code === 'conflicts') conflict.value = e.body
+    else if (e.code === 'write_failed') { pullFailed.value = { message: e.message, failed: e.body.failed || [] }; conflict.value = null }
+    else error.value = e.message
+  } finally {
+    clearInterval(poll)
+    busy.value = false
   }
 }
 
@@ -283,6 +382,8 @@ async function run() {
     await load(true)
   } catch (e) {
     error.value = e.message
+    // Platform published in the meantime — show what, and offer to take it
+    if (e.code === 'behind' && e.body && e.body.remote) remote.value = { configured: true, ...e.body.remote }
   } finally {
     clearInterval(poll)
     busy.value = false
@@ -338,6 +439,15 @@ onUnmounted(() => { clearInterval(poll); document.removeEventListener('keydown',
 .pp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-list small { flex: none; color: var(--text-muted); font-size: 11.5px; }
 .pp-list small b { font-weight: 600; color: var(--text); }
+.pp-steps { margin-top: 8px; max-height: 150px; }
+.pp-step { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pp-steps small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
+.pp section > .pp-actions { margin-top: 10px; }
+.pp-conflict { margin-top: 10px; border-color: color-mix(in srgb, var(--og-warn, #e0a33e) 50%, transparent); }
+.pp-conflict > b { display: block; margin-bottom: 4px; font-weight: 600; }
+.pp-conf { list-style: none; margin: 8px 0; padding: 0; }
+.pp-conf li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 3px 0; }
+.pp-conf small { color: var(--text-muted); font-size: 11.5px; }
 .pp-last { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .pp-tag { padding: 1px 7px; border: 1px solid var(--accent-line); border-radius: 999px; color: var(--accent); font-size: 11.5px; }
 .pp-dim { color: var(--text-muted); font-size: 12px; }

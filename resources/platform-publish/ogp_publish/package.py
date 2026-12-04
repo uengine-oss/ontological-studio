@@ -1,6 +1,6 @@
 """Studio 프로젝트 → ogp-project/3 패키지(처음은 전체, 다음부터 바뀐 것만). contracts/project-package.md (specs/002, 003, 005).
 
-정의(스키마·패브릭·시스템·앱)와 Studio 그래프의 노드·관계(materialized 클래스만 — 원천 연결 클래스는 Platform 이 원천을 읽는다).
+정의(스키마·패브릭·시스템·앱·Agent)와 Studio 그래프의 노드·관계(materialized 클래스만 — 원천 연결 클래스는 Platform 이 원천을 읽는다).
 비밀은 넣지 않는다. Studio 데이터는 읽기만 한다(sessions.db mode=ro, Bolt READ, psql 읽기 전용).
 """
 
@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ogp_bundle import CODEAPP_FILE_MAX, CODEAPP_FILES_MAX, SCHEMA_TABLES, codeapp_file_ok, canonical_hash, dumps, find_secrets
+from ogp_bundle import CODEAPP_FILE_MAX, CODEAPP_FILES_MAX, SCHEMA_TABLES, agent_problems, codeapp_file_ok, canonical_hash, dumps, find_secrets
 from ogp_import.chain import HASH_RULE, build_zip, hashes, make_delta, normalize, package_hash
 
 FORMAT = "ogp-project/3"
@@ -153,6 +153,13 @@ def build_state(studio_data: Path, project: str, *, exclude: list[str] = (), key
         files[f"apps/boards/{bid}.json"] = dumps(proj.board(bid))
     for app in sorted(apps):
         files.update(_codeapp_files(app, proj.codeapp_dir(app)))
+    # 코드 앱 Agent (specs/010) — 프로젝트 단위, 어느 앱에서든 og.agent 로 부른다
+    agents = proj.agents()
+    problems = agent_problems(agents)
+    if problems:
+        raise SystemExit("Error: Agent 정의가 올바르지 않습니다:\n  " + "\n  ".join(problems[:20]))
+    if agents:
+        files["agents/agents.json"] = dumps(agents)
 
     bad = [f"{p}: {x}" for p, d in files.items() if p.endswith(".json") for x in find_secrets(json.loads(d))]
     bad += [f"{p}: {x}" for p, d in files.items() if p.endswith(".jsonl")
@@ -172,7 +179,7 @@ def build_state(studio_data: Path, project: str, *, exclude: list[str] = (), key
         "counts": {"ontologies": len(chosen), "classes": len(classes), "relationships": len(rows["schema_relationships"]["rows"]),
                    "actions": len(actions), "datasources": len(fabric["datasources"]),
                    "virtual_nodes": sum(len(x["nodes"]) for x in fabric["graphs"]), "views": len(fabric["views"]),
-                   "boards": len(boards), "codeapps": len(apps), "instances": n_inst, "edges": n_edge},
+                   "boards": len(boards), "codeapps": len(apps), "agents": len(agents), "instances": n_inst, "edges": n_edge},
     }
     return normalize(files), meta
 
