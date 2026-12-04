@@ -152,6 +152,20 @@
 - 남은 것: 두 프로젝트를 동시에 띄우기(창마다 다른 프로젝트)는 하지 않았다 — 하려면 프로젝트별 포트 묶음과 서비스 묶음이 필요하다(메모리 ×2).
   프로젝트 내보내기/가져오기(폴더 압축)는 없다.
 - 이어서(같은 날): Studio 레일 로고 = 홈 링크, 로고 아래 프로젝트 버튼으로 Studio 안에서 바로 전환(패치 `studio-frontend/0010`). 데스크톱(xvfb)·서버 모드(:28080) 확인 후 :27080 재시작.
+- 서버 모드(:27080): 홈을 브라우저에 열고 관리자가 프로젝트를 만들고 바꾼다. 로그인 없는 시험 서버(:28080)에서 Chromium 으로 전환·전환 중 페이지·
+  만들고 열기·이름 확인 삭제를 확인했고, 실제 서비스(`ontological-studio.service`)를 새 코드로 다시 시작했다(기존 데이터 = 기본 프로젝트).
+
+- **서버(:27080) 데이터 분리 (2026-11-12)**: 기본 프로젝트를 서비스 정지 상태에서 통째로 복사한 뒤 복사본에서 남의 것을 걷어냈다(기본 프로젝트는 그대로 — 사용자 선택 「복사만」).
+  「통신사」(`p-d7f93d`): 그래프 telecom, 데이터소스 telecom_fm·gis·nms(MySQL :3306)·oss·tts(PostgreSQL :5432), 온톨로지 「통신 선로 장애 인지」「통신선로」, 대화 3, 코드 앱 「지역별 장비 로그」, 시스템 등록 없음.
+  「한우식당」(`p-b830c2`): 그래프 hansoban + sample(processgpt 가상 노드 4개만), 데이터소스 hansoban·processgpt(:54322), 온톨로지 「한우 식당」「Process-GPT 실행 이력」(사용자 선택: 기본에도 남기고 복사),
+  대화 33, 업로드 CSV 9개, 시스템 process-gpt 와 startCarrierReview 계획 14건. 공유 라벨(Supplier·ClientCompany·Engineer·SolutionModule)은 남는 스키마의 추출 실행이 만든 인스턴스만 남겼다
+  — 그래서 이 복사본의 Process-GPT 이력에서 누리(IT 서비스) 엔지니어·고객사 쪽 연결은 끊긴다. 그래프 삭제는 Cypher 문장이 없어 엔진 관리 함수 `og_drop_graph` 를 썼다(일회성 이전 작업).
+  strategy-service 의 Process-GPT 이력 갱신은 그때 열려 있는 프로젝트(보통 기본)에만 쌓인다.
+
+- **서버 모드를 접속자별 프로젝트로 (2026-11-12)**: 전에는 서버 전체가 한 프로젝트였고 바꾸면 모두가 바뀌었다. 이제 프로젝트마다 워커 프로세스(`src/server/worker.js`)가 돌고
+  사람마다 고른 프로젝트로 요청이 간다(쿠키 + 계정별 기억). procs.js 가 프로세스 전역 상태라 한 프로세스에 여러 런타임을 두지 않고 프로세스로 나눴다. 기본 프로젝트 워커는 원래 포트로 늘 돈다.
+  시험 서버(:28080)에서 두 브라우저가 동시에 다른 프로젝트(Studio·패브릭·포털 모두)를 쓰는 것, 유휴 정지, 종료 시 잔여 프로세스 0 을 확인하고 :27080 을 다시 시작했다.
+  메모리: 열린 프로젝트마다 ~0.8 GB.
 - **엔티티 그래프에 가상 클래스 행 (2026-11-12)**: 구축 화면 그래프 「엔티티」 보기는 저장된 `_Entity` 노드만 그려서, 가상 클래스로만 된
   온톨로지(통신)는 빈 화면이었다. `patches/studio-backend/0007-…` 의 `virtual_graph.py` 가 `/api/graph` 에 범위(클래스·스키마·전체) 안
   가상 클래스의 **최신 행**(첫 date-time 속성, 없으면 date, 없으면 키 내림차순)을 더하고, 스키마 관계의 `join_key` 로 한 단계 이웃 행을
@@ -185,6 +199,229 @@
   전환·삭제·종료 때 정리). 상세·검증은 `docs/mcp-project-scope.ko.md` 2.4·4. Linux(xvfb + Electron)에서 확인했고 macOS·Windows 패키지는 아직이다.
   패치 `studio-backend/0008` 은 안내 문구만 바뀌었다 — **`runtime/` 은 다시 빌드하지 않았으므로** 다음 `scripts/build-studio.sh` 때 반영된다(동작은 지금 런타임 그대로 된다).
   운영 중인 서버 모드(:27080)는 다시 시작하지 않았다 — 새 워커부터 새 `worker.js` 를 쓰고, `src/server/index.js` 는 다음 재시작 때 바뀐다.
+- **코드 앱 Agent P0 — Studio 에서 실행 · 승인은 화면이 · 앱 샌드박스 (2026-11-20)**: 「앱 생성 에이전트 아키텍처 분석」 문서와 비교한 뒤 사용자 결정
+  ("Platform에서 사용까지 고려", "6번도 테스트를 해야하므로 동작해야함", 단독으로 연 앱은 「B」 승인 팝업). n×m 부하 걱정에 대한 답: Agent 는 정의(데이터)이고
+  실행은 이미 떠 있는 프로젝트 백엔드의 한 턴이라 상주 단위는 프로젝트 워커(≈0.8 GB)뿐이다.
+  - 실행기 하나 `src/main/codeapp-agent-run.js` — Studio(`codeapp-agents.js`)와 Platform(`server/proxy/agents.js` 가 sync 사본 `agent-run.cjs` 사용)이 같이 쓴다.
+    Studio 「Agent」 편집기에 「시험」(저장된 정의로 실행).
+  - 앱은 샌드박스(CSP `sandbox`, 미리보기 iframe `sandbox`), 서버는 Origin 으로 호출자를 가른다(`callerOf`: 앱 null · 화면 같은 Origin · 도구 없음).
+    `Sec-Fetch-Mode` 판정은 Studio·Platform 모두 없앴다(헤더 하나로 통과되던 것). 승인 창 `runtime/og-approve.js` 는 CodeAppView·Platform 앱 화면이 그리고,
+    단독 탭은 `/apps/_approve/` 팝업(데스크톱은 `tabs.js` 가 자식 창으로 허용). 서버 모드는 쿠키 대신 경로 열쇠 `src/server/codeapp-gate.js`.
+  - 코드 앱 에이전트의 `curl` 을 `og-api`(`resources/codeapp/og-api.py`)로 바꿨다. 규칙(AGENTS.md)은 턴마다 다시 쓴다.
+  - 검증: Studio `npm test` 7개(새로 만듦), Platform `npm test` 124개, 두 화면 빌드, Chromium 으로 샌드박스 앱 → 화면 승인 창·단독 탭 팝업 승인·실행
+    (앱의 approve 직접 호출 403, no-cors execute 는 백엔드에 닿지 않음, 부모 DOM 접근 거부, 인라인 스크립트 차단). 실제 LLM·kinetic 으로 act Agent 계획 →
+    승인 E2E(Platform T013)는 아직. `runtime/frontend` 는 다시 빌드하지 않았다(실행 중인 :27080 이 새 /launch 경로 없이 깨지지 않게) — 재시작과 함께
+    `scripts/build-frontend.sh`. Platform `codeapp-runtime/` 은 손으로 복사했다 — Studio 커밋 후 SOURCES 고정·sync(Platform tasks T019).
+  - 남은 위험: Codex 공급자(`--full-auto`)는 og-api 제한 밖.
+- **코드 앱 Agent P1 — 사람 단위 실행·사용 이력 (2026-11-20)**: 사용자 요청 "사용자 단위로 Agent 사용 이력이 보이는게 좋겠음".
+  - 서버 모드에서 워커는 부른 사람을 몰랐다 → 게이트웨이가 서명한 머리글(`src/main/caller-user.js`, 키는 기동마다 새로 만들어 OG_WORKER 로만 — 환경 변수에 남기지 않음,
+    앱 열쇠 경로는 열쇠의 사람). 데스크톱은 한 사람(`local`), og-api 는 「코드 앱 에이전트」(`builder`).
+  - 실행은 부른 사람의 것: 대화는 그 사람만 잇고(`.agent-sessions.json` `{mode, owner}`), 동시 실행은 사람당 2 · 프로젝트 4(`codeapp-agent-run.js` `total`).
+  - 실행기가 `agent.done`/`agent.fail` 에 요청 300자·답 600자·걸린 시간·도구 수·계획 id 를 남긴다 → Studio `codeapps/.agent-runs.jsonl`(2000줄 유지)·`GET /codeapps/api/agent-runs`,
+    Platform 감사 `audit_event`·`GET /api/ontologies/:oid/agent-runs`. 화면: Studio 「Agent」 아래 「사용 이력」, Platform 「Agent 기록」(`#/agents/<oid>`). 내 것만, 관리자는 「모든 사람」.
+  - 바뀐 결정: 전에는 Platform 감사에 Agent 입력의 글자 수만 남겼다. 이제 앞부분이 남는다(관리자 감사 API 에서도 보임).
+  - 검증: Studio `npm test` 9개, Platform 125개, 두 화면 빌드. 작업 수준 요구가 생기면 Platform 쪽 워커 계층 강등·앱별 할당량(P1 나머지)을 이어서.
+- **코드 앱 Agent 스트리밍 · 여러 사람 동시 (2026-11-20)**: PDF 검토의 1번(og.agent 스트리밍) + 사용자 "동시에 여러 사용자가 보낼 경우도 고려(채팅 세션)".
+  - `og.agent(id, 입력, { onText, onEvent, signal })` — `Accept: text/event-stream` 이면 실행기가 AG-UI 모양 이벤트(RUN_STARTED · TEXT_MESSAGE_* ·
+    TOOL_CALL_START/END(이름·설명만, 인자·결과는 안 감) · CUSTOM queued/plan · RUN_FINISHED · RUN_ERROR)를 흘린다(`codeapp-agent-run.js` `respond`, Studio·Platform 같은 코드).
+    옵션 없이 부르면 전처럼 JSON 한 번. Studio 「Agent」 시험도 스트림(답이 생성되는 대로 마크다운으로, 조회 중·대기 중 표시, 「멈춤」).
+  - 여러 사람: 한 대화는 한 턴씩(409 `busy` — 백엔드 `agent_runs` 가 거절하기 전에), 사람당 2, 그룹(Studio 프로젝트 4 · Platform 온톨로지
+    `OGP_AGENT_RUNS_PER_ONTOLOGY`=4)이 차면 **줄을 선다**(먼저 온 순서, 최대 8명·60초, 넘으면 429). 앱을 닫으면(연결 끊김) 줄에서 빠지거나 백엔드 턴을 멈춘다(`/api/agent/stop`).
+  - 저장한 턴은 백엔드에서 놓아 준다(`DELETE /api/agent/runs`) — 전에는 Agent 턴이 1시간 「가져갈 턴」으로 남아 「질의」에서 그 대화를 열면 다시 붙을 수 있었다.
+  - 검증: Studio `npm test` 11개, Platform 128개, Studio 화면 빌드, og.js 스트림 파서(조각난 청크) 따로 확인. 실제 LLM 으로는 아직 안 돌려 봄.
+- **코드 앱 생성 「멈춤」 (2026-11-20)**: 사용자 "Studio에서 생성 중간에 멈춰줄수도 있어야함". 코드 앱 화면에서 작업 중이면 「보내기」 자리에 「멈춤」.
+  - `POST /codeapps/api/apps/<id>/stop`(Studio 화면만 — 앱·og-api 는 403). `code_app_turn.py` 가 CLI 를 자기 프로세스 그룹으로 띄우고 SIGTERM 을 받으면
+    그룹째(og-api·node 등까지) 끝낸 뒤 `stopped` 를 남긴다(5초 뒤 SIGKILL). Windows 는 `taskkill /T /F`. 턴은 `ok: false, stopped: true` — 화면은 「실패」가 아니라 「멈춤」.
+  - 고친 버그: 전에는 앱 삭제·Studio 종료 때 `child.kill()` 이 파이썬 래퍼만 죽여 CLI(Claude Code·Codex)가 남아 계속 파일을 고칠 수 있었다. 20분 제한도 같은 문제(CLI 만, 그 자식은 남음).
+    지운 앱의 턴이 끝날 때 `.app.json` 을 쓰다 예외가 나던 것도 막았다.
+  - 파일은 멈춘 때 그대로 남는다(되돌리지 않음) — 다음 턴에서 이어 고친다. 검증: `test/codeapp-stop.test.js`(진짜 턴 스크립트 + 자식을 띄우는 가짜 CLI).
+- **Platform 에서 받아오기 (2026-11-24)**: 사용자 — 「Platform 에서 배치성으로 데이터 업데이트(매일 법령 같은 것을 체크하는 배치성 에이전트). Studio 는 늘 켜져 있지 않으니
+  늘 떠 있는 Platform 에서 발행하고, 이후 Studio 에서도 그 부분을 업데이트 받아 최신본으로 작업」. Platform 쪽(작업·발행)은 Platform 저장소 specs/012 · HANDOVER.
+  Studio 가 할 일은 둘이다 — 받기, 그리고 받지 않은 채 덮어쓰지 않기. 상세는 docs/DEVELOPMENT.ko.md 「Platform 에서 받아오기」.
+  - 정한 것: 새 통로 없이 **같은 발행 체인**을 양쪽이 쓴다(Platform 단계는 `origin.kind = platform`). 받아오기는 3방향 병합이고 충돌은 사람에게 묻는다
+    (「Platform 것으로」·「내 것을 두고」). 받지 않은 Platform 단계가 있으면 발행을 막는다(`behind`). 사용자에게 따로 묻지 않고 기존 구조에 맞춰 정한 것이다.
+  - 넣은 것: `resources/platform-publish/studio_pull.py`(새), `studio_publish.py`(`remote`·`pull` 모드, 발행 전 확인, 상태의 `origin`), `src/main/platform-publish.js`
+    (`/remote`·`/pull`, `behind` 응답), `PlatformPublishDialog.vue`·`platform-publish.js`·`LiteIcon.vue`(download), 사전 `ko-en.json`, 시험 `test/platform-pull.test.js` +
+    `test/platform-publish/pull_check.py`, 그리고 돌고 있는 Studio 를 건드리지 않고 화면을 시험하는 길(`FRONTEND_OUT` · `ONTOLOGICAL_STUDIO_FRONTEND`).
+    `ogp_*` 사본은 바꾸지 않았다(SOURCE.md 의 표 그대로).
+  - 검증: `npm test` 16개. 실제 데스크톱 앱(Xvfb)으로 받아오기 · 받은 뒤 「바뀐 것 없음」 · 충돌 해결 뒤 발행(이 PC 변경만)까지 — 데이터는 데모 사본, Storage 는 시험 서버.
+  - **지금 상태**: 발행 도구(파이썬)는 부를 때마다 새로 뜨므로 돌고 있는 Studio 서버(:27080)도 이미 새 `studio_publish.py` 로 발행한다(발행 전 확인 포함). main(JS)과 화면은
+    재시작·`scripts/build-frontend.sh` 전까지 예전 것이다 — 그동안 Platform 이 단계를 내면 발행은 `behind` 문장으로 멈추지만 받아오기 버튼은 없다(재시작하면 생긴다).
+    macOS · Windows 패키지 미확인. 실제 Supabase 로는 해 보지 않았다.
+  - 남은 것: 다른 Studio PC 가 올린 **정의**(스키마·앱) 변경은 받지 않는다(예전과 같다 — 이 PC 의 다음 발행이 이긴다). 받은 노드의 임베딩은 다음 적재 때.
+- **서비스 재시작 · 시연 영상 「코드 앱 Agent」 (2026-11-20)**: `scripts/build-frontend.sh` 후 `ontological-studio`·`ontologic-platform` 재시작(Platform 은 `npm run build:web`).
+  영상 `demo/codeapp-agent/out/codeapp-agent.mp4`(2:04, 나레이션 없음 — 실제 화면 녹화, 기다림만 빠르게). 녹화가 실제 화면에서 찾아낸 것(고침):
+  - 「사용 이력」이 Studio 화면에서 403 — 같은 origin GET 에는 Origin 이 없어 도구로 보았다. `callerOf` 가 `Sec-Fetch-Site: same-origin` 이면 사람.
+  - 이력의 「앱」이 늘 비었다 — og.js 가 앱 id 를 안 보냈다. 데스크톱은 주소의 앱 id, 서버 모드는 게이트웨이가 열쇠의 앱으로 덮어쓴다.
+  - 답 앞에 에이전트의 혼잣말(「…찾아봅니다」)이 붙었다 — 도구 호출 사이마다 별도 메시지(AG-UI TEXT_MESSAGE_START/END), 답은 마지막 메시지. og.js `onText` 도 메시지마다 새로.
+  - 시험 실행·「사용 이력」의 답(이어서 요청도)을 「질의·액션」 채팅과 같은 마크다운으로(`lite/board/markdown.js` — 원문 HTML 은 글자로, 링크는 http(s)·# 만). Platform 「Agent 기록」도.
+- **act 모드 Agent 의 계획을 앱에서 실행 (2026-11-20)**: 시연 영상 「통신 장애 Agent」(`demo/telecom-agents/`) 녹화에서 드러났다 — 조치 에이전트가 세운 계획을
+  앱의 「계획 보기」 창에서 「실행」하면 kinetic-action 이 「plan 작성자만 실행할 수 있습니다」로 거절했다. 계획의 작성자는 에이전트 신원(`lite-agent`,
+  KINETIC_AGENT_TOKEN)인데 창의 실행은 Studio 토큰(`lite-user`)으로 갔다. 채팅은 사람이 말하면 에이전트가 자기 계획을 실행하므로 문제가 없었다.
+  이제 `codeapps.js` 의 실행 경로가, 그 계획이 **부른 사람 자신의** Agent 실행에서 나왔으면(`codeapp-agents.js plannedFor` — 사용 이력의 plans) kinetic-action 에
+  에이전트 토큰으로 직접 실행한다(`runtime.js kineticAgent`). 승인·실행·취소가 Studio 화면에서만 되는 것(앱·도구 403)은 그대로. 시험 `test/codeapp-agents.test.js`.
+  **Platform 은 아직**: `server/kinetic/routes.js` 가 대화 에이전트 계획의 승인을 일부러 막고(「화면에서 내 이름으로 다시 계획하세요」) 실행도 작성자만이라,
+  act 모드 Agent 의 「계획 보기」→실행이 Platform 에서는 안 된다 — 여러 사람이 쓰는 서버라 설계 결정이 필요하다(예: 같은 계획을 보는 사람 이름으로 다시 계획해 실행).
+- **코드 앱 Agent 에 파일 첨부 (2026-11-23)**: 소개 영상 「위험물 관리 법률」(`demo/hazmat-law/`)의 앱이 인허가증 **스캔본(PNG)** 을 받아야 했다 — 코드 앱은
+  샌드박스라 OCR 라이브러리를 실을 수 없고, og.agent 는 글(4,000자)만 받았다. 사용자 결정: 기능 추가. `og.agent(id, 입력, { files })` → 실행기가 검증(종류는 내용으로,
+  3개·5MB·합 8MB) → 그 대화의 `uploads/` 에 놓고(`backend.attach`) 프롬프트에 경로 → Agent 가 자기 Read 로 그림을 읽는다 → 턴이 끝나면 치운다(`backend.detach`).
+  바뀐 곳: `src/main/codeapp-agent-run.js`(Platform 과 같이 쓰는 실행기 — `readFiles`·`uploadForm`·`composePrompt` 의 `[첨부 파일]`·`BODY_LIMIT`), `codeapp-agents.js`(attach·detach),
+  `codeapps.js`(본문 한도·샌드박스 폴더), `resources/codeapp/runtime/og.js`(`files`), `resources/codeapp/AGENTS.md`(코딩 에이전트 규칙). Platform: `server/proxy/agents.js`·`studio.js`·
+  `allowlist.js`(게이트웨이 전용 경로 `POST /api/upload`·`DELETE /api/files/agent-*` — 브라우저 통로로는 여전히 404)·`codeapps.js`, `codeapp-runtime/agent-run.cjs`·`og.js` 는 손으로 복사.
+  검증: Studio `npm test` 14개, Platform 148개, 실제 데스크톱 앱(Xvfb)에서 PNG 를 넘겨 Agent 가 문서 제목·허가 번호·품명을 읽음(8초), 실행 뒤 첨부 파일 0개(`demo/hazmat-law/verify-attach.js`).
+  남은 것: 백엔드는 다시 빌드하지 않았다(파이썬 변경 없음). 운영 Platform(:29080)·Studio 서버(:27080)는 재시작하지 않았다 — 재시작 전까지 운영은 예전 실행기(파일을 무시, 본문 64KB)다.
+  Codex 공급자·내장 에이전트(deepagents)가 이미지 Read 를 하는지는 보지 않았다(Claude Code 만 확인). 앱 채팅(Platform `chat()`)은 본문 한도가 그대로 64KB 라 파일을 못 넘긴다.
+- **동일 개체 판정 — 번호가 다른 이름은 다른 대상 (2026-11-23)**: 법령 19종(문서만)으로 구축하던 중 `quality_checkup` 이 끝나지 않았다(20분 넘게, 백엔드 CPU 100%).
+  `quality/identity.py` 가 클래스 안의 모든 쌍에 글자 유사도(difflib)를 재는데, 파서가 붙인 이름이 「…시행령 제22조제1호」·「…제25조제1호」처럼 번호만 달라 fuzzy 0.95~0.97 —
+  자동 기준(0.95)을 넘어 **SAME_AS 가 1만 5천 건 넘게 자동으로 생기고 있었다**(조·항·호 9,750개). 고침: 정규화한 두 이름의 숫자 열이 다르면 0점(`number_mismatch`), `normalize_name` 은 캐시
+  (5,000개 클래스의 1,250만 쌍 7초). 회사 이름 표기 차이(「현대차증권 주식회사」↔「현대차증권」)·같은 번호(「1공장」↔「제1공장」)는 전과 같다.
+  `patches/studio-backend/0010-identity-names-with-different-numbers.patch` + `runtime/studio/app/backend/…/identity.py` 에 바로 적용(`.pyc` 는 unchecked-hash 라 다시 컴파일해야 반영된다 —
+  `python -m compileall --invalidation-mode unchecked-hash <파일>`). 남은 것: 같은 번호의 법·시행령 조문(「위험물안전관리법 제6조」↔「…시행령 제6조」, 0.88)은 여전히 검수 제안으로 간다 —
+  구조 파서로 넣은 노드를 동일 개체 판정에서 뺄지(적재 경로 표식이 없어 지금은 못 가른다)는 Studio 쪽 결정. 클래스당 5,000개만 보는 상한도 그대로. Platform 고정 실행부는 구축을 하지 않아 영향 없다.
+- **오래 걸리는 도구 — 루프 밖 실행·진행 알림, 추출은 동시에 (2026-11-23)**: 영상 구축에서 `extract_triples` 가 2청크짜리 발췌본에 772초 걸렸고, 그동안 백엔드가 통째로 멈췄으며
+  (FastMCP 는 동기 도구를 이벤트 루프에서 그대로 부른다 — `quality_report`·`graph_stats` 시간 초과), Claude Code CLI 는 300초 무응답으로 호출을 버렸다
+  (「sent no response or progress for 300s」 — CLI 의 `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, Studio 값이 아니다). 고침(`patches/studio-backend/0011-…`, runtime 에 바로 적용·pyc 재컴파일):
+  ① `agent_bridge_mcp/server.py` — 모든 모드의 동기 도구를 스레드에서 돌리고 20초마다(`AGENT_BRIDGE_HEARTBEAT_SECONDS`) MCP 진행 알림을 보낸다. 도구 이름·설명·인자 스키마는 그대로.
+  CLI 는 진행 알림을 받으면 무응답 시계를 되돌린다(시험 서버로 확인: 제한 30초에 40초짜리 도구 — 알림 있으면 완료, 없으면 중단). ② `shared/progress.py`(새 파일) — 도구가 `report()` 로 알리고
+  `cancelled()` 로 부른 쪽이 떠났는지 묻는다. ③ `quality/extraction.py` — 모델 호출(청크×표본)을 4개씩 동시에(`QUALITY_EXTRACT_CONCURRENCY`, 1~16), 합치기·적재는 청크 순서대로라 결과는 같다.
+  `max_chunks` 로 잘리면 통계에 `truncated`·`chunks_total` (전에는 말없이 버렸다 — 도구는 50청크≈9만 자까지), 취소되면 남은 호출을 걸지 않는다.
+  확인: `npm test`(`test/backend-long-tools.test.js` → `test/backend/long_tools_check.py` 21항목, DB 불필요), 실제 앱 + 실제 CLI(`demo/hazmat-law/verify-extract.js`, 무응답 제한 60초로 조여서):
+  같은 발췌본 772초 → 255초, 끊김 없음, 도는 동안 백엔드 응답 128회 최대 16ms. 답변 모드 질의 1회도 정상.
+  남은 것: **호출 하나가 여전히 약 2분**(표본마다 `claude -p` 한 턴, `board.ask._call_cli`) — 법령 19종 전체는 525청크×3 = 1,575회라 4개씩 돌려도 13시간쯤이다.
+  더 줄이려면 결정이 필요하다: 동시 실행 수(API 과부하 529 를 한 번 겪었다), 표본 수 3→1(자기일관성 신호를 잃는다 — 검수 정책), 추출 전용 빠른 모델, CLI 대신 API 직접 호출,
+  구조 문서는 의무 문구가 있는 조문만(구축 에이전트가 이미 발췌본을 만든다). 동기 도구가 이제 겹쳐 돌 수 있다(전에는 루프가 사실상 한 줄로 세웠다 — 내장 에이전트 경로는 원래 스레드).
+  운영 Studio(:27080)·Platform(:29080)도 같은 `runtime/` 을 쓰므로 프로젝트 백엔드가 새로 뜰 때부터 이 코드로 돈다. 패치 사슬을 처음부터 다시 적용해 보면 `ontology_mcp/projects.py`·`server.py` 가
+  runtime 과 다르다(이번 변경과 무관, 확인 필요).
+- **소개 영상 「위험물 관리 법률」 (2026-11-23)**: `demo/hazmat-law/out/ontologic-위험물-관리-법률.mp4`(5분 54초, 안치윤) — 법령 19종(문서만) → 골든 퀘스천 → 구축 → 질의 →
+  Agent·코드 앱(인허가증 스캔본 → 적용 법규) → Platform 으로 발행 → Platform 에서 가져오기·질의·앱. 과정·숫자·다시 만들기는 `demo/hazmat-law/README.md`, 시나리오 `scenario.md`.
+  사용자 결정: 문서만으로 시작(데이터소스·시스템·액션 없음), 인허가증은 스캔본 PNG(→ 위 「Agent 에 파일 첨부」). 프로젝트는 Studio 서버(:27080) `p-1870d3`, 운영 Platform `o-43d6a4` v1
+  (LLM 키 미입력 — 질의·Agent 는 키를 넣어야 돈다, 공개 범위 restricted).
+  이 촬영에서 드러난 제품 쪽 일: ① 동일 개체 판정(위) ② 구축 에이전트의 「의무 추출」(`extract_triples`)이 두 번 불렸고(발췌본 둘, 각 2청크 — 백엔드에서 772초·639초) 두 번 다 300초에 끊겼다.
+  300초는 Studio 값이 아니라 Claude Code CLI 의 MCP 도구 무응답 제한이고, 도는 동안 백엔드 전체가 멈췄다(그 사이 로그도 비어 있다) → 고침: 아래 「오래 걸리는 도구」.
+  법령 같은 구조 문서에서 이 단계를 건너뛰게 할지는 남은 결정 ③ 데스크톱에 임베딩 제공자가 없으면 의미 검색이 실패하고 답에 그 말이 적힌다 ④ 검수 탭에 같은 대상 확인 967건·값 충돌 783건이 남는다(에이전트에 기각 도구 없음)
+  ⑤ 질의 화면의 추천 질문 칩이 예제(공급망) 문장으로 고정 ⑥ Platform 활성화 193초 동안 진행 표시가 없다 ⑦ Platform 가져오기 목록에서 `<키>/<파일>` 두 단계 발행본은 파일 이름 줄이 빈다.
+- **「통신 장애 탐지」(`p-69c1d4`)를 다계층으로 (2026-11-25)**: 사용자 요청 — IP 장비·전송 장비 경보로 장애 구간을 찾고, 광선로 문제로 확인되면
+  우회 경로를 운영자에게 낸다. 코드는 이 저장소가 아니라 데이터셋(`~/dataset`)에 있다(상세는 `~/dataset/README.md` 「목적: 장애 구간을 찾고 우회한다」).
+  - 데이터: 관로 구간·공유위험(`ducts`·`line_ducts`, 경로 겹침에서 뽑음) · 광채널(`optical_channels`·`och_hops`) · IP 링크(`ip_links`) · 연계(예비) 케이블 27조.
+    원천은 GIS `TB_DUCT_SECT`·`TB_CBL_DUCT`, NMS `och_trail`·`och_route`·`ip_link`. 기존 DB 는 지우지 않고 더했다(`generate_dataset.py --upgrade`, `load_db.py --upgrade`).
+    로그 생성기는 세 계층으로 번지고(라우터·트랜스폰더 경보에는 선로 번호가 없다) 장애 유형에 `DUCT_DAMAGE`·`PORT_FAIL`, 장애가 아닌 작업·BFD 순간 단절이 섞인다.
+  - 계산: `netsim/rca.py`(확정/보류/기각 판정, OTDR 로 위치) · `netsim/pce.py`(공유위험을 피한 우회 — 파장 재구성/여유 코어). 서비스 operation
+    `analyzeIncidents`·`traceAlarmToCable`·`planDetour`(telecom-fault), `createDetourOrder`(telecom-ops). `eval/evaluate_rca.py`: 첫 경보 5분 뒤 241건 모두 확정, 우회 77/77.
+  - 프로젝트: `~/dataset/register_multilayer.py`(재실행 안전) — 클래스 DuctSection·OpticalChannel·IpLink, 관계 7개, 인스턴스 700·관계 1,629, 액션
+    `Cable.requestDetour`·`OpticalChannel.rerouteChannel`·`DuctSection.reportDuctDamage`, Agent 두 개의 지침. 워커는 `curl 'http://127.0.0.1:27811/projects/p-69c1d4/ready?timeout=600'` 로 띄운다.
+    확인: 오류 감지 에이전트가 선로 번호 없는 라우터 LINK_DOWN 하나에서 관로 구간 D00070 손상(케이블 3조, 용산구국사 고립)까지 판정, 조치 에이전트가 우회 2건을 계획.
+  - 남은 것: 그래프의 TroubleTicket 은 TTS 복제본이라 새 티켓이 안 보인다 — `register_multilayer.py --only-tickets` 를 돌려야 출동 지시 대상으로 잡힌다(가상 클래스로 바꾸는 것이 근본 해결).
+    코드 앱 「선로·장비 실시간 현황」(같은 날 이어서): 케이블을 실제 경로(`Cable.route_json`)로 그리고, 계층·공유위험 탭, OTDR 절단 위치 표지(최근 72시간 미해소 경보 기준),
+    「오류 분석」→「조치 계획」→「계획 보기」 서랍, 우회 경로(제안) 표시를 넣었다. 워커 주소로 직접 열면 Agent 호출이 401 이라 Studio 로그인 화면에서의 버튼 실행·승인 창은 확인하지 못했다.
+    임베딩: `studio.env` 에 `OPENAI_API_KEY` 를 넣은 뒤 인스턴스 1,954건을 채웠다(등록 스크립트가 끝에 빠진 것을 채운다). 평가 질문 28개(H18~H24 다계층) 중 26 통과 — G3 은 전일 데이터 없음, H10 은 시연 때 생긴 티켓 없는 장애·수동 티켓 때문. 백업: `~/p-69c1d4.bak-20261125`, `~/dataset/output/network.db.bak-20261125`, `~/dataset-code-backup-20261125.tgz`.
+  - Platform 반영 · 로그 생성기 주기(같은 날 이어서, 사용자 요청): 티켓 동기화 뒤 s5 발행(delta 185KB — 클래스 11·관계 24·액션 6·인스턴스 1,955·관계 9,679) →
+    운영 Platform `o-a9f8c8` **v5 활성**. 첫 활성화는 `PASSES_THROUGH.from_km` 에 정수·실수가 섞여 Platform 엔진 열이 text 로 굳으면서 검증에서 막혔다 —
+    Platform `tools/ogp_import/history.py` 를 고치고 그 데이터 공간의 열을 엔진 스키마 변경으로 되돌렸다(Platform HANDOVER 2026-11-25 항목).
+    발행은 워커 웹 포트에 `POST /platform-publish/api/publish`(`content-type: application/json`, `Referer: http://127.0.0.1:<web>/`)로 했다.
+    로그 생성기는 `--fault-rate 6 --fault-duration-scale 0.15 --pm-interval 5 --syslog-per-day 48 --run-minutes 720` 으로 다시 띄웠다(전: 장애 시간당 1건, PM 15분, 일상 로그 장비당 하루 6건, 180분).
+    장애는 평균 10분에 1건, 지속 시간은 0.15배(평균 35분)라 동시에 걸려 있는 장애는 전과 비슷하게 3~5건이다. 12시간 뒤 스스로 멈춘다(systemd 유닛 아님 — `~/dataset/README.md` 의 명령으로 다시 띄운다).
+- **「통신 장애 탐지」 장애 분석 기록 (2026-11-25)**: 사용자 요청 — 코드 앱의 장애 분석을 온톨로지에 남긴다. 결정: **자동 저장**(승인 없음) + 운영자 확정 표시(맞음/틀림, 사람 승인).
+  코딩은 Opus 5.5 에이전트. 코드는 `~/dataset`(`netsim/pgsql.py` `ANALYSIS_DDL`, `services/ops.py` `/analyses*`, `register_multilayer.py`).
+  - 저장: TTS `src_tts.trbl_analysis`(번호 `ANL-YYMM-#####`), telecom-ops `createFaultAnalysis`·`confirmFaultAnalysis`·`unconfirm…`·`withdraw…`·`listFaultAnalyses`.
+    온톨로지에는 가상 클래스 `FaultAnalysis`(바인딩 `telecom_tts.trbl_analysis`, 철회 제외) + 관계 `ANALYZES_*`·`FOR_TICKET`(join_key). 데이터소스는 `REFRESH DATASOURCE` 로 새 표만 더했다.
+  - 액션은 판정 대상 클래스 다섯(Cable·DuctSection·NetworkElement·Site·IpLink, 키 `code`)에: `recordFaultAnalysis`(대상 1건 승인 없음) · `confirmAnalysis`(`anl_no` 파라미터, 항상 승인).
+    `FaultAnalysis` 에 직접 못 붙인 이유 — kinetic 은 그래프에서 대상을 찾는데 가상 클래스는 노드가 없고, 같은 이름의 fabric 가상 노드를 두면 발행이 UNIQUE 제약에서 실패한다.
+  - `fault-detector` 를 mode `act` 로: 지난 기록 조회(맞음=선례, 틀림=경고) → 판정 → `recordFaultAnalysis` 한 번 계획·실행 → 끝줄 `분석 기록: ANL-…`. 실제 실행 1회로 확인(ANL-2611-00008, L00118).
+    자동 실행은 에이전트 지침이 `ontology-act` 스킬의 「명시적 확인 없이 execute_plan 금지」를 덮는 데 기대고 있다 — 저장 실패가 잦으면 스킬에 예외를 명시한다.
+  - 코드 앱: 감지 결과의 끝줄을 상태 줄로, 감지 에이전트 계획에는 「계획 보기」 없음, 서랍에 「맞음으로 확정」·「틀림으로 정정」, 선로·장비·국사 상세에 「분석 이력」 탭, 헤더 「미확정 분석 · 7일」.
+  - 안 한 것: 확정 액션의 실제 승인·실행, Studio 로그인 화면에서의 버튼 실행, Platform 재발행(에이전트 모드·클래스·액션이 바뀌었다).
+- **참고 모델 1단계 (2026-11-25, 런타임 반영·서버 재시작함)**: 사용자 요청 — 구축 입력은 의도·골든 퀘스천·적재할 소스뿐이라 TM Forum 같은 표준·메타모델 문서를
+  "참고"로 줄 자리가 없었다(올리면 적재 대상이 된다). 결정: 앱은 참고 문서를 싣지 않고 웹 조사도 하지 않는다 — **사용자가 올린 문서로만** 참고 카드를 만든다.
+  1단계는 스키마 저장 구조를 바꾸지 않는다. 코딩은 사용자 지시로 Opus 5.5 에이전트가 했다.
+  - 화면 `patches/studio-frontend/0017-reference-model-documents.patch` + `overlay/…/lite/file-roles.js`·`FileRoleToggle.vue`: 업로드 파일마다 「적재 대상 / 참고 자료」,
+    구축 1단계에 참고 자료 칸. 구축 요청은 `documents`(적재 대상)와 `reference_documents` 로 나눠 보내고, 의도 초안에는 참고 자료를 보내지 않는다. 참고 자료만으로는 구축을 시작할 수 없다.
+  - 백엔드·스킬 `patches/studio-backend/0012-reference-model-documents.patch`: 역할은 업로드 폴더 밖 `upload_roles.json`(`PUT /api/files/{이름}/role`, 업로드 `role` 필드),
+    참고 자료는 문서 색인에서 빠지고 프롬프트에 `[참고 모델]` 로 나간다(매 턴 역할 표로 바로잡음). 스킬 `ontology-build` Phase 1 에 정합 단계 —
+    `references/reference-models.md`: 참고 카드 `_reference_cards.json`(원문 위치·인용 필수) → 클래스·관계마다 `_schema_design.json` 의 `alignments`·`reference_gaps` →
+    설명 끝 `정합: 파일 · 개념 (같음|비슷함|넓음|좁음)` → 리포트 「참고 모델 정합」 절(충돌 목록 포함). 카드에 없는 표준 인용 금지.
+  - 확인: 두 패치 모두 깨끗한 트리에 적용, `test/backend/reference_models_check.py` 49/49, 참고 자료 없는 요청의 프롬프트는 이전과 동일, 화면은 흉내 낸 응답으로 동작·캡처.
+  - 반영(같은 날): `runtime/studio/app` 에 0012 적용 + 바뀐 파일 pyc 재컴파일(`compileall -f --invalidation-mode unchecked-hash` — 안 하면 옛 pyc 가 쓰인다) +
+    화면을 별도 폴더에 빌드해 `runtime/frontend` 로 rsync + `ontological-studio.service` 재시작. 교체 전 파일 `~/ontological-studio-runtime-backup-20261125/`.
+    시험 구축 1회(프로젝트 「참고 모델 시험」 `p-66c43d`, 소스 CSV 5개 + 참고 자료 IETF RFC 8345 YANG 2개, 약 5분): 참고 카드 11개(인용·줄 번호 원문과 일치),
+    클래스 4·관계 3 모두 정합 기록(`SUPPORTING_LINK`·`SOURCE_NODE`·`DEST_NODE` 는 표준 이름 채택), 설명 끝 `정합:` 줄, 리포트 「참고 모델 정합」 절과 빠진 것 3건,
+    참고 자료는 그래프에 적재되지 않음, 골든 퀘스천 3개 통과. Platform 은 구축 모드를 막아 두므로 반영할 것 없음(런타임 사본은 2단계 때 갱신).
+  - 남은 것: Studio 로그인 화면에서 역할 전환·구축을 사람이 한 번 눌러 보는 확인, 영어 모드 화면, Docker 샌드박스. 내장 에이전트(deepagents)는 여러 대화의 업로드가 한 폴더에 보이는 기존 한계가 있다.
+    2단계: 참고 카드 저장소, 클래스·관계의 정합 속성, 화면 표시, 질의 쪽 노출.
+- **Databricks JOIN 넘김 + LIMIT 버그 수정 (2026-12-02, 런타임 반영함)**: 조사 — 같은 데이터소스 안의 JOIN 을 postgres_fdw·mysql_fdw 는 원천으로 넘기지만
+  databricks_fdw 는 테이블마다 전부 가져와 로컬에서 조인했다(`kr_tts` 안의 행동 하나가 약 58만 행 전송, 8~27초 / Databricks 직접 실행 2초).
+  - `fdw/databricks_fdw/src/pushdown.rs`(새 파일): 같은 FDW 서버의 JOIN(INNER·LEFT·RIGHT·FULL, 3개 이상 포함)과 그 위의 GROUP BY·집계·HAVING,
+    JOIN 이 쿼리 전체일 때의 ORDER BY·LIMIT 을 원격 문장 하나로 보낸다. `EXPLAIN VERBOSE` 에 `Remote SQL` 로 보인다.
+    supabase-wrappers 에 JOIN 콜백이 없어 `fdw_routine_hook` 으로 플래너·실행 콜백을 덧씌우고, 우리 계획이 아니면 원래 콜백으로 넘긴다.
+    정확히 옮길 수 있는 식만 넘긴다 — 열·상수·비교·LIKE/ILIKE·IN·AND/OR/NOT·IS NULL·정수 넓히기 형변환, COUNT/SUM/MIN/MAX, 실수형 AVG
+    (정수 AVG 는 PG 가 numeric 이라 끝자리가 달라 넘기지 않음). 산술·함수·CASE·파라미터가 있으면 그 JOIN 은 예전처럼 로컬에서 한다.
+  - 기존 버그 2건도 고쳤다(운영에서 틀린 답이 나오던 것): ① JOIN 쿼리의 LIMIT 이 각 테이블 스캔에 따로 넘어가 `a JOIN b … LIMIT 5` 가 각 테이블 앞 5행끼리 조인됐다
+    (실측: 0행 반환). 이제 테이블이 하나뿐이고 조건·ORDER BY 가 모두 넘어갈 때만 LIMIT 을 넘긴다(`fdw/vendor` 패치). ② `LIMIT n OFFSET m` 이 OFFSET 을 두 번 적용했다.
+  - 확인: 별도 시험 클러스터에서 실제 워크스페이스로 6개 쿼리를 기존 방식과 대조해 모두 같은 결과(Q3·Q4 는 120~210초 → 2~3초), RIGHT·FULL·EXISTS·prepared·시간 초과 후 세션 정상.
+    반영: `runtime/pg/lib/postgresql/databricks_fdw.so` 교체(이름 바꾸기 방식, 이전 파일 `.cache/databricks_fdw.so.bak-20261202`). 새 연결부터 적용된다.
+  - 한계: 넘김은 **같은 FDW 서버** 안에서만 된다(PG 가 서버 OID 로 판단). → 아래 「접속 정보별 서버 공유」로 해결.
+    쿼리가 취소돼도 Databricks 쪽 문장은 계속 돈다(기존과 같음). databricks_fdw 는 아직 빌드 스크립트·git 에 없다(`fdw/` 미추적) — 빌드는
+    `cd fdw/databricks_fdw && CARGO_HOME=… RUSTUP_HOME=… PGRX_HOME=…(.cache 아래) cargo build --release --offline`.
+- **접속 정보별 FDW 서버 공유 (2026-12-02, 런타임 반영함)**: 데이터소스마다 서버(`og_ds_<이름>`)를 만들던 것을, 접속 정보
+  (FDW·서버 옵션·PUBLIC 사용자 매핑 = 엔진·호스트·포트·DB/웨어하우스·계정·비밀번호)가 같으면 서버 하나(`og_src_<해시>`)를 함께 쓰게 했다.
+  데이터소스 이름·로컬 스키마(`kr_oss.*`)·가상 타입은 그대로이고 밑의 서버만 공유한다. 그래서 같은 원천의 데이터소스를 넘나드는 JOIN 이 원천으로 넘어간다
+  (Databricks 같은 웨어하우스, MySQL 같은 서버의 다른 database, PostgreSQL 같은 DB 의 다른 schema).
+  - 엔진 패치 `patches/ontological/0010-fabric-one-server-per-connection.patch`(`fabric/mod.rs`·`sqlish.rs`): 등록은 접속 정보로 서버를 찾아 재사용하고,
+    삭제·재등록·REFRESH·쓰기 막기 트리거·SHOW TABLES/COLUMNS/ROWS/DATASOURCES·의존 가상 타입 검사는 서버가 아니라 **스키마**(이름, `og_ext_<이름>__*`)로 데이터소스를 가린다.
+    서버는 마지막 데이터소스가 지워질 때 함께 지운다.
+  - 기존 데이터소스 이전: `og_fabric_share_servers()`(슈퍼유저) — 외부 테이블의 서버를 카탈로그에서 바꿔 끼워 뷰·가상 타입·권한을 그대로 둔다(PG 에 `ALTER FOREIGN TABLE … SERVER` 가 없음).
+    다시 실행해도 안전. 설치본에는 `scripts/migrations/ontological-0002-shared-fabric-servers.sql` 로 함수를 넣고 실행한다(**프로젝트 DB 마다**).
+  - 확인: 운영 DB 복사본에서 이전 전후 뷰 399·매핑 68·트리거 76·외부 테이블 권한 동일, 등록·재사용·단일 가져오기·재등록·삭제(서버 유지/마지막이면 제거) 시험.
+    `kr_oss.svc_path_hop × kr_ran.bts` 집계 84초 → 3.3초(결과 28,146행 동일), `telecom_fm × telecom_nms`(MySQL)·`telecom_tts × telecom_oss`(PG) 도 원격 한 문장.
+    반영: 기본 프로젝트·`br-1f80f9` 이전 완료, `ontological.so` 교체 후 서비스 재시작. 백업 `.cache/backup-20261202054103`(이전 .so·SQL·두 DB 덤프).
+    `2-ce24ea` 프로젝트는 꺼져 있어 이전 안 함 — 켠 뒤 마이그레이션 SQL 실행.
+  - 남은 문제(이번 변경과 별개, 기존부터): ① Cypher 의 `WHERE a.x = b.y` 는 `IS NOT DISTINCT FROM` 으로 컴파일돼(`cypher/compile.rs` BinOp::Eq) 해시·머지 조인도,
+    원천 JOIN 넘김도 안 되고 Nested Loop 가 된다. ② mysql_fdw 가 MySQL ENUM 열의 ORDER BY 를 원천에 넘기는데 MySQL 은 ENUM 을 정의 순서로 정렬해
+    `ORDER BY ne_type` 결과 순서가 틀린다(단일 테이블에서도 동일).
+- **databricks_fdw 넘김 결함 3건 수정 + 통신장애_br 행동 6개 재작성 (2026-12-03, 런타임 반영함)**: 사용자 요청 — MindsDB 비교
+  (`docs/mindsdb-vs-ontological-query.ko.md`)에서 찾은 세 가지. 코드는 `fdw/databricks_fdw/src/pushdown.rs`·`lib.rs`(여전히 git 미추적, 수정 전 소스 `.cache/backup-dbxfdw-src-20261203/`).
+  - ① 원격 JOIN 의 열 순서: SELECT 는 경로 생성 때의 `joinrel->reltarget` 순서인데 GetForeignPlan 이 GROUP BY 처리 뒤 바뀐 `rel->reltarget` 으로
+    `fdw_scan_tlist` 를 만들어 값이 밀렸다(`top_tickets_by_impacted_circuits` 오류, 형이 맞으면 조용히 틀린 값). 이제 경로의 `pathtarget` 을 쓰고, `fdw_private` 에 열 수를 넣어 다르면 오류.
+  - ② LIMIT 이 있으면 넘김 경로가 정렬 비용에 밀려 로컬 Merge Join 이 되던 것: 쿼리 순서(`query_pathkeys`, GROUP BY 위는 `sort_pathkeys`)를 Databricks 가 똑같이 내는 형이면
+    ORDER BY(+상수 LIMIT/OFFSET)를 넣은 정렬된 경로를 추가로 낸다. 문자열은 정렬 규칙이 C 일 때만(`lc_collate_is_c`, 운영 DB 는 C), 그 밖의 collatable 형은 제외.
+    기존 `order_limit`(정렬 없음 표시로 ORDER BY LIMIT 을 넘기던 것)은 이것으로 바꿨고 같은 형 제한이 걸린다.
+  - ③ 넘김 범위: 세미/안티 조인(`EXISTS`·`IN (서브쿼리)`·`NOT EXISTS` → `[NOT] EXISTS (SELECT 1 …)`; 안쪽을 참조하는 조건은 등가류에서 온 것까지 EXISTS 안으로),
+    정수·실수 `+ - *`, 검색형 `CASE`, 정수→문자열 CAST. 웨어하우스가 ANSI 모드(정수 넘침 오류)임을 확인하고 넣었다 — 워크스페이스에서 ANSI 를 끄면 산술 넘김은 뜻이 달라진다.
+  - 새 설정 `databricks_fdw.pushdown`(기본 on, USERSET): off 면 넘김 이전처럼 테이블별로 가져와 로컬에서 조인. 대조 기준이자 비상 스위치. FDW 를 그 연결에서 처음 쓰기 전에는 SHOW 가 모른다고 나온다(SET 은 됨).
+  - 행동(`br-1f80f9`, 스키마 `ed19aca59039`) 6개를 같은 뜻의 넘김 가능 SQL 로: DISTINCT 서브쿼리 조인 → EXISTS, NOT IN → NOT EXISTS(svc_no·och_no NULL 0건),
+    `CAST(obj_ref AS INTEGER)` → `CAST(CBL_SN AS TEXT) = obj_ref`(CB 50,227건 모두 정수 표기), top_tickets 는 ROUND(EXTRACT) 를 집계 밖으로. MCP `behavior_create` 로 저장(실행 검증 통과) 후
+    `POST /api/schema/ed19aca59039/publish`(발행 전 발행본=세션 DB 확인). 세션 DB 백업 `.cache/br-1f80f9-sessions.db.bak-20261203`.
+  - 확인: 별도 시험 클러스터(런타임 PG 복사본, 같은 웨어하우스)에서 pushdown off 결과와 대조 — 원래 행동 10개(Studio 형태·LIMIT 감싼 형태)·재작성 6개·회귀 10개 모두 같음
+    (bypass_cables 는 동률 순서만 다름). 운영 invoke 2회: 행동 10개 1.5~7.4초(수정 전 2~48초, top_tickets 는 오류였음).
+    반영: `runtime/pg/lib/postgresql/databricks_fdw.so` 이름 바꾸기 교체, 이전 파일 `.cache/databricks_fdw.so.bak-20261203`. 새 연결부터.
+  - 남은 것: 넘김 경로 비용이 행 폭을 안 봐서 조인 결과가 넓어지는 질의는 넘김이 더 느릴 수 있다(원래 top_tickets SQL 18~22초 vs 로컬 10~13초).
+    `unprotected_backhaul_ratio_by_sido`(DISTINCT 매핑)·`recovery_time_by_cause`(단일 테이블 EXTRACT)는 그대로. MindsDB 컨테이너(`robo-mindsdb`)에 비교용 Databricks 패키지를 설치해 둠.
+- **자연어 질의 측정 — Studio vs MindsDB 에이전트 (2026-12-03)**: `docs/br-natural-language-queries.ko.md`(Studio 11문항 SQL·시간), `docs/br-nl-studio-vs-mindsdb.ko.md`(같은 문항 MindsDB 비교·교차 실행).
+  - 찾은 것: ① Studio 에이전트 SQL 범위 검사가 보조 테이블(`extra_tables` 의 `"kr_nms.och_route"`)을 스키마째 허용 목록에 넣고 SQL 쪽은 스키마를 떼어 비교해 `och_route`·`tb_cbl_duct` 를 거부(`datasource_exec.allowed_tables`, 2026-12-04 수정).
+    ② 에이전트 SQL 은 CTE·DISTINCT 서브쿼리·NOT IN 이 많아 databricks_fdw 넘김이 안 돼 16~77초 — MindsDB 는 단일 데이터소스면 문장 전체를 넘겨 1~2초. 문장 전체 넘김이 다음 개선 후보.
+  - MindsDB 컨테이너(`robo-mindsdb`) 수정(측정용, 백업 `.bak-20261203`): pydantic-ai `models/anthropic.py`(claude-opus-5/sonnet-5 는 tool_choice auto),
+    `/mindsdb/mindsdb/interfaces/agents/utils/sql_toolkit.py`(Databricks 테이블 목록 열 이름 소문자화 — 실행 코드는 `/venv` 가 아니라 `/mindsdb/mindsdb`). 데이터소스 `kr_fm…kr_tts` 등록해 둠. 에이전트는 삭제.
+  - 측정용 Studio 대화 `[측정] …` 11개가 br-1f80f9 대화 목록에 남아 있음.
+- **자연어 질의 개선 P1~P7 (2026-12-04, 런타임 반영함)**: 사용자 요청 — `docs/br-nl-improvements.ko.md` 의 개선안을 순서대로 모두. 결과·실측은 그 문서 4장.
+  - P1 행동 실행 도구 `ontology_invoke_behavior(class_name, behavior_name, arguments, limit)` — MCP(`ontology_mcp/server.py`·`runtime_adapters.invoke_behavior`)와 답변 에이전트 도구(`mcp_answer_tools.py`).
+    바인딩 SQL 템플릿에 인자를 넣어 `run_direct_sql` 로 실행. 안내문(ontologic-agentic-rag SKILL·two-step-retrieval)은 「행동이 맞으면 먼저 실행, 없을 때만 SQL」.
+  - P2 문장 통째 넘김: FDW `databricks_fdw_remote_query(server, sql)`(`fdw/databricks_fdw/src/remote.rs`, 확장 0.2.0, SELECT/WITH 한 문장만·쓰기 낱말·주석 거부, 취소·시간초과 시 Databricks 문장도 취소).
+    브리지 `fabric-sql.js` `remote()`·`remoteCatalog()`(GET `/text2sql/remote-catalog`), 실행 권한은 `og_fabric_sql` 만(`setup()` 이 `ALTER EXTENSION … UPDATE` 후 부여).
+    Studio `ontology/remote_sql.py`(sqlglot 27.29.0, `build-studio.sh` 가 설치): 테이블이 모두 한 Databricks 서버면 PG → Databricks 로 바꿔 실행, 거부·오류면 기존 경로(시간 초과는 되돌리지 않음).
+    시간대(KST 벽시계)·DECIMAL 정밀도·EXTRACT·재귀 CTE(정밀도 통일·배열 덧붙임)·출력 열 이름(브리지 normalize 와 같은 철자)까지 맞춤. 응답에 `executed_on: "warehouse"`.
+  - P3 단일 테이블의 여러 열 `OR`·`LIKE` 조건을 원격 WHERE 로(`pushdown.rs` `get_paths`). 함께 고친 기존 결함: 일부 조건만 넘길 수 있는데 집계를 넘겨 전체 행을 세던 것
+    (`count(*) … WHERE a OR b` 가 80만 건) — vendor `upper.rs` 가 조건을 모두 넘길 수 있을 때만 집계 넘김(`qual_pushable`, 패치 `fdw/vendor/supabase-wrappers-0.2.4.patch` 재생성).
+  - P4 `allowed_tables` 가 보조 테이블도 스키마 떼고 비교. P5 HTTP 대기 = 문장 상한 + 15초, 시간 초과는 「실행 시간 초과(N초) — 범위를 좁히거나…」+`timed_out`. P6·P7 안내문(한 번에 SQL 하나, 키가 주어지면 resolve_entity 생략).
+  - 반영: `.so` 교체(이전 `.cache/databricks_fdw.so.bak-20261204`), 확장 스크립트 `runtime/pg/share/postgresql/extension/databricks_fdw--0.2.0.sql`·`--0.1.0--0.2.0.sql`, 백엔드 패치 `patches/studio-backend/0017-behavior-invoke-and-warehouse-sql.patch`.
+    `fdw/` 는 여전히 git 미추적.
+  - 끄기: Studio 환경 `DATASOURCE_REMOTE_SQL=false`(문장 넘김), PG `SET databricks_fdw.pushdown = off`(경로 넘김 전체).
+  - 확인: PG 경로 vs 원천 실행 대조 47건(행동 10 + 측정 SQL 37) — 결과 같음 44, LIMIT 경계 동률 순서만 다름 1, PG 쪽만 실패 2(300초 초과 1·에이전트 SQL 의 PG 형 오류 1 — 원천은 2~3초에 성공), 열 이름 42/42 같음. 합계 PG 746.6초 → 원천 66.3초.
+    자연어 11문항 총 795.1초 → 325.2초(MindsDB 545.8초). 측정 대화 `[측정-개선후] …` 12개가 br-1f80f9 목록에 남아 있음.
+  - 남은 것: MindsDB 방언 SQL(`TIMESTAMPDIFF` 등) 3건은 변환 안 함(기존 경로). 여러 서버·여러 원천에 걸친 SQL 은 기존 경로.
+- **채팅에 응답·도구 소요시간 표시 (2026-12-02)**: 답마다 「응답 소요 N초」(질문 보낸 때 → 답 끝), 도구 카드마다 실행 소요시간
+  (실행 중이면 경과 시간). 토큰 사용량 줄에 함께 나온다(토큰이 없는 에이전트도 시간은 나옴). 메시지에 `startedAt`·`elapsedMs`,
+  도구 단계에 `startedAt`·`endedAt` 로 저장돼 새로 고쳐도 남는다. 시각은 서버가 SSE 이벤트마다 넣는 `at`(ms)으로 잰다 — 버퍼를 다시
+  받아도(다른 화면에서 돌아옴) 실제 시간이 남는다. 패치 `patches/studio-frontend/0022-chat-shows-reply-and-tool-durations.patch`,
+  `patches/studio-backend/0016-sse-events-carry-server-time.patch`. 이전 답(이 패치 전)에는 시간이 없다.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 
@@ -254,6 +491,7 @@ open "dist/mac-arm64/Ontology Studio Lite.app"
 - 원본 저장소(`ontological-fabric`, `ontologic/ontology-studio`, `ontological-db`)를 직접 고치거나 커밋하지 않는다. 바꿀 것은 `patches/`·`overlay/` 나 이 프로젝트에서 한다.
 - Studio 가 Ontological 내부 SQL(`og_catalog` 등)을 직접 부르게 만들지 않는다(계층 규칙). 브리지도 패브릭 **문장**만 보낸다.
 - 브리지에 임의 SQL/Cypher 실행 경로를 열지 않는다. 새 쓰기 기능은 "구조화된 요청 → 문장 하나 + dry-run" 모양으로 더한다.
+  - 예외(사용자 결정, 2026-12-04, 개선안 P2): 위 SQL 기능이 켜져 있고 SQL 의 테이블이 모두 한 Databricks 서버에 있으면, Studio 가 범위 검사 후 Databricks SQL 로 변환한 **읽기 전용 SELECT 한 문장**을 `databricks_fdw_remote_query` 로 원천에 보낸다(`fabric-sql.js` `remote()`, 함수 실행 권한은 `og_fabric_sql` 에만, 호출자 SQL 에 함수 이름이 있으면 거부). 실패하면 기존 외부 테이블 경로로 실행. 끄기: Studio 환경 `DATASOURCE_REMOTE_SQL=false`.
   - 예외(사용자 결정, 2026-11-10): `studio.env` `FABRIC_BRIDGE_SQL=true` 일 때만 Studio 의 SQL 기능(`text2sql/direct-sql`, MindsDB 식 뷰)을 브리지가 받는다. Ontological DB 안의 외부 테이블 위 읽기 전용 SELECT, 전용 역할 `og_fabric_sql`(`src/main/fabric-sql.js`). 기본은 꺼짐. 포털의 `OG_STUDIO_ALLOW_RAW_SQL` 은 슈퍼유저 SQL 이므로 켜지 않는다.
 - 패키지에 없는 서비스의 기본 주소(:9000, :8095 등)를 열어 두지 않는다 — 이 PC 의 다른 서비스로 샌다.
 - 참고로 받은 로고 그림을 그대로 쓰지 않는다(다른 제품의 것). 로고는 `src/renderer/brand-mark.svg` 하나만 고치고 `npm run icon` 으로 아이콘을 다시 만든다.

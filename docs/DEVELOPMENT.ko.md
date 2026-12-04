@@ -75,7 +75,7 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
 
 ### 창과 탭
 - **홈(입구)** — "무엇을 하고 싶으신가요?" 카드 8개(온톨로지 구축 · 질의·액션 · 데이터소스 · Ontological Portal ·
-  대시보드 · 품질 검수 · 시스템 등록 · 설정)와 최근 항목 표(대화 · 온톨로지 · 대시보드 · 데이터소스, 종류별 거르기·검색).
+  앱 빌더 · 품질 검수 · 시스템 등록 · 설정)와 최근 항목 표(대화 · 온톨로지 · 대시보드 · 데이터소스, 종류별 거르기·검색).
   카드에는 상태 배지가 붙는다(쓸 수 있는 에이전트 없음 → 「에이전트 설정 필요」, kinetic 없음 → 「별도 서비스」). 왼쪽 아래는 Ontological 연결과 에이전트(Claude Code / Codex / 내장).
 - **탭** — 카드·최근 항목·링크가 새 탭을 연다. Studio 탭은 독립된 Studio 인스턴스라 각자 다른 화면·대화를 들고 있고,
   포털 탭은 포털 그대로다. 탭 제목은 Studio 의 현재 화면을 따라간다. 홈의 행을 누르면 그 대화(`?session=`)나
@@ -107,6 +107,13 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
 - **예제 포함**(새 프로젝트 대화상자): 켜면 예제 데이터소스(erp·wms·crm)·예제 시스템 3개·「공급망 운영 (예제)」를 첫 시작에 만든다.
   끄면(기본) 예제 시스템 프로세스도 띄우지 않는 빈 프로젝트다(`createRuntime({ sample })`). 기본 프로젝트는 예제 포함.
 - 특정 프로젝트로 띄우기: `ONTOLOGICAL_STUDIO_PROJECT=<id>`(녹화·시험).
+- **서버 모드 — 접속자마다 자기 프로젝트**: 고른 프로젝트는 사람마다 따로다(쿠키 `og_project` — 두 리스너가 같이 씀, 계정별로 `<userData>/project-choices.json`).
+  프로젝트마다 워커 프로세스(`src/server/worker.js`, 자기 포트 `<프로젝트>/ports.json`·pid `<프로젝트>/run`)가 돌고, 공개 리스너가 그 사람의 워커로 넘긴다.
+  기본 프로젝트 워커는 늘 돈다(앱의 원래 포트 27900·27687·27810 — 이 PC 의 다른 서비스가 부르는 곳). 다른 프로젝트는 누가 고를 때 뜨고(그동안 "준비하는 중" 페이지),
+  `STUDIO_PROJECT_IDLE_MINUTES`(30) 동안 요청이 없으면 멈춘다. 처음 접속하는 사람은 `STUDIO_PROJECT` 또는 `projects.json` active 의 프로젝트를 연다.
+  전환은 로그인한 누구나(자기 것만 바뀐다), 만들기·이름 바꾸기·삭제는 Process GPT 관리자만, 홈 화면에서만(`/app/projects`, 코드 앱 `/apps/*` 은 Referer 로 거른다).
+  삭제는 이름을 다시 입력해야 하고, 그 프로젝트의 워커를 멈춘 뒤 지운다. 서버 잠금 파일은 `<userData>/server.pid`.
+  명령줄: `node src/server/index.js project list | create "<이름>" [--sample] [--open] | open <id> | remove <id>`(remove 는 서버를 멈춘 상태).
 - **Studio MCP 의 프로젝트 지정**: 읽기 전용 MCP(:27810 `/mcp`) 툴 8개가 선택 인자 `project`(id 또는 이름)를 받고, 연결 기본값은
   `?project=<id>` 또는 헤더 `X-OG-Project` 로 준다. 우선순위는 툴 인자 > 연결 기본값 > 그 MCP 의 프로젝트(기존 동작)이고, 주지 않으면 결과가 예전과 같다.
   다른 프로젝트 호출은 MCP 게이트웨이(`127.0.0.1:27811`, `STUDIO_MCP_GATEWAY_PORT`, `src/main/mcp-gateway.js`)가 그 프로젝트 워커를 띄워 넘긴다.
@@ -154,7 +161,8 @@ Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 
 | `<userData>/platform-publish.json` (0600) | 올리는 곳: Supabase 주소 · 발행자 |
 | `<userData>/platform-publish-secrets.json` (0600) | 토큰과 그 토큰을 넣은 주소. 화면·응답·로그로 나가지 않는다 |
 | `<프로젝트>/platform-publish/project.json` | 이 프로젝트의 키, 빼고 올릴 온톨로지, 마지막으로 올린 것(순번 · 위치 · 크기) |
-| `<프로젝트>/platform-publish/state/<키>/head.ogps` | 도구의 상태 — 다음 발행을 이것과 비교한다. Storage 의 체인과 다르면 도구가 Storage 것으로 다시 맞춘다 |
+| `<프로젝트>/platform-publish/state/<키>/head.ogps` | 도구의 상태(마지막으로 발행했거나 받아 온 것) — 다음 발행을 이것과 비교한다. Storage 의 체인과 다르면 도구가 Storage 것으로 다시 맞춘다(Platform 이 낸 단계가 끼어 있으면 멈추고 받아오게 한다) |
+| `<프로젝트>/platform-publish/state/<키>/chain/` | 받아 둔 발행본(받아오기·발행 전 확인이 다시 받지 않게) |
 
 - **프로젝트 키**: 보관함에서 이 프로젝트의 폴더 이름이자 Platform 이 프로젝트를 알아보는 이름. 조직 폴더가 없으므로 **그 Supabase 에 올리는 모든 프로젝트
   가운데 하나뿐이어야 한다** — 같으면 한 체인에 섞인다. 한번 발행한 뒤에는 바꾸지 않는다. 기본값은 Studio 프로젝트 id 지만, 누구에게나 있는 기본 프로젝트
@@ -170,13 +178,31 @@ Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 
   Platform `ogp_import validate` 통과, 전체 → 바뀐 것 없음 → delta → 로컬 상태를 지운 뒤 다시 맞추기 → 전체 다시 올리기, 시험 서버에서 내려받은
   체인 검증 통과, 요청마다 두 헤더에 토큰 · 경로 `ontologic-projects/<키>/<이름>`, 401 · 403 · 보관함 없음 · 닿지 못함의 문장, 기본 프로젝트의 키 요구.
   **실제 Supabase 에 실제 키로 올리는 것과, Platform 이 두 마디 배치를 받아 가는 것은 해 보지 않았다.** macOS · Windows 패키지 실행도 확인하지 못했다.
-  | `sample-wms` 물류 WMS | 선적 조회·우선순위 변경(`setShipmentPriority`) | Basic |
-  | `sample-crm` 고객 CRM | 고객 안내 발송·철회(`createNotice`·`withdrawNotice`) | Bearer |
-  
-  서비스는 예제 업무 DB 의 자기 스키마(erp/wms/crm)만 고친다. 패브릭은 같은 테이블을 읽으므로 **액션 결과가 가상 노드와
-  「데이터소스」 탭에 그대로 보인다**(예: `wms.shipment.priority` 가 URGENT). 첫 시작에 kinetic-action 에 자동 등록되고
-  (`시스템 등록` 화면에서 볼 수 있다), 비밀 값은 설치별로 만들어 `secrets.json` 에 두고 kinetic-action 환경변수로만 넘긴다.
-- **예제 온톨로지 「공급망 운영 (예제)」** (`resources/sample/seed_ontology.py`) — 첫 시작에 Studio 의 코드(session_store ·
+
+#### Platform 에서 받아오기 — Platform 이 갱신한 데이터를 이 프로젝트에 합치기
+체인(Storage 의 `<프로젝트 키>/…`)에 쓰는 쪽이 둘이 됐다. Studio 는 개인 PC 라 늘 켜져 있지 않으므로, 날마다 바뀌는 자료(법령 개정 등)는 늘 떠 있는
+**Platform 이 스스로 갱신해 같은 체인에 「데이터만 바뀐」 발행본을 잇는다**(Platform specs/012 — manifest `origin.kind = "platform"`, 발행자 `platform:<작업 이름>`).
+Studio 는 그것을 받아 온 뒤에 이어서 일한다.
+
+- **왜 받아야 하나**: 발행은 「지금 그래프」와 체인 머리의 차이를 올린다. 받지 않고 발행하면 이 PC 의 예전 값이 Platform 의 새 값을 덮는다. 그래서 받지 않은
+  Platform 단계가 있으면 발행은 올리지 않고 `behind`(409)로 끝난다(`studio_publish.py` 가 도구의 `storage_base` 앞에서 확인한다 — 예전에는 체인을 받아
+  「지난 발행 상태」만 다시 맞추고 그대로 올렸다. Studio 만 낸 단계는 지금도 그렇게 한다).
+- **화면**: 「Platform 으로 발행」 창에 「Platform 에서 바뀐 것」(단계 · 작업 이름 · 클래스 · 시각)과 **받아오기**. 그동안 발행 버튼은 막힌다. 양쪽이 같은 것을
+  다르게 고쳤으면 충돌 목록과 「Platform 것으로 받기」·「내 것을 두고 받기」. 「지난 발행」에는 받아 온 머리가 「Platform 에서 받아옴」으로 보인다.
+- **받아오기 = 3방향 병합**(`resources/platform-publish/studio_pull.py`): 기준 B = 이 PC 가 마지막으로 발행했거나 받은 상태(`head.ogps`), 원격 R = 체인 머리의 상태,
+  지금 L = 그래프(발행 도구가 읽는 범위 — 발행된 온톨로지의 저장 클래스 노드와 그 사이 관계). 노드·관계마다 R = B 면 둔다(이 PC 에서 고친 것은 다음 발행에 올라간다),
+  L = B 면 원격 것으로 바꾼다, 셋이 다르면 충돌. 기준이 없으면(이 PC 에서 처음 · 상태 파일을 잃음) 원격에만 있는 것은 받고 이 PC 에만 있는 것은 두고 값이 다른 것은 충돌이다.
+  받은 발행본은 `<프로젝트>/platform-publish/state/<키>/chain/` 에 보관해 다시 받지 않는다.
+- **쓰기는 Bolt 로만**(계층 규칙 그대로): Studio 백엔드의 `batch_ingest` 와 같은 모양 — `_source_id` · `created_at` · `updated_at`, 트랜잭션 메타데이터
+  `actor: platform-pull` · `source: platform-publish:s<순번>`. `_source_id` 가 없는 노드(발행 키 `studio:<내부 id>`)는 발행 도구와 같은 식으로 찾는다. 묶음이 실패하면
+  하나씩 다시 써서 안 되는 것만 가린다(유일 제약 등). **다 쓴 뒤에만 기준을 원격 머리로 옮긴다** — 하나라도 못 쓰면 `write_failed` 이고 기준은 그대로라서, 고친 뒤
+  다시 받으면 남은 것만 쓴다. 정의(스키마·앱·Agent)는 받지 않는다(Platform 은 정의를 바꾸지 않는다). 새로 받은 노드의 임베딩은 다음 적재(`batch_ingest`) 때 채워진다.
+- **API**(`src/main/platform-publish.js`): `GET /platform-publish/api/remote` → `{ head, local, behind, pull, steps }`(엔진을 읽지 않는다) ·
+  `POST …/pull { prefer?: 'remote' | 'local' }` → `{ head, applied, conflicts, kept_local, skipped }` 또는 409 `conflicts`(목록과 함께). `publish` 의 `behind` 응답에는 `remote` 가 실린다.
+- 검증(2026-11-24, Linux — 데모 「위험물 관리 법률」 데이터 사본을 Xvfb 의 데스크톱 앱으로, Storage 는 시험 서버, Platform 은 시험 인스턴스): Platform 이 낸 s3·s4 가
+  창에 보이고 발행이 막힘 → 받아오기(노드 +1 ~2, 관계 +1, 8초) → 그래프 확인 → 발행 「바뀐 것 없음」 → Platform s5 와 같은 노드를 이 PC 에서도 고친 뒤 받아오기 → 충돌 1건,
+  「내 것을 두고 받기」 → 발행 s6 에 이 PC 의 변경 2건만. `npm test` 의 `test/platform-pull.test.js`(25항목, 엔진 없이). macOS · Windows 패키지는 확인하지 못했다.
+- 프런트를 시험할 때: `FRONTEND_OUT=<폴더> bash scripts/build-frontend.sh` + `ONTOLOGICAL_STUDIO_FRONTEND=<폴더>` — 돌고 있는 Studio 가 서빙하는 `runtime/frontend` 를 건드리지 않는다.
 
 ### 액션 (키네틱 레이어)과 예제 시스템
 
@@ -188,6 +214,13 @@ Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 
   | 시스템 | 하는 일 (operationId) | 인증 |
   |---|---|---|
   | `sample-erp` 구매 ERP | 발주 보류·해제(`holdPurchaseOrder`·`releasePurchaseOrder`), 협력사 납기 독촉·철회(`createExpediteRequest`·`withdrawExpediteRequest`) | X-API-Key |
+  | `sample-wms` 물류 WMS | 선적 조회·우선순위 변경(`setShipmentPriority`) | Basic |
+  | `sample-crm` 고객 CRM | 고객 안내 발송·철회(`createNotice`·`withdrawNotice`) | Bearer |
+  
+  서비스는 예제 업무 DB 의 자기 스키마(erp/wms/crm)만 고친다. 패브릭은 같은 테이블을 읽으므로 **액션 결과가 가상 노드와
+  「데이터소스」 탭에 그대로 보인다**(예: `wms.shipment.priority` 가 URGENT). 첫 시작에 kinetic-action 에 자동 등록되고
+  (`시스템 등록` 화면에서 볼 수 있다), 비밀 값은 설치별로 만들어 `secrets.json` 에 두고 kinetic-action 환경변수로만 넘긴다.
+- **예제 온톨로지 「공급망 운영 (예제)」** (`resources/sample/seed_ontology.py`) — 첫 시작에 Studio 의 코드(session_store ·
   batch_ingest · publish · action_dry_run)로 만든다. 인스턴스는 패브릭(그래프 `sample` 의 가상 노드)에서 Bolt 로 읽어 적재한다.
   클래스 7개(Supplier·Item·PurchaseOrder·Shipment·Customer·SalesOrder·Claim), 관계 6개, 액션 3개, 골든 퀘스천 3개, 골든 커맨드 4개.
   | 액션 | 단계 (보상) | 되쓰기 |
@@ -225,7 +258,7 @@ Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 
   그 밖에는 키워드·Ontological 이 아는 함수·질의 안의 변수. ↑↓ · Tab/Enter · Esc · Ctrl+Space. 색은 textarea 아래에 같은 상자의
   `<pre>` 를 깔아 칠하므로 포털의 기존 키(히스토리 ↑↓, ⌘Enter)는 그대로다.
 
-### 온톨로지 앱 (「대시보드」) — 멘션으로 만들기 · 낮/밤 테마
+### 온톨로지 앱 (「앱 빌더」) — 멘션으로 만들기 · 낮/밤 테마
 Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ainaru-portal 퀵 앱 화면처럼 바꿨다
 (`overlay/studio-frontend/src/lite/board/`, `patches/studio-frontend/0004`·`0005`, `patches/studio-backend/0001`·`0002`).
 
@@ -243,8 +276,15 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
   CLI 코딩 에이전트(cliagents: Claude Code · Codex)가 `<userData>/codeapps/<id>/` 에서 Vue 앱(`index.html`·`app.js`·`style.css`, 빌드 없음)을 쓴다.
   - 데이터: 앱은 `/apps/_runtime/og.js` 의 `query(cypher)` 로 **읽기 전용** Cypher 를 부른다(`POST /codeapps/api/query` → Bolt, 쓰기 절은 403).
     라이브러리(Vue 3.5 · ECharts 6)와 테마 토큰(`og.css`, Studio 의 낮/밤 설정을 따름)도 앱이 싣고 있어 오프라인에서 뜬다.
-  - 에이전트: 규칙은 `resources/codeapp/AGENTS.md`(앱 폴더에 CLAUDE.md·AGENTS.md 로 복사). Claude Code 는 파일 도구와 `curl`·`node --check` 만 쓰고
+  - 에이전트: 규칙은 `resources/codeapp/AGENTS.md`(턴마다 앱 폴더에 CLAUDE.md·AGENTS.md 로 다시 씀). Claude Code 는 파일 도구와 `og-api`·`node --check` 만 쓰고
     사용자 설정의 훅·MCP 는 물려받지 않는다. 첫 턴은 앱이 정한 `--session-id`, 이어서 고칠 때는 `--resume`.
+    `og-api`(`resources/codeapp/og-api.py`, `code_app_turn.py` 가 앱 폴더 밖 임시 폴더에 두고 PATH 맨 앞에)는 `/codeapps/api` 의 정해진 경로만 부른다
+    (schema · query · fetch · actions · agents · agent-save · agent-run). curl 은 없다 — 아무 주소·헤더로 승인 경로를 부를 수 있어서.
+  - **샌드박스**: 앱 문서는 CSP `sandbox`(불투명 origin — 쿠키·저장소 없음, Studio 화면에 손대지 못함, 인라인 스크립트 안 됨)로 나가고 미리보기 iframe 에도
+    `sandbox` 를 단다(Platform 과 같은 정책 `APP_CSP`). 서버는 Origin 으로 부른 쪽을 가른다(`codeapps.js` `callerOf`): `null` = 앱(읽기·Agent·계획까지,
+    `appRoute`), 이 서버 = Studio 화면(승인·실행·취소, Agent 정의 수정·삭제), 없음 = 로컬 도구(og-api — Agent 만들기·자기 것 고치기). `web.js` 는
+    Origin `null`·`Sec-Fetch-Site: cross-site` 요청을 앱 경로 밖에서 403. og.js 가 localStorage 를 메모리 저장소로 바꾸고 테마는 `?theme=`·postMessage 로 받는다.
+    서버 모드는 앱에 쿠키가 없으므로 `/codeapps/api/apps/<id>/launch` 가 `/apps/c/<열쇠>/`(사람·프로젝트·앱, 8시간, `src/server/codeapp-gate.js`)를 준다.
   - 화면: 왼쪽 대화(질의 시험·파일 작성이 흐름, 멘션 입력으로 이어서 고치기), 오른쪽 미리보기(파일이 바뀔 때마다 다시 뜸)·파일, 「앱 탭으로 열기」
     (셸 API 가 없는 탭, `tabs.js` kind `app`). 홈의 최근 항목에도 뜬다.
   - 실측: 「협력사 리스크 보드」 2분 22초(질의 3개 시험 → 파일 3개 17 KB), 「3일 넘는 지연은 빨간 배지·맨 위에 미결 합계」 고치기 68초.
@@ -255,9 +295,27 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
     대시보드 선택이 미리 채워짐, 구조화 where 만), 입력(필수 *) → 계획 카드(`KineticPlanCard` 그대로: 승인 · 실행 · 취소). 실행·취소가 끝날 때마다 위젯을
     다시 읽어 서랍 옆 차트가 바로 바뀐다. 표 위젯의 행도 누르면 선택이 된다(같은 패치).
   - 코드 앱: 에이전트 프롬프트에 「이 온톨로지의 액션」(대상 키 · 입력 · 골든 커맨드)이 들어가고, 규칙(`AGENTS.md` 「액션」)이 행·카드에 버튼을 달아
-    `act({ class, action, ids, params })` 로 잇게 한다. `act()` 는 SDK 가 그리는 창(계획 표 · 승인 · 실행 결과의 단계 · 취소)을 띄우고, 닫히면
-    `{ executed, cancelled }` 를 돌려줘 앱이 다시 읽는다. `/codeapps/api/act/*` 는 액션 경로 몇 개만 통과시키고, 승인·실행·취소는 브라우저 fetch
-    (`Sec-Fetch-Mode`)만 받는다 — 에이전트의 curl 은 목록·계획(dry-run)만 볼 수 있다(규칙에도 실행 경로를 시험하지 말라고 적음).
+    `act({ class, action, ids, params })` 로 잇게 한다. 승인 창(계획 표 · 승인 · 실행 결과의 단계 · 취소, `runtime/og-approve.js`)은 **앱이 아니라 앱을
+    띄운 화면이 그린다**: og.js 가 postMessage(`og/act.request`)로 부탁하면 CodeAppView 가 그리고, 앱만 따로 연 탭(데스크톱 앱 탭·서버 모드 새 탭)에서는
+    승인 팝업 `/apps/_approve/`(Studio 자신의 페이지, `frame-ancestors 'none'`)이 그려 `og/act.result` 를 돌려준다. 닫히면 `{ executed, cancelled }` 로
+    앱이 다시 읽는다. `/codeapps/api/act/*` 는 액션 경로 몇 개만 통과시키고, 승인·실행·취소는 Studio 화면(Origin 이 이 서버)에서만 받는다 — 앱 코드도
+    og-api 도 403 `host_only`. 대화 에이전트가 세운 계획(Platform `ogp-agent:`)은 창이 「내 이름으로 계획」으로 다시 세운다.
+  - **코드 앱 Agent** (`src/main/codeapp-agents.js`, `codeapp-agent-run.js`, `<project>/agents/<id>.json`): `og.agent(id, 입력)` 이 Studio 에서도 돈다 —
+    이 프로젝트의 Studio 백엔드 `/api/stream`(answer|act) 한 턴, Platform 과 **같은 실행기**(`codeapp-agent-run.js`, Platform 은 sync 로
+    `server/proxy/codeapp-runtime/agent-run.cjs` 로 받는다). Agent 는 프로세스가 아니라 정의(데이터)라 m 개여도 상주 비용이 없다 — 상주 단위는 프로젝트 워커.
+    이어 부르기는 og.agent 가 시작한 대화만(`codeapps/.agent-sessions.json`), 동시 2개·180초. 「Agent」 편집기에 저장한 정의로 바로 부르는 「시험」이 있다.
+    실행은 부른 사람의 것이다(`caller-user.js` — 서버 모드는 게이트웨이가 서명한 머리글, 데스크톱은 한 사람): 대화는 그 사람만 잇고, 사람당 2 · 프로젝트 4개까지,
+    「사용 이력」(`codeapps/.agent-runs.jsonl`, `GET /codeapps/api/agent-runs` — 내 것, 관리자는 `?all=1`)에 요청·답 앞부분·걸린 시간이 남는다.
+    스트리밍: `og.agent(…, { onText, onEvent })` 는 `Accept: text/event-stream` 으로 AG-UI 모양 이벤트를 받는다(`respond`). 여러 사람이 한꺼번에 부르면
+    한 대화는 한 턴씩(409 busy), 프로젝트 4개가 차면 줄(최대 8·60초, CUSTOM `queued`), 넘치면 429. 부른 쪽이 끊기면 턴을 멈춘다.
+    파일 첨부: `og.agent(id, 입력, { files: [File] })` — 앱이 사람이 올린 스캔본·사진·PDF·글 파일을 Agent 에 그대로 넘긴다. 앱에는 OCR 이 없다 —
+    Agent(모델)가 그림을 직접 읽는다. 실행기(`readFiles`)가 종류를 **내용으로** 확인하고(PNG·JPEG·GIF·WebP·PDF, 글은 txt·md·csv·json) 3개·하나 5MB·합쳐 8MB 로 제한한 뒤,
+    호스트의 `backend.attach` 가 Studio 백엔드의 올리기(`POST /api/upload`, 그 대화의 `uploads/`)로 놓고 프롬프트의 `[첨부 파일]` 구획에 경로를 적는다
+    (에이전트의 작업 폴더가 그 대화의 폴더라 `uploads/<이름>` 을 자기 Read 로 연다 — 저장 이름은 실행기가 정한 `agent-<실행>-<n>.<종류>`, 앱이 준 이름은 프롬프트·이력에만).
+    턴이 끝나면 `backend.detach` 가 치운다(대화 폴더는 백엔드 `DELETE /api/files/…`, 로컬 샌드박스가 루트에 따로 두는 사본은 직접). 이력·감사에는 이름과 크기만 남는다.
+    본문은 JSON 안의 base64 라 `/codeapps/api/agent` 만 한도가 크다(`BODY_LIMIT` ≈ 11.7MB). 서버 모드 게이트웨이는 본문을 그대로 흘려보낸다. og-api(코딩 에이전트의 시험)는 파일을 넘기지 않는다.
+  - **코드 앱 생성 멈춤**: `POST /codeapps/api/apps/<id>/stop`(Studio 화면만) → `code_app_turn.py` 가 CLI 의 프로세스 그룹을 끝낸다(Windows `taskkill /T`). 턴은 `stopped: true`, 파일은 그대로.
+    시험: `npm test`(`test/codeapp-agents.test.js` — 가짜 백엔드로 실행·호출자 규칙·승인 경계·CSP·서버 모드 열쇠·사람별 이력).
   - 행위자: 데스크톱의 한 사람이 운영자이자 승인자다 — Studio 토큰(`lite-user`)에 예제 정책 역할(`scm_operator`)을 더했다(`kinetic.js`). 계획·승인·실행 모두 이 신원.
   - 실측(`demo/app-actions`): S-KR-01 막대 → 허용 PO-008 · 거부 PO-003(미결 발주만) → 승인 · 실행 → ERP ON_HOLD, 차트 다시 그림 → 취소 → OPEN.
     코드 앱 「지연 선적 조치」 102초, 행마다 「긴급 처리」 → SHP-03 WMS URGENT · ERP 독촉 → 앱이 다시 읽어 「긴급」.
@@ -266,6 +324,9 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
 - **백엔드 수정** (`patches/studio-backend/`): `0001` 발행 스키마의 관리용 속성(`created_at` 등) 제외·속성 조회 대체 경로(보드에 「0속성」·적재 시각 축이 나오던 것),
   `0002` 보드의 에이전트 호출을 이벤트 루프 밖(스레드)에서 — 안 그러면 같은 서버의 agent-bridge MCP 가 답하지 못해 Claude Code 가 도구 연결 30초 시간 초과로
   끝났다(구성안이 비어 있던 원인). 같은 패치에서 축을 범주로 바꾼 시계열 위젯은 종류를 막대로 바꾸는 단계를 패치에 보탠다(diff 에 보임).
+  `0011` 오래 걸리는 도구: agent-bridge 가 동기 도구를 스레드에서 돌리고 20초마다 MCP 진행 알림을 보낸다(`AGENT_BRIDGE_HEARTBEAT_SECONDS`) — 안 그러면 도구 하나가
+  백엔드 전체를 멈추고, Claude Code 는 300초 무응답으로 호출을 버린다. 도구는 `shared.progress.report(done, total, 말)` 로 진행을 알리고 `cancelled()` 로 부른 쪽이
+  떠났는지 본다. 문서 추출(`extract_triples`)은 모델 호출을 4개씩 동시에 돌린다(`QUALITY_EXTRACT_CONCURRENCY`, 1~16). 검사: `npm test` 의 `backend-long-tools`.
 
 ### 「데이터소스」 탭
 Studio 의 데이터소스 메뉴는 원래 robo-data-frontend(MindsDB·robo-analyzer 필요)를 iframe 으로 끼웠다.
@@ -341,6 +402,7 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 | PostgreSQL 16.15, pgvector 0.8.7 | 공식 소스 tarball | 소스 빌드 (ICU·OpenSSL·readline 없음 → macOS 시스템 라이브러리 외 의존 없음) |
 | Ontology Studio backend·skills·cliagents·frontend | `/Users/uengine/ontologic/ontology-studio` (feat/kinetic-action-layer) | 복사 후 빌드 (`uv export --locked`). SPA 는 `overlay/` + `patches/studio-frontend/` 를 얹어 빌드 |
 | 예제 데이터 | Ontological virtual_fabric 튜토리얼 (erp.sql + wms_crm.sql 을 PostgreSQL 스키마로 이식) | `resources/sample/sample.sql` |
+| Platform 발행 도구 (`ogp_publish` 와 그것이 쓰는 `ogp_export`·`ogp_bundle`·`ogp_import/chain`·`validate`) | Ontologic Platform 저장소 `tools/` (2026-11-18 작업 폴더 — 파일별 sha256 은 `resources/platform-publish/SOURCE.md`) + `patches/platform-publish/*.patch` | `scripts/fetch-platform-publish.sh` 가 복사 후 패치 → `resources/platform-publish/` |
 
 ## 2. 실행
 
@@ -348,7 +410,6 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 `dist/Ontological Studio-<버전>-arm64.dmg`(Intel Mac 에서 빌드하면 x64)를 열고 앱을 Applications 폴더로 끌어 놓는다. 같은 내용의
 `…-mac.zip` 도 있다. 개발 중에는 `open "dist/mac-arm64/Ontological Studio.app"`.
 
-| Platform 발행 도구 (`ogp_publish` 와 그것이 쓰는 `ogp_export`·`ogp_bundle`·`ogp_import/chain`·`validate`) | Ontologic Platform 저장소 `tools/` (2026-11-18 작업 폴더 — 파일별 sha256 은 `resources/platform-publish/SOURCE.md`) + `patches/platform-publish/*.patch` | `scripts/fetch-platform-publish.sh` 가 복사 후 패치 → `resources/platform-publish/` |
 - **ad hoc 서명만 있고 공증은 없다**(Apple Developer ID 인증서가 없음, `scripts/adhoc-sign.js` 가 afterPack 에서 번들 전체를 서명).
   인터넷에서 받은 DMG 의 앱을 처음 열면 macOS 가 「확인할 수 없습니다」로 막는다 — 시스템 설정 › 개인정보 보호 및 보안 › 「그래도 열기」
   (macOS 14 이하는 우클릭 › 열기도 된다). 한 번 허용하면 다음부터는 그냥 열린다. 번들 서명이 깨져 있으면 이 길이 없고 「손상되었기 때문에」가 뜬다.
@@ -538,6 +599,7 @@ src/main/kinetic.js       kinetic-action·예제 시스템 기동, 서명 키·�
 src/main/fabric-bridge.js data-fabric/text2sql 호환 카탈로그 + 데이터소스 탭 쓰기(/fabric/*), 모두 Bolt 패브릭 문장
 src/main/web.js           로컬 origin (SPA·프록시·브리지, JWKS)
 src/main/procs.js         자식 프로세스·준비 대기·고아 회수
+src/main/mcp-gateway.js   프로젝트 워커(시작·유휴 정지·동시 실행 수)와 MCP 프로젝트 게이트웨이 — 데스크톱 앱·서버 모드 공용
 src/main/ports.js         포트 할당 (선호 → 빈 포트, 고정)
 src/renderer/boot.html    부팅 화면
 src/renderer/shell/       셸 페이지: 탭 줄(타이틀바) + 홈(입구) — index.html · shell.css · shell.js
@@ -545,7 +607,6 @@ src/renderer/brand-*.svg  로고: box·box-small·lockup (make-brand.py 생성, 
 src/main/tray.js          메뉴 막대 아이콘과 메뉴
 resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
-src/main/mcp-gateway.js   프로젝트 워커(시작·유휴 정지·동시 실행 수)와 MCP 프로젝트 게이트웨이 — 데스크톱 앱·서버 모드 공용
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
 overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js, nav-history.js},
                           src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js, WidgetActions.vue} (온톨로지 앱)
@@ -555,10 +616,16 @@ patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.j
                           0013 구축·질의·액션 대화가 화면을 잠그지 않고 「진행 중」 표시 — 다른 화면에 다녀오거나 새로 고쳐도 이어서 받음,
                           0014 바인딩 편집 창이 열릴 때 그 위치로 스크롤 — 긴 스키마 목록 아래 화면 밖에 열려 ⛁ 가 안 되는 것처럼 보이던 것,
                           0015 그래프에서 클래스를 고르면 액션 목록(이름·버전)과 「액션 편집」 — 정보 탭 편집 창을 액션 탭으로 바로 연다,
-                          0016 브라우저 뒤로·앞으로가기: 레일 화면·대시보드(갤러리/대시보드/코드 앱)·품질 검수 탭을 기록에 남김 — src/lite/nav-history.js,
-                          데스크톱 셸은 마우스 뒤로·앞으로 버튼과 Alt+←/→ (맥 ⌘[ ⌘]))
+                          0016 브라우저 뒤로·앞으로가기: 레일 화면·앱 빌더(갤러리/대시보드/코드 앱)·품질 검수 탭을 기록에 남김 — src/lite/nav-history.js,
+                          데스크톱 셸은 마우스 뒤로·앞으로 버튼과 Alt+←/→ (맥 ⌘[ ⌘]),
+                          0018 레일 메뉴 「대시보드」 → 「앱 빌더」(화면 이름만 — 그 안에서 만드는 대시보드는 그대로 대시보드))
 patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류,
-                          0009 대화 턴을 SSE 연결과 떼어 서버에서 돌림: 이벤트 버퍼·/api/stream/attach?from=n·/api/agent/runs·/api/agent/stop(CLI 종료))
+                          0009 대화 턴을 SSE 연결과 떼어 서버에서 돌림: 이벤트 버퍼·/api/stream/attach?from=n·/api/agent/runs·/api/agent/stop(CLI 종료),
+                          0011 동기 도구를 루프 밖에서 + 진행 알림, 추출 모델 호출 동시 실행,
+                          0017 행동 실행 도구 ontology_invoke_behavior · 한 Databricks 서버만 쓰는 SQL 을 원천에서 통째로
+                          실행(ontology/remote_sql.py, sqlglot) · 보조 테이블 범위 검사 · 시간 초과 메시지 · 질의 안내문)
+fdw/databricks_fdw/       Databricks 커넥터(pgrx). pushdown.rs 조인·단일 테이블 OR 조건 넘김, remote.rs 원격 1문장 실행 함수
+                          databricks_fdw_remote_query(0.2.0, sql/ 의 갱신 스크립트), fdw/vendor 는 supabase-wrappers 패치본
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py
@@ -570,7 +637,7 @@ demo/app-actions/        시연 영상: 골든 퀘스천·골든 커맨드 → �
 src/main/codeapps.js      코드 앱: 저장소·에이전트 턴(SSE)·읽기 전용 질의·/apps 정적 제공
 resources/codeapp/        코드 앱 규칙(AGENTS.md)·시작 틀·런타임(og.js · og.css · vue.js · echarts.min.js)
 src/main/platform-publish.js  Platform 으로 발행: 설정(토큰은 0600 파일)·올라갈 것·발행 API(/platform-publish/api), 발행 도구 실행
-resources/platform-publish/   Platform 발행 도구 사본(ogp_* — SOURCE.md) + 앱이 부르는 진입점 studio_publish.py
+resources/platform-publish/   Platform 발행 도구 사본(ogp_* — SOURCE.md) + 앱이 부르는 진입점 studio_publish.py + Platform 에서 받아오기 studio_pull.py
 patches/platform-publish/     발행 도구 사본에 얹는 변경 (0001 manifest studio 에 앱 버전, 0002 로그인 없이 토큰으로), scripts/fetch-platform-publish.sh 가 적용
 build/icon.png            앱 아이콘 (npm run icon 으로 생성)
 docs/                     스크린샷, e2e-result.json, measurements.json
