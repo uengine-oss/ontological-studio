@@ -417,6 +417,16 @@
   - 확인: PG 경로 vs 원천 실행 대조 47건(행동 10 + 측정 SQL 37) — 결과 같음 44, LIMIT 경계 동률 순서만 다름 1, PG 쪽만 실패 2(300초 초과 1·에이전트 SQL 의 PG 형 오류 1 — 원천은 2~3초에 성공), 열 이름 42/42 같음. 합계 PG 746.6초 → 원천 66.3초.
     자연어 11문항 총 795.1초 → 325.2초(MindsDB 545.8초). 측정 대화 `[측정-개선후] …` 12개가 br-1f80f9 목록에 남아 있음.
   - 남은 것: MindsDB 방언 SQL(`TIMESTAMPDIFF` 등) 3건은 변환 안 함(기존 경로). 여러 서버·여러 원천에 걸친 SQL 은 기존 경로.
+- **0.1.4 릴리스 (2026-12-07)**: 커넥터 13종 + 0.1.3 이후 main 의 기능(프로젝트·코드 앱 Agent·Platform 발행/되받기·자연어 질의 개선). 처음으로 **세 설치 파일을 모두 CI 로** 만들었다.
+  - Windows CI 가 frippery.org 403(러너 IP 차단, 캐시 만료 후 드러남, run 47272347966)으로 깨져 있었다 → busybox-w32 를 버전 고정(FRP-6354, sha256)하고
+    소스 저장소의 **`build-deps` 릴리스**(시험판, Latest 아님 — busybox exe + 그 버전 소스 tgz)에서 `gh release download` 로 받는다. `get()` 는 실패한 URL 을 표시하고 403/5xx 도 재시도.
+  - 커넥터를 Windows 에서 빌드하며 고친 것: `build-connectors.sh` 의 curl.exe·cargo 경로(`MSYS_NO_PATHCONV` 라 `/d/a/…` 가 그대로 감), MSVC bindgen 의 enum 이 i32 라
+    supabase-wrappers `ImportSchemaType` 판별값에 `as u32`(vendor 패치에 추가). macOS 는 og_connectors·databricks_fdw 에 `.cargo/config.toml`(`-undefined dynamic_lookup`).
+  - **macOS CI 새로 만듦** `.github/workflows/macos.yml`: macos-15(arm64)·macos-15-intel(x64)에서 `build-all.sh` → `npm run dist` → E2E. 캐시는 툴체인·다운로드만(타깃 폴더는 수 GB).
+    Intel DMG 는 0.1.1 이후 처음. main 푸시(md·docs·demo 제외)와 수동 실행으로 돈다. 한 번에 약 1시간 반(Intel), 50분(arm64).
+  - 두 워크플로 모두 E2E 뒤 `scripts/check-connectors-load.sh` 가 패키지의 PostgreSQL 로 커넥터마다 `CREATE EXTENSION`(Windows: postgres_fdw·og_connectors·databricks_fdw·oracle_fdw, macOS: + mysql_fdw·tds_fdw).
+  - 릴리스: main 929a96c 의 run 47778282351(Windows)·47778282408(macOS) 아티팩트 → `uengine-oss/ontological-studio-releases` v0.1.4(Latest), 웹사이트 Intel 버튼도 `releases/latest`.
+  - 넣지 않은 것: `patches/studio-backend/0018`(10억 건 5·8홉 SQL 변환 수정)·`0019`·`studio-frontend/0024` 는 그때 커밋되지 않은 다른 작업이라 0.1.4 에 없다.
 - **데이터 패브릭 커넥터 13종 (2026-12-04, 런타임 반영함)**: 사용자 요청 — 많이 쓰는 DB 커넥터를 기존 포함 10개 이상, Linux·macOS·Windows 모두.
   기존 5(PostgreSQL·MySQL/MariaDB·Oracle·SQL Server·Databricks) + 새 8(TimescaleDB·SQLite·MongoDB·InfluxDB·ClickHouse·Snowflake·BigQuery·Elasticsearch/OpenSearch). 전체 정리: `docs/fabric-connectors.ko.md`.
   - 새 확장 `og_connectors`(`fdw/og_connectors`, pgrx + 패치한 supabase-wrappers, **C 라이브러리 없이 Rust 만** → 세 OS 같은 코드): FDW 10개
@@ -498,7 +508,7 @@ open "dist/mac-arm64/Ontology Studio Lite.app"
 5. **탭 구조 이후 실측을 다시 해야 한다**(`npm run measure`). Studio 탭마다 렌더러 하나가 는다. 최소 사양 문구가 바뀔 수 있다.
 6. **포털은 다크 전용**이라 라이트 테마에서도 포털 탭/화면은 어둡다. 맞추려면 포털 CSS 에 라이트 판을 패치로 넣어야 한다.
 7. **운영 DB 가 없다.** 개발→운영 배포 기능은 꺼져 있다.
-8. **배포 준비**: 서명·공증(Apple Developer ID · Windows 코드 서명) 없음. DMG(맥)·NSIS(Windows, CI 아티팩트)는 있다. Windows 판 커넥터는 2026-12-04 에 빌드 스크립트를 넣었으나 CI 로 아직 확인하지 않았다.
+8. **배포 준비**: 서명·공증(Apple Developer ID · Windows 코드 서명) 없음. 설치 파일 세 개(arm64·Intel DMG, Windows NSIS)는 모두 CI 가 만든다(아래 「0.1.4 릴리스」).
 9. **크기 줄이기**: 대부분이 Electron 233 MB · Python 201 MB · kinetic 의존성 101 MB 다(앱 619 MB, zip 199 MB).
 10. **디자인 잔여**: 「품질 검수」 등 일부 화면 안쪽의 안내용 이모지는 그대로다(보드는 5차에서 테마를 따른다). 로고는 무채색(검정 박스 + 파낸 마크)이고 강조색은 포털의 청록이다. 트레이에 남겨 창 없이 백그라운드로 돌릴지(지금은 창을 닫으면 종료)도 정하지 않았다.
 11. **이 PC 정리(선택)**: `.cache` 2.3 GB, `node_modules` 564 MB, `dist` 650 MB, `runtime` 280 MB.
