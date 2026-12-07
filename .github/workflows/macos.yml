@@ -66,6 +66,8 @@ jobs:
           ls -la dist
       - name: E2E (packaged app)
         run: node scripts/e2e.js
+      - name: Connectors load (packaged PostgreSQL)
+        run: bash scripts/check-connectors-load.sh "dist/${{ matrix.arch == 'x64' && 'mac' || 'mac-arm64' }}/Ontological Studio.app/Contents/Resources/runtime/pg"
       - name: Logs on failure
         if: failure()
         run: tail -n 120 "$HOME/Library/Application Support/Ontological Studio/logs/"*.log || true

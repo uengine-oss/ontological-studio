@@ -62,6 +62,9 @@ jobs:
       - name: E2E (packaged app)
         shell: bash
         run: node scripts/e2e.js
+      - name: Connectors load (packaged PostgreSQL)
+        shell: bash
+        run: bash scripts/check-connectors-load.sh dist/win-unpacked/resources/runtime/pg
       - name: Logs on failure
         if: failure()
         shell: bash
