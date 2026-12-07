@@ -20,6 +20,9 @@ else
   source "$(dirname "$0")/env.sh"; PGC="$PG_PREFIX/bin/pg_config"
 fi
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1 ;; *) WIN= ;; esac
+# paths handed to Windows programs (curl.exe, cargo): C:/… form there — build-windows.sh sets MSYS_NO_PATHCONV,
+# so Git Bash no longer rewrites /d/a/… for them
+P() { if [ -n "$WIN" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 CRATES="og_connectors databricks_fdw"
 OUT="$CACHE/connectors"                     # staged: <crate>/<files as pgrx package lays them out>
 VENDOR="$ROOT/fdw/vendor/supabase-wrappers-0.2.4"
@@ -30,7 +33,7 @@ vendor() {
   local patch="$ROOT/fdw/vendor/supabase-wrappers-0.2.4.patch" crate="$CACHE/dl/supabase-wrappers-0.2.4.crate"
   local stamp; stamp=$(cksum < "$patch" | cut -d' ' -f1)
   [ -f "$VENDOR/.og-patch" ] && [ "$(cat "$VENDOR/.og-patch")" = "$stamp" ] && return
-  [ -s "$crate" ] || curl -sSfL --retry 3 -o "$crate" https://static.crates.io/crates/supabase-wrappers/supabase-wrappers-0.2.4.crate
+  [ -s "$crate" ] || curl -sSfL --retry 3 -o "$(P "$crate")" https://static.crates.io/crates/supabase-wrappers/supabase-wrappers-0.2.4.crate
   rm -rf "$VENDOR"; tar xzf "$crate" -C "$ROOT/fdw/vendor"
   ( cd "$VENDOR" && patch -p1 --forward --quiet < "$patch" ) || { echo "patch failed: $patch" >&2; exit 1; }
   echo "$stamp" > "$VENDOR/.og-patch"
@@ -46,8 +49,8 @@ stage() {
     # which keeps every unused function: twice the size. Its control and SQL files are kept; the module
     # comes from an ordinary build of the same crate (same exports, unused code dropped).
     local tgt="$CACHE/target-$c" m b=""
-    ( cd "$ROOT/fdw/$c" && export CARGO_TARGET_DIR="$tgt" && rm -rf "$OUT/$c" \
-        && cargo pgrx package --no-default-features --features pg16 --pg-config "$PGC" --out-dir "$OUT/$c" >/dev/null \
+    ( cd "$ROOT/fdw/$c" && export CARGO_TARGET_DIR="$(P "$tgt")" && rm -rf "$OUT/$c" \
+        && cargo pgrx package --no-default-features --features pg16 --pg-config "$PGC" --out-dir "$(P "$OUT/$c")" >/dev/null \
         && cargo build --lib --release --no-default-features --features pg16 --quiet )
     m=$(find "$OUT/$c" -type f \( -name "$c.so" -o -name "$c.dylib" -o -name "$c.dll" \) | head -1)
     for f in "$tgt/release/lib$c.so" "$tgt/release/lib$c.dylib" "$tgt/release/$c.dll"; do
