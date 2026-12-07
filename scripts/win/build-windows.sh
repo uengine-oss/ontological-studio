@@ -25,7 +25,13 @@ if [ -n "${VCToolsInstallDir:-}" ]; then export PATH="$(cygpath -u "$VCToolsInst
 command -v link | grep -qi msvc || { echo "MSVC link.exe is not first on PATH ($(command -v link))" >&2; exit 1; }
 step() { echo; echo "── $* ──"; }
 # curl may be Windows' own curl.exe, which needs a Windows path
-get() { [ -s "$DL/$2" ] || curl -sSfL --retry 3 -o "$(W "$DL/$2")" "$1"; }
+# names the URL when it fails (curl alone prints only "(22) … 403"); 403/5xx are retried too — CDNs in front
+# of EDB and Oracle sometimes refuse a runner's address for a while
+get() {
+  [ -s "$DL/$2" ] && return 0
+  if curl -sSfL --retry 4 --retry-all-errors --retry-delay 10 -o "$(W "$DL/$2.part")" "$1"; then mv -f "$DL/$2.part" "$DL/$2"; return 0; fi
+  rm -f "$DL/$2.part"; echo "::error::download failed: $1" >&2; return 1
+}
 
 step "PostgreSQL $PG_VERSION (EDB binaries)"
 if [ ! -x "$RT/pg/bin/postgres.exe" ]; then
@@ -56,8 +62,17 @@ step "Bolt gateway"
 cp "$SRC/ontological/bolt/target/release/ontological-bolt.exe" "$RT/bin/"
 
 step "bash for Studio's local sandbox (busybox-w32)"
-get "https://frippery.org/files/busybox/busybox64.exe" busybox64.exe
-cp "$DL/busybox64.exe" "$RT/bin/bash.exe"
+# A pinned build, from this repository's `build-deps` release first: frippery.org refuses GitHub runners
+# (403, 2026-12-04). Outside CI (no GITHUB_REPOSITORY / gh) it comes from frippery.org as before.
+BUSYBOX=busybox-w64-FRP-6354-g5f09fb446.exe
+BUSYBOX_SHA256=95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0
+if [ ! -s "$DL/$BUSYBOX" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && command -v gh >/dev/null; then
+  gh release download build-deps -R "$GITHUB_REPOSITORY" -p "$BUSYBOX" -D "$(W "$DL")" --clobber \
+    || echo "::warning::build-deps release: $BUSYBOX not downloaded, trying frippery.org"
+fi
+get "https://frippery.org/files/busybox/$BUSYBOX" "$BUSYBOX"
+[ "$(sha256sum "$DL/$BUSYBOX" | cut -d' ' -f1)" = "$BUSYBOX_SHA256" ] || { echo "::error::$BUSYBOX: sha256 mismatch" >&2; rm -f "$DL/$BUSYBOX"; exit 1; }
+cp "$DL/$BUSYBOX" "$RT/bin/bash.exe"
 "$RT/bin/bash.exe" -lc "printf 'sandbox bash ok\n'"
 
 step "Ontological portal"

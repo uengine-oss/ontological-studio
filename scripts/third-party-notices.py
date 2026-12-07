@@ -725,10 +725,10 @@ def notices_md():
       "LGPL source for the exact libintl and libiconv versions in the zip, with the written offer above extended to them.")
     a("- **busybox-w32** (`runtime/bin/bash.exe`, also copied next to `python.exe`) is **GPL-2.0-only**. It is a separate "
       "program — Studio's local sandbox runs `bash -lc` as a subprocess — so it does not affect the license of anything "
-      "else. Needed: ship the GPL-2.0 text; pin the version (the script downloads `busybox64.exe` from frippery.org without "
-      "a version); keep that version's source (`https://frippery.org/files/busybox/busybox-w32-<version>.tgz`) and ship "
-      "it next to the installer or cover it with the written offer — a link to upstream alone is not enough for "
-      "distribution under GPL-2.0 section 3.")
+      "else. The version is pinned (FRP-6354-g5f09fb446, checked by sha256); the binary and that version's source "
+      "(`busybox-w32-FRP-6354-g5f09fb446.tgz`) are kept on this repository's `build-deps` release, which CI downloads "
+      "from. Still needed: ship the GPL-2.0 text, and ship that source next to the installer or cover it with the written "
+      "offer — a link to upstream alone is not enough for distribution under GPL-2.0 section 3.")
     a("- **CPython** is python-build-standalone's Windows build (OpenSSL, SQLite, libffi, bzip2, xz, zlib, mpdecimal, "
       "expat, Tcl/Tk; no GPL parts). The Python packages are their Windows wheels; `psycopg-binary` for Windows bundles "
       "libpq and OpenSSL DLLs.")
