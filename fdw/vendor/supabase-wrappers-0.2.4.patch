@@ -237,3 +237,18 @@
              debug2!("GROUP BY not supported, skipping pushdown");
              return;
          }
+--- a/src/import_foreign_schema.rs
++++ b/src/import_foreign_schema.rs
+@@ -29,9 +29,9 @@
+ #[repr(u32)]
+ #[derive(Debug, Clone)]
+ pub enum ImportSchemaType {
+-    FdwImportSchemaAll = pgrx::pg_sys::ImportForeignSchemaType::FDW_IMPORT_SCHEMA_ALL,
+-    FdwImportSchemaLimitTo = pgrx::pg_sys::ImportForeignSchemaType::FDW_IMPORT_SCHEMA_LIMIT_TO,
+-    FdwImportSchemaExcept = pgrx::pg_sys::ImportForeignSchemaType::FDW_IMPORT_SCHEMA_EXCEPT,
++    FdwImportSchemaAll = pgrx::pg_sys::ImportForeignSchemaType::FDW_IMPORT_SCHEMA_ALL as u32,
++    FdwImportSchemaLimitTo = pgrx::pg_sys::ImportForeignSchemaType::FDW_IMPORT_SCHEMA_LIMIT_TO as u32,
++    FdwImportSchemaExcept = pgrx::pg_sys::ImportForeignSchemaType::FDW_IMPORT_SCHEMA_EXCEPT as u32,
+ }
+ 
+ #[derive(Debug, Clone)]
