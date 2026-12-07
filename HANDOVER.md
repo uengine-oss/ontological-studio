@@ -417,6 +417,23 @@
   - 확인: PG 경로 vs 원천 실행 대조 47건(행동 10 + 측정 SQL 37) — 결과 같음 44, LIMIT 경계 동률 순서만 다름 1, PG 쪽만 실패 2(300초 초과 1·에이전트 SQL 의 PG 형 오류 1 — 원천은 2~3초에 성공), 열 이름 42/42 같음. 합계 PG 746.6초 → 원천 66.3초.
     자연어 11문항 총 795.1초 → 325.2초(MindsDB 545.8초). 측정 대화 `[측정-개선후] …` 12개가 br-1f80f9 목록에 남아 있음.
   - 남은 것: MindsDB 방언 SQL(`TIMESTAMPDIFF` 등) 3건은 변환 안 함(기존 경로). 여러 서버·여러 원천에 걸친 SQL 은 기존 경로.
+- **데이터 패브릭 커넥터 13종 (2026-12-04, 런타임 반영함)**: 사용자 요청 — 많이 쓰는 DB 커넥터를 기존 포함 10개 이상, Linux·macOS·Windows 모두.
+  기존 5(PostgreSQL·MySQL/MariaDB·Oracle·SQL Server·Databricks) + 새 8(TimescaleDB·SQLite·MongoDB·InfluxDB·ClickHouse·Snowflake·BigQuery·Elasticsearch/OpenSearch). 전체 정리: `docs/fabric-connectors.ko.md`.
+  - 새 확장 `og_connectors`(`fdw/og_connectors`, pgrx + 패치한 supabase-wrappers, **C 라이브러리 없이 Rust 만** → 세 OS 같은 코드): FDW 10개
+    (sqlite·mongodb·influxdb·clickhouse·snowflake·bigquery·elastic + `og_mysql_fdw`·`og_sqlserver_fdw`). TimescaleDB 는 postgres_fdw 별칭.
+  - 엔진(`patches/ontological/0011`): 새 엔진 분기, `mysql`·`sqlserver` 는 C 커넥터(mysql_fdw·tds_fdw)가 없을 때만 og_* 로 → Windows 도 같은 `ENGINE =`.
+    브리지 `fabric-bridge.js` ENGINES 14개, `runtime.js` 설치된 확장으로 엔진 목록, 데이터소스 탭 연결 폼(엔진 묶음·비밀 키 입력란·TLS 선택).
+  - vendor supabase-wrappers 에 `group_by_pushable` 추가(패치 재생성). 대소문자 무시 콜레이션 원천은 결과가 PostgreSQL 과 같도록 넘김을 제한(문제 정리 10번).
+  - 빌드: `scripts/build-connectors.sh`(모든 OS, `build-all.sh`·`win/build-windows.sh` 가 부름). Linux C 커넥터는 `build-fdw-linux.sh` 가 이제 oracle_fdw(+Instant Client 23
+    Basic Light 144 MB·libaio)·tds_fdw(+FreeTDS, DATETIME 형식 파일)까지. Windows 는 oracle_fdw 공식 배포 DLL + Instant Client, MySQL·SQL Server 는 og_*.
+  - 함께 고친 C 커넥터 결함: mysql_fdw 가 `INT/BIGINT UNSIGNED` 를 좁은 형으로, `SET` 열이 있는 테이블은 아예 건너뜀(`patches/mysql_fdw/0002`),
+    `YEAR`·`TINYBLOB` 은 `type does not exist`(엔진 임시 도메인), Linux tds_fdw 의 DATETIME 문자열 형식(FreeTDS locales.conf).
+  - 사용자 결정(2026-12-04): **모든 OS 에서 Rust 커넥터** — 엔진이 MySQL·SQL Server 에 og_mysql_fdw·og_sqlserver_fdw 를 늘 씀(MindsDB 엔드포인트만 mysql_fdw 우선).
+    그 대신 잃던 조인 넘김을 og_connectors 에 이식(`fdw/og_connectors/src/pushdown.rs`, databricks_fdw 것을 방언별 일반화, 끄기 `og_connectors.pushdown`).
+    넘김 켬/끔 결과 대조 24건 모두 같음. 실측은 DEVELOPMENT.ko.md 「og_connectors」. C 커넥터(mysql_fdw·tds_fdw)는 기존 데이터소스용으로 계속 빌드·탑재.
+  - 시험: `bash scripts/test-connectors.sh`(컨테이너 `lite-conn-*`, 임시 PG :27499). Snowflake·BigQuery 는 **실계정 미검증**(모의 서버·에뮬레이터) — 사용자가 계정을 나중에 줌.
+    **Windows·macOS 빌드는 이 PC 에서 돌려 보지 않았다**(Windows 는 CI, `fdw/` 가 git 에 들어가야 함).
+  - 반영: `runtime/pg` 의 ontological.so(이전 `.cache/backup-connectors-20261204/`), og_connectors.so(19.3 MB), databricks_fdw.so(같은 소스 재빌드, 5.3→4.2 MB — `cargo pgrx package` 의 --no-gc-sections 모듈 대신 일반 빌드 모듈을 씀), oracle_fdw·tds_fdw·lib/oracle·share/freetds. 커밋 안 함.
 - **채팅에 응답·도구 소요시간 표시 (2026-12-02)**: 답마다 「응답 소요 N초」(질문 보낸 때 → 답 끝), 도구 카드마다 실행 소요시간
   (실행 중이면 경과 시간). 토큰 사용량 줄에 함께 나온다(토큰이 없는 에이전트도 시간은 나옴). 메시지에 `startedAt`·`elapsedMs`,
   도구 단계에 `startedAt`·`endedAt` 로 저장돼 새로 고쳐도 남는다. 시각은 서버가 SSE 이벤트마다 넣는 `at`(ms)으로 잰다 — 버퍼를 다시
@@ -481,7 +498,7 @@ open "dist/mac-arm64/Ontology Studio Lite.app"
 5. **탭 구조 이후 실측을 다시 해야 한다**(`npm run measure`). Studio 탭마다 렌더러 하나가 는다. 최소 사양 문구가 바뀔 수 있다.
 6. **포털은 다크 전용**이라 라이트 테마에서도 포털 탭/화면은 어둡다. 맞추려면 포털 CSS 에 라이트 판을 패치로 넣어야 한다.
 7. **운영 DB 가 없다.** 개발→운영 배포 기능은 꺼져 있다.
-8. **배포 준비**: 서명·공증(Apple Developer ID · Windows 코드 서명) 없음. DMG(맥)·NSIS(Windows, CI 아티팩트)는 있다. Windows 판에는 MySQL·Oracle·SQL Server 커넥터가 아직 없다. Linux 판 없음.
+8. **배포 준비**: 서명·공증(Apple Developer ID · Windows 코드 서명) 없음. DMG(맥)·NSIS(Windows, CI 아티팩트)는 있다. Windows 판 커넥터는 2026-12-04 에 빌드 스크립트를 넣었으나 CI 로 아직 확인하지 않았다.
 9. **크기 줄이기**: 대부분이 Electron 233 MB · Python 201 MB · kinetic 의존성 101 MB 다(앱 619 MB, zip 199 MB).
 10. **디자인 잔여**: 「품질 검수」 등 일부 화면 안쪽의 안내용 이모지는 그대로다(보드는 5차에서 테마를 따른다). 로고는 무채색(검정 박스 + 파낸 마크)이고 강조색은 포털의 청록이다. 트레이에 남겨 창 없이 백그라운드로 돌릴지(지금은 창을 닫으면 종료)도 정하지 않았다.
 11. **이 PC 정리(선택)**: `.cache` 2.3 GB, `node_modules` 564 MB, `dist` 650 MB, `runtime` 280 MB.

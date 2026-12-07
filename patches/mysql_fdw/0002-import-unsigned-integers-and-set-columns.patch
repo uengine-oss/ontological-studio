@@ -1,0 +1,54 @@
+mysql_fdw: IMPORT FOREIGN SCHEMA — unsigned integers wide enough, SET columns as text
+
+- information_schema.COLUMNS.DATA_TYPE never says "unsigned" (that is in COLUMN_TYPE), so the
+  "int unsigned" → bigint and "bigint unsigned" → numeric(20) cases never matched: INT UNSIGNED
+  came in as int and BIGINT UNSIGNED as bigint, and values past their range failed to read.
+  tinyint/mediumint unsigned already fit what their signed cases give (smallint, integer).
+- A table with a SET column was left out of the import altogether ("skipping import for relation",
+  "MySQL SET columns are not supported"). The column is now text, as MySQL prints it ('a,c').
+
+Seen 2026-12-04 with MySQL 8.4 and MariaDB 11.4 (scripts/test-connectors.sh).
+Applies to mysql_fdw REL-2_9_3 after 0001 (scripts/build-fdw.sh, scripts/build-fdw-linux.sh).
+
+--- a/mysql_fdw.c
++++ b/mysql_fdw.c
+@@ -2252,11 +2252,9 @@
+ 					 "    WHEN c.DATA_TYPE = 'enum' THEN LOWER(CONCAT(t.TABLE_NAME, '_', c.COLUMN_NAME, '_t'))"
+ 					 "    WHEN c.DATA_TYPE = 'tinyint' THEN 'smallint'"
+ 					 "    WHEN c.DATA_TYPE = 'mediumint' THEN 'integer'"
+-					 "    WHEN c.DATA_TYPE = 'tinyint unsigned' THEN 'smallint'"
+-					 "    WHEN c.DATA_TYPE = 'smallint unsigned' THEN 'integer'"
+-					 "    WHEN c.DATA_TYPE = 'mediumint unsigned' THEN 'integer'"
+-					 "    WHEN c.DATA_TYPE = 'int unsigned' THEN 'bigint'"
+-					 "    WHEN c.DATA_TYPE = 'bigint unsigned' THEN 'numeric(20)'"
++					 "    WHEN c.DATA_TYPE = 'smallint' AND c.COLUMN_TYPE LIKE '%%unsigned%%' THEN 'integer'"
++					 "    WHEN c.DATA_TYPE = 'int' AND c.COLUMN_TYPE LIKE '%%unsigned%%' THEN 'bigint'"
++					 "    WHEN c.DATA_TYPE = 'bigint' AND c.COLUMN_TYPE LIKE '%%unsigned%%' THEN 'numeric(20)'"
+ 					 "    WHEN c.DATA_TYPE = 'double' THEN 'double precision'"
+ 					 "    WHEN c.DATA_TYPE = 'float' THEN 'real'"
+ 					 "    WHEN c.DATA_TYPE = 'datetime' THEN 'timestamp'"
+@@ -2382,19 +2380,12 @@
+ 			}
+ 
+ 			/*
+-			 * PostgreSQL does not have an equivalent data type to map with
+-			 * SET, so skip the table definitions for the ones having SET type
+-			 * column.
++			 * PostgreSQL has no SET type: read the column as text, the way
++			 * MySQL itself prints it ('a,c'), instead of leaving the whole
++			 * table out.
+ 			 */
+-			if (strncmp(typedfn, "set", 3) == 0)
+-			{
+-				ereport(WARNING,
+-						(errmsg("skipping import for relation \"%s\"", quote_identifier(tablename)),
+-						 errdetail("MySQL SET columns are not supported.")));
+-
+-				has_set = true;
+-				continue;
+-			}
++			if (strncmp(typedfn, "set(", 4) == 0)
++				typename = "text";
+ 
+ 			if (first_item)
+ 				first_item = false;

@@ -1,6 +1,6 @@
 --- a/src/interface.rs
 +++ b/src/interface.rs
-@@ -1078,6 +1078,13 @@
+@@ -1078,6 +1078,25 @@
          false
      }
  
@@ -8,6 +8,18 @@
 +    /// An aggregate goes to the source only when every restriction of the table was
 +    /// extracted and every one of them can: one left out would be counted over.
 +    fn qual_pushable(_qual: &Qual) -> bool {
++        true
++    }
++
++    /// Whether one aggregate of the query can be computed at the source with the same answer.
++    /// `MIN`/`MAX` of a text column, for one, follow the source's collation, not PostgreSQL's.
++    fn aggregate_pushable(_aggregate: &Aggregate) -> bool {
++        true
++    }
++
++    /// Whether grouping by these columns at the source makes PostgreSQL's groups. Text grouped
++    /// under a case-insensitive collation, for one, merges groups PostgreSQL keeps apart.
++    fn group_by_pushable(_columns: &[Column]) -> bool {
 +        true
 +    }
 +
@@ -185,7 +197,16 @@
          // Check if FDW supports any aggregates
          let supported = W::supported_aggregates();
          if supported.is_empty() {
-@@ -332,6 +355,27 @@
+@@ -314,7 +337,7 @@
+ 
+         // Check if all aggregates are supported
+         for agg in &aggregates {
+-            if !supported.contains(&agg.kind) {
++            if !supported.contains(&agg.kind) || !W::aggregate_pushable(agg) {
+                 debug2!("Aggregate {:?} not supported, skipping pushdown", agg.kind);
+                 return;
+             }
+@@ -332,8 +355,29 @@
              );
          }
  
@@ -211,5 +232,8 @@
 +        }
 +
          // Check if GROUP BY is supported (if present)
-         if !group_by.is_empty() && !W::supports_group_by() {
+-        if !group_by.is_empty() && !W::supports_group_by() {
++        if !group_by.is_empty() && (!W::supports_group_by() || !W::group_by_pushable(&group_by)) {
              debug2!("GROUP BY not supported, skipping pushdown");
+             return;
+         }

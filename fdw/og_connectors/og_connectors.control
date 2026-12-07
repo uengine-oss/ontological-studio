@@ -1,0 +1,5 @@
+comment = 'Ontological Studio connectors: SQLite, MongoDB, InfluxDB, ClickHouse, Snowflake, BigQuery, Elasticsearch/OpenSearch'
+default_version = '@CARGO_VERSION@'
+module_pathname = '$libdir/og_connectors'
+relocatable = false
+superuser = true

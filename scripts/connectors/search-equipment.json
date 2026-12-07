@@ -1,0 +1,1 @@
+{"mappings":{"properties":{"id":{"type":"long"},"name":{"type":"keyword"},"site":{"type":"keyword"},"installed":{"type":"date"},"capacity":{"type":"double"},"active":{"type":"boolean"},"memo":{"type":"text"},"host":{"properties":{"name":{"type":"keyword"},"ip":{"type":"ip"}}},"@timestamp":{"type":"date"}}}}

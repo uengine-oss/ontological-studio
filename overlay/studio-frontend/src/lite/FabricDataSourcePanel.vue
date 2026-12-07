@@ -374,29 +374,44 @@
           </label>
           <label>엔진
             <select v-model="connect.form.engine" @change="engineChanged">
-              <option v-for="(e, k) in ENGINE_FORM" :key="k" :value="k" :disabled="!availableEngines.includes(k)">{{ e.label }}{{ availableEngines.includes(k) ? '' : ' — 이 설치에 없음' }}</option>
+              <optgroup v-for="g in ENGINE_GROUPS" :key="g.label" :label="g.label">
+                <option v-for="k in g.engines" :key="k" :value="k" :disabled="!availableEngines.includes(k)">{{ ENGINE_FORM[k].label }}{{ availableEngines.includes(k) ? '' : ' — 이 설치에 없음' }}</option>
+              </optgroup>
             </select>
           </label>
-          <label v-if="engineForm.schema !== null">스키마 <span class="fds-hint">{{ engineForm.schemaHint }}</span>
-            <input v-model="connect.form.schema" class="fds-mono" :placeholder="engineForm.schema" spellcheck="false" />
+          <label v-if="engineForm.schema !== null">{{ engineForm.schemaLabel || '스키마' }} <span class="fds-hint">{{ engineForm.schemaHint }}</span>
+            <input v-model="connect.form[engineForm.schemaKey || 'schema']" class="fds-mono" :placeholder="engineForm.schema" spellcheck="false" />
           </label>
           <label v-else></label>
-          <label>호스트
-            <input v-model="connect.form.host" class="fds-mono" spellcheck="false" />
-          </label>
-          <label>포트
-            <input v-model.number="connect.form.port" class="fds-mono" type="number" min="1" max="65535" />
-          </label>
-          <label class="span2">{{ engineForm.dbLabel }}
+          <template v-if="engineForm.port !== null">
+            <label>호스트 <span v-if="engineForm.hostHint" class="fds-hint">{{ engineForm.hostHint }}</span>
+              <input v-model="connect.form.host" class="fds-mono" spellcheck="false" />
+            </label>
+            <label>포트
+              <input v-model.number="connect.form.port" class="fds-mono" type="number" min="1" max="65535" />
+            </label>
+          </template>
+          <label v-if="engineForm.db" class="span2">{{ engineForm.dbLabel }} <span v-if="engineForm.dbNote" class="fds-hint">{{ engineForm.dbNote }}</span>
             <input v-model="connect.form[engineForm.db]" class="fds-mono" :placeholder="engineForm.dbHint" spellcheck="false" />
           </label>
-          <label>사용자 <span v-if="engineForm.userHint" class="fds-hint">{{ engineForm.userHint }}</span>
+          <label v-for="x in engineForm.extras || []" :key="x.key" :class="{ span2: x.wide }">{{ x.label }} <span v-if="x.hint" class="fds-hint">{{ x.hint }}</span>
+            <input v-model="connect.form[x.key]" class="fds-mono" :placeholder="x.placeholder || ''" spellcheck="false" />
+          </label>
+          <label v-if="!engineForm.noUser">사용자 <span v-if="engineForm.userHint" class="fds-hint">{{ engineForm.userHint }}</span>
             <input v-model="connect.form.user" class="fds-mono" spellcheck="false" autocomplete="off" />
           </label>
-          <label>{{ engineForm.passwordLabel || '비밀번호' }}
+          <label v-if="!engineForm.noPassword && !engineForm.secretArea">{{ engineForm.passwordLabel || '비밀번호' }}
             <input v-model="connect.form.password" class="fds-mono" type="password" autocomplete="new-password" />
           </label>
-          <label v-if="connect.form.engine !== 'databricks'" class="span2">원천 시간대 <span class="fds-hint">시간대 없는 날짜시각(MySQL DATETIME 등)을 이 시간대로 읽습니다. 비우면 UTC</span>
+          <label v-if="engineForm.secretArea" class="span2">{{ engineForm.passwordLabel }} <span class="fds-hint">{{ engineForm.secretHint }}</span>
+            <textarea v-model="connect.form.password" class="fds-mono fds-secret" rows="4" spellcheck="false" autocomplete="off"></textarea>
+          </label>
+          <div v-if="engineForm.flags" class="span2 fds-checks">
+            <label v-for="x in engineForm.flags" :key="x.key" class="fds-check">
+              <input v-model="connect.form[x.key]" type="checkbox" /> {{ x.label }} <span v-if="x.hint" class="fds-hint">{{ x.hint }}</span>
+            </label>
+          </div>
+          <label v-if="engineForm.tz" class="span2">원천 시간대 <span class="fds-hint">시간대 없는 날짜시각(MySQL DATETIME 등)을 이 시간대로 읽습니다. 비우면 UTC</span>
             <input v-model="connect.form.timezone" class="fds-mono" placeholder="Asia/Seoul" spellcheck="false" />
           </label>
         </div>
@@ -823,39 +838,79 @@ const dropDatasource = () => run('DELETE', `/datasources/${encodeURIComponent(se
 })
 
 // ── connect ──
-// Engines this package has connectors for (scripts/build-fdw.sh) — the bridge checks the same.
+// Engines this package has connectors for (scripts/build-fdw.sh, fdw/og_connectors) — the bridge
+// checks the same and is the one that knows which parameters each engine takes (fabric-bridge.js).
+// port null: no host and port (a file, a cloud account). schema null: no schema field.
+// required: what the form needs before it asks the bridge for the statement.
+const TLS = { key: 'ssl', label: 'TLS(HTTPS) 사용', hint: '비우면 포트로 판단' }
+const NO_VERIFY = { key: 'tls_verify_off', label: '인증서 검증 안 함', hint: '자체 서명 인증서' }
 const ENGINE_FORM = {
-  postgres: { label: 'PostgreSQL', fdw: 'postgres_fdw', port: 5432, schema: 'public', schemaHint: '', db: 'database', dbLabel: '데이터베이스', dbHint: '' },
-  mysql: { label: 'MySQL · MariaDB', fdw: 'mysql_fdw', port: 3306, schema: null, db: 'database', dbLabel: '데이터베이스 (MySQL 에서는 이것이 스키마)', dbHint: '' },
-  oracle: { label: 'Oracle', fdw: 'oracle_fdw', port: 1521, schema: '', schemaHint: '소유자, 보통 대문자 (예: HR)', db: 'service', dbLabel: '서비스 이름', dbHint: 'FREEPDB1 · ORCLPDB1 …' },
-  sqlserver: { label: 'SQL Server · Azure SQL', fdw: 'tds_fdw', port: 1433, schema: 'dbo', schemaHint: '', db: 'database', dbLabel: '데이터베이스', dbHint: '' },
-  databricks: { label: 'Databricks SQL Warehouse', fdw: 'databricks_fdw', port: 443, schema: '', schemaHint: '카탈로그.스키마 (예: telecom_kr_100m.src_gis)', db: 'warehouse_id', dbLabel: 'SQL Warehouse ID', dbHint: 'HTTP path 끝부분 — /sql/1.0/warehouses/<ID>', user: 'token', userHint: '토큰 인증은 token', passwordLabel: '개인 액세스 토큰 (dapi…)' },
+  postgres: { label: 'PostgreSQL', fdw: 'postgres_fdw', port: 5432, schema: 'public', schemaHint: '', db: 'database', dbLabel: '데이터베이스', dbHint: '', tz: true, required: ['host', 'database', 'user'] },
+  timescaledb: { label: 'TimescaleDB', fdw: 'postgres_fdw', port: 5432, schema: 'public', schemaHint: '하이퍼테이블·연속 집계도 테이블로 들여옵니다', db: 'database', dbLabel: '데이터베이스', dbHint: '', tz: true, required: ['host', 'database', 'user'] },
+  mysql: { label: 'MySQL · MariaDB', fdw: 'mysql_fdw', port: 3306, schema: null, db: 'database', dbLabel: '데이터베이스 (MySQL 에서는 이것이 스키마)', dbHint: '', tz: true, required: ['host', 'database', 'user'] },
+  oracle: { label: 'Oracle', fdw: 'oracle_fdw', port: 1521, schema: '', schemaHint: '소유자, 보통 대문자 (예: HR)', db: 'service', dbLabel: '서비스 이름', dbHint: 'FREEPDB1 · ORCLPDB1 …', tz: true, required: ['host', 'service', 'schema', 'user'] },
+  sqlserver: { label: 'SQL Server · Azure SQL', fdw: 'tds_fdw', port: 1433, schema: 'dbo', schemaHint: '', db: 'database', dbLabel: '데이터베이스', dbHint: '', tz: true, required: ['host', 'database', 'user'] },
+  databricks: { label: 'Databricks SQL Warehouse', fdw: 'databricks_fdw', port: 443, schema: '', schemaHint: '카탈로그.스키마 (예: telecom_kr_100m.src_gis)', db: 'warehouse_id', dbLabel: 'SQL Warehouse ID', dbHint: 'HTTP path 끝부분 — /sql/1.0/warehouses/<ID>', user: 'token', userHint: '토큰 인증은 token', passwordLabel: '개인 액세스 토큰 (dapi…)', required: ['host', 'warehouse_id', 'schema', 'user'] },
+  snowflake: { label: 'Snowflake', fdw: 'og_snowflake_fdw', port: null, schema: 'PUBLIC', schemaHint: '데이터베이스의 스키마', db: 'database', dbLabel: '데이터베이스', dbHint: 'ANALYTICS',
+    extras: [{ key: 'account', label: '계정 식별자', hint: '조직-계정 (URL 의 앞부분)', placeholder: 'myorg-acct1' }, { key: 'warehouse', label: '웨어하우스', placeholder: 'COMPUTE_WH' }, { key: 'role', label: '역할', hint: '비우면 사용자 기본 역할', placeholder: 'ANALYST' }],
+    passwordLabel: '프로그래밍 방식 액세스 토큰 또는 개인 키', secretArea: true, secretHint: '토큰 문자열, 또는 키 페어 인증의 PKCS#8 PEM(-----BEGIN PRIVATE KEY-----)', tz: true, required: ['account', 'database', 'schema', 'user', 'password'] },
+  bigquery: { label: 'Google BigQuery', fdw: 'og_bigquery_fdw', port: null, schema: '', schemaKey: 'dataset', schemaLabel: '데이터세트', schemaHint: '프로젝트의 데이터세트', db: 'project', dbLabel: '프로젝트 ID', dbHint: 'my-gcp-project',
+    extras: [{ key: 'location', label: '위치', hint: '비우면 데이터세트 위치', placeholder: 'asia-northeast3' }, { key: 'billing_project', label: '과금 프로젝트', hint: '비우면 위 프로젝트', placeholder: '' }],
+    noUser: true, passwordLabel: '서비스 계정 키 (JSON) 또는 액세스 토큰', secretArea: true, secretHint: 'BigQuery 데이터 뷰어·작업 사용자 권한이 있는 서비스 계정의 키 파일 내용', tz: true, required: ['project', 'dataset', 'password'] },
+  clickhouse: { label: 'ClickHouse', fdw: 'og_clickhouse_fdw', port: 8123, schema: null, db: 'database', dbLabel: '데이터베이스', dbHint: 'default', dbNote: 'HTTP 인터페이스 (8123, TLS 8443)', flags: [TLS, NO_VERIFY], required: ['host', 'database'] },
+  influxdb: { label: 'InfluxDB', fdw: 'og_influxdb_fdw', port: 8086, schema: null, db: 'database', dbLabel: '데이터베이스 (v2 는 DBRP 로 연결된 버킷)', dbHint: 'telemetry', userHint: 'v2 토큰 인증은 token', passwordLabel: '비밀번호 또는 API 토큰', flags: [TLS, NO_VERIFY], required: ['host', 'database'] },
+  mongodb: { label: 'MongoDB', fdw: 'og_mongodb_fdw', port: 27017, schema: null, db: 'database', dbLabel: '데이터베이스', dbHint: '', hostHint: 'mongodb+srv:// 연결 문자열도 가능',
+    extras: [{ key: 'auth_source', label: '인증 데이터베이스', hint: '비우면 admin', placeholder: 'admin' }], flags: [{ key: 'tls', label: 'TLS 사용' }], required: ['host', 'database'] },
+  elasticsearch: { label: 'Elasticsearch', fdw: 'og_elastic_fdw', port: 9200, schema: '*', schemaKey: 'index', schemaLabel: '인덱스', schemaHint: '패턴 가능 (예: logs-*)', db: null, flags: [TLS, NO_VERIFY], required: ['host'] },
+  opensearch: { label: 'OpenSearch', fdw: 'og_opensearch_fdw', port: 9200, schema: '*', schemaKey: 'index', schemaLabel: '인덱스', schemaHint: '패턴 가능 (예: logs-*), SQL 플러그인 필요', db: null, flags: [TLS, NO_VERIFY], required: ['host'] },
+  sqlite: { label: 'SQLite', fdw: 'og_sqlite_fdw', port: null, schema: null, db: 'database', dbLabel: '파일 경로', dbHint: '/data/plant.db · C:\\data\\plant.db', dbNote: '데이터 패브릭이 실행되는 컴퓨터의 경로, 읽기 전용으로 엽니다', noUser: true, noPassword: true, tz: true, required: ['database'] },
 }
-const ENGINE_KEY = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', mindsdb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver', databricks: 'databricks' }
+const ENGINE_GROUPS = [
+  { label: '관계형 데이터베이스', engines: ['postgres', 'mysql', 'oracle', 'sqlserver', 'sqlite'] },
+  { label: '클라우드 데이터 웨어하우스', engines: ['databricks', 'snowflake', 'bigquery'] },
+  { label: '분석·시계열', engines: ['clickhouse', 'timescaledb', 'influxdb'] },
+  { label: '문서·검색', engines: ['mongodb', 'elasticsearch', 'opensearch'] },
+]
+const ENGINE_KEY = {
+  postgres: 'postgres', postgresql: 'postgres', timescaledb: 'timescaledb', timescale: 'timescaledb', mysql: 'mysql', mariadb: 'mysql', mindsdb: 'mysql',
+  oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver', databricks: 'databricks', sqlite: 'sqlite', mongodb: 'mongodb', mongo: 'mongodb',
+  influxdb: 'influxdb', influx: 'influxdb', clickhouse: 'clickhouse', snowflake: 'snowflake', bigquery: 'bigquery',
+  elasticsearch: 'elasticsearch', elastic: 'elasticsearch', opensearch: 'opensearch',
+}
 const fdwOf = (ds) => (ENGINE_FORM[ENGINE_KEY[String(ds?.engine || '').toLowerCase()]] || ENGINE_FORM.postgres).fdw
 const connect = reactive({ open: false, error: '', form: {} })
-// which connectors this installation carries (a Windows build may have fewer)
+// which connectors this installation carries (a build may have fewer)
 const availableEngines = ref(Object.keys(ENGINE_FORM))
 fetch('/fabric-bridge/fabric/engines').then((r) => r.json()).then((j) => { if (Array.isArray(j.engines)) availableEngines.value = j.engines }).catch(() => {})
 const engineForm = computed(() => ENGINE_FORM[connect.form.engine] || ENGINE_FORM.postgres)
+const EMPTY_FORM = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', warehouse_id: '', schema: 'public', user: '', password: '', timezone: '',
+  account: '', warehouse: '', role: '', project: '', dataset: '', location: '', billing_project: '', index: '', auth_source: '', ssl: false, tls_verify_off: false, tls: false }
 function openConnect() {
   connect.error = ''
-  connect.form = { name: '', engine: 'postgres', host: '127.0.0.1', port: 5432, database: '', service: '', warehouse_id: '', schema: 'public', user: '', password: '', timezone: '' }
+  connect.form = { ...EMPTY_FORM }
   connect.open = true
 }
 function engineChanged() {
   const e = engineForm.value
-  connect.form.port = e.port
-  connect.form.schema = e.schema || ''
-  if (e.user) connect.form.user = e.user
+  if (e.port !== null) connect.form.port = e.port
+  connect.form[e.schemaKey || 'schema'] = e.schema || ''
+  connect.form.user = e.user || ''
 }
 const connectBody = computed(() => {
   const f = connect.form, e = engineForm.value
-  if (!connect.open || !f.name || !f.host || !f[e.db] || !f.user) return null
-  if ((f.engine === 'oracle' || f.engine === 'databricks') && !f.schema) return null
-  const body = { ...f, name: f.name.trim() }
+  if (!connect.open || !f.name) return null
+  if (e.required.some((k) => !String(f[k] ?? '').trim())) return null
+  const body = { name: f.name.trim(), engine: f.engine }
+  const keys = ['database', 'service', 'warehouse_id', 'schema', 'user', 'password', 'timezone', 'account', 'warehouse', 'role', 'project', 'dataset', 'location', 'billing_project', 'index', 'auth_source']
+  if (e.port !== null) Object.assign(body, { host: f.host, port: f.port })
+  for (const k of keys) if (String(f[k] ?? '').trim()) body[k] = k === 'password' ? f[k] : String(f[k]).trim()
   if (e.schema === null) delete body.schema
-  if (!String(f.timezone || '').trim()) delete body.timezone
+  if (e.noUser) delete body.user
+  // switches: TLS only when ticked (unticked leaves it to the port); verification only when turned off
+  for (const x of e.flags || []) {
+    if (x.key === 'tls_verify_off') { if (f.tls_verify_off) body.tls_verify = false }
+    else if (f[x.key]) body[x.key] = true
+  }
   return body
 })
 const connectStatement = useDryRun(connectBody, '/datasources')
@@ -1108,6 +1163,13 @@ table.fds-grid, table.fds-rows { width: 100%; border-collapse: collapse; }
   height: 32px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12.5px; outline: none;
 }
 .fds-form-grid input:focus, .fds-form-grid select:focus { border-color: var(--accent); }
+.fds-form-grid textarea.fds-secret {
+  padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 11.5px; outline: none; resize: vertical; -webkit-text-security: disc;
+}
+.fds-form-grid textarea.fds-secret:focus { border-color: var(--accent); }
+.fds-checks { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.fds-form-grid .fds-check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); cursor: pointer; }
+.fds-form-grid .fds-check input { height: auto; }
 .fds-modal .fds-stmt { margin: 14px 18px; }
 .fds-modal > footer { display: flex; align-items: center; gap: 8px; padding: 0 18px 16px; }
 </style>

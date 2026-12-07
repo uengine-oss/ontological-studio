@@ -11,11 +11,12 @@ if [ "$(uname -s)" = Darwin ]; then
   bash "$D/build-fdw.sh"     # mysql_fdw · oracle_fdw · tds_fdw + client libraries (runs fix-dylibs again)
 else
   # Linux (server mode): the runtime stays where it was built, so the prefix paths baked into
-  # the binaries stay valid — nothing to relocate. postgres_fdw comes with PostgreSQL;
-  # MySQL/MariaDB gets mysql_fdw. Oracle and SQL Server are not built here yet (the datasource
-  # form greys out engines it does not have).
-  bash "$D/build-fdw-linux.sh"
+  # the binaries stay valid — nothing to relocate. postgres_fdw comes with PostgreSQL.
+  bash "$D/build-fdw-linux.sh"   # mysql_fdw · oracle_fdw · tds_fdw + client libraries
 fi
+# Rust connectors, the same on every OS: og_connectors (SQLite, MongoDB, InfluxDB, ClickHouse, Snowflake,
+# BigQuery, Elasticsearch/OpenSearch) and databricks_fdw
+bash "$D/build-connectors.sh"
 bash "$D/build-studio.sh"
 bash "$D/build-kinetic.sh"
 python3 "$D/third-party-notices.py"   # legal/third-party/ + THIRD_PARTY_NOTICES.md from what was just built

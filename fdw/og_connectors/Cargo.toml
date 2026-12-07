@@ -1,0 +1,47 @@
+[package]
+name = "og_connectors"
+version = "0.1.0"
+edition = "2021"
+description = "PostgreSQL foreign data wrappers for the Ontological data fabric: SQLite, MongoDB, InfluxDB, ClickHouse, Snowflake, BigQuery, Elasticsearch/OpenSearch"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["pg16"]
+pg16 = ["pgrx/pg16", "supabase-wrappers/pg16"]
+pg_test = []
+
+[dependencies]
+pgrx = "=0.19.2"
+supabase-wrappers = { version = "=0.2.4", default-features = false }
+serde_json = "1"
+# pure-Rust TLS (rustls + webpki roots): the same build on Linux, macOS and Windows, no OpenSSL
+ureq = { version = "2", default-features = false, features = ["json", "tls", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+base64 = "0.22"
+# SQLite compiled in (no system library)
+rusqlite = { version = "0.32", features = ["bundled"] }
+# MongoDB's own driver, blocking API (it runs a small runtime of its own)
+mongodb = { version = "3", default-features = false, features = ["sync", "rustls-tls", "compat-3-0-0", "dns-resolver"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+# MySQL/MariaDB and SQL Server for builds without mysql_fdw / tds_fdw (Windows): pure Rust, rustls
+mysql = { version = "28", default-features = false, features = ["default-rust", "rustls-tls-ring", "client_ed25519"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# the same patched framework as databricks_fdw (fdw/vendor/supabase-wrappers-0.2.4.patch)
+[patch.crates-io]
+supabase-wrappers = { path = "../vendor/supabase-wrappers-0.2.4" }
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+panic = "unwind"

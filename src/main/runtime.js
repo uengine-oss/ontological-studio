@@ -204,8 +204,14 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
   function fabricEngines() {
     const dirs_ = [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
     const has = (ext) => dirs_.some((d) => fs.existsSync(path.join(d, `${ext}.control`)))
-    return Object.entries({ postgres: 'postgres_fdw', mysql: 'mysql_fdw', oracle: 'oracle_fdw', sqlserver: 'tds_fdw', databricks: 'databricks_fdw' })
-      .filter(([, ext]) => has(ext)).map(([e]) => e)
+    // og_connectors is one extension with a wrapper per source (fdw/og_connectors)
+    const og = 'og_connectors'
+    // MySQL and SQL Server: mysql_fdw / tds_fdw where built (macOS, Linux), else og_connectors' own (Windows)
+    return Object.entries({
+      postgres: ['postgres_fdw'], timescaledb: ['postgres_fdw'], mysql: ['mysql_fdw', og], oracle: ['oracle_fdw'], sqlserver: ['tds_fdw', og],
+      databricks: ['databricks_fdw'], sqlite: [og], mongodb: [og], influxdb: [og], clickhouse: [og], snowflake: [og], bigquery: [og],
+      elasticsearch: [og], opensearch: [og],
+    }).filter(([, exts]) => exts.some(has)).map(([e]) => e)
   }
 
   function logAgent() {

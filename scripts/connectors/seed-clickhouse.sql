@@ -1,0 +1,5 @@
+CREATE DATABASE IF NOT EXISTS plant
+CREATE TABLE plant.equipment (id UInt32, name String, site LowCardinality(Nullable(String)), installed Nullable(Date), updated_at Nullable(DateTime64(3, 'Asia/Seoul')), capacity Nullable(Decimal(10,2)), active Bool, tags Array(String), attrs Map(String, UInt64), uid UUID, kind Enum8('tr'=1,'sw'=2)) ENGINE = MergeTree ORDER BY id
+INSERT INTO plant.equipment VALUES (1,'변압기 A','서울','2024-01-15','2024-06-01 09:30:00.123',1500.50,true,['a','b'],{'kv':154},'00000000-0000-0000-0000-000000000001','tr'),(2,'변압기 B','부산','2023-11-02','2024-06-02 10:00:00',900.00,false,[],{},'00000000-0000-0000-0000-000000000002','tr'),(3,'Switch-03','서울','2022-05-20',NULL,120.25,true,['x'],{'port':48},'00000000-0000-0000-0000-000000000003','sw'),(4,'ups_04',NULL,NULL,NULL,NULL,false,[],{},'00000000-0000-0000-0000-000000000004','sw')
+CREATE TABLE plant.reading (equipment_id UInt32, ts DateTime, value Float64) ENGINE = MergeTree ORDER BY (equipment_id, ts)
+INSERT INTO plant.reading SELECT 1 + number % 3, toDateTime('2024-06-01 00:00:00', 'UTC') + number * 60, number * 0.5 FROM numbers(1000000)

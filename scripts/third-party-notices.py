@@ -428,9 +428,13 @@ def rust():
     env["PATH"] = os.path.dirname(cargo) + os.pathsep + env.get("PATH", "")
     triple = ("aarch64" if platform.machine() == "arm64" else "x86_64") + "-apple-darwin"
     crates = {}
-    for part, label, extra in (("engine", "extension", ["--no-default-features", "--features", "pg16"]),
-                               ("bolt", "bolt", [])):
-        d = os.path.join(og, part)
+    pg16 = ["--no-default-features", "--features", "pg16"]
+    parts = [(os.path.join(og, "engine"), "extension", pg16), (os.path.join(og, "bolt"), "bolt", [])]
+    # the data fabric's Rust connectors (scripts/build-connectors.sh), each its own extension module
+    for c in ("og_connectors", "databricks_fdw"):
+        if os.path.isfile(os.path.join(ROOT, "fdw", c, "Cargo.lock")):
+            parts.append((os.path.join(ROOT, "fdw", c), c, pg16))
+    for d, label, extra in parts:
         out = run([cargo, "tree", "--offline", "--locked", "-e", "normal,no-proc-macro", "--target", triple,
                    "--prefix", "none", "--format", "{p}|{l}|{r}"] + extra, cwd=d, env=env)
         meta = run([cargo, "metadata", "--offline", "--locked", "--format-version", "1", "--filter-platform", triple]
@@ -469,8 +473,18 @@ def rust():
                 note = "no license file in package"
         items.append(dict(name=name, version=v, license=c["license"], source=f"https://crates.io/crates/{name}/{v}",
                           folder=folder, note=(" + ".join(sorted(c["used"])) + ("; " + note if note else ""))))
-    groups["rust-crates"] = dict(items=items, combined="statically linked into ontological.dylib (extension) "
-                                 "and/or runtime/bin/ontological-bolt (bolt); the note column says which", note="")
+    # supabase-wrappers is built from a patched copy (a path dependency, so not in the tree above)
+    if any(label in ("og_connectors", "databricks_fdw") for _, label, _ in parts):
+        hits = glob.glob(os.path.join(CACHE, "cargo", "registry", "src", "*", "supabase-wrappers-0.2.4"))
+        copy_into("rust-crates/supabase-wrappers-0.2.4", sorted(set(license_files_in(hits[0])))) if hits else \
+            stub("rust-crates/supabase-wrappers-0.2.4", "Rust crate supabase-wrappers 0.2.4", "Apache-2.0",
+                 "https://crates.io/crates/supabase-wrappers/0.2.4")
+        items.append(dict(name="supabase-wrappers", version="0.2.4", license="Apache-2.0",
+                          source="https://crates.io/crates/supabase-wrappers/0.2.4", folder="rust-crates/supabase-wrappers-0.2.4",
+                          note="og_connectors + databricks_fdw; modified (fdw/vendor/supabase-wrappers-0.2.4.patch)"))
+    groups["rust-crates"] = dict(items=items, combined="statically linked into ontological.dylib (extension), "
+                                 "runtime/bin/ontological-bolt (bolt), og_connectors and databricks_fdw (data fabric "
+                                 "connectors); the note column says which", note="")
 
 
 # ── Python ───────────────────────────────────────────────────────────────────────────────────────

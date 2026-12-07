@@ -14,6 +14,9 @@
 | 6 | MariaDB DATETIME 이 9시간 어긋남 | 엔진+화면 수정 (원천 시간대) |
 | 7 | 엔진 교체 중 서비스가 죽음 | 절차 |
 | 8 | 고친 엔진이 다시 빌드하면 사라짐 | 절차 |
+| 9 | SQL Server `invalid input syntax for type timestamp: "Jun  1 2024 06:30:00:000PM"` (Linux tds_fdw) | 빌드 수정 |
+| 10 | MySQL·SQL Server 에서 `name = 'switch-03'` 이 `Switch-03`·`SWITCH-03` 까지 돌려줌 (C 커넥터) | Rust 커넥터로 통일 |
+| 11 | og_connectors 를 처음 쓸 때 `Could not automatically determine the process-level CryptoProvider` | 커넥터 수정 |
 
 ---
 
@@ -26,7 +29,7 @@
   `build-all.sh` 의 Linux 분기가 이것을 부른다.
 - **확인**: `curl -s :27900/fabric-bridge/fabric/overview` 와 연결 창의 엔진 목록.
 
-## 2. 원천 고유 타입이 IMPORT 를 깨뜨린다 (공간 타입, PostgreSQL ENUM)
+## 2. 원천 고유 타입이 IMPORT 를 깨뜨린다 (공간 타입, YEAR·SET, PostgreSQL ENUM)
 
 - **증상**
   - MariaDB: `type "linestring" does not exist` (GEOMETRY/POINT/LINESTRING… 컬럼)
@@ -35,6 +38,9 @@
   공간 타입은 이름 그대로, postgres_fdw 는 ENUM 을 `원격스키마.타입` 으로 적는다. 로컬에 그 타입이 없으니 실패.
 - **조치 (엔진 `fabric/mod.rs` `import_schema`)**
   - mysql: 공간 타입 이름의 임시 `bytea` 도메인을 만들어 들여온 뒤 컬럼을 `bytea`(WKB) 로 바꾸고 도메인을 지운다.
+    같은 방법으로 `YEAR`→smallint, `TINYBLOB`→bytea(2026-12-04, `type "year" does not exist` — Linux 의 C mysql_fdw).
+    `SET` 열이 있는 테이블은 mysql_fdw 가 아예 건너뛰었다("skipping import … SET columns are not supported") → `patches/mysql_fdw/0002` 로 text.
+    Windows 의 og_mysql_fdw 는 처음부터 이 타입들을 PostgreSQL 형으로 들여온다.
   - postgres: 원천 `pg_enum` 을 읽어(임시 외부 테이블) 같은 이름의 text 도메인으로 들여온 뒤, 데이터소스 스키마에 같은
     값의 로컬 ENUM 을 만들고 컬럼(배열 포함)을 그 타입으로 바꾼다. 데이터소스를 지우면 그 ENUM 도 함께 지운다.
 - **남는 한계**: 공간 컬럼은 bytea 로만 읽힌다(좌표 연산 불가). 좌표가 필요하면 원천에 위경도 숫자 컬럼을 두거나
@@ -133,6 +139,31 @@
   지금 패치: `0006-fabric-import-types-show-rows-timezone-rel-typecheck.patch` (§2·§3·§4·§6).
 
 ---
+
+## 9. SQL Server 의 DATETIME 이 날짜로 읽히지 않는다 (Linux tds_fdw)
+
+- **증상**: `DATETIME`·`SMALLDATETIME` 열을 읽으면 `invalid input syntax for type timestamp: "Jun  1 2024 06:30:00:000PM"`. DATE·DATETIME2 는 정상.
+- **원인**: DB-Library 는 이 두 형을 문자열로 바꿔 넘기는데, 그 형식이 FreeTDS `locales.conf` 의 `date format` 이다. FreeTDS 기본값은 PostgreSQL 이 못 읽는다.
+- **조치**: `build-fdw-linux.sh` 가 FreeTDS 를 `--sysconfdir=$PG_PREFIX/share/freetds` 로 빌드하고 그 자리에 `%Y-%m-%d %H:%M:%S.%z`(%z = 밀리초) 형식 파일을 둔다.
+  Windows 판(og_sqlserver_fdw, Rust)은 TDS 값을 직접 해석해 이 문제가 없다.
+- **확인**: `SELECT legacy_at FROM <ds>.equipment` 가 `2024-06-01 18:30:00.997` 처럼 나온다(DATETIME 은 1/300초 단위라 밀리초가 반올림된다).
+
+## 10. 대소문자 무시 콜레이션 — 같은 조건, 다른 결과?
+
+- **증상(없어야 정상)**: MySQL 기본 `utf8mb4_0900_ai_ci`, SQL Server 기본 `SQL_Latin1_General_CP1_CI_AS` 는 `'switch-03' = 'SWITCH-03'`, `'서울' = '서울 '` 을 참으로 본다.
+- **설계**: og_mysql_fdw·og_sqlserver_fdw 는 텍스트 `=`·`IN` 을 원천으로 넘기되(원천 결과가 정답을 포함하는 상위 집합) PostgreSQL 이 같은 조건으로 한 번 더 거른다.
+  원천 결과가 정답보다 작아질 수 있는 `<>`·`NOT IN`, 텍스트 GROUP BY·DISTINCT·MIN/MAX 는 넘기지 않는다. 그래서 답은 PostgreSQL 과 같다.
+  조인째 넘길 때(PostgreSQL 이 다시 검사하지 않음)는 텍스트 `=`·GROUP BY 를 이진 콜레이션 + 길이 비교로 보낸다(MySQL `utf8mb4_bin` +
+  `CHAR_LENGTH`, SQL Server `Latin1_General_BIN2` + `DATALENGTH`).
+  C 판 mysql_fdw·tds_fdw 는 원천 콜레이션대로 비교한다. 2026-12-04 부터 엔진이 모든 OS 에서 Rust 판을 쓰므로 새 데이터소스는 OS 와 상관없이
+  같은 답이다. 그 전에 만든 MySQL·SQL Server 데이터소스는 C 커넥터 그대로다 — 바꾸려면 해제 후 다시 연결한다(가상 노드도 다시 만들어야 함).
+- **확인**: `scripts/connectors/fabric-engines.sql` 의 `my_exact_text`·`ms_exact_text`.
+
+## 11. 두 개의 TLS 암호 모듈
+
+- **증상**: og_connectors 의 HTTPS 원천(OpenSearch·Snowflake·BigQuery)을 처음 쓸 때 rustls 패닉 `Could not automatically determine the process-level CryptoProvider`.
+- **원인**: SQL Server 드라이버(tiberius → tokio-rustls)가 aws-lc 를, 나머지가 ring 을 끌어와 rustls 가 기본값을 고르지 못한다.
+- **조치**: `_PG_init` 에서 ring 을 프로세스 기본값으로 설치(`fdw/og_connectors/src/lib.rs`).
 
 ## 참고: 구조상 한계 (오류처럼 보이지만 설계)
 

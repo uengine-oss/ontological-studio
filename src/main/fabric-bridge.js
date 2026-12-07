@@ -135,17 +135,39 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
   const graphOf = (b) => ident(b.graph || sampleGraph, '그래프 이름')
 
   // ── writes: one structured body → one fabric statement ──
-  // Engines this package has connectors for (scripts/build-fdw.sh) and the parameters each takes.
-  // timezone: the zone of the source's zone-less date-times (MySQL DATETIME); without it they read as UTC.
+  // Engines this package has connectors for (scripts/build-fdw.sh, fdw/og_connectors) and the parameters
+  // each takes. timezone: the zone of the source's zone-less date-times (MySQL DATETIME); without it they read as UTC.
+  // port null: the engine has no host and port (a file, a cloud account or project).
   const ENGINES = {
     postgres: { port: 5432, schema: 'public', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password', 'timezone'] },
+    // TimescaleDB is PostgreSQL (postgres_fdw); hypertables and continuous aggregates read as tables
+    timescaledb: { port: 5432, schema: 'public', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password', 'timezone'] },
     mysql: { port: 3306, required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'user', 'password', 'timezone'] },
     oracle: { port: 1521, required: ['host', 'service', 'schema', 'user'], keys: ['host', 'port', 'service', 'schema', 'user', 'password', 'timezone'] },
     sqlserver: { port: 1433, schema: 'dbo', required: ['host', 'database', 'user'], keys: ['host', 'port', 'database', 'schema', 'user', 'password', 'timezone'] },
     // Databricks SQL warehouse (databricks_fdw): schema is 'catalog.schema', user 'token', password the personal access token
     databricks: { port: 443, required: ['host', 'warehouse_id', 'schema', 'user'], keys: ['host', 'port', 'warehouse_id', 'catalog', 'schema', 'user', 'password'] },
+    // og_connectors — database is the file's path on the machine running the data fabric
+    sqlite: { port: null, required: ['database'], keys: ['database', 'timezone'] },
+    mongodb: { port: 27017, required: ['host', 'database'], keys: ['host', 'port', 'database', 'user', 'password', 'auth_source', 'tls'] },
+    influxdb: { port: 8086, required: ['host', 'database'], keys: ['host', 'port', 'database', 'user', 'password', 'ssl', 'tls_verify'] },
+    clickhouse: { port: 8123, required: ['host', 'database'], keys: ['host', 'port', 'database', 'user', 'password', 'ssl', 'tls_verify'] },
+    // password: a programmatic access token or a PKCS#8 private key (key pair); schema 'SCHEMA' of database, or 'DB.SCHEMA'
+    snowflake: { port: null, required: ['account', 'database', 'schema', 'user', 'password'], keys: ['account', 'warehouse', 'database', 'schema', 'role', 'user', 'password', 'timezone'] },
+    // password: a service account key (JSON) or an access token
+    bigquery: { port: null, required: ['project', 'dataset', 'password'], keys: ['project', 'dataset', 'location', 'billing_project', 'password', 'timezone'] },
+    elasticsearch: { port: 9200, required: ['host'], keys: ['host', 'port', 'index', 'user', 'password', 'ssl', 'tls_verify'] },
+    opensearch: { port: 9200, required: ['host'], keys: ['host', 'port', 'index', 'user', 'password', 'ssl', 'tls_verify'] },
   }
-  const ENGINE_ALIAS = { postgres: 'postgres', postgresql: 'postgres', mysql: 'mysql', mariadb: 'mysql', oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver', databricks: 'databricks' }
+  const ENGINE_ALIAS = {
+    postgres: 'postgres', postgresql: 'postgres', timescaledb: 'timescaledb', timescale: 'timescaledb', mysql: 'mysql', mariadb: 'mysql',
+    oracle: 'oracle', sqlserver: 'sqlserver', mssql: 'sqlserver', databricks: 'databricks', sqlite: 'sqlite', mongodb: 'mongodb', mongo: 'mongodb',
+    influxdb: 'influxdb', influx: 'influxdb', clickhouse: 'clickhouse', snowflake: 'snowflake', bigquery: 'bigquery',
+    elasticsearch: 'elasticsearch', elastic: 'elasticsearch', opensearch: 'opensearch',
+  }
+  // switches the form sends as true/false; the engine takes them as text
+  const FLAGS = new Set(['ssl', 'tls_verify', 'tls'])
+  const quote = (v) => `'${String(v).replace(/'/g, "\\'")}'`
   const statements = {
     createDatasource(b) {
       const name = dsName(b.name)
@@ -154,18 +176,27 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
       // engines whose connector this installation carries (index.js reads the extension files)
       if (engines && !engines.includes(engine)) throw bad(`이 설치에는 ${engine} 커넥터가 없습니다. 지금 쓸 수 있는 엔진: ${engines.join(', ')}`)
       const spec = ENGINES[engine]
-      for (const k of spec.required) if (!b[k] || typeof b[k] !== 'string') throw bad(`${k} 를 입력하세요.`)
-      const port = Number(b.port || spec.port)
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad('포트는 1~65535 사이 정수여야 합니다.')
+      for (const k of spec.required) if (!b[k] || typeof b[k] !== 'string' || !b[k].trim()) throw bad(`${k} 를 입력하세요.`)
+      const port = spec.port === null ? null : Number(b.port || spec.port)
+      if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) throw bad('포트는 1~65535 사이 정수여야 합니다.')
       // values go as Bolt parameters; only the keys this engine takes, in its order
-      const vals = { host: b.host, port, database: b.database, service: b.service, warehouse_id: b.warehouse_id, catalog: b.catalog, schema: b.schema || spec.schema, user: b.user, password: String(b.password || ''), timezone: b.timezone ? String(b.timezone).trim() : undefined }
+      const value = (k) => {
+        if (k === 'port') return port === null ? undefined : port
+        if (k === 'password') return String(b.password || '')
+        if (k === 'schema' && !b.schema) return spec.schema
+        const v = b[k]
+        if (v === undefined || v === null || v === '') return undefined
+        if (FLAGS.has(k)) return v === true || v === 'true' ? 'true' : v === false || v === 'false' ? 'false' : undefined
+        return String(v).trim()
+      }
+      const vals = Object.fromEntries(spec.keys.map((k) => [k, value(k)]))
       const keys = spec.keys.filter((k) => vals[k] !== undefined && vals[k] !== '')
       const params = Object.fromEntries(keys.map((k) => [k, k === 'port' ? neo4j.int(port) : vals[k]]))
       const head = `CREATE DATASOURCE ${name} WITH ENGINE = '${engine}', PARAMETERS = `
       return {
         text: head + `{${keys.map((k) => `${k}: $${k}`).join(', ')}}`,
         params,
-        shown: head + `{${keys.map((k) => `${k}: ${k === 'password' ? "'••••'" : k === 'port' ? port : `'${vals[k]}'`}`).join(', ')}}`,
+        shown: head + `{${keys.map((k) => `${k}: ${k === 'password' ? "'••••'" : k === 'port' ? port : quote(vals[k])}`).join(', ')}}`,
       }
     },
     dropDatasource: (b) => ({ text: `DROP DATASOURCE ${ident(b.name, '데이터소스 이름')}` }),

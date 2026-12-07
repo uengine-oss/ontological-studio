@@ -355,7 +355,31 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 | `mysql` (`mariadb`) | mysql_fdw 2.9.3 + MariaDB Connector/C 3.4(LGPL) + OpenSSL 3.5 | host·port·database·user·password | MySQL 8.0(Docker), EBI Rfam 공개 MySQL(인터넷) 64개 테이블 |
 | `oracle` | oracle_fdw 2.9.0 + Oracle Instant Client 23 Basic Light | host·port·service·schema(소유자, 보통 대문자)·user·password | Oracle Database 23ai Free(Docker) |
 | `sqlserver` (`mssql`) | tds_fdw 2.0.5 + FreeTDS 1.5(LGPL), TDS 7.2 | host·port·database·schema(기본 dbo)·user·password | Azure SQL Edge(Docker, SQL Server 엔진·같은 TDS) |
+| `timescaledb` | postgres_fdw (postgres 와 같은 경로) | postgres 와 같음 | TimescaleDB pg16(Docker) 하이퍼테이블 10만 행·연속 집계 |
+| `sqlite` | og_connectors `og_sqlite_fdw`(rusqlite, SQLite 내장) | file(서버 PC 의 경로) | 파일 하나(한글·JSON·BLOB·뷰) |
+| `mongodb` | og_connectors `og_mongodb_fdw`(공식 Rust 드라이버) | host·port·database·user·password·tls (또는 uri) | MongoDB 7(Docker) |
+| `influxdb` | og_connectors `og_influxdb_fdw`(HTTP, InfluxQL `/query`) | host·port·database(버킷)·token·tls | InfluxDB 2.7(Docker) 3만 점 |
+| `clickhouse` | og_connectors `og_clickhouse_fdw`(HTTP) | host·port·database·user·password·tls | ClickHouse 24.8(Docker) 100만 행 |
+| `snowflake` | og_connectors `og_snowflake_fdw`(SQL API v2, PAT 또는 키 쌍 JWT) | account·warehouse·database·schema·user·token 또는 private_key·role | 모의 서버(`scripts/connectors/snowflake-mock.py`) — **실계정 미검증** |
+| `bigquery` | og_connectors `og_bigquery_fdw`(REST, 서비스 계정 JSON) | project·dataset·credentials(JSON)·location | bigquery-emulator(Docker) — **실계정 미검증** |
+| `elasticsearch` · `opensearch` | og_connectors `og_elastic_fdw`(HTTP, `_search`·PIT/scroll) | host·port·index 패턴·user·password·tls·tls_verify | Elasticsearch 8.15·OpenSearch 2.17(Docker, HTTPS 자체 서명) |
 
+- **og_connectors** (`fdw/og_connectors`, pgrx + 패치한 supabase-wrappers, Rust 만으로 빌드 — C 클라이언트 라이브러리가 없어 Linux·macOS·Windows 에서 같은
+  코드): 위 8개 엔진 + `og_mysql_fdw`·`og_sqlserver_fdw`. 2026-12-04 부터 엔진은 **모든 OS 에서** MySQL·SQL Server 에 뒤의 둘을 쓴다
+  (og_connectors 가 없을 때만 mysql_fdw·tds_fdw; MindsDB 엔드포인트는 mysql_fdw 가 있으면 그것). 이전에 C 커넥터로 만든 데이터소스는 그대로
+  C 커넥터를 쓴다(해제 후 다시 연결하면 Rust 판). 조건·정렬·LIMIT·집계·GROUP BY 를 원천으로 넘기되, 원천 결과가 PostgreSQL 과 다를 수 있는 것은
+  넘기지 않는다(대소문자 무시 콜레이션의 텍스트 `<>`·DISTINCT 등 — 텍스트 `=`·`IN` 은 넘기고 PostgreSQL 이 한 번 더 거른다).
+  **조인 넘김**(`src/pushdown.rs`, databricks_fdw 의 것을 방언별로 일반화): 같은 서버 테이블끼리의 JOIN(INNER·LEFT·RIGHT·FULL — MySQL 은 FULL 없음,
+  EXISTS·NOT EXISTS)과 그 위의 GROUP BY·집계·HAVING·ORDER BY·LIMIT 을 한 문장으로. 조인은 PostgreSQL 이 다시 검사하지 않으므로 정확한 것만 —
+  MySQL·SQL Server 의 텍스트 비교·묶기는 이진 콜레이션 + 길이 비교(`text_eq`·`text_group`), 텍스트 정렬·실수 정렬·산술·함수는 넘기지 않음.
+  대상: MySQL/MariaDB·SQL Server·SQLite·Snowflake·BigQuery(ClickHouse·Elasticsearch 는 아직 안 넘김). 끄기 `SET og_connectors.pushdown = off`.
+  실측(MySQL 8.4, 10만 행, ms): 조인 10만 행 C 598~633 / Rust 280~305 / 넘김 끔 330~336, 조인+GROUP BY 102~106 / 100~102 / 208~235,
+  조인+ORDER BY LIMIT 10 44~46 / 45~48 / 273~294. 원천의 실행 계획이 나쁘면(인덱스 없는 조건) 작은 표에서 넘김이 더 느린 경우도 있다(26→95).
+  Cypher(같은 MySQL 원천 안 관계 + 조건, 4만 행): 넘김 203~212 ms / 끔 305~321 ms. Cypher 의 `count(r)` 집계는 엔진이 계산해 넘김과 무관(1.2~1.6 s).
+  빌드: `bash scripts/build-connectors.sh [stage|install]`(모든 OS 공통, `build-all.sh` 가 부른다). 엔진 분기는 `patches/ontological/0011`.
+- 다시 재기(새 엔진): `bash scripts/test-connectors.sh` — 컨테이너 `lite-conn-*` 를 띄워 데이터를 넣고, runtime/pg 로 만든 임시 PostgreSQL(:27499,
+  `.cache/connectors-test`)에서 `scripts/connectors/fabric-engines.sql`(엔진마다 CREATE DATASOURCE·SHOW·가상 노드·Cypher·원천 간 관계·REFRESH·DROP)을 돌린다.
+  앱의 DB 는 건드리지 않는다. `--down` 은 컨테이너 삭제.
 - 한글: 네 엔진 모두 원천의 한글이 그대로 온다(MySQL utf8mb4, Oracle AL32UTF8·NVARCHAR2, SQL Server NVARCHAR — 엔진이 커넥터의 문자셋을 정해 둔다).
 - **여러 DB 를 한 질의로**: 바깥 테이블도 가상 노드가 되고, 가상 관계로 예제 ERP 와 이을 수 있다. 실측 질의 —
   Oracle 수입검사(FAIL, 「납땜 불량」) → ERP 협력사 → ERP 발주 → SQL Server 미지급 송장(「선적 지연 확인 후 지급」)을 한 Cypher 로 141 ms.
@@ -371,7 +395,10 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
   가상 노드 클래스를 발행(타입 선언)할 때 걸린다. 실측(Linux, MariaDB 11.4): 고치기 전 `EXISTS` 10/10 엔진 종료·다른 조회 뒤 열 없는
   조회 20/20 실패 → 고친 뒤 모두 정상, 보통 조회 결과는 같음. 데스크톱 앱(macOS)은 `build-fdw.sh` 로 다시 빌드해 패키징한 판부터 들어간다
   (패치는 같은 원본 REL-2_9_3 에 맞지만 **macOS 빌드는 아직 돌려 보지 않았다**). Ontologic Platform 이 이 저장소에서 빌드하는 Linux 실행부는
-  `build-fdw-linux.sh` 가 적용한다. Windows 판에는 mysql_fdw 가 없다.
+  `build-fdw-linux.sh` 가 적용한다. Windows 판에는 mysql_fdw 가 없다(og_mysql_fdw 가 대신한다).
+  `0002`(2026-12-04): 부호 없는 정수 열을 넉넉한 형으로 — `information_schema` 의 DATA_TYPE 에는 `unsigned` 가 없어 원래 규칙이 맞지 않았고,
+  `INT UNSIGNED` 가 int, `BIGINT UNSIGNED` 가 bigint 로 들어와 범위를 넘는 값에서 읽기가 실패했다(이제 bigint·numeric(20)).
+  또 `SET` 열이 하나라도 있으면 테이블 전체를 들여오지 않았다(경고만) — 이제 그 열을 text('a,c')로.
 - 다시 재 보기: `bash scripts/test-fabric-engines.sh` — 테스트 서버 셋(MySQL·Oracle·SQL Server)을 Docker 로 띄워 데이터를 넣고,
   새 데이터 폴더로 앱을 띄워 연결·컬럼·가상 노드·미리보기·여러 DB 질의를 확인한다(`docs/fabric-engines-result.json`).
   `--internet` 은 EBI 공개 서버까지, `--down` 은 컨테이너 삭제. SQL Server 2022 이미지는 amd64 전용이라 Docker Desktop 의

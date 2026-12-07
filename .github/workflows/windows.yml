@@ -32,11 +32,13 @@ jobs:
             ~/.cargo/bin/cargo-pgrx.exe
             sources/ontological/engine/target
             sources/ontological/bolt/target
+            .cache/target-og_connectors
+            .cache/target-databricks_fdw
             .cache/dl
-          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}-${{ github.run_id }}
+          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock', 'fdw/*/Cargo.lock') }}-${{ github.run_id }}
           # last line: any earlier cache — keeps .cache/dl (EDB, busybox …) when a Cargo.lock changes
           restore-keys: |
-            win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}-
+            win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock', 'fdw/*/Cargo.lock') }}-
             win-
       - name: Build runtime and installer
         id: build
@@ -53,8 +55,10 @@ jobs:
             ~/.cargo/bin/cargo-pgrx.exe
             sources/ontological/engine/target
             sources/ontological/bolt/target
+            .cache/target-og_connectors
+            .cache/target-databricks_fdw
             .cache/dl
-          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock') }}-${{ github.run_id }}
+          key: win-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock', 'fdw/*/Cargo.lock') }}-${{ github.run_id }}
       - name: E2E (packaged app)
         shell: bash
         run: node scripts/e2e.js

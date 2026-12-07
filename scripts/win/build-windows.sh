@@ -11,8 +11,10 @@
 #   runtime/frontend   Studio SPA with overlay/studio-frontend + patches/studio-frontend
 # then electron-builder → dist/Ontological Studio Setup <version>.exe (NSIS) and dist/win-unpacked/.
 #
-# Not yet on Windows: the MySQL / Oracle / SQL Server connectors (macOS: scripts/build-fdw.sh). The app
-# offers only the engines whose extension is installed (index.js fabricEngines).
+# Data fabric connectors: og_connectors and databricks_fdw from source (scripts/build-connectors.sh — pure
+# Rust, the same as on macOS and Linux; on Windows og_connectors also stands in for mysql_fdw and tds_fdw,
+# which do not build with MSVC), and oracle_fdw from its own Windows release with Oracle Instant Client
+# Basic Light. The app offers only the engines whose extension is installed (runtime.js fabricEngines).
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'   # keep "/F", "-o …" etc. as written for Windows tools
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -32,6 +34,7 @@ get() {
   if curl -sSfL --retry 4 --retry-all-errors --retry-delay 10 -o "$(W "$DL/$2.part")" "$1"; then mv -f "$DL/$2.part" "$DL/$2"; return 0; fi
   rm -f "$DL/$2.part"; echo "::error::download failed: $1" >&2; return 1
 }
+unz() { if command -v unzip >/dev/null; then unzip -q "$1" -d "$2"; else 7z x -y -o"$(W "$2")" "$(W "$1")" >/dev/null; fi; }
 
 step "PostgreSQL $PG_VERSION (EDB binaries)"
 if [ ! -x "$RT/pg/bin/postgres.exe" ]; then
@@ -56,6 +59,30 @@ command -v cargo-pgrx >/dev/null || cargo install cargo-pgrx --version "$PGRX_VE
 cargo pgrx init --pg16 "$PGC"
 ( cd "$SRC/ontological/engine" && cargo pgrx install --release --no-default-features --features pg16 --pg-config "$PGC" )
 ls "$RT/pg/lib" | grep -i ontological
+
+step "Data fabric connectors (Rust: og_connectors, databricks_fdw)"
+PG_CONFIG="$PGC" bash "$ROOT/scripts/build-connectors.sh"
+
+step "Oracle: oracle_fdw (Windows release) + Instant Client Basic Light"
+# Optional: without it the app greys out the Oracle engine (runtime.js fabricEngines), so a refused download
+# leaves a warning on the run instead of failing the whole installer.
+if [ -f "$RT/pg/share/extension/oracle_fdw.control" ]; then :
+elif ! { get https://github.com/laurenz/oracle_fdw/releases/download/ORACLE_FDW_2_9_0/oracle_fdw-2.9.0-pg16-win64.zip oracle_fdw-2.9.0-pg16-win64.zip \
+      && get https://download.oracle.com/otn_software/nt/instantclient/instantclient-basiclite-windows.zip instantclient-basiclite-windows.zip; }; then
+  echo "::warning::Oracle downloads failed — this installer has no Oracle connector"
+else
+  rm -rf "$CACHE/oracle"; mkdir -p "$CACHE/oracle"
+  unz "$DL/oracle_fdw-2.9.0-pg16-win64.zip" "$CACHE/oracle/fdw"; unz "$DL/instantclient-basiclite-windows.zip" "$CACHE/oracle/ic"
+  cp "$CACHE/oracle/fdw/lib/oracle_fdw.dll" "$RT/pg/lib/"
+  cp "$CACHE/oracle/fdw/share/extension/"oracle_fdw* "$RT/pg/share/extension/"
+  # oci.dll is found the way Windows finds a DLL's dependencies: next to postgres.exe first. Oracle's
+  # license and readme go with the libraries (a condition of its terms).
+  IC="$(ls -d "$CACHE/oracle/ic"/instantclient_* | head -1)"
+  cp "$IC"/*.dll "$RT/pg/bin/"
+  mkdir -p "$RT/pg/share/oracle-instantclient"; cp "$IC"/BASIC_*LICENSE* "$IC"/BASIC_*README* "$RT/pg/share/oracle-instantclient/" 2>/dev/null || true
+  cp "$CACHE/oracle/fdw/LICENSE.txt" "$RT/pg/share/oracle-instantclient/oracle_fdw-LICENSE.txt"
+fi
+ls "$RT/pg/lib" | grep -i -E "og_connectors|databricks_fdw|oracle_fdw"
 
 step "Bolt gateway"
 ( cd "$SRC/ontological/bolt" && cargo build --release )
