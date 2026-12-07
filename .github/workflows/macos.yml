@@ -1,0 +1,80 @@
+# macOS DMGs — Apple Silicon (arm64) and Intel (x64), each built on its own architecture: runtime/ from
+# sources/ (scripts/build-all.sh), electron-builder (host arch, ad hoc signed — scripts/adhoc-sign.js), then
+# the packaged-app E2E (scripts/e2e.js). Artifacts: the DMG + E2E result per architecture.
+name: macos-dmg
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, feat/cypher-behaviors]   # TEMP: until this workflow is on main (dispatch needs it there)
+    paths-ignore: ['**.md', 'docs/**', 'demo/**']
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-15 }
+          - { arch: x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: astral-sh/setup-uv@v6
+      # build-all.sh keeps everything under .cache/ (env.sh). Only the toolchain and downloads are cached
+      # (rustup, cargo registry + cargo-pgrx, pgrx's PostgreSQL, .cache/dl): the target directories run to
+      # many GB, past the repository's cache quota. Restored here, saved right after the build even when a
+      # later part failed.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            .cache/rustup
+            .cache/cargo
+            .cache/pgrx
+            .cache/dl
+          key: mac-${{ matrix.arch }}-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock', 'fdw/*/Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            mac-${{ matrix.arch }}-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock', 'fdw/*/Cargo.lock') }}-
+            mac-${{ matrix.arch }}-
+      # node_modules first: third-party-notices.py (end of build-all.sh) reads Electron's licenses from it
+      - run: npm ci --no-audit --no-fund
+      - name: Build runtime
+        id: build
+        run: |
+          [ "$(uname -m)" = "${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}" ] || { echo "runner is $(uname -m)"; exit 1; }
+          bash scripts/build-all.sh
+      - uses: actions/cache/save@v4
+        if: always() && steps.build.outcome != 'skipped'
+        with:
+          path: |
+            .cache/rustup
+            .cache/cargo
+            .cache/pgrx
+            .cache/dl
+          key: mac-${{ matrix.arch }}-${{ hashFiles('sources/ontological/engine/Cargo.lock', 'sources/ontological/bolt/Cargo.lock', 'fdw/*/Cargo.lock') }}-${{ github.run_id }}
+      - name: DMG
+        run: |
+          npm run dist -- --publish never
+          # the release asset names the website links to (releases/latest/download/<name>)
+          cp "dist/Ontological Studio-$(node -p 'require("./package.json").version')-${{ matrix.arch }}.dmg" \
+             "dist/Ontological-Studio-mac-${{ matrix.arch }}.dmg"
+          ls -la dist
+      - name: E2E (packaged app)
+        run: node scripts/e2e.js
+      - name: Logs on failure
+        if: failure()
+        run: tail -n 120 "$HOME/Library/Application Support/Ontological Studio/logs/"*.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ontological-studio-mac-${{ matrix.arch }}
+          if-no-files-found: warn
+          path: |
+            dist/Ontological-Studio-mac-*.dmg
+            docs/e2e-result.json
+            docs/0*.png
