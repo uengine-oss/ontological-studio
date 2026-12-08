@@ -1,0 +1,228 @@
+# Upstream ontological-db e51b8e4, fb4bc9b (engine part).
+# `=` / `<>` between two expressions compile to SQL `=` / `<>` instead of IS [NOT] DISTINCT FROM:
+# Cypher's null = null is null (nulls were joined to nulls), and a foreign source can use the
+# condition (Databricks 1B, one-hop WHERE join 51.6 s -> 1.4 s). `UNWIND $rows AS r MATCH (n {k: r.k})`
+# also restates the list as a constant array `n.k = ANY(og__param_list($rows,'k')::type[])` that a
+# foreign table pushes down (66.8 s -> about 1.7 s).
+# Existing project databases: scripts/migrations/ontological-0004-param-list.sql (until then the list is not restated).
+# Regression: engine/tests/sql/22_equality_and_unwound_lists.sql.
+diff --git a/engine/sql/access.sql b/engine/sql/access.sql
+index 31c0941..d4c9adc 100644
+--- a/engine/sql/access.sql
++++ b/engine/sql/access.sql
+@@ -922,3 +922,16 @@ CREATE EVENT TRIGGER og_rls_ddl ON ddl_command_end
+ -- The registry policies call this as whichever role is reading. It runs as
+ -- that role and only answers what it could already find out, so PUBLIC is safe.
+ GRANT EXECUTE ON FUNCTION og__row_visible(int4, int8) TO PUBLIC;
++
++-- Every value of `key` in a JSON list of objects, as text: the list of an
++-- `UNWIND $rows AS r … {col: r.key}` restated as one constant array
++-- (`col = ANY(og__param_list($rows, 'key')::int4[])`). Immutable, so with the
++-- query parameter as its argument the planner evaluates it once and a foreign
++-- table receives a constant it can push to its source. Pure, so open to all.
++CREATE FUNCTION og__param_list(doc jsonb, key text) RETURNS text[]
++LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
++    SELECT array_agg(e ->> key)
++      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(doc) = 'array' THEN doc ELSE '[]'::jsonb END) AS e
++     WHERE jsonb_typeof(e) = 'object'
++$$;
++GRANT EXECUTE ON FUNCTION og__param_list(jsonb, text) TO PUBLIC;
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index 9c14228..04c1c6d 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -132,6 +132,10 @@ pub struct Compiler {
+     /// Node storage tables of this graph that have row-level security on,
+     /// looked up once per compile. See [`Compiler::visible`].
+     rls_nodes: Option<Vec<(i32, String)>>,
++    /// `UNWIND $param AS r`: r's SQL (`uw1.v`) and the parameter's SQL. A
++    /// property of r matched against a typed column also yields the whole
++    /// list as a constant array — see [`Compiler::unwound_list_filter`].
++    unwind_params: HashMap<String, (String, String)>,
+ }
+ 
+ /// The joins and predicates of one OPTIONAL MATCH.
+@@ -188,6 +192,7 @@ impl Compiler {
+             reachability_only: false,
+             alias_tid: HashMap::new(),
+             rls_nodes: None,
++            unwind_params: HashMap::new(),
+         }
+     }
+ 
+@@ -287,9 +292,53 @@ impl Compiler {
+         self.from
+             .push(format!("{joiner}LATERAL jsonb_array_elements(({src})::jsonb) AS {a}(v)"));
+         self.binds.insert(alias.to_string(), Bind::Scalar { sql: format!("{a}.v") });
++        // A database installed before og__param_list existed (the extension
++        // keeps its version, so only a migration adds it) compiles as before.
++        let have = || {
++            pgrx::spi::Spi::get_one::<bool>(
++                "SELECT to_regprocedure('og__param_list(jsonb,text)') IS NOT NULL",
++            )
++            .ok()
++            .flatten()
++            .unwrap_or(false)
++        };
++        if matches!(expr, Expr::Param(_)) && have() {
++            self.unwind_params.insert(alias.to_string(), (format!("{a}.v"), src));
++        } else {
++            self.unwind_params.remove(alias);
++        }
+         Ok(())
+     }
+ 
++    /// `col = r.key` where r comes from `UNWIND $param AS r`: the same match
++    /// restated as `col = ANY(<every r.key>::type[])`. It is implied by the
++    /// join, so it changes no result; what it adds is a filter on the column
++    /// alone. og__param_list is immutable and its argument is the query
++    /// parameter, so the planner folds the call into a constant array, and a
++    /// foreign table receives it — a source database that only takes
++    /// constant quals otherwise ships the whole table and the join runs here
++    /// (Databricks, 1B rows: 66.8 s → about 1.7 s).
++    ///
++    /// Only for a typed column: an undeclared property is read out of jsonb
++    /// and no source could use it anyway.
++    fn unwound_list_filter(&self, col: &str, ty: Option<&str>, v: &Expr) -> Option<String> {
++        let ty = ty?;
++        if ty == "jsonb" {
++            return None;
++        }
++        let Expr::Prop(base, key) = v else { return None };
++        let Expr::Var(r) = &**base else { return None };
++        let (bound, src) = self.unwind_params.get(r)?;
++        match self.binds.get(r) {
++            Some(Bind::Scalar { sql }) if sql == bound => {}
++            _ => return None,
++        }
++        Some(format!(
++            "({col} = ANY ((og__param_list(({src})::jsonb, {}))::{ty}[]))",
++            sql_str(key)
++        ))
++    }
++
+     /// Add a predicate, to wherever it belongs: the `ON` of an optional join
+     /// while one is open, the query's `WHERE` otherwise.
+     fn constrain(&mut self, sql: String) {
+@@ -1366,6 +1415,9 @@ impl Compiler {
+             // `text = jsonb` — an operator that does not exist.
+             let rhs = self.expr(v, Some(ty.as_deref().unwrap_or("text")))?;
+             self.constrain(format!("{lhs} = {rhs}"));
++            if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
++                self.constrain(f);
++            }
+         }
+         Ok(())
+     }
+@@ -1641,6 +1693,9 @@ impl Compiler {
+             // `text = jsonb` — an operator that does not exist.
+             let rhs = self.expr(v, Some(ty.as_deref().unwrap_or("text")))?;
+             self.constrain(format!("{lhs} = {rhs}"));
++            if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
++                self.constrain(f);
++            }
+         }
+         Ok(())
+     }
+@@ -2227,8 +2282,23 @@ impl Compiler {
+             BinOp::Div => format!("({ls} / NULLIF({rs}, 0))"),
+             BinOp::Mod => format!("(({ls})::numeric % NULLIF(({rs})::numeric, 0))"),
+             BinOp::Pow => format!("(({ls})::float8 ^ ({rs})::float8)"),
+-            BinOp::Eq => format!("({ls} IS NOT DISTINCT FROM {rs})"),
+-            BinOp::Ne => format!("({ls} IS DISTINCT FROM {rs})"),
++            // Cypher's `=` is three-valued: `null = null` is null, so a WHERE
++            // drops the row. `IS NOT DISTINCT FROM` said true and joined nulls
++            // to nulls; it also never reaches a foreign server as a join or a
++            // filter it can use — a WHERE join of two Databricks classes took
++            // 51.6 s against 1.4 s for the same join written `{k: a.k}`, which
++            // was always plain `=`.
++            BinOp::Eq => {
++                let eq = format!("({ls} = {rs})");
++                let also = self
++                    .unwound_list_filter(&ls, rhint.as_deref(), r)
++                    .or_else(|| self.unwound_list_filter(&rs, lhint.as_deref(), l));
++                match also {
++                    Some(f) => format!("({eq} AND {f})"),
++                    None => eq,
++                }
++            }
++            BinOp::Ne => format!("({ls} <> {rs})"),
+             BinOp::Lt => format!("({ls} < {rs})"),
+             BinOp::Le => format!("({ls} <= {rs})"),
+             BinOp::Gt => format!("({ls} > {rs})"),
+diff --git a/engine/tests/sql/22_equality_and_unwound_lists.sql b/engine/tests/sql/22_equality_and_unwound_lists.sql
+new file mode 100644
+index 0000000..5eaca85
+--- /dev/null
++++ b/engine/tests/sql/22_equality_and_unwound_lists.sql
+@@ -0,0 +1,70 @@
++-- Equality between two expressions, and UNWIND lists matched against columns
++-- (2026-12-08, measured on a 1B-row Databricks project through Studio):
++--
++--  1. `WHERE a.k = b.k` compiled to `IS NOT DISTINCT FROM`: nulls joined to
++--     nulls (Cypher: `null = null` is null, the row is dropped), and a foreign
++--     server could not use it — 51.6 s against 1.4 s for `{k: a.k}`.
++--  2. `UNWIND $rows AS r MATCH (n {k: r.k})` sent nothing to a foreign
++--     server; the whole table came back to be joined (66.8 s). The list is
++--     now restated as a constant array the source receives.
++\set ON_ERROR_STOP on
++\pset pager off
++
++SELECT og_create_graph('eq');
++SELECT og_cypher('eq', $$CREATE (:A {name:'a1', k:1}), (:A {name:'a2'}), (:B {name:'b1', k:1}), (:B {name:'b2'}), (:B {name:'b3', k:3}) RETURN 1$$);
++
++CREATE FUNCTION pg_temp.names(q text, p jsonb DEFAULT '{}') RETURNS text LANGUAGE sql AS $f$
++  SELECT coalesce(string_agg(coalesce(r->>'x', 'null'), ',' ORDER BY r->>'x'), '')
++    FROM og_cypher('eq', q, p) AS r
++$f$;
++CREATE FUNCTION pg_temp.expect(label text, got text, want text) RETURNS void LANGUAGE plpgsql AS $f$
++BEGIN
++  IF got IS DISTINCT FROM want THEN
++    RAISE EXCEPTION '%: got [%], want [%]', label, got, want;
++  END IF;
++END
++$f$;
++
++\echo '=== 1. = between expressions is three-valued ==='
++SELECT pg_temp.expect('WHERE join skips nulls',
++       pg_temp.names($$MATCH (a:A), (b:B) WHERE a.k = b.k RETURN b.name AS x$$), 'b1');
++SELECT pg_temp.expect('<> skips nulls',
++       pg_temp.names($$MATCH (a:A), (b:B) WHERE a.k <> b.k RETURN b.name AS x$$), 'b3');
++SELECT pg_temp.expect('null = null returns null',
++       pg_temp.names($$MATCH (a:A {name:'a2'}), (b:B {name:'b2'}) RETURN a.k = b.k AS x$$), 'null');
++SELECT pg_temp.expect('pattern form agrees',
++       pg_temp.names($$MATCH (a:A), (b:B {k: a.k}) RETURN b.name AS x$$), 'b1');
++SELECT pg_temp.expect('compiled as =',
++       (SELECT (og_cypher_sql('eq', 'MATCH (a:A), (b:B) WHERE a.k = b.k RETURN a') LIKE '%IS NOT DISTINCT%')::text), 'false');
++
++\echo '=== 2. UNWIND $list matched against a typed column ==='
++SELECT pg_temp.expect('restated as a constant array',
++       (SELECT (og_cypher_sql('eq', 'UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b') LIKE '%og__param_list%')::text), 'true');
++SELECT pg_temp.expect('also from WHERE',
++       (SELECT (og_cypher_sql('eq', 'UNWIND $rows AS r MATCH (b:B) WHERE b.k = r.k RETURN b') LIKE '%og__param_list%')::text), 'true');
++SELECT pg_temp.expect('pattern',
++       pg_temp.names($$UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b.name AS x$$, '{"rows":[{"k":1},{"k":3},{"k":9}]}'), 'b1,b3');
++SELECT pg_temp.expect('WHERE',
++       pg_temp.names($$UNWIND $rows AS r MATCH (b:B) WHERE r.k = b.k RETURN b.name AS x$$, '{"rows":[{"k":3}]}'), 'b3');
++SELECT pg_temp.expect('row per list entry',
++       pg_temp.names($$UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b.name AS x$$, '{"rows":[{"k":1},{"k":1}]}'), 'b1,b1');
++SELECT pg_temp.expect('null and missing keys match nothing',
++       pg_temp.names($$UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b.name AS x$$, '{"rows":[{"k":null},{"z":1},{"k":3}]}'), 'b3');
++SELECT pg_temp.expect('empty list',
++       pg_temp.names($$UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b.name AS x$$, '{"rows":[]}'), '');
++SELECT pg_temp.expect('rebound alias is not restated',
++       (SELECT (og_cypher_sql('eq', 'UNWIND $rows AS r WITH r.k AS k, {k: 1} AS r MATCH (b:B {k: r.k}) RETURN b') LIKE '%og__param_list%')::text), 'false');
++SELECT pg_temp.expect('OPTIONAL MATCH keeps unmatched rows',
++       pg_temp.names($$UNWIND $rows AS r OPTIONAL MATCH (b:B {k: r.k}) RETURN coalesce(b.name, 'none') AS x$$, '{"rows":[{"k":1},{"k":9}]}'), 'b1,none');
++
++\echo '=== a database without og__param_list compiles as before ==='
++ALTER EXTENSION ontological DROP FUNCTION og__param_list(jsonb, text);
++ALTER FUNCTION og__param_list(jsonb, text) RENAME TO og__param_list_away;
++SELECT og_cypher('eq', 'CREATE (:C {k: 5}) RETURN 1');  -- new schema version: nothing cached
++SELECT pg_temp.expect('no helper, no restatement',
++       (SELECT (og_cypher_sql('eq', 'UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b') LIKE '%og__param_list%')::text), 'false');
++SELECT pg_temp.expect('no helper, same answer',
++       pg_temp.names($$UNWIND $rows AS r MATCH (b:C {k: r.k}) RETURN b.k AS x$$, '{"rows":[{"k":5}]}'), '5');
++ALTER FUNCTION og__param_list_away(jsonb, text) RENAME TO og__param_list;
++ALTER EXTENSION ontological ADD FUNCTION og__param_list(jsonb, text);
++\echo OG_TEST_END
