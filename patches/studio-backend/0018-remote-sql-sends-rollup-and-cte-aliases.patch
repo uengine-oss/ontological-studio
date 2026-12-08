@@ -1,0 +1,83 @@
+--- a/backend/src/modules/ontology/remote_sql.py
++++ b/backend/src/modules/ontology/remote_sql.py
+@@ -158,15 +158,30 @@
+     spells it stays as written."""
+ 
+     spellings = catalog.get("spellings") or {}
+-    for column in tree.find_all(exp.Column):
+-        ident = column.this
++
++    def spelled(ident):
+         if not isinstance(ident, exp.Identifier) or ident.quoted:
+-            continue
++            return None
+         word = ident.this
+         found = spellings.get(word.lower()) or set()
+         exact = word if word in found else (next(iter(found)) if len(found) == 1 else None)
+-        if exact and exact != exact.lower():
+-            column.set("this", exp.to_identifier(exact, quoted=True))
++        return exp.to_identifier(exact, quoted=True) if exact and exact != exact.lower() else None
++
++    for column in tree.find_all(exp.Column):
++        new = spelled(column.this)
++        if new is not None:
++            column.set("this", new)
++    # A column alias the query defines gets the same spelling as the words that refer to it
++    # (the bridge's normalize respells every bare word): `… AS mh_no` read as `mh_no` while
++    # its references became "MH_NO" (tb_manhole.MH_NO) → "could not be resolved".
++    for alias in tree.find_all(exp.Alias):
++        new = spelled(alias.args.get("alias"))
++        if new is not None:
++            alias.set("alias", new)
++    for table_alias in tree.find_all(exp.TableAlias):
++        cols = table_alias.args.get("columns") or []
++        if cols:
++            table_alias.set("columns", [spelled(c) or c for c in cols])
+ 
+ 
+ def _wall(text: str, zone: str) -> str:
+@@ -204,13 +219,43 @@
+     return "?column?"
+ 
+ 
++# LIMIT / OFFSET closing the statement (the caller appends `LIMIT 500` to every query)
++_TAIL = re.compile(r"\s+LIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?\s*;?\s*$|\s+OFFSET\s+(\d+)\s*;?\s*$", re.I)
++
++
++def _parse_pg(sql: str):
++    """sqlglot (27.x) can't read a GROUP BY that ends in ROLLUP/CUBE/GROUPING SETS when LIMIT
++    or OFFSET follows (`GROUP BY ROLLUP(a) LIMIT 500` → "Unexpected token"). Such a statement
++    then fell back to the fabric and pulled whole tables over the FDW. On a parse failure, read
++    it without its closing LIMIT/OFFSET and put them back on the tree."""
++
++    try:
++        return sqlglot.parse_one(sql, read="postgres")
++    except Exception as first:  # noqa: BLE001
++        m = _TAIL.search(sql)
++        if not m:
++            raise
++        try:
++            tree = sqlglot.parse_one(sql[: m.start()], read="postgres")
++        except Exception:  # noqa: BLE001
++            raise first from None
++        if not isinstance(tree, exp.Select) or tree.args.get("limit") or tree.args.get("offset"):
++            raise first from None
++        limit, offset = m.group(1), m.group(2) or m.group(3)
++        if limit:
++            tree = tree.limit(int(limit), copy=False)
++        if offset:
++            tree = tree.offset(int(offset), copy=False)
++        return tree
++
++
+ def translate(sql: str, catalog: dict, datasource: str = "") -> tuple[str, str, list[str] | None]:
+     """(server, Databricks SQL, output column names) for `sql`, or Unsupported."""
+ 
+     if sqlglot is None:
+         raise Unsupported("sqlglot not installed")
+     try:
+-        tree = sqlglot.parse_one(sql, read="postgres")
++        tree = _parse_pg(sql)
+     except Exception as exc:  # noqa: BLE001
+         raise Unsupported(f"parse: {exc}") from exc
+     if not isinstance(tree, (exp.Select, exp.Union, exp.Intersect, exp.Except)):

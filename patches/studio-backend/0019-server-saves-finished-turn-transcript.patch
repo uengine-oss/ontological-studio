@@ -1,0 +1,280 @@
+--- a/backend/src/modules/agent_session/agent_runs.py
++++ b/backend/src/modules/agent_session/agent_runs.py
+@@ -10,9 +10,10 @@
+ any position (`from`, or the browser's `Last-Event-ID`). That is what lets the
+ screen show "in progress" instead of blocking it, the same way code apps work.
+ 
+-A finished turn is kept until a page has taken its result (`claim`) — the
+-transcript is saved by the page, so a turn that ended with nobody watching must
+-wait for someone to come back — or until it is too old to matter.
++A finished turn is kept until a page has taken its result (`claim`) or until it
++is too old to matter. The page saves the transcript, and so does the server when
++the turn ends (`transcript.record_turn`): a turn that ended with nobody watching
++— or one started through the API — still shows up when its conversation is opened.
+ """
+ 
+ from __future__ import annotations
+@@ -24,6 +25,8 @@
+ from dataclasses import dataclass, field
+ from typing import AsyncIterator, Callable
+ 
++from .transcript import record_turn_quietly
++
+ #: A finished turn nobody came back for is dropped after this long.
+ KEEP_UNCLAIMED_SECONDS = 60 * 60
+ #: Keeps idle connections (long tool calls) from being cut by proxies.
+@@ -121,6 +124,9 @@
+             data = json.dumps({"message": str(exc)}, ensure_ascii=False)
+             run.push(f"event: error_event\ndata: {data}\n\n")
+         finally:
++            await asyncio.to_thread(
++                record_turn_quietly, run.session_id, run.mode, run.prompt, list(run.events), run.started_at
++            )
+             run.finish()
+             if run.claimed:
+                 _sweep()
+--- a/backend/src/modules/agent_session/transcript.py
++++ b/backend/src/modules/agent_session/transcript.py
+@@ -0,0 +1,229 @@
++"""Save a finished turn to the chat transcript on the server.
++
++The transcript a conversation shows (`frontend_state`) used to be written only by
++the page: it saves the question when a turn starts and the reply when the `done`
++event reaches it. A turn nobody watched to the end — started through the API, or
++left running while the tab was closed and the project process later stopped —
++kept its row in the conversation list, but opening it showed nothing.
++
++So when a turn ends, the server writes it too, building the reply from the turn's
++buffered events exactly the way the page's event handlers do. If the page already
++saved the finished reply, nothing is written; if the page saves it afterwards, its
++copy (the same turn) replaces this one.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++from typing import Any, Iterable
++
++from .session_store import load_frontend_state, save_frontend_state
++
++logger = logging.getLogger(__name__)
++
++
++def parse_sse(chunks: Iterable[str]) -> list[tuple[str, Any]]:
++    """`event: x\\ndata: {...}\\n\\n` chunks -> [(event, data)] (comments and ids skipped)."""
++
++    out: list[tuple[str, Any]] = []
++    for chunk in chunks:
++        event, data_lines = "message", []
++        for line in chunk.splitlines():
++            if line.startswith("event:"):
++                event = line[6:].strip()
++            elif line.startswith("data:"):
++                data_lines.append(line[5:].lstrip(" "))
++        if not data_lines:
++            continue
++        raw = "\n".join(data_lines)
++        try:
++            data = json.loads(raw)
++        except ValueError:
++            data = raw
++        out.append((event, data))
++    return out
++
++
++def _at(data: Any) -> int | None:
++    at = data.get("at") if isinstance(data, dict) else None
++    return at if isinstance(at, (int, float)) else None
++
++
++def assistant_message(events: list[tuple[str, Any]], mode: str, started_at_ms: int | None) -> dict:
++    """The reply as the page would have built it from these events (see `followRun`)."""
++
++    msg: dict[str, Any] = {"role": "assistant", "steps": [], "files": [], "mode": mode}
++    if started_at_ms:
++        msg["startedAt"] = started_at_ms
++    steps = msg["steps"]
++    token_idx = -1
++    end_at = None
++    for event, data in events:
++        d = data if isinstance(data, dict) else {}
++        if event == "token":
++            text = d.get("text", "")
++            if token_idx >= 0 and steps[token_idx].get("type") == "token":
++                steps[token_idx]["text"] += text
++            else:
++                token_idx = len(steps)
++                steps.append({"type": "token", "text": text})
++            continue
++        if event == "tool_start":
++            steps.append({
++                "type": "tool_start",
++                "name": d.get("name"),
++                "args": d.get("args") or {},
++                "description": d.get("description") or "",
++                "done": False,
++                "startedAt": _at(d),
++            })
++        elif event == "tool_result":
++            for step in reversed(steps):
++                if step.get("type") == "tool_start" and not step.get("done"):
++                    step["done"] = True
++                    step["endedAt"] = _at(d)
++                    break
++            steps.append({"type": "tool_result", "name": d.get("name"), "content": d.get("content")})
++        elif event in ("kinetic_plan", "kinetic_run", "datasource_update"):
++            steps.append({"type": event, **d})
++        elif event == "preprocess_progress":
++            msg["preprocessState"] = {**msg.get("preprocessState", {}), **d}
++            continue
++        elif event == "preprocess_complete":
++            msg["preprocessSummary"] = d.get("summary")
++            msg["preprocessState"] = {**msg.get("preprocessState", {}), "completed": True, "progress": 100}
++            continue
++        elif event == "status":
++            msg["statusMessage"] = d.get("message") or ""
++            continue
++        elif event == "steered":
++            msg["steeredBy"] = [*msg.get("steeredBy", []), d.get("text") or ""]
++            msg["statusMessage"] = "사용자 지시를 반영해 방향을 바꿉니다..."
++            continue
++        elif event == "usage":
++            prev = msg.get("usage") or {}
++            cost = d.get("cost_usd")
++            msg["usage"] = {
++                "turn": d.get("turn"),
++                "session": d.get("session"),
++                "calls": d.get("calls") or 0,
++                "costUsd": cost if isinstance(cost, (int, float)) else prev.get("costUsd"),
++                "model": d.get("model") or prev.get("model") or "",
++                "final": bool(d.get("final")),
++            }
++            continue
++        elif event == "ask_user":
++            msg["askUser"] = {"toolCallId": d.get("tool_call_id") or "", "questions": d.get("questions") or []}
++            continue
++        elif event == "done":
++            text = d.get("text")
++            if isinstance(text, str):
++                # replaceAssistantText: the final text takes the place of the streamed tokens.
++                kept, inserted = [], False
++                for step in steps:
++                    if step.get("type") == "token":
++                        if not inserted and text.strip():
++                            kept.append({"type": "token", "text": text})
++                            inserted = True
++                        continue
++                    kept.append(step)
++                if not inserted and text.strip():
++                    kept.append({"type": "token", "text": text})
++                steps[:] = kept
++            report = d.get("build_report")
++            if report:
++                msg["buildReport"] = _build_report(report)
++            if d.get("schema_gap"):
++                msg["schemaGap"] = d["schema_gap"]
++            if d.get("files"):
++                msg["files"] = d["files"]
++            end_at = _at(d)
++        elif event == "error_event":
++            steps.append({"type": "token", "text": f"\n오류: {d.get('message', data)}"})
++            end_at = _at(d)
++        else:
++            continue
++        token_idx = -1
++    if end_at and started_at_ms:
++        msg["elapsedMs"] = max(0, int(end_at - started_at_ms))
++    return msg
++
++
++def _build_report(report: dict) -> dict:
++    """createBuildReport: the page's shape for the build report card."""
++
++    return {
++        "intent": report.get("intent") or "",
++        "summary": report.get("summary") or "",
++        "nextAction": report.get("next_action") or report.get("nextAction") or "",
++        "goldenQuestions": [
++            {
++                "question": q.get("question") or "",
++                "answer": q.get("answer") or "",
++                "status": q.get("status") or "answerable",
++                "confidence": q.get("confidence") or "medium",
++                "verdict": None,
++                "feedback": "",
++            }
++            for q in (report.get("golden_questions") or [])
++            if isinstance(q, dict)
++        ],
++        "goldenCommands": report.get("golden_commands") or [],
++        "quality": report.get("quality"),
++    }
++
++
++def _ended(events: list[tuple[str, Any]]) -> bool:
++    return any(e in ("done", "error_event") for e, _ in events)
++
++
++#: The page stamps a reply with the time it sent the question; the server with the time the turn started.
++_SAME_TURN_MS = 30_000
++
++
++def _same_turn(messages: list, prompt: str, started_ms: int | None) -> bool:
++    """Is the saved last reply this turn's? By start time; by question text when either has no time."""
++
++    saved = messages[-1].get("startedAt")
++    if isinstance(saved, (int, float)) and started_ms:
++        return abs(saved - started_ms) <= _SAME_TURN_MS
++    question = messages[-2] if len(messages) > 1 else {}
++    return question.get("role") == "user" and question.get("text") == prompt
++
++
++def record_turn(session_id: str, mode: str, prompt: str, chunks: list[str], started_at: float | None) -> bool:
++    """Append this finished turn to the saved transcript unless the page already saved it."""
++
++    if not session_id or session_id.startswith("pending_"):
++        return False
++    events = parse_sse(chunks)
++    if not _ended(events):
++        return False  # stopped or broken off: the page marks those itself
++    raw = load_frontend_state(session_id, mode)
++    try:
++        messages = json.loads(raw) if raw else []
++    except ValueError:
++        messages = []
++    if not isinstance(messages, list):
++        messages = []
++    # A reply saved while it was still running (`partial`) or an empty placeholder: replace it.
++    if messages and messages[-1].get("role") == "assistant" and (
++        messages[-1].get("partial") or not (messages[-1].get("steps") or messages[-1].get("text"))
++    ):
++        messages.pop()
++    started_ms = int(started_at * 1000) if started_at else None
++    if messages and messages[-1].get("role") == "assistant" and _same_turn(messages, prompt, started_ms):
++        return False  # the page saved the finished reply already
++    if not (messages and messages[-1].get("role") == "user"):
++        messages.append({"role": "user", "text": prompt, "mode": mode})
++    messages.append(assistant_message(events, mode, started_ms))
++    save_frontend_state(session_id, mode, json.dumps(messages, ensure_ascii=False))
++    return True
++
++
++def record_turn_quietly(*args, **kwargs) -> None:
++    try:
++        record_turn(*args, **kwargs)
++    except Exception:  # never let saving the transcript break the turn
++        logger.exception("could not save the transcript of a finished turn")
+--- a/backend/src/modules/agent_session/session_store.py
++++ b/backend/src/modules/agent_session/session_store.py
+@@ -342,6 +342,10 @@
+         pass
+     ensure_session(session_id, title=str(first_user)[:80], mode=mode)
+     conn = _get_conn()
++    # The page saves on leaving a conversation too. The same content again must not move the
++    # conversation's "updated" time, or the list reorders under the pointer while clicking through it.
++    if load_frontend_state(session_id, mode) == state_json:
++        return
+     now = time.time()
+     try:
+         conn.execute(
