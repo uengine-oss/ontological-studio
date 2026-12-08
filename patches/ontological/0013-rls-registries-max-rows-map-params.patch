@@ -1,0 +1,582 @@
+# Upstream ontological-db 3aef56c, 684de57, 5f6a88b (engine part).
+# Row-level security on the shared registries: og_node, og_edge, og_adj and og_role_player hide rows of
+# nodes the role cannot see in their storage table (policies rewritten with the RLS type list as a
+# constant; a graph with no RLS reads exactly as before). An event trigger notices RLS switched on or
+# off by plain ALTER TABLE and recompiles; og_disable_rls and og_refresh_rls (after pg_restore) added.
+# og.max_rows is enforced by og_cypher / og_typeql (read queries cut in SQL, NOTICE when cut);
+# og_apply_role no longer drops a failed SET. A key of a map parameter is read at the column type
+# (`UNWIND $rows AS r MATCH (a {id: r.id})` no longer fails with bigint = text).
+# Existing project databases: scripts/migrations/ontological-0003-rls-registries.sql.
+# Regression: engine/tests/sql/20_rls_registries_and_map_params.sql, 21_max_rows.sql.
+diff --git a/engine/sql/access.sql b/engine/sql/access.sql
+index 4f5d92c..31c0941 100644
+--- a/engine/sql/access.sql
++++ b/engine/sql/access.sql
+@@ -506,6 +506,51 @@ LANGUAGE sql STABLE AS $$
+     ), false)
+ $$;
+ 
++-- ----------------------------------------------------------------------------
++-- Reading the shared registries under row-level security on a node type
++--
++-- og_enable_rls puts a policy on a type's storage table, but every node also has
++-- a row in og_node, every edge one in og_edge, every adjacency segment one in
++-- og_adj — and those used to read `true`. A role that could not see a node could
++-- still list its id and type, and the edges and adjacency around it, by
++-- selecting from the registries directly.
++--
++-- So a registry row that belongs to a node type under RLS is visible exactly
++-- when that node's row in its storage table is: the same check, run as the same
++-- role, so the type's own policy decides. The policies below start as `true`;
++-- og__rls_ddl rewrites them with the current list of RLS types written in as a
++-- constant whenever that list changes. A graph with no RLS anywhere therefore
++-- reads exactly as before, and rows of other types pay one array comparison.
++-- (A list computed inside the policy — a subquery — ran once per statement,
++-- and the engine issues a statement per row in places such as og_node_json:
++-- that made a reader's traversal 2-3x slower even with no RLS at all.) The
++-- owner and superusers bypass these policies as they always have.
++-- ----------------------------------------------------------------------------
++
++-- Node types whose storage table has row-level security enabled, in order.
++CREATE FUNCTION og__rls_node_types() RETURNS int4[]
++LANGUAGE sql STABLE AS $$
++    SELECT COALESCE(array_agg(t.type_id ORDER BY t.type_id), '{}')
++      FROM og_catalog.type t
++      JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
++     WHERE t.storage_table LIKE 'og\_data.n\_%'
++       AND c.relkind = 'r'
++       AND c.relrowsecurity
++$$;
++
++-- Can the current role see node `nid` of type `tid` in its storage table?
++--
++-- The body is generated: og__rls_ddl (below) rewrites it whenever the set of
++-- RLS node types changes, with one static branch per type. Static statements
++-- keep their plans for the session, where a dynamic EXECUTE planned the probe
++-- again on every row — about 56µs a row, which made a reader's traversal 4-5x
++-- slower. A branch checks the table privilege first and runs only for rows of
++-- its type, so a role with no SELECT on some other graph's table sees nothing
++-- of it instead of failing the whole scan. Until a type is under RLS, every
++-- node is visible here, as it is through its table.
++CREATE FUNCTION og__row_visible(tid int4, nid int8) RETURNS bool
++LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN true; END $$;
++
+ ALTER TABLE og_data.og_node ENABLE ROW LEVEL SECURITY;
+ CREATE POLICY og_read   ON og_data.og_node FOR SELECT USING (true);
+ CREATE POLICY og_insert ON og_data.og_node FOR INSERT WITH CHECK (og_type_priv(type_id, 'INSERT'));
+@@ -759,3 +804,121 @@ COMMENT ON FUNCTION og_grant(text, text, text) IS
+ 
+ COMMENT ON FUNCTION og_revoke(text, text) IS
+   'Take back what og_grant handed out. Naming a graph takes back that project alone and leaves the role''s other access in place; ''*'' clears the role out entirely. The role itself is left alone either way.';
++
++
++-- ============================================================================
++-- Row-level security changed outside og_enable_rls / og_disable_rls
++--
++-- Compiled Cypher depends on which node types are under RLS (unlabelled scans
++-- and variable-length hops add a visibility check for them), and compiled SQL
++-- is cached by schema version. og_enable_rls bumps the version; a plain
++-- `ALTER TABLE og_data.n_3 ENABLE ROW LEVEL SECURITY` did not, so a plan
++-- compiled before it — without the check — went on being used.
++--
++-- The trigger compares the set of RLS node types with the one it last saw and
++-- bumps the version of each graph whose set changed. Every other ALTER TABLE
++-- (the engine adds columns as properties appear) costs one catalog query.
++-- ============================================================================
++
++CREATE TABLE og_catalog.rls_seen (types int4[] NOT NULL);
++INSERT INTO og_catalog.rls_seen VALUES ('{}');
++
++-- The registry read policies for a given set of RLS node types.
++CREATE FUNCTION og__rls_write_policies(rls int4[]) RETURNS void
++LANGUAGE plpgsql AS $$
++DECLARE
++    lit text := quote_literal(rls::text) || '::int4[]';
++    node text;
++    vis  text := '(og_id_type(%1$s) <> ALL (%2$s) OR og__row_visible(og_id_type(%1$s), %1$s))';
++BEGIN
++    IF cardinality(rls) = 0 THEN
++        EXECUTE 'ALTER POLICY og_read ON og_data.og_node        USING (true)';
++        EXECUTE 'ALTER POLICY og_read ON og_data.og_edge        USING (true)';
++        EXECUTE 'ALTER POLICY og_read ON og_data.og_adj         USING (true)';
++        EXECUTE 'ALTER POLICY og_read ON og_data.og_role_player USING (true)';
++        RETURN;
++    END IF;
++    node := format('(type_id <> ALL (%s) OR og__row_visible(type_id, id))', lit);
++    EXECUTE format('ALTER POLICY og_read ON og_data.og_node USING %s', node);
++    EXECUTE format('ALTER POLICY og_read ON og_data.og_edge USING (%s AND %s)',
++                   format(vis, 'src', lit), format(vis, 'dst', lit));
++    EXECUTE format('ALTER POLICY og_read ON og_data.og_adj USING %s', format(vis, 'src', lit));
++    EXECUTE format('ALTER POLICY og_read ON og_data.og_role_player USING %s', format(vis, 'player_id', lit));
++END
++$$;
++
++-- Bring the registry policies, the visibility probe and the plan cache in line
++-- with which node types are under RLS now. The event trigger below calls it
++-- with force = false, so it does nothing unless the set changed.
++--
++-- Call it yourself (force defaults to true) after pg_dump / pg_restore: the
++-- policies and the probe belong to the extension, so a dump does not carry
++-- what was written into them and a restore brings back the install-time
++-- `true`, while the storage tables come back with RLS on. Also after
++-- installing this version into a database that already has RLS types.
++-- Returns the RLS node types it found.
++CREATE FUNCTION og_refresh_rls(force bool DEFAULT true) RETURNS int4[]
++LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
++DECLARE
++    now_t int4[] := og__rls_node_types();
++    was   int4[];
++    g     int4;
++    r     record;
++    body  text := 'BEGIN' || chr(10);
++BEGIN
++    SELECT types INTO was FROM og_catalog.rls_seen;
++    IF NOT force AND now_t = was THEN
++        RETURN now_t;
++    END IF;
++    UPDATE og_catalog.rls_seen SET types = now_t;
++
++    -- Regenerate the visibility probe used by the registry policies.
++    FOR r IN
++        SELECT t.type_id, t.storage_table, to_regclass(t.storage_table)::oid AS rel
++          FROM og_catalog.type t
++         WHERE t.type_id = ANY (now_t)
++         ORDER BY t.type_id
++    LOOP
++        body := body || format(
++            '  IF tid = %s THEN' || chr(10) ||
++            '    IF NOT has_table_privilege(%s::oid, ''SELECT'') THEN RETURN false; END IF;' || chr(10) ||
++            '    RETURN EXISTS (SELECT 1 FROM %s WHERE id = nid);' || chr(10) ||
++            '  END IF;' || chr(10),
++            r.type_id, r.rel, r.storage_table);
++    END LOOP;
++    body := body || '  RETURN true;' || chr(10) || 'END';
++    EXECUTE format(
++        'CREATE OR REPLACE FUNCTION og__row_visible(tid int4, nid int8) RETURNS bool '
++        'LANGUAGE plpgsql STABLE AS %L', body);
++
++    -- Rewrite the registry read policies with the new list as a constant.
++    PERFORM og__rls_write_policies(now_t);
++
++    -- Plans compiled under the old set are stale.
++    FOR g IN
++        SELECT DISTINCT t.graph_id
++          FROM og_catalog.type t
++         WHERE (t.type_id = ANY (now_t)) <> (t.type_id = ANY (was))
++    LOOP
++        INSERT INTO og_catalog.schema_version (version, graph_id, description, snapshot)
++        VALUES (nextval('og_catalog.schema_version_seq'), g,
++                'row-level security changed', og__schema_snapshot(g));
++    END LOOP;
++    RETURN now_t;
++END
++$$;
++
++CREATE FUNCTION og__rls_ddl() RETURNS event_trigger
++LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
++BEGIN
++    PERFORM og_refresh_rls(false);
++END
++$$;
++
++CREATE EVENT TRIGGER og_rls_ddl ON ddl_command_end
++    WHEN TAG IN ('ALTER TABLE', 'DROP TABLE')
++    EXECUTE FUNCTION og__rls_ddl();
++
++-- The registry policies call this as whichever role is reading. It runs as
++-- that role and only answers what it could already find out, so PUBLIC is safe.
++GRANT EXECUTE ON FUNCTION og__row_visible(int4, int8) TO PUBLIC;
+diff --git a/engine/src/agent/mod.rs b/engine/src/agent/mod.rs
+index 7c89680..7708b83 100644
+--- a/engine/src/agent/mod.rs
++++ b/engine/src/agent/mod.rs
+@@ -425,19 +425,25 @@ fn og_apply_role(name: &str) -> JsonB {
+     .map(|j| j.0)
+     .unwrap_or_else(|| error!("no agent role named '{name}'"));
+ 
++    // Each limit is a SET. A SET that fails used to be dropped (`.ok()`), and
++    // the function still reported the limit as applied.
++    let set = |stmt: String| {
++        Spi::run(&stmt).unwrap_or_else(|e| error!("agent role '{name}': {stmt} failed: {e}"));
++    };
+     if let Some(ms) = limits.get("statement_timeout_ms").and_then(|v| v.as_i64()) {
+-        Spi::run(&format!("SET statement_timeout = {ms}")).ok();
++        set(format!("SET statement_timeout = {ms}"));
+     }
+     if let Some(mem) = limits.get("work_mem_kb").and_then(|v| v.as_i64()) {
+-        Spi::run(&format!("SET work_mem = {mem}")).ok();
++        set(format!("SET work_mem = {mem}"));
+     }
+     if let Some(ro) = limits.get("read_only").and_then(|v| v.as_bool()) {
+         if ro {
+-            Spi::run("SET default_transaction_read_only = on").ok();
++            set("SET default_transaction_read_only = on".into());
+         }
+     }
++    // Read back by og_cypher and og_typeql, which cut their result here.
+     if let Some(rows) = limits.get("max_rows").and_then(|v| v.as_i64()) {
+-        Spi::run(&format!("SET og.max_rows = {rows}")).ok();
++        set(format!("SET og.max_rows = {rows}"));
+     }
+     JsonB(json!({ "role": name, "applied": limits }))
+ }
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index 990ae79..9c14228 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -1876,10 +1876,16 @@ impl Compiler {
+                 match self.binds.get(v).cloned() {
+                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
+                     Some(Bind::Rel { alias: Some(a), tid, .. }) => self.prop_sql(&a, tid, p).0,
++                    // Both read a key out of a jsonb document, which `->>`
++                    // gives as text. Compared against a typed column — a map
++                    // from UNWIND $rows matched as `{id: r.id}` against a bigint
++                    // property — that is `bigint = text`, which PostgreSQL
++                    // refuses. Read it out at the type asked for, as a
++                    // parameter is.
+                     Some(Bind::Rel { id_expr, .. }) => {
+-                        format!("(og_edge_json({id_expr}) ->> {})", sql_str(p))
++                        json_key(&format!("og_edge_json({id_expr})"), p, hint)
+                     }
+-                    Some(Bind::Scalar { sql }) => format!("({sql} ->> {})", sql_str(p)),
++                    Some(Bind::Scalar { sql }) => json_key(&sql, p, hint),
+                     Some(Bind::Path { .. }) => {
+                         return Err(format!("'{v}' is a path; use length({v}) or nodes({v})"))
+                     }
+@@ -2704,6 +2710,18 @@ pub fn quote_ident(s: &str) -> String {
+ }
+ 
+ /// SQL string literal with proper escaping.
++/// `doc.key` for a jsonb document, read out at the SQL type the context asks
++/// for: text by default (`->>`), jsonb as is (`->`), anything else cast from
++/// the text.
++fn json_key(doc: &str, key: &str, hint: Option<&str>) -> String {
++    let k = sql_str(key);
++    match hint {
++        Some("jsonb") => format!("({doc} -> {k})"),
++        Some(t) if t != "text" => format!("({doc} ->> {k})::{t}"),
++        _ => format!("({doc} ->> {k})"),
++    }
++}
++
+ pub fn sql_str(s: &str) -> String {
+     format!("'{}'", s.replace('\'', "''"))
+ }
+diff --git a/engine/src/cypher/mod.rs b/engine/src/cypher/mod.rs
+index b3fa9f4..df21430 100644
+--- a/engine/src/cypher/mod.rs
++++ b/engine/src/cypher/mod.rs
+@@ -124,13 +124,53 @@ fn og_cypher(
+     query: &str,
+     params: default!(JsonB, "'{}'"),
+ ) -> SetOfIterator<'static, JsonB> {
+-    let rows = run_query(graph, query, &params.0);
+-    SetOfIterator::new(rows.into_iter().map(JsonB))
++    let cap = max_rows();
++    let rows = run_query_capped(graph, query, &params.0, cap);
++    SetOfIterator::new(cap_rows(rows, cap).into_iter().map(JsonB))
++}
++
++/// `og.max_rows`, the row cap an agent role sets (`og_apply_role`). Unset,
++/// empty, zero or negative means no cap.
++///
++/// It used to be set and never read, so a role created with
++/// `{"max_rows": 1000}` reported the cap as applied while every query
++/// returned everything.
++pub fn max_rows() -> Option<usize> {
++    let v = crate::spiu::one::<String>("SELECT current_setting('og.max_rows', true)", &[])
++        .ok()
++        .flatten()?;
++    let v = v.trim();
++    if v.is_empty() {
++        return None;
++    }
++    match v.parse::<i64>() {
++        Ok(n) if n > 0 => Some(n as usize),
++        Ok(_) => None,
++        Err(_) => error!("og.max_rows must be an integer, got '{v}'"),
++    }
++}
++
++/// Keep the first `cap` rows, and say so when anything was cut.
++pub fn cap_rows(mut rows: Vec<Value>, cap: Option<usize>) -> Vec<Value> {
++    if let Some(n) = cap {
++        if rows.len() > n {
++            rows.truncate(n);
++            notice!("og.max_rows = {n}: the result was cut at {n} rows");
++        }
++    }
++    rows
+ }
+ 
+ /// The body of `og_cypher`, callable from Rust — actions run their Cypher
+ /// through here so that it is parsed, checked and audited the same way.
+ pub fn run_query(graph: &str, query: &str, params: &Value) -> Vec<Value> {
++    run_query_capped(graph, query, params, None)
++}
++
++/// [`run_query`], reading at most `cap + 1` rows of a read query — one past
++/// the cap, so the caller can tell a result that fits from one that was cut.
++/// Writes run in full whatever the cap; only what they return is cut.
++fn run_query_capped(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec<Value> {
+     let started = std::time::Instant::now();
+     // Each call reports what *it* changed, so the count starts here rather than
+     // accumulating over the connection. See `crate::stats`.
+@@ -156,7 +196,7 @@ pub fn run_query(graph: &str, query: &str, params: &Value) -> Vec<Value> {
+     let rows = if is_write(&ast) {
+         run_write(graph, &ast, params)
+     } else {
+-        run_read(graph, query, params)
++        run_read(graph, query, params, cap)
+     };
+ 
+     audit(graph, query, rows.len() as i64, started, None);
+@@ -178,12 +218,17 @@ fn audit(graph: &str, query: &str, rows: i64, started: std::time::Instant, err:
+     crate::security::audit("cypher", graph, query, rows, started, err);
+ }
+ 
+-fn run_read(graph: &str, query: &str, params: &Value) -> Vec<Value> {
++fn run_read(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec<Value> {
+     let (sql, _cols) = match compile_cached(graph, query) {
+         Ok(v) => v,
+         Err(e) => error!("cypher error: {e}"),
+     };
+-    exec_json(&sql, params)
++    match cap {
++        // The compiled statement yields one column, `row`. Capping it in SQL
++        // means a large result is never built just to be thrown away.
++        Some(n) => exec_json(&format!("SELECT row FROM (\n{sql}\n) _og_cap LIMIT {}", n + 1), params),
++        None => exec_json(&sql, params),
++    }
+ }
+ 
+ fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
+diff --git a/engine/src/interop/mod.rs b/engine/src/interop/mod.rs
+index 553fa31..d87c9a6 100644
+--- a/engine/src/interop/mod.rs
++++ b/engine/src/interop/mod.rs
+@@ -41,6 +41,25 @@ fn og_enable_rls(graph: &str, type_name: &str, policy_expr: &str) {
+     crate::catalog::labeling::bump_schema_version(gid, &format!("row-level security on {type_name}"));
+ }
+ 
++/// Undo [`og_enable_rls`] on a type and all of its subtypes: drop the policy it
++/// created and switch row-level security off. Anything else on the table —
++/// policies someone created by hand — is left as it is, but with RLS disabled
++/// none of them is evaluated.
++#[pg_extern]
++fn og_disable_rls(graph: &str, type_name: &str) {
++    let gid = types::graph_id(graph);
++    let tid = types::type_id(gid, type_name);
++    for sub in labeling::og_subtypes(tid) {
++        let Some(table) = types::storage_table(sub) else { continue };
++        Spi::run(&format!("DROP POLICY IF EXISTS og_policy ON {table}")).ok();
++        Spi::run(&format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"))
++            .unwrap_or_else(|e| error!("failed to un-force RLS on {table}: {e}"));
++        Spi::run(&format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
++            .unwrap_or_else(|e| error!("failed to disable RLS on {table}: {e}"));
++    }
++    crate::catalog::labeling::bump_schema_version(gid, &format!("row-level security off on {type_name}"));
++}
++
+ /// PostgREST / supabase-js entry point: one call, one JSON array.
+ #[pg_extern]
+ fn og_cypher_json(graph: &str, query: &str, params: default!(JsonB, "'{}'")) -> JsonB {
+diff --git a/engine/src/typeql/mod.rs b/engine/src/typeql/mod.rs
+index ca747b6..ac8b144 100644
+--- a/engine/src/typeql/mod.rs
++++ b/engine/src/typeql/mod.rs
+@@ -51,7 +51,9 @@ fn og_typeql(
+     query: &str,
+     _params: default!(JsonB, "'{}'"),
+ ) -> SetOfIterator<'static, JsonB> {
+-    SetOfIterator::new(run_action_body(graph, query).into_iter().map(JsonB))
++    let rows = run_action_body(graph, query);
++    let rows = crate::cypher::cap_rows(rows, crate::cypher::max_rows());
++    SetOfIterator::new(rows.into_iter().map(JsonB))
+ }
+ 
+ /// The body of `og_typeql`, callable from Rust (actions use it).
+diff --git a/engine/tests/sql/20_rls_registries_and_map_params.sql b/engine/tests/sql/20_rls_registries_and_map_params.sql
+new file mode 100644
+index 0000000..b77d2a5
+--- /dev/null
++++ b/engine/tests/sql/20_rls_registries_and_map_params.sql
+@@ -0,0 +1,114 @@
++-- Row-level security beyond the compiled query, and map-valued parameters
++-- (2026-12-08, follow-up to 19_varlen_bounds_and_rls_paths):
++--
++--  1. The shared registries og_node, og_edge, og_adj and og_role_player read
++--     `true`, so a role that could not see a node could still list its id and
++--     type, and the edges and adjacency around it, by selecting from them.
++--  2. A virtual relationship landing on a hidden node must drop the path, as a
++--     stored one does.
++--  3. RLS switched on with plain ALTER TABLE did not bump the schema version,
++--     so a plan compiled before it — without the visibility check — was reused.
++--     og_disable_rls did not exist.
++--  4. `UNWIND $rows AS r MATCH (a {id: r.id})` compared a bigint column with the
++--     text `->>` gives: operator does not exist: bigint = text.
++\set ON_ERROR_STOP on
++\pset pager off
++
++SELECT og_create_graph('w');
++-- a -> b -> c (P), and a Q whose `ref` points at b by name (virtual relationship)
++SELECT og_cypher('w', $$CREATE (a:P {name:'a', n:1})-[:K]->(b:P {name:'b', n:2})-[:K]->(c:P {name:'c', n:3}), (:Q {name:'q', ref:'b'}) RETURN 1$$);
++SELECT og_create_virtual_rel('w', 'REFERS', 'Q', 'ref', 'P', 'name');
++
++CREATE FUNCTION pg_temp.names(q text) RETURNS text LANGUAGE sql AS $f$
++  SELECT coalesce(string_agg(coalesce(r->>'x', 'null'), ',' ORDER BY r->>'x'), '')
++    FROM og_cypher('w', q) AS r
++$f$;
++CREATE FUNCTION pg_temp.expect(label text, got anyelement, want anyelement) RETURNS void LANGUAGE plpgsql AS $f$
++BEGIN
++  IF got IS DISTINCT FROM want THEN
++    RAISE EXCEPTION '%: got [%], want [%]', label, got, want;
++  END IF;
++END
++$f$;
++CREATE FUNCTION pg_temp.ptab() RETURNS text LANGUAGE sql AS $f$
++  SELECT t.storage_table FROM og_catalog.type t JOIN og_catalog.graph g USING (graph_id)
++   WHERE g.name = 'w' AND t.name = 'P'
++$f$;
++
++\echo '=== 4. map-valued parameters compare at the column type ==='
++SELECT pg_temp.expect('UNWIND map in a pattern',
++       (SELECT string_agg(r->>'x', ',' ORDER BY r->>'x') FROM og_cypher('w',
++         $$UNWIND $rows AS r MATCH (p:P {n: r.n}) RETURN p.name AS x$$,
++         '{"rows": [{"n": 1}, {"n": 3}]}') r), 'a,c');
++SELECT pg_temp.expect('UNWIND map in WHERE',
++       (SELECT string_agg(r->>'x', ',' ORDER BY r->>'x') FROM og_cypher('w',
++         $$UNWIND $rows AS r MATCH (p:P) WHERE p.n = r.n RETURN p.name AS x$$,
++         '{"rows": [{"n": 2}]}') r), 'b');
++SELECT pg_temp.expect('UNWIND map returned as is',
++       (SELECT string_agg(r::text, ',') FROM og_cypher('w',
++         $$UNWIND $rows AS r RETURN r.n AS x$$, '{"rows": [{"n": 7}]}') r), '{"x": 7}');
++
++\echo '=== reader setup ==='
++DROP ROLE IF EXISTS og_t20_reader;
++CREATE ROLE og_t20_reader;
++SELECT og_grant('og_t20_reader', 'read', 'w');
++GRANT EXECUTE ON FUNCTION pg_temp.names(text), pg_temp.expect(text, anyelement, anyelement) TO og_t20_reader;
++
++\echo '=== 3. RLS switched on by hand invalidates plans compiled before it ==='
++SET ROLE og_t20_reader;
++-- Compiled while P has no RLS. Twice: a compile that builds a type view is not
++-- cached (the view exists only once its transaction commits), the second is.
++SELECT pg_temp.expect('before RLS', pg_temp.names($$MATCH (a:P {name:'a'})-[:K*]->(n) RETURN n.name AS x$$), 'b,c');
++SELECT pg_temp.expect('before RLS, cached', pg_temp.names($$MATCH (a:P {name:'a'})-[:K*]->(n) RETURN n.name AS x$$), 'b,c');
++SELECT pg_temp.expect('unlabelled before RLS', pg_temp.names($$MATCH (n) RETURN n.name AS x$$), 'a,b,c,q');
++SELECT pg_temp.expect('unlabelled before RLS, cached', pg_temp.names($$MATCH (n) RETURN n.name AS x$$), 'a,b,c,q');
++RESET ROLE;
++DO $$ BEGIN
++  EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', pg_temp.ptab());
++  EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', pg_temp.ptab());
++  EXECUTE format($p$CREATE POLICY t20 ON %s USING (p_name <> 'b')$p$, pg_temp.ptab());
++END $$;
++SET ROLE og_t20_reader;
++SELECT pg_temp.expect('same query after ALTER TABLE', pg_temp.names($$MATCH (a:P {name:'a'})-[:K*]->(n) RETURN n.name AS x$$), '');
++SELECT pg_temp.expect('unlabelled after ALTER TABLE', pg_temp.names($$MATCH (n) RETURN n.name AS x$$), 'a,c,q');
++
++\echo '=== 1. registries hide rows of hidden nodes ==='
++SELECT pg_temp.expect('og_node',  (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 3::bigint);
++SELECT pg_temp.expect('og_edge',  (SELECT count(*) FROM og_data.og_edge e JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 0::bigint);
++SELECT pg_temp.expect('og_adj',   (SELECT count(*) FROM og_data.og_adj a JOIN og_catalog.type t ON t.type_id = a.etype JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 2::bigint);
++
++\echo '=== 2. a virtual relationship onto a hidden node drops the path ==='
++SELECT pg_temp.expect('virtual hop onto hidden node',
++       pg_temp.names($$MATCH (q:Q)-[:REFERS]->(m) RETURN m.name AS x$$), '');
++SELECT pg_temp.expect('path through hidden node via virtual hop',
++       pg_temp.names($$MATCH (q:Q)-[:REFERS]->(m)-[:K]->(n) RETURN n.name AS x$$), '');
++RESET ROLE;
++
++\echo '=== the owner still sees everything ==='
++SELECT pg_temp.expect('owner og_node', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 4::bigint);
++SELECT pg_temp.expect('owner virtual path', pg_temp.names($$MATCH (q:Q)-[:REFERS]->(m)-[:K]->(n) RETURN n.name AS x$$), 'c');
++
++\echo '=== og_refresh_rls restores the policies after a restore ==='
++-- pg_dump does not carry the policies written into the extension's tables; a
++-- restore brings back `true`. Simulate that, then repair it.
++ALTER POLICY og_read ON og_data.og_node USING (true);
++SET ROLE og_t20_reader;
++SELECT pg_temp.expect('og_node open after a simulated restore', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 4::bigint);
++RESET ROLE;
++SELECT og_refresh_rls();
++SET ROLE og_t20_reader;
++SELECT pg_temp.expect('og_node after og_refresh_rls', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 3::bigint);
++RESET ROLE;
++
++\echo '=== og_disable_rls puts it back ==='
++DO $$ BEGIN EXECUTE format('DROP POLICY t20 ON %s', pg_temp.ptab()); END $$;
++SELECT og_enable_rls('w', 'P', $$p_name <> 'b'$$);
++SELECT og_disable_rls('w', 'P');
++SET ROLE og_t20_reader;
++SELECT pg_temp.expect('after og_disable_rls', pg_temp.names($$MATCH (a:P {name:'a'})-[:K*]->(n) RETURN n.name AS x$$), 'b,c');
++SELECT pg_temp.expect('og_node after og_disable_rls', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 4::bigint);
++RESET ROLE;
++
++DROP OWNED BY og_t20_reader;
++DROP ROLE og_t20_reader;
++\echo OG_TEST_END
+diff --git a/engine/tests/sql/21_max_rows.sql b/engine/tests/sql/21_max_rows.sql
+new file mode 100644
+index 0000000..059206d
+--- /dev/null
++++ b/engine/tests/sql/21_max_rows.sql
+@@ -0,0 +1,58 @@
++-- og.max_rows caps what og_cypher and og_typeql return (2026-12-08).
++--
++-- An agent role's {"max_rows": N} was applied with `SET og.max_rows = N` and
++-- never read: og_apply_role reported the cap as applied while every query
++-- returned everything. Now a read query is cut in SQL (LIMIT N+1, so a cut can
++-- be told from a fit), a write runs in full and only what it returns is cut,
++-- and a NOTICE says when anything was cut.
++\set ON_ERROR_STOP on
++\pset pager off
++
++SELECT og_create_graph('mr');
++SELECT og_cypher('mr', $$CREATE (:N {i:1}), (:N {i:2}), (:N {i:3}), (:N {i:4}), (:N {i:5}) RETURN 1$$);
++
++CREATE FUNCTION pg_temp.expect(label text, got bigint, want bigint) RETURNS void LANGUAGE plpgsql AS $f$
++BEGIN
++  IF got IS DISTINCT FROM want THEN
++    RAISE EXCEPTION '%: got [%], want [%]', label, got, want;
++  END IF;
++END
++$f$;
++
++\echo '=== no cap ==='
++SELECT pg_temp.expect('unset', (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i')), 5);
++
++\echo '=== read queries are cut ==='
++SET og.max_rows = 2;
++SELECT pg_temp.expect('read', (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i')), 2);
++SELECT pg_temp.expect('read keeps ORDER BY',
++       (SELECT min((r->>'x')::int) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i AS x ORDER BY x DESC') r), 4);
++SELECT pg_temp.expect('a smaller LIMIT is untouched',
++       (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i LIMIT 1')), 1);
++SELECT pg_temp.expect('a result that fits is untouched',
++       (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) WHERE n.i > 3 RETURN n.i')), 2);
++SELECT pg_temp.expect('UNION',
++       (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i AS x UNION MATCH (n:N) RETURN n.i + 10 AS x')), 2);
++SELECT pg_temp.expect('aggregates count everything',
++       (SELECT (r->>'c')::bigint FROM og_cypher('mr', 'MATCH (n:N) RETURN count(n) AS c') r), 5);
++SELECT pg_temp.expect('og_cypher_json', (SELECT jsonb_array_length(og_cypher_json('mr', 'MATCH (n:N) RETURN n.i'))), 2);
++
++\echo '=== writes run in full, their result is cut ==='
++SELECT pg_temp.expect('write returns', (SELECT count(*) FROM og_cypher('mr',
++       $$UNWIND [6, 7, 8] AS i CREATE (n:N {i: i}) RETURN n.i$$)), 2);
++RESET og.max_rows;
++SELECT pg_temp.expect('write created all', (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i')), 8);
++
++\echo '=== zero and empty mean no cap ==='
++SET og.max_rows = 0;
++SELECT pg_temp.expect('zero', (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i')), 8);
++SET og.max_rows = '';
++SELECT pg_temp.expect('empty', (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i')), 8);
++RESET og.max_rows;
++
++\echo '=== through an agent role ==='
++SELECT og_create_role('t21_agent', '{"max_rows": 3}');
++SELECT og_apply_role('t21_agent');
++SELECT pg_temp.expect('agent role', (SELECT count(*) FROM og_cypher('mr', 'MATCH (n:N) RETURN n.i')), 3);
++RESET og.max_rows;
++\echo OG_TEST_END
