@@ -1,0 +1,256 @@
+diff -ruN ba/backend/src/modules/ontology/build_strategy.py bb/backend/src/modules/ontology/build_strategy.py
+--- ba/backend/src/modules/ontology/build_strategy.py	2026-12-13 06:39:09
++++ bb/backend/src/modules/ontology/build_strategy.py	2026-12-13 07:21:07
+@@ -132,6 +132,120 @@
+     }
+ 
+ 
++def pair_targets(datasources, schemas) -> list[dict[str, str]]:
++    """The (datasource, schema) pairs a brief picked, in order and without repeats.
++
++    `datasources[i]` goes with `schemas[i]`; a missing or blank schema means the
++    datasource was picked on its own (it still counts as a datasource). Blank
++    datasource names are dropped. When a datasource appears both on its own and
++    with a schema, the bare entry is dropped -- the schema says more.
++    """
++
++    out: list[dict[str, str]] = []
++    seen: set[tuple[str, str]] = set()
++    schemas = list(schemas or [])
++    for i, raw in enumerate(datasources or []):
++        name = str(raw or "").strip()
++        if not name:
++            continue
++        schema = str(schemas[i] if i < len(schemas) else "").strip()
++        if (name, schema) in seen:
++            continue
++        seen.add((name, schema))
++        out.append({
++            "datasource": name,
++            "schema": schema,
++            "key": f"{name}.{schema}" if schema else name,
++        })
++    with_schema = {t["datasource"] for t in out if t["schema"]}
++    return [t for t in out if t["schema"] or t["datasource"] not in with_schema]
++
++
++def datasource_names(targets: list[dict[str, str]]) -> list[str]:
++    """Distinct datasource names of `pair_targets`, in the order picked."""
++
++    names: list[str] = []
++    for t in targets:
++        if t["datasource"] not in names:
++            names.append(t["datasource"])
++    return names
++
++
++def join_reasons(reasons: list[tuple[str, str]]) -> str:
++    """Why no picked schema supports causal discovery, as one line.
++
++    One reason (one schema, or a reason not about any schema such as the
++    statistics service) reads as before. Several become one summary line; the
++    per-schema reasons go to the caller's `inputs.timeseries_checks`, so each
++    stays a separate text (and the English screen translates each).
++    """
++
++    reasons = [(k, r) for k, r in reasons if r]
++    if not reasons:
++        return ""
++    if len(reasons) == 1:
++        return reasons[0][1]
++    return f"고른 스키마 {len(reasons)}개 가운데 시계열 전제를 충족하는 것이 없습니다"
++
++
++# Schemas read for the time-series check in one recommendation, at most. A brief
++# may pick dozens; the answer only needs one schema that fits, and every pick
++# asks again, so the reads stop here even when none fit.
++MAX_TIMESERIES_TARGETS = 20
++
++
++def timeseries_over_targets(
++    targets: list[dict[str, str]],
++    *,
++    health,
++    read_catalog,
++    catalog_empty: type[Exception] = LookupError,
++    max_lag: int = 2,
++    limit: int = MAX_TIMESERIES_TARGETS,
++) -> dict[str, Any]:
++    """Is any picked schema ready for causal discovery? The one check both the
++    HTTP API and the build agent's tool run, so the screen and the agent cannot
++    answer differently.
++
++    `health()` and `read_catalog(datasource, schema)` are passed in (this module
++    stays free of services): the statistics service is asked once; schemas are
++    read in the order picked until one is ready, and at most `limit` of them.
++    Returns `ready`, a one-line `reason` (see `join_reasons`) and `checks` -- one
++    entry per schema read, with its own reason.
++    """
++
++    with_schema = [t for t in targets if t.get("schema")]
++    if not with_schema:
++        return {"ready": False, "reason": "", "checks": []}
++    stats = health()
++    if not stats.get("available"):
++        return {"ready": False, "reason": "통계 서비스에 연결할 수 없습니다", "checks": []}
++    reasons: list[tuple[str, str]] = []
++    checks: list[dict[str, Any]] = []
++    for t in with_schema[: max(1, int(limit))]:
++        try:
++            catalog = read_catalog(t["datasource"], t["schema"])
++        except catalog_empty as exc:
++            reason = str(exc)
++        except Exception as exc:
++            # A catalog outage must not break strategy selection.
++            reason = f"카탈로그를 읽을 수 없습니다: {exc}"
++        else:
++            check = check_timeseries_ready(catalog, max_lag=max_lag)
++            if check["ready"]:
++                checks.append({"datasource": t["datasource"], "schema": t["schema"], "ready": True, "reason": ""})
++                return {"ready": True, "reason": "", "checks": checks}
++            reason = check["detail"]
++        reasons.append((t.get("key") or f"{t['datasource']}.{t['schema']}", reason))
++        checks.append({"datasource": t["datasource"], "schema": t["schema"], "ready": False, "reason": reason})
++    if len(with_schema) > len(checks):
++        # more were picked than read: say both numbers, not "all N"
++        return {"ready": False, "checks": checks, "reason": (
++            f"고른 스키마 {len(with_schema)}개 가운데 앞의 {len(checks)}개에 시계열 전제를 충족하는 것이 없습니다"
++        )}
++    return {"ready": False, "reason": join_reasons(reasons), "checks": checks}
++
++
+ def _unavailable(
+     has_documents: bool,
+     has_datasource: bool,
+diff -ruN ba/backend/src/modules/ontology/datasource_api.py bb/backend/src/modules/ontology/datasource_api.py
+--- ba/backend/src/modules/ontology/datasource_api.py	2026-12-13 06:53:22
++++ bb/backend/src/modules/ontology/datasource_api.py	2026-12-13 07:12:12
+@@ -13,7 +13,7 @@
+ import json
+ 
+ import anyio.to_thread
+-from fastapi import APIRouter
++from fastapi import APIRouter, Query
+ from pydantic import BaseModel
+ 
+ from . import build_strategy, causal_client, causal_ontology, datafabric_client
+@@ -422,8 +422,8 @@
+ @router.get("/api/build-strategy/recommend")
+ async def recommend_build_strategy(
+     has_documents: bool = False,
+-    datasource: str = "",
+-    schema: str = "",
++    datasource: list[str] = Query(default=[]),
++    schema: list[str] = Query(default=[]),
+     intent: str = "",
+     max_lag: int = 2,
+ ):
+@@ -433,41 +433,42 @@
+     Unavailable strategies carry a specific reason, because the remedies differ —
+     filling in an intent, finding more data, and starting a service are three
+     different actions.
++
++    Every datasource the brief picked comes as a repeated `datasource`, paired by
++    position with a repeated `schema` ("" when only the datasource was picked) —
++    a single `datasource=…&schema=…` is the one-target case of the same thing.
++    A datasource counts on its own; a schema only adds the time-series check,
++    which is tried on each picked schema until one is ready (at most
++    `build_strategy.MAX_TIMESERIES_TARGETS` of them).
+     """
+ 
+-    def run():
+-        timeseries_ready = False
+-        timeseries_reason = ""
++    targets = build_strategy.pair_targets(datasource, schema)
+ 
+-        if datasource and schema:
+-            # Causal discovery needs the statistics service, so an unreachable
+-            # domain-layer is reported as its own reason rather than being
+-            # blamed on the data.
+-            stats = causal_client.health()
+-            if not stats.get("available"):
+-                timeseries_reason = "통계 서비스에 연결할 수 없습니다"
+-            else:
+-                try:
+-                    catalog = schema_ontology.read_catalog(datasource, schema)
+-                except schema_ontology.CatalogEmpty as exc:
+-                    timeseries_reason = str(exc)
+-                except Exception as exc:
+-                    # A catalog outage must not break strategy selection.
+-                    timeseries_reason = f"카탈로그를 읽을 수 없습니다: {exc}"
+-                else:
+-                    check = build_strategy.check_timeseries_ready(
+-                        catalog, max_lag=max_lag,
+-                    )
+-                    timeseries_ready = check["ready"]
+-                    timeseries_reason = check["detail"]
+-
+-        return build_strategy.recommend(
++    def run():
++        # Causal discovery needs the statistics service, so an unreachable
++        # domain-layer is reported as its own reason rather than being blamed
++        # on the data (build_strategy.timeseries_over_targets).
++        ts = build_strategy.timeseries_over_targets(
++            targets,
++            health=causal_client.health,
++            read_catalog=schema_ontology.read_catalog,
++            catalog_empty=schema_ontology.CatalogEmpty,
++            max_lag=max_lag,
++        )
++        result = build_strategy.recommend(
+             has_documents=has_documents,
+-            has_datasource=bool(datasource),
++            has_datasource=bool(targets),
+             has_intent=bool(intent.strip()),
+-            timeseries_ready=timeseries_ready,
+-            timeseries_reason=timeseries_reason,
++            timeseries_ready=ts["ready"],
++            timeseries_reason=ts["reason"],
+         )
++        # what the recommendation looked at — the brief shows it under the card
++        result["inputs"]["datasources"] = build_strategy.datasource_names(targets)
++        result["inputs"]["targets"] = [
++            {"datasource": t["datasource"], "schema": t["schema"]} for t in targets
++        ]
++        result["inputs"]["timeseries_checks"] = ts["checks"]
++        return result
+ 
+     return await anyio.to_thread.run_sync(run)
+ 
+diff -ruN ba/backend/src/modules/ontology/tools.py bb/backend/src/modules/ontology/tools.py
+--- ba/backend/src/modules/ontology/tools.py	2026-12-13 06:53:22
++++ bb/backend/src/modules/ontology/tools.py	2026-12-13 07:12:12
+@@ -2908,23 +2908,16 @@
+     from . import build_strategy, causal_client, schema_ontology
+ 
+     try:
+-        timeseries_ready = False
+-        timeseries_reason = ""
+-        if datasource and schema:
+-            stats = causal_client.health()
+-            if not stats.get("available"):
+-                timeseries_reason = "통계 서비스에 연결할 수 없습니다"
+-            else:
+-                try:
+-                    catalog = schema_ontology.read_catalog(datasource, schema)
+-                except schema_ontology.CatalogEmpty as exc:
+-                    timeseries_reason = str(exc)
+-                else:
+-                    check = build_strategy.check_timeseries_ready(
+-                        catalog, max_lag=int(max_lag),
+-                    )
+-                    timeseries_ready = check["ready"]
+-                    timeseries_reason = check["detail"]
++        # the same check the brief's recommendation runs (datasource_api.py)
++        ts = build_strategy.timeseries_over_targets(
++            build_strategy.pair_targets([datasource], [schema]),
++            health=causal_client.health,
++            read_catalog=schema_ontology.read_catalog,
++            catalog_empty=schema_ontology.CatalogEmpty,
++            max_lag=int(max_lag),
++        )
++        timeseries_ready = ts["ready"]
++        timeseries_reason = ts["reason"]
+ 
+         return json.dumps(
+             build_strategy.recommend(
