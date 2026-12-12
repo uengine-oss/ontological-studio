@@ -159,7 +159,13 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     s.server = started.server; s.handler = started.handler
     // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
     // and tokens to start, not kinetic-action itself.
-    s.kineticEnv = externalKinetic ? null : kinetic.studioEnv(ports, sec)
+    if (!externalKinetic) {
+      // the execution roles action policies may use (this project's kinetic-roles.json > studio.env KINETIC_ROLES > the sample's)
+      const rc = kinetic.roleCatalog(dirs)
+      log(`실행 역할(${rc.source}): ${rc.roles.map((r) => r.role).join(', ')}`)
+      for (const why of rc.rejected) log(`실행 역할: ${why}`)
+      s.kineticEnv = kinetic.studioEnv(ports, sec, rc.roles)
+    } else s.kineticEnv = null
     const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH, sample })
       .then(async () => {
         if (sample) {

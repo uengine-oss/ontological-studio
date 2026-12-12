@@ -20,13 +20,100 @@ const ISSUER = 'ontology-studio-lite'
 const TOKEN_DAYS = 30
 const english = () => require('./lang').lang === 'en'
 
-// Who may run the sample actions (policy `roles`). Studio shows this list to the build
-// agent so it does not invent role names (KINETIC_ROLE_CATALOG).
-const roleCatalog = () => [
-  { role: 'scm_operator', description: english()
+// Execution roles: the names an action policy's `roles` may use. Studio shows this list to the build
+// agent so it does not invent role names (KINETIC_ROLE_CATALOG), and the desktop's tokens carry them.
+// Where it comes from, first found:
+//   <project folder>/kinetic-roles.json   this project's roles (JSON — see parseRoles)
+//   studio.env KINETIC_ROLES               the app's, every project (`role=description; role=description` or JSON)
+//   the sample's scm_operator              nothing set — as before
+const SAMPLE_ROLE = 'scm_operator'
+const defaultRoles = () => [
+  { role: SAMPLE_ROLE, description: english()
     ? 'Supply chain operator — may request shipment priority changes, purchase order holds and customer notices'
     : '공급망 운영 담당 — 출하 우선순위·발주 보류·고객 안내를 요청할 수 있다', claims: [] },
 ]
+const ROLE_NAME = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/
+// kinetic-action's own roles (administer, approve) — the tokens hold them anyway; a policy that asks for them is not an execution role
+const SYSTEM_ROLES = new Set(['kinetic_admin', 'kinetic_approver'])
+const ROLES_FILE = 'kinetic-roles.json'
+
+/**
+ * A role list as written by a person → { roles: [{ role, description, claims }], rejected: [reasons] }.
+ *   JSON:  [{"role": "plan_officer", "description": "…", "claims": ["unit"]}, "quota_manager", …]
+ *   text:  plan_officer=부대계획 담당 — …; quota_manager=정원 관리 책임자   (`;` or a line break between roles)
+ * A bad entry is left out (and said why); a name twice keeps the first.
+ */
+function parseRoles(value) {
+  const text = String(value == null ? '' : value).trim()
+  const roles = []
+  const rejected = []
+  if (!text) return { roles, rejected }
+  let items
+  if (text.startsWith('[')) {
+    try { items = JSON.parse(text) } catch (e) { return { roles, rejected: [`JSON 이 아닙니다: ${e.message}`] } }
+    if (!Array.isArray(items)) return { roles, rejected: ['JSON 배열이 아닙니다'] }
+  } else {
+    items = text.split(/[;\n]/).map((x) => x.trim()).filter(Boolean).map((x) => {
+      const i = x.indexOf('=')
+      return i < 0 ? { role: x } : { role: x.slice(0, i).trim(), description: x.slice(i + 1).trim() }
+    })
+  }
+  for (const it of items) {
+    const r = typeof it === 'string' ? { role: it } : it && typeof it === 'object' ? it : {}
+    const role = String(r.role || '').trim()
+    if (!ROLE_NAME.test(role)) { rejected.push(`역할 이름으로 쓸 수 없음: ${JSON.stringify(r.role ?? it)}`); continue }
+    if (SYSTEM_ROLES.has(role)) { rejected.push(`실행기의 관리 역할이라 뺌: ${role}`); continue }
+    if (roles.some((x) => x.role === role)) { rejected.push(`두 번 적힘: ${role}`); continue }
+    const claims = Array.isArray(r.claims) ? r.claims.map(String).filter(Boolean) : []
+    roles.push({ role, description: String(r.description || '').trim(), claims })
+  }
+  return { roles, rejected }
+}
+
+/**
+ * This project's execution roles: { roles, source, rejected }. `dirs.userData` is the project's folder,
+ * `dirs.userEnv` the app's studio.env. A source that is there but yields no role is skipped (and said why).
+ * Claims are left out: the desktop's tokens carry no claim values, so a policy the agent scoped by one
+ * would match nobody — the agent should not be offered them (said in `rejected`).
+ */
+function roleCatalog(dirs = null) {
+  const found = findRoles(dirs)
+  const withClaims = found.roles.filter((r) => r.claims.length)
+  if (!withClaims.length) return found
+  return { ...found, roles: found.roles.map((r) => ({ ...r, claims: [] })),
+    rejected: [...found.rejected, ...withClaims.map((r) => `클레임은 데스크톱 토큰에 값이 없어 뺌: ${r.role} (${r.claims.join(', ')})`)] }
+}
+
+function findRoles(dirs) {
+  const fs = require('fs')
+  const tried = []
+  if (dirs && dirs.userData) {
+    const file = path.join(dirs.userData, ROLES_FILE)
+    let text = null
+    try { text = fs.readFileSync(file, 'utf8') } catch {}
+    if (text !== null) {
+      const r = parseRoles(text.trim().startsWith('[') ? text : `[${text}]`)
+      if (r.roles.length) return { roles: r.roles, source: ROLES_FILE, rejected: r.rejected }
+      tried.push(...r.rejected.map((x) => `${ROLES_FILE}: ${x}`), ...(r.rejected.length ? [] : [`${ROLES_FILE}: 역할이 없음`]))
+    }
+  }
+  if (dirs && dirs.userEnv) {
+    const value = require('./services').readUserEnv(dirs.userEnv).KINETIC_ROLES
+    if (value) {
+      const r = parseRoles(value)
+      if (r.roles.length) return { roles: r.roles, source: 'studio.env KINETIC_ROLES', rejected: [...tried, ...r.rejected] }
+      tried.push(...r.rejected.map((x) => `KINETIC_ROLES: ${x}`), ...(r.rejected.length ? [] : ['KINETIC_ROLES: 역할이 없음']))
+    }
+  }
+  return { roles: defaultRoles(), source: '기본값', rejected: tried }
+}
+
+/**
+ * The roles the desktop's tokens carry: the catalog's, and the sample's scm_operator always — the sample
+ * ontology's policies and those built before roles could be set ask for it. One person plans, approves and
+ * runs on the desktop, so an extra role in its own token widens nothing.
+ */
+const tokenRoles = (roles) => [...new Set([...roles.map((r) => r.role), SAMPLE_ROLE])]
 
 /** Fills the per-install secrets this module needs into `sec` (and says whether it added any). */
 function ensureSecrets(sec) {
@@ -94,16 +181,20 @@ async function start(rt, dirs, ports, sec, { superuser, graph, sample = true }) 
   ])
 }
 
-/** What Studio needs to reach kinetic-action (studio.env may point at another one instead). */
-function studioEnv(ports, sec) {
+/**
+ * What Studio needs to reach kinetic-action (studio.env may point at another one instead).
+ * `roles`: this project's execution roles (roleCatalog(dirs).roles; the sample's when not given).
+ */
+function studioEnv(ports, sec, roles = defaultRoles()) {
   return {
     KINETIC_URL: `http://127.0.0.1:${ports.kinetic}`,
     KINETIC_MCP_URL: `http://127.0.0.1:${ports.kinetic}/mcp/`,
     // The desktop's one person is also the operator: the dashboard's and the code apps' action
-    // buttons plan with this token, so it carries the role the sample policies ask for.
-    KINETIC_STUDIO_TOKEN: token(sec, 'lite-user', ['kinetic_admin', 'kinetic_approver', ...roleCatalog().map((r) => r.role)]),
-    KINETIC_AGENT_TOKEN: token(sec, 'lite-agent', ['scm_operator']),
-    KINETIC_ROLE_CATALOG: JSON.stringify(roleCatalog()),
+    // buttons plan with this token, so it carries the roles the policies ask for. The chat agent
+    // plans and runs as itself, with the same execution roles.
+    KINETIC_STUDIO_TOKEN: token(sec, 'lite-user', ['kinetic_admin', 'kinetic_approver', ...tokenRoles(roles)]),
+    KINETIC_AGENT_TOKEN: token(sec, 'lite-agent', tokenRoles(roles)),
+    KINETIC_ROLE_CATALOG: JSON.stringify(roles),
   }
 }
 
@@ -165,4 +256,4 @@ async function repointSystems(ports, sec, log) {
   }
 }
 
-module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, systemName }
+module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, parseRoles, tokenRoles, systemName, ROLES_FILE }

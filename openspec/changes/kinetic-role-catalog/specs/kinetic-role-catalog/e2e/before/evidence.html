@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>실행 역할</title>
+<style>body{font:14px/1.5 -apple-system,'Apple SD Gothic Neo',sans-serif;margin:24px;background:#111418;color:#e6e6e6}h1{font-size:18px}h2{font-size:15px;margin-top:20px;color:#7fd1c7}
+pre{background:#1b2027;padding:10px;border-radius:6px;white-space:pre-wrap}table{border-collapse:collapse}td,th{border:1px solid #333;padding:4px 8px;text-align:left}.ok{color:#5fd38d}.bad{color:#ff7b72}</style>
+<h1>실행 역할 — 고치기 전(0.1.4) · 2026-12-12 22:57</h1>
+<h2>역할 출처</h2><pre>0.1.4 고정: scm_operator</pre>
+<h2>구축 에이전트가 받는 프롬프트의 [실행 역할] 절 (골든 커맨드가 있는 브리프)</h2><pre>[실행 역할] — 액션 정책 roles 에는 이 이름만 쓴다
+- scm_operator: 공급망 운영 담당 — 출하 우선순위·발주 보류·고객 안내를 요청할 수 있다</pre>
+<h2>토큰의 역할</h2><table><tr><th>신원</th><th>roles</th></tr><tr><td>Studio (lite-user · 화면의 사람)</td><td>kinetic_admin, kinetic_approver, scm_operator</td></tr><tr><td>에이전트 (lite-agent)</td><td>scm_operator</td></tr></table>
+<h2>정책 역할이 quota_manager 인 시험 액션 Shipment.expediteShipmentRoleTest — 에이전트 신원 dry-run</h2><pre>{
+  "error": "액션 'Shipment.expediteShipmentRoleTest' 을 쓸 권한이 없습니다. — 스튜디오 신원에 필요한 역할이 없습니다 (레지스트리 쓰기는 kinetic_admin, 승인은 kinetic_approver).",
+  "summary": null,
+  "verified": false
+}</pre>
+<h2>판정</h2><table><tr><td>구축 에이전트의 [실행 역할]에 설정한 역할</td><td class="">본 것</td></tr><tr><td>[실행 역할]에 scm_operator 없음(설정했을 때)</td><td class="">본 것</td></tr><tr><td>에이전트 토큰에 설정한 역할</td><td class="">본 것</td></tr><tr><td>Studio 토큰에 설정한 역할</td><td class="">본 것</td></tr><tr><td>에이전트 dry-run — 정책 역할 quota_manager 액션 허용</td><td class="">본 것</td></tr></table>
