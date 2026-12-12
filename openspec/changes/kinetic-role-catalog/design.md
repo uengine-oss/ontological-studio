@@ -67,9 +67,9 @@ sequenceDiagram
 ```mermaid
 classDiagram
   class kinetic_js {
-    +parseRoles(value) roles, rejected
+    -parseRoles(value) roles, rejected
     +roleCatalog(dirs) roles, source, rejected
-    +tokenRoles(roles) string[]
+    -tokenRoles(roles) string[]
     +studioEnv(ports, sec, roles)
     ROLES_FILE = kinetic-roles.json
     SAMPLE_ROLE = scm_operator

@@ -256,4 +256,4 @@ async function repointSystems(ports, sec, log) {
   }
 }
 
-module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, parseRoles, tokenRoles, systemName, ROLES_FILE }
+module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, systemName }

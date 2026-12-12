@@ -21,19 +21,29 @@ function folder(t, files = {}) {
   return { userData: dir, userEnv: path.join(dir, 'studio.env') }
 }
 
-test('parseRoles — 글 꼴 · JSON · 잘못 적은 것', () => {
-  assert.deepStrictEqual(kinetic.parseRoles('plan_officer=부대계획 담당 — 초안을 올린다; quota_manager=정원 관리 책임자').roles, [
+// 형식은 studio.env KINETIC_ROLES 로 넣어 roleCatalog 로 읽는다(파서는 내보내지 않음)
+const fromEnv = (t, value) => kinetic.roleCatalog(folder(t, { 'studio.env': `KINETIC_ROLES=${value}\n` }))
+
+test('KINETIC_ROLES — 글 꼴 · JSON · 잘못 적은 것', (t) => {
+  assert.deepStrictEqual(fromEnv(t, 'plan_officer=부대계획 담당 — 초안을 올린다; quota_manager=정원 관리 책임자').roles, [
     { role: 'plan_officer', description: '부대계획 담당 — 초안을 올린다', claims: [] },
     { role: 'quota_manager', description: '정원 관리 책임자', claims: [] },
   ])
-  assert.deepStrictEqual(kinetic.parseRoles('a_role\nb_role=설명=그대로').roles.map((r) => [r.role, r.description]), [['a_role', ''], ['b_role', '설명=그대로']])
-  assert.deepStrictEqual(kinetic.parseRoles('[{"role":"x_role","description":"d","claims":["unit"]},"y_role"]').roles,
-    [{ role: 'x_role', description: 'd', claims: ['unit'] }, { role: 'y_role', description: '', claims: [] }])
-  const bad = kinetic.parseRoles('ok_role; 정원 담당; kinetic_admin; ok_role; 1abc')
+  assert.deepStrictEqual(fromEnv(t, 'a_role; b_role=설명=그대로').roles.map((r) => [r.role, r.description]), [['a_role', ''], ['b_role', '설명=그대로']])
+  assert.deepStrictEqual(fromEnv(t, '[{"role":"x_role","description":"d"},"y_role"]').roles,
+    [{ role: 'x_role', description: 'd', claims: [] }, { role: 'y_role', description: '', claims: [] }])
+  const bad = fromEnv(t, 'ok_role; 정원 담당; kinetic_admin; ok_role; 1abc')
   assert.deepStrictEqual(bad.roles.map((r) => r.role), ['ok_role'])
   assert.strictEqual(bad.rejected.length, 4)
-  assert.match(kinetic.parseRoles('[not json').rejected[0], /JSON/)
-  assert.deepStrictEqual(kinetic.parseRoles(''), { roles: [], rejected: [] })
+  assert.match(bad.rejected.join('\n'), /실행기의 관리 역할이라 뺌: kinetic_admin/)
+  const broken = fromEnv(t, '[not json')
+  assert.strictEqual(broken.source, '기본값')
+  assert.match(broken.rejected[0], /KINETIC_ROLES: JSON/)
+})
+
+test('kinetic-roles.json — 여러 줄 JSON 배열', (t) => {
+  const multi = kinetic.roleCatalog(folder(t, { 'kinetic-roles.json': '[\n  "a_role",\n  {"role": "b_role", "description": "설명"}\n]\n' }))
+  assert.deepStrictEqual(multi.roles.map((r) => r.role), ['a_role', 'b_role'])
 })
 
 test('roleCatalog — 아무것도 없으면 예전 그대로 scm_operator', (t) => {
@@ -79,7 +89,7 @@ test('studioEnv — 토큰과 목록이 역할을 따른다(scm_operator 는 호
   assert.deepStrictEqual(claims(before.KINETIC_AGENT_TOKEN).roles, ['scm_operator'])
   assert.deepStrictEqual(JSON.parse(before.KINETIC_ROLE_CATALOG).map((r) => r.role), ['scm_operator'])
 
-  const roles = kinetic.parseRoles('plan_officer=부대계획 담당; quota_manager=정원 관리 책임자').roles
+  const roles = [{ role: 'plan_officer', description: '부대계획 담당', claims: [] }, { role: 'quota_manager', description: '정원 관리 책임자', claims: [] }]
   const env = kinetic.studioEnv(ports, sec, roles)
   assert.deepStrictEqual(JSON.parse(env.KINETIC_ROLE_CATALOG), roles, '구축 에이전트에는 설정한 역할만')
   assert.deepStrictEqual(claims(env.KINETIC_STUDIO_TOKEN).roles, ['kinetic_admin', 'kinetic_approver', 'plan_officer', 'quota_manager', 'scm_operator'])

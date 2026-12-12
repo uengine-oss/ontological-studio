@@ -46,8 +46,9 @@ const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt
   const ports = JSON.parse(fs.readFileSync(dirs.portsFile, 'utf8'))
   const sec = pg.secrets(data)
   // what runtime.js gives Studio (the code under test decides: with roleCatalog(dirs) or the 0.1.4 fixed list)
-  const rc = kinetic.parseRoles ? kinetic.roleCatalog(dirs) : { roles: kinetic.roleCatalog(), source: '0.1.4 고정', rejected: [] }
-  const kenv = kinetic.parseRoles ? kinetic.studioEnv(ports, sec, rc.roles) : kinetic.studioEnv(ports, sec)
+  const fixed = Array.isArray(kinetic.roleCatalog()) // 0.1.4: a fixed list, no settings
+  const rc = fixed ? { roles: kinetic.roleCatalog(), source: '0.1.4 고정', rejected: [] } : kinetic.roleCatalog(dirs)
+  const kenv = fixed ? kinetic.studioEnv(ports, sec) : kinetic.studioEnv(ports, sec, rc.roles)
   const studioRoles = claims(kenv.KINETIC_STUDIO_TOKEN).roles
   const agentRoles = claims(kenv.KINETIC_AGENT_TOKEN).roles
   const raw = await services.runStudioScript(rt, dirs, ports, sec, kenv, path.join(__dirname, 'role_check.py'), console.error, role)
