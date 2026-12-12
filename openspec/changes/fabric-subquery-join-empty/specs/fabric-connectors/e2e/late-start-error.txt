@@ -1,0 +1,7 @@
+# 늦게 시작한 스캔이 첫 행에서 실패하면 — 고친 og_connectors(og_sqlite_fdw), 빈 PostgreSQL(패키지 runtime/pg)
+# ok_t = 실제 테이블 t(id 1, 2) · gone_t = 원천에 없는 테이블 no_such_table
+ok|1
+ERROR:  og_connectors source: no such table: no_such_table
+  SQL: SELECT "id" FROM no_such_table WHERE "id" = 2
+after-error|1
+# → 빈 결과가 아니라 오류. 보낸 SQL 에는 InitPlan 이 계산한 값(2)이 들어 있고, 같은 세션의 다음 질의는 정상.

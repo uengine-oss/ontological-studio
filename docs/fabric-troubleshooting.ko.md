@@ -17,6 +17,7 @@
 | 9 | SQL Server `invalid input syntax for type timestamp: "Jun  1 2024 06:30:00:000PM"` (Linux tds_fdw) | 빌드 수정 |
 | 10 | MySQL·SQL Server 에서 `name = 'switch-03'` 이 `Switch-03`·`SWITCH-03` 까지 돌려줌 (C 커넥터) | Rust 커넥터로 통일 |
 | 11 | og_connectors 를 처음 쓸 때 `Could not automatically determine the process-level CryptoProvider` | 커넥터 수정 |
+| 12 | 조인 조건 · WHERE 의 `= (SELECT MAX(…) FROM …)` 이 오류 없이 0행 (MySQL · SQL Server · SQLite 등 og_connectors 원천) | 커넥터 수정 (0.1.4 는 피하는 법) |
 
 ---
 
@@ -164,6 +165,30 @@
 - **증상**: og_connectors 의 HTTPS 원천(OpenSearch·Snowflake·BigQuery)을 처음 쓸 때 rustls 패닉 `Could not automatically determine the process-level CryptoProvider`.
 - **원인**: SQL Server 드라이버(tiberius → tokio-rustls)가 aws-lc 를, 나머지가 ring 을 끌어와 rustls 가 기본값을 고르지 못한다.
 - **조치**: `_PG_init` 에서 ring 을 프로세스 기본값으로 설치(`fdw/og_connectors/src/lib.rs`).
+
+## 12. `= (SELECT MAX(…))` 하위 쿼리가 오류 없이 0행
+
+- **증상**: Studio 의 SQL 경로(`FABRIC_BRIDGE_SQL=true`, 구축 에이전트의 질의 미리보기 · 행동 SQL)에서 여러 원천을 잇는 질의의 조인 조건에
+  `h.c091 = (SELECT MAX(c091) FROM pers.tb33)` 처럼 **상관 없는 스칼라 하위 쿼리**를 쓰면 결과가 0행이다. 오류는 없다. 같은 뜻의 파생 테이블
+  조인(`JOIN (SELECT MAX(c091) AS d FROM pers.tb33) m ON h.c091 = m.d`)은 맞게 나온다. 2026-12-13 튜토리얼 예행(정원 관리 실습 원천)에서 구축
+  에이전트가 보고했다. `=` 만이 아니라 `<`·`<=` 도 0행이고(`>` 는 우연히 맞음), 숫자 · 날짜 열에서 난다.
+- **어디서 나는가**: MySQL(`og_mysql_fdw`) 처럼 og_connectors 가 읽는 원천의 외부 테이블 쪽 조건에서만 난다 — SQL Server · SQLite · MongoDB · InfluxDB 등
+  같은 틀을 쓰는 원천도 같다. Oracle(oracle_fdw) · PostgreSQL(postgres_fdw) 쪽 조건은 맞다. 하위 쿼리가 어느 원천을 읽는지는 상관없다(PostgreSQL 의
+  MAX 를 MySQL 조건에 써도 0행). 상관 하위 쿼리(`WHERE x.c001 = h.c001`)와 브리지의 문장 정규화(`fabric-sql.js`)는 원인이 아니다.
+- **원인**: 하위 쿼리의 값은 PostgreSQL 이 InitPlan 으로 계산해 실행 파라미터(`$0`)로 넘긴다. og_connectors 가 올라탄 supabase-wrappers 0.2.4 는
+  `BeginForeignScan` 에서 그 파라미터를 평가하고 곧바로 원천에 질의를 보내는데, 이때는 위 노드의 InitPlan 이 아직 초기화되지 않아 파라미터 자리의
+  초깃값(0 — 날짜면 2000-01-01)이 읽힌다. 원천은 `c091 = '2000-01-01'` 로 0행을 돌려주고, 첫 행을 읽을 때 파라미터가 제대로 다시 평가되지만 질의는
+  이미 나간 뒤다. PostgreSQL 이 진짜 값으로 다시 거르므로 남는 행이 없다. `EXPLAIN (ANALYZE, VERBOSE)` 에서 외부 테이블 스캔의
+  `Wrappers: quals = [… eval_value: … Date(9830) …]`(실행 뒤에는 맞는 값)인데 `actual rows=0` 이고 `Rows Removed by Filter` 가 없다 —
+  원천이 아무것도 돌려주지 않았다는 뜻이다. 증빙: `openspec/changes/fabric-subquery-join-empty/specs/fabric-connectors/e2e/`.
+- **조치**: `fdw/vendor/supabase-wrappers-0.2.4.patch` — 조건에 실행 파라미터(`PARAM_EXEC`)가 있는 스캔은 `BeginForeignScan` 에서 시작하지 않고
+  첫 행을 읽을 때(파라미터를 평가한 뒤) 시작한다(`wants_late_begin`). 조건은 그대로 원천으로 간다(푸시다운 유지). 상관 하위 쿼리처럼 다시 읽는(ReScan)
+  스캔도 첫 행 전에는 시작하지 않으므로, 예전처럼 쓸모없는 첫 질의(`= 0`)가 원천에 가지 않는다. 고친 커넥터는 다음 패키지(`npm run build:runtime` 또는
+  `bash scripts/build-connectors.sh`)부터 들어간다.
+- **0.1.4 에서 피하는 법**: 하위 쿼리를 파생 테이블 조인이나 CTE 로 쓴다 — `JOIN (SELECT MAX(c091) AS d FROM pers.tb33) m ON h.c091 = m.d`.
+  상관 없는 하위 쿼리만 해당하고, 상관 하위 쿼리 · 리터럴 비교 · `IN (…)` 목록은 그대로 써도 된다.
+- **확인**: `bash scripts/check-connectors-load.sh <runtime/pg>` 의 `ok og_connectors: a restriction with an InitPlan's value …`(SQLite, 서버 없이 —
+  CI 가 패키지마다 돌린다. 임시 클러스터 포트는 `CHECK_PG_PORT`, 기본 27599), `scripts/connectors/fabric-engines.sql` 의 `lite_initplan_*` · `my_initplan_*` · `ms_initplan_date` · `cross_initplan_join`.
 
 ## 참고: 구조상 한계 (오류처럼 보이지만 설계)
 

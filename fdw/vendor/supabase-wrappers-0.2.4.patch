@@ -62,7 +62,58 @@
  
 --- a/src/scan.rs
 +++ b/src/scan.rs
-@@ -190,6 +190,30 @@
+@@ -72,6 +72,8 @@
+     row: Row,
+     // fingerprint of current parameter values to detect rescan changes
+     param_fingerprint: String,
++    // whether the FDW's begin_scan (or begin_aggregate_scan) has run — see `wants_late_begin`
++    started: bool,
+     _phantom: PhantomData<E>,
+ }
+ 
+@@ -97,6 +99,7 @@
+             nulls: Vec::new(),
+             row: Row::new(),
+             param_fingerprint: String::new(),
++            started: false,
+             _phantom: PhantomData,
+         }
+     }
+@@ -117,6 +120,33 @@
+         !self.aggregates.is_empty()
+     }
+ 
++    /// A restriction compared with an executor parameter (`col = (SELECT max(…) FROM …)`, whose
++    /// value an InitPlan computes) cannot be sent to the source while the executor is still
++    /// being set up: `begin_foreign_scan` runs before the InitPlan that sets the parameter is
++    /// even initialized, so evaluating it there gives the parameter slot's zero — and the source
++    /// was asked for `col = 0` / `col = '2000-01-01'`. The rows that came back were rechecked
++    /// against the real value and none passed: an empty answer with no error
++    /// (ontological-studio, 2026-12-13). Such a scan starts at its first row instead, when
++    /// `iterate_foreign_scan` has evaluated the parameter (that evaluation runs the InitPlan).
++    fn wants_late_begin(&self) -> bool {
++        self.quals.iter().any(|q| {
++            q.param
++                .as_ref()
++                .is_some_and(|p| p.kind == pg_sys::ParamKind::PARAM_EXEC)
++        })
++    }
++
++    /// Starts the FDW's scan with the parameter values assigned now.
++    fn start(&mut self) -> Result<(), E> {
++        self.param_fingerprint = compute_param_fingerprint(self);
++        self.started = true;
++        if self.is_aggregate_scan() {
++            self.begin_aggregate_scan()
++        } else {
++            self.begin_scan()
++        }
++    }
++
+     #[inline]
+     fn begin_aggregate_scan(&mut self) -> Result<(), E> {
+         if let Some(ref mut instance) = self.instance {
+@@ -190,6 +220,30 @@
      drop(boxed_fdw_state);
  }
  
@@ -93,7 +144,15 @@
  /// This struct is a serializable state of the planning time data needed to
  /// rebuild [`FdwState`] in the execution phase.
  ///
-@@ -830,6 +854,22 @@
+@@ -793,6 +847,7 @@
+                 nulls: Vec::new(),
+                 row: Row::new(),
+                 param_fingerprint: String::new(),
++                started: false,
+                 _phantom: PhantomData,
+             }
+         }
+@@ -830,6 +885,22 @@
              // extract limit
              state.limit = extract_limit(root, baserel, foreigntableid);
  
@@ -116,7 +175,46 @@
              // get foreign table options
              let ftable = pg_sys::GetForeignTable(foreigntableid);
              state.opts = options_to_hashmap((*ftable).options).report_unwrap();
-@@ -1305,12 +1345,23 @@
+@@ -1215,15 +1286,13 @@
+         assign_parameter_value(node, &mut state);
+         state.param_fingerprint = compute_param_fingerprint(&state);
+ 
+-        // begin scan if it is not EXPLAIN statement
++        // begin scan if it is not EXPLAIN statement — and not yet when a restriction waits for
++        // an executor parameter (see `wants_late_begin`): then at the first row
+         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as c_int <= 0 {
+-            // choose aggregate scan or normal scan based on state
+-            let result = if state.is_aggregate_scan() {
+-                state.begin_aggregate_scan()
+-            } else {
+-                state.begin_scan()
+-            };
+-            result.report_unwrap();
++            if !state.wants_late_begin() {
++                // choose aggregate scan or normal scan based on state
++                state.start().report_unwrap();
++            }
+ 
+             // For aggregate upper-rel scans, scanrelid=0 so ss_currentRelation is
+             // NULL. Use the number of output columns from state.tgts instead.
+@@ -1261,6 +1330,16 @@
+         // evaluate parameter values
+         assign_parameter_value(node, &mut state);
+ 
++        // a scan that waited for its parameters (`wants_late_begin`) starts now
++        if !state.started {
++            let result = state.start();
++            if result.is_err() {
++                drop_fdw_state(state.as_ptr());
++                (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
++                result.report_unwrap();
++            }
++        }
++
+         // clear slot
+         let slot = (*node).ss.ss_ScanTupleSlot;
+         polyfill::exec_clear_tuple(slot);
+@@ -1305,12 +1384,23 @@
                      // by Sort) to re-read tts_values after zeroing tts_nvalid —
                      // resulting in a SIGSEGV when a Sort node is present (ORDER BY).
                      // Form a proper HeapTuple and use ExecStoreHeapTuple instead.
@@ -145,10 +243,24 @@
                      pg_sys::ExecStoreHeapTuple(htup, slot, true);
                  } else {
                      (*slot).tts_values = state.values.as_mut_ptr();
-@@ -1371,6 +1422,12 @@
+@@ -1336,6 +1426,10 @@
+         let fdw_state = (*node).fdw_state as *mut FdwState<E, W>;
+         if !fdw_state.is_null() {
+             let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
++            // not started yet (`wants_late_begin`): the first row starts it with the values then
++            if !state.started {
++                return;
++            }
+             assign_parameter_value(node, &mut state);
+             let next_fingerprint = compute_param_fingerprint(&state);
+             let result = if next_fingerprint != state.param_fingerprint {
+@@ -1370,7 +1464,14 @@
+         // here just to tell PgBox don't free the state, instead we will handle
          // drop the state by ourselves
          let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
-         let result = state.end_scan();
+-        let result = state.end_scan();
++        // a scan that waited for its parameters and was never asked for a row did not start
++        let result = if state.started { state.end_scan() } else { Ok(()) };
 +
 +        // The scan slot may still hold the last row (a LIMIT above stopped asking):
 +        // its values point into tmp_ctx and, for a plain scan, its tts_values into
