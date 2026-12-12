@@ -1,0 +1,4 @@
+# WMS_BASIC 을 user:password 꼴이 아니게(abc) 적었을 때 — 예제 WMS 의 인증 함수(resources/sample/services/common.py basic_auth)에 실행기가 보내는 값을 그대로 넣어 봄 · 2026-12-13 07:42
+# 실행기(sysauth.py basic)는 env 값을 그대로 base64 → 서비스는 "abc" 를 사용자 abc · 비밀번호 "" 로 읽음
+$ WMS_BASIC=abc python3 -c "common.basic_auth(\"WMS_BASIC\")(HTTPBasicCredentials(username=\"abc\", password=\"\"))"
+rejected 401

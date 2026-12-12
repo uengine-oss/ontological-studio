@@ -239,6 +239,18 @@ Studio 는 그것을 받아 온 뒤에 이어서 일한다.
   가상 노드로 읽었다. 이때 원천 계정이 `pg_collation` 을 못 읽어 가져오기가 실패해서, 이 패키지가 Ontological 에
   `import_collate 'false'` 패치를 더했다(`patches/ontological/0002`). 외부 MySQL 은 아직 안 된다(아래 제한 사항).
 - studio.env 에 `KINETIC_URL` 을 넣으면 내장 실행기 대신 그 서비스를 쓴다(토큰도 직접 넣는다).
+- **내 시스템의 인증 비밀** — 등록 정보에는 환경변수 **이름**(`$PLAN_SVC_API_KEY` 등)만 있고, 실행기가 호출할 때 자기 환경에서
+  값을 읽는다(kinetic-action `app/sysauth.py`). 앱은 실행기를 띄울 때 `studio.env` 의 값을 그 환경에 넣는다(`kinetic.js`
+  `userEnvForKinetic`) — 그래서 사람은 `studio.env` 에 `PLAN_SVC_API_KEY=…` 를 적고 앱을 다시 시작하면 된다(실행기는 시작할 때 한 번
+  읽는다. 프로젝트를 바꾸거나 다시 열어도 새로 읽는다). 앱이 정하는 이름은 넘기지 않는다: `KINETIC_*`(실행기 DB · 토큰 검증 · 주소 · 조정값,
+  Studio 쪽 `KINETIC_URL` 등), `PYTHON*`, `PATH`, `DYLD_*` · `LD_*`, 그리고 `studio.env.example` 에 적힌 Studio 자신의 설정(에이전트 · `OPENAI_*` 등 LLM 키 ·
+  패브릭 SQL 등 — `kinetic.js` `STUDIO_SETTINGS`, 시험이 예시 파일과 맞춰 본다). 넘긴 이름과 뺀 이름은 프로젝트 로그에 이름만 남는다.
+  예제 시스템 비밀의 이름(`ERP_API_KEY` · `WMS_BASIC` · `CRM_TOKEN`)은 튜토리얼이 「내 시스템」 예시로도 쓴다. `studio.env` 에 그 이름이
+  있으면 그 값이 이기고, 예제 서비스도 같은 값으로 띄워 예제 시스템과 실행기가 계속 맞는다(`secretsEnv`). 외부 실행기(`KINETIC_URL`)는
+  그 서버가 자기 환경을 관리한다. **서버 모드에서는 `studio.env` 를 실행기에 넘기지 않는다**(`server/index.js` 가 워커에 `server: true` →
+  `runtime.js` → `kinetic.start({ userEnv: false })`, 0.1.4 와 같은 동작). 서버 모드는 여러 사람이 쓰는데 `studio.env` 에는 앱 자체의 키도 있어서,
+  여러 사람 환경에서 시스템 비밀을 누가 어디에 두는지는 따로 정한다. 예제 비밀 이름(`ERP_API_KEY` 등)은 앱 프로세스 환경(터미널에서 띄울 때의 셸 값)으로는
+  바뀌지 않는다 — `studio.env` 로만 바꾼다(0.1.4 와 같음).
 
 ### Ontological 포털 — 로고 · 자연어 질의 · Cypher 자동완성
 포털(Ontological 의 그래프 콘솔)은 원본 그대로 싣고, 이 앱의 것만 더한다(`overlay/portal/web/lite/`,

@@ -143,7 +143,8 @@ let exiting = false
 const USER_KEY = crypto.randomBytes(32).toString('base64')
 const pool = createWorkers({
   userData, projects, log, script: path.join(__dirname, 'worker.js'), idleMs: IDLE_MS,
-  workerOptions: () => ({ userKey: USER_KEY }),
+  // server: studio.env stays out of the action executor (kinetic.js start) — several people use this server
+  workerOptions: () => ({ userKey: USER_KEY, server: true }),
   keep: (id) => id === DEFAULT || id === startProject(),
   // the default project's services are what other services on this machine call: keep them up
   onExit: (w) => { if (w.id === DEFAULT && !w.stopping) setTimeout(() => { if (!exiting && !workers.has(DEFAULT)) startWorker(DEFAULT) }, 5000) },

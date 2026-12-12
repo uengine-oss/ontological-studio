@@ -1,0 +1,12 @@
+# 실행기(kinetic-action) 프로세스 환경 — 비밀 값은 가림 · 2026-12-13 07:51
+PYTHONPATH=<worktree>/runtime/kinetic/site:<worktree>/runtime/kinetic/app
+ERP_API_KEY=(값 있음 · 가림)
+PLAN_SVC_API_KEY=(값 있음 · 가림)
+KINETIC_DB_URL=sqlite:///<data>/data-k1/kinetic.db
+KINETIC_SVC_DIRECT=1
+
+# 프로젝트 로그의 실행기 줄(이름만)
+kinetic-action: studio.env 값 2개를 실행기 환경에 넣음 (ERP_API_KEY, PLAN_SVC_API_KEY) · 앱이 정하는 이름이라 뺌: AGENT_BACKEND, EXTERNAL_AGENT_ID, KINETIC_DB_URL, PYTHONPATH
+
+# studio.env 의 KINETIC_DB_URL 이 가리킨 파일(만들어지면 안 됨)
+ls: /tmp/oqf-should-not-be-used.db: No such file or directory

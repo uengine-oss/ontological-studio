@@ -1,0 +1,33 @@
+{
+  "at": "2026-12-12T22:35:56.908Z",
+  "base": "http://127.0.0.1:57914",
+  "before": false,
+  "checks": {
+    "plan-svc 조회 ($PLAN_SVC_API_KEY)": {
+      "ok": true,
+      "detail": {
+        "status": "200",
+        "text": "조회 결과 · listPlans · HTTP 200 · 2ms닫기{ \"system\": \"plan-svc\", \"plans\": [ { \"planNo\": \"P-2027-001\", \"status\": \"10\" } ] }"
+      }
+    },
+    "plan-svc 연결 테스트 환경변수 줄": {
+      "ok": true,
+      "detail": "환경변수필요한 이름이 모두 있습니다 (값은 보지 않음)"
+    },
+    "my-erp 조회 ($ERP_API_KEY — 튜토리얼 팁의 이름)": {
+      "ok": true,
+      "detail": {
+        "status": "200",
+        "text": "조회 결과 · listPlans · HTTP 200 · 2ms닫기{ \"system\": \"my-erp\", \"plans\": [ { \"planNo\": \"P-2027-001\", \"status\": \"10\" } ] }"
+      }
+    },
+    "sample-erp 조회 (예제 시스템 — 같은 이름 ERP_API_KEY)": {
+      "ok": true,
+      "detail": {
+        "status": "200",
+        "text": "조회 결과 · listExpediteRequests · HTTP 200 · 9ms닫기[]"
+      }
+    }
+  },
+  "failed": []
+}
