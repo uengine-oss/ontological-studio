@@ -1,0 +1,34 @@
+{
+  "base": "http://127.0.0.1:55444",
+  "names": [
+    "my_eapv",
+    "my_pers",
+    "ora_code",
+    "ora_hist",
+    "ora_org",
+    "ora_quota",
+    "ora_toe",
+    "up_budget",
+    "up_plan"
+  ],
+  "docs": [
+    "01-부대편제관리훈령.md",
+    "02-정원관리규정.md",
+    "03-부대계획업무지침.md"
+  ],
+  "pickedSchemaChips": 0,
+  "catalogShortcutTargets": 0,
+  "card": "권장 전략\n문서 기반 (인스턴스 적재)\n\n바인딩할 데이터소스가 없습니다. 기존 문서 기반 경로로 인스턴스를 적재합니다.\n\n문서 엔티티 → 데이터소스 역바인딩\n데이터소스가 없습니다\n데이터에서 인과 발견\n데이터소스가 없습니다\n테이블 구조 그대로 매핑\n데이터소스가 없습니다\n\n권장은 강제가 아닙니다. 이대로 시작해도 다른 전략으로 바꿀 수 있습니다.",
+  "lastRequest": {
+    "datasource": [
+      ""
+    ],
+    "schema": [
+      ""
+    ],
+    "recommended": "document_only",
+    "reason": "바인딩할 데이터소스가 없습니다. 기존 문서 기반 경로로 인스턴스를 적재합니다."
+  },
+  "requests": 11,
+  "checks": {}
+}

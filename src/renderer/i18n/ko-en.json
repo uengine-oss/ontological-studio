@@ -1744,7 +1744,8 @@
   "발급 안내 ↗": "How to get one ↗",
   "이 앱이 더 이상 선언하지 않는 키입니다.": "This app no longer declares this key.",
   "이 앱에만 적용되고, 발행하면 앱과 함께 Platform 으로 갑니다. 앱을 여는 브라우저가 읽을 수 있는 값이므로 브라우저용 키(발급 도메인에 묶는 키)만 넣으세요 — 서버 비밀번호·관리자 키는 넣지 마세요.": "Applies to this app only, and goes to Platform with the app when published. The browser that opens the app can read these values — enter only browser keys (bound to a domain when issued), never server passwords or admin keys.",
-  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen."
+  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen.",
+  "스키마 목록을 받지 못했습니다 — 데이터소스 전체를 씁니다": "Could not read the schema list — the whole data source is used"
  },
  "patterns": [
   [
@@ -1774,6 +1775,10 @@
   [
    "엔진에 없는 데이터 소스 — Platform 에서 조회되지 않습니다: {0}",
    "Data sources the engine does not have — Platform cannot query them: {0}"
+  ],
+  [
+   "고른 스키마 {0}개 가운데 앞의 {1}개에 시계열 전제를 충족하는 것이 없습니다",
+   "None of the first {1} of the {0} chosen schemas meets the time-series requirements"
   ],
   [
    "충돌 {0}건은 이 PC 의 값을 두었습니다 — 다음 발행 때 올라갑니다.",
@@ -1814,6 +1819,10 @@
   [
    "이 프로젝트가 발행하지 않는 것은 받지 않았습니다: {0}",
    "What this project does not publish was not pulled: {0}"
+  ],
+  [
+   "고른 스키마 {0}개 가운데 시계열 전제를 충족하는 것이 없습니다",
+   "None of the {0} chosen schemas meets the time-series requirements"
   ],
   [
    "Supabase Storage 가 거절했습니다 ({0})",
@@ -1884,6 +1893,10 @@
    "Could not change the role — {0}"
   ],
   [
+   "대상 데이터소스 {0}개",
+   "Data sources considered: {0}"
+  ],
+  [
    "🔢 형식 틀림 {0}",
    "🔢 Wrong format {0}"
   ],
@@ -1914,6 +1927,10 @@
   [
    "{0} (⌘{1})",
    "{0} (⌘{1})"
+  ],
+  [
+   "{0} 외 {1}개",
+   "{0} and {1} more"
   ],
   [
    "오늘 {0}",

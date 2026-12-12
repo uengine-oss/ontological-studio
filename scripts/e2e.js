@@ -87,7 +87,10 @@ async function main() {
     await snap(shell, build, '01-studio-home.png')
     await build.locator('.datasource-chip', { hasText: 'erp' }).first().click()
     await build.locator('.datasource-schema-chip').first().waitFor({ timeout: 15000 }).catch(() => {})
-    await build.locator('.datasource-schema-chip').first().click().catch(() => {})
+    // a datasource with one schema (every fabric datasource) picks it along (patches/studio-frontend/0024) —
+    // clicking it again would take it off; click only one that is not picked yet
+    await build.waitForTimeout(300)
+    await build.locator('.datasource-schema-chip:not(.selected)').first().click({ timeout: 2000 }).catch(() => {})
     await build.waitForTimeout(2000)
     await snap(shell, build, '02-studio-datasource-erp.png')
 

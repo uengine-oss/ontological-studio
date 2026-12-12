@@ -1,0 +1,216 @@
+diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue	2026-12-13 06:48:42
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue	2026-12-13 07:17:16
+@@ -153,9 +153,13 @@
+                   </button>
+                   <div v-if="isSelected(ds.name)" class="datasource-schema-row">
+                     <span
+-                      v-if="!(schemaOptions[ds.name] || []).length"
++                      v-if="!schemaOptions[ds.name]"
+                       class="datasource-schema-empty"
+                     >스키마를 불러오는 중...</span>
++                    <span
++                      v-else-if="!schemaOptions[ds.name].length"
++                      class="datasource-schema-empty"
++                    >스키마 목록을 받지 못했습니다 — 데이터소스 전체를 씁니다</span>
+                     <button
+                       v-for="sch in schemaOptions[ds.name] || []"
+                       :key="`${ds.name}-${sch.name}`"
+@@ -412,12 +416,22 @@
+                 <span class="brief-strategy-name">{{ strategyLabel(strategy.recommended) }}</span>
+               </div>
+               <p class="brief-strategy-reason">{{ strategy.reason }}</p>
++              <p v-if="strategySources.length" class="brief-strategy-sources" data-testid="brief-strategy-sources">
++                <span class="brief-strategy-sources-label">대상 데이터소스 {{ strategySources.length }}개</span>
++                <span class="brief-strategy-sources-names">{{ strategySourcesText }}</span>
++              </p>
+               <ul v-if="strategy.unavailable?.length" class="brief-strategy-blocked">
+                 <li v-for="u in strategy.unavailable" :key="u.strategy">
+                   <span class="brief-strategy-blocked-name">{{ strategyLabel(u.strategy) }}</span>
+                   <span class="brief-strategy-blocked-why">{{ u.reason }}</span>
+                 </li>
+               </ul>
++              <ul v-if="strategyFailedChecks.length > 1" class="brief-strategy-checks" data-testid="brief-strategy-checks">
++                <li v-for="c in strategyFailedChecks" :key="`${c.datasource}::${c.schema}`">
++                  <span class="brief-strategy-blocked-name">{{ c.datasource }}.{{ c.schema }}</span>
++                  <span class="brief-strategy-blocked-why">{{ c.reason }}</span>
++                </li>
++              </ul>
+               <p class="brief-step-note">
+                 권장은 강제가 아닙니다. 이대로 시작해도 다른 전략으로 바꿀 수 있습니다.
+               </p>
+@@ -758,25 +772,61 @@
+ 
+ const strategy = ref(null)
+ 
++/**
++ * What the recommendation looks at: every picked datasource — once per schema
++ * chosen under it, or on its own when none is. A datasource alone already
++ * counts as a datasource (the recommend API says so); a schema only adds the
++ * time-series check. Unlike selectedSchemaTargets this drops nothing: the
++ * brief used to ask about the first (datasource, schema) pair only, so nine
++ * datasources picked without their schema chips read as "no datasource".
++ */
++const strategyTargets = computed(() =>
++  props.selectedDatasources.flatMap((item) =>
++    (item.schemas || []).length
++      ? item.schemas.map((schema) => ({ datasource: item.name, schema }))
++      : [{ datasource: item.name, schema: '' }]
++  )
++)
++
++// The datasources the answer was about (the API echoes them; before it does, the picks).
++const strategySources = computed(() =>
++  strategy.value?.inputs?.datasources
++    || [...new Set(strategyTargets.value.map((t) => t.datasource))]
++)
++const STRATEGY_SOURCES_SHOWN = 6
++const strategySourcesText = computed(() => {
++  const names = strategySources.value
++  const shown = names.slice(0, STRATEGY_SOURCES_SHOWN).join(', ')
++  const rest = names.length - STRATEGY_SOURCES_SHOWN
++  return rest > 0 ? `${shown} 외 ${rest}개` : shown
++})
++// several schemas tried for causal discovery and none fit: say why for each
++const strategyFailedChecks = computed(() =>
++  (strategy.value?.inputs?.timeseries_checks || []).filter((c) => !c.ready && c.reason)
++)
++
++let strategySeq = 0
+ async function refreshStrategy() {
+   if (!props.recommendBuildStrategy) return
+-  const target = selectedSchemaTargets.value[0] || null
++  const targets = strategyTargets.value
++  const seq = ++strategySeq
+   // With no inputs at all there is nothing to advise on yet.
+-  if (!sourceFiles.value.length && !target) {
++  if (!sourceFiles.value.length && !targets.length) {
+     strategy.value = null
+     return
+   }
+   const result = await props.recommendBuildStrategy({
+     hasDocuments: sourceFiles.value.length > 0,
+-    datasource: target?.datasource || '',
+-    schema: target?.schema || '',
++    targets,
+     intent: props.intent || '',
+   })
++  // each click and keystroke asks again — an older answer arriving late must not win
++  if (seq !== strategySeq) return
+   strategy.value = result?.error ? null : result
+ }
+ 
+ watch(
+-  () => [sourceFiles.value.length, selectedSchemaTargets.value, props.intent],
++  () => [sourceFiles.value.length, strategyTargets.value, props.intent],
+   refreshStrategy,
+   { immediate: true, deep: true },
+ )
+@@ -943,9 +993,22 @@
+ )
+ 
+ async function onToggleDatasource(name) {
++  const picking = !isSelected(name)
+   emit('toggle-datasource', name)
+-  if (!schemaOptions[name] && props.loadSchemas) {
++  // an empty list is how loadSchemas reports a failed read too (a fabric datasource always has
++  // one schema) — picking the datasource again reads it again (taking it off reads nothing)
++  if (picking && !schemaOptions[name]?.length && props.loadSchemas) {
+     schemaOptions[name] = await props.loadSchemas(name)
++  }
++  // One schema (every Ontological fabric datasource is exactly one, named like
++  // the datasource): picking the datasource picks it. Before, a second click on
++  // the same name was needed, and without it the recommendation and 「테이블
++  // 구조로 바로 생성」 saw no schema. Still picked after the wait, and nothing
++  // chosen yet — a schema chip can still be clicked off again.
++  const options = schemaOptions[name] || []
++  const entry = props.selectedDatasources.find((item) => item.name === name)
++  if (picking && options.length === 1 && entry && !(entry.schemas || []).length) {
++    emit('toggle-datasource-schema', name, options[0].name)
+   }
+ }
+ 
+diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-12-13 06:48:42
++++ b/src/shared/hooks/useOntologyStudio.js	2026-12-13 07:21:07
+@@ -567,18 +567,26 @@
+   // Which build strategy fits the inputs the user has actually supplied. The
+   // backend decides so the answer stays identical between the UI and the agent;
+   // duplicating the decision table here would let the two drift.
++  // `targets`: every picked { datasource, schema } (schema '' = the datasource on
++  // its own), sent as repeated datasource/schema pairs; `datasource`/`schema` is
++  // the one-pair form.
+   async function recommendBuildStrategy({
+-    hasDocuments = false, datasource = '', schema = '', intent = '', maxLag = 2,
++    hasDocuments = false, datasource = '', schema = '', targets = null, intent = '', maxLag = 2,
+   } = {}) {
+     const params = new URLSearchParams({
+       has_documents: String(Boolean(hasDocuments)),
+-      datasource,
+-      schema,
+       intent,
+       max_lag: String(maxLag),
+     })
++    const pairs = Array.isArray(targets) ? targets : datasource ? [{ datasource, schema }] : []
++    for (const t of pairs) {
++      params.append('datasource', t.datasource || '')
++      params.append('schema', t.schema || '')
++    }
+     try {
+       const res = await fetch(`${API}/api/build-strategy/recommend?${params}`)
++      // a refused request (422 {detail}, a proxy's 503) is no recommendation — the card hides
++      if (!res.ok) return { error: `HTTP ${res.status}`, recommended: '', available: [], unavailable: [] }
+       return await res.json()
+     } catch (err) {
+       // Never block the brief on this: it is guidance, not a gate.
+diff -ruN a/src/styles.css b/src/styles.css
+--- a/src/styles.css	2026-12-13 06:48:42
++++ b/src/styles.css	2026-12-13 06:57:16
+@@ -3575,6 +3575,47 @@
+   min-width: 0;
+ }
+ 
++/* Which datasources the recommendation looked at — with nine picked, the card
++   must show it saw all nine, not the first one. */
++.brief-strategy-sources {
++  margin: 0;
++  display: flex;
++  gap: 8px;
++  align-items: baseline;
++  flex-wrap: wrap;
++  font-size: 0.78rem;
++  color: var(--text-dim);
++}
++
++.brief-strategy-sources-label {
++  flex: 0 0 auto;
++  font-weight: 600;
++  color: var(--datasource);
++}
++
++.brief-strategy-sources-names {
++  flex: 1 1 auto;
++  min-width: 0;
++  word-break: break-word;
++}
++
++.brief-strategy-checks {
++  margin: 0 0 0 12px;
++  padding: 0;
++  list-style: none;
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++
++.brief-strategy-checks li {
++  display: flex;
++  gap: 8px;
++  align-items: baseline;
++  font-size: 0.74rem;
++  color: var(--text-dim);
++}
++
+ /* ── Reverse-bind and causal review panels ──────────────────────────────────
+    Verdict and decision affordances for the two human-in-the-loop strategies.
+    Ambiguous verdicts are deliberately loud: they are the ones that must not be

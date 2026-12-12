@@ -1,0 +1,86 @@
+{
+  "base": "http://127.0.0.1:56902",
+  "names": [
+    "my_eapv",
+    "my_pers",
+    "ora_code",
+    "ora_hist",
+    "ora_org",
+    "ora_quota",
+    "ora_toe",
+    "up_budget",
+    "up_plan"
+  ],
+  "docs": [],
+  "pickedSchemaChips": 9,
+  "catalogShortcutTargets": 9,
+  "card": "권장 전략\n테이블 구조 그대로 매핑\n\n인텐트가 있으나 인과 발견의 시계열 전제를 충족하지 않습니다. 카탈로그 구조로 생성합니다.\n\n대상 데이터소스 9개\nmy_eapv, my_pers, ora_code, ora_hist, ora_org, ora_quota 외 3개\n\n문서 엔티티 → 데이터소스 역바인딩\n문서가 없습니다\n데이터에서 인과 발견\n통계 서비스에 연결할 수 없습니다\n\n권장은 강제가 아닙니다. 이대로 시작해도 다른 전략으로 바꿀 수 있습니다.",
+  "lastRequest": {
+    "datasource": [
+      "my_eapv",
+      "my_pers",
+      "ora_code",
+      "ora_hist",
+      "ora_org",
+      "ora_quota",
+      "ora_toe",
+      "up_budget",
+      "up_plan"
+    ],
+    "schema": [
+      "my_eapv",
+      "my_pers",
+      "ora_code",
+      "ora_hist",
+      "ora_org",
+      "ora_quota",
+      "ora_toe",
+      "up_budget",
+      "up_plan"
+    ],
+    "recommended": "catalog_schema",
+    "reason": "인텐트가 있으나 인과 발견의 시계열 전제를 충족하지 않습니다. 카탈로그 구조로 생성합니다."
+  },
+  "requests": 19,
+  "checks": {
+    "데이터소스마다 하나뿐인 스키마가 함께 골라짐": {
+      "ok": true,
+      "detail": {
+        "picked": 9,
+        "datasources": 9
+      }
+    },
+    "「테이블 구조로 바로 생성」 대상에 고른 스키마가 모두": {
+      "ok": true,
+      "detail": 9
+    },
+    "권장 전략 카드가 보임": {
+      "ok": true,
+      "detail": "권장 전략\n테이블 구조 그대로 매핑\n\n인텐트가 있으나 인과 발견의 시계열 전제를 충족하지 않습니다. 카탈로그 구조로 생성합니다.\n\n대상 데이터소"
+    },
+    "「바인딩할 데이터소스가 없습니다」가 아님": {
+      "ok": true
+    },
+    "카드가 데이터소스 9개를 봤다고 말함": {
+      "ok": true
+    },
+    "마지막 권장 요청에 고른 데이터소스가 모두": {
+      "ok": true,
+      "detail": [
+        "my_eapv",
+        "my_pers",
+        "ora_code",
+        "ora_hist",
+        "ora_org",
+        "ora_quota",
+        "ora_toe",
+        "up_budget",
+        "up_plan"
+      ]
+    },
+    "데이터소스만 → 테이블 구조 매핑 권장": {
+      "ok": true,
+      "detail": "catalog_schema"
+    }
+  }
+}

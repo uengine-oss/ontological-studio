@@ -1,0 +1,115 @@
+{
+  "names": [
+    "ora_toe",
+    "up_plan",
+    "my_pers"
+  ],
+  "schemaChips": true,
+  "docs": false,
+  "pickedSchemaChips": [],
+  "shortcutOptions": [],
+  "card": "권장 전략\n문서 엔티티 → 데이터소스 역바인딩\n\n문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.\n\n대상 데이터소스 3개\nora_toe, up_plan, my_pers\n\n데이터에서 인과 발견\n시계열 전제를 충족하지 않습니다\n\n권장은 강제가 아닙니다. 이대로 시작해도 다른 전략으로 바꿀 수 있습니다.",
+  "requests": [
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2",
+      "recommended": "document_only",
+      "reason": "바인딩할 데이터소스가 없습니다. 기존 문서 기반 경로로 인스턴스를 적재합니다.",
+      "datasources": []
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=ora_toe",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=ora_toe&datasource=up_plan&schema=",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=ora_toe&datasource=up_plan&schema=up_plan",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=ora_toe&datasource=up_plan&schema=up_plan&datasource=my_pers&schema=",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan",
+        "my_pers"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=ora_toe&datasource=up_plan&schema=up_plan&datasource=my_pers&schema=my_pers",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan",
+        "my_pers"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=&datasource=up_plan&schema=up_plan&datasource=my_pers&schema=my_pers",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan",
+        "my_pers"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=&datasource=up_plan&schema=&datasource=my_pers&schema=my_pers",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan",
+        "my_pers"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=&max_lag=2&datasource=ora_toe&schema=&datasource=up_plan&schema=&datasource=my_pers&schema=",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan",
+        "my_pers"
+      ]
+    },
+    {
+      "url": "/api/build-strategy/recommend?has_documents=true&intent=부대별+정원+·+현원+·+부대계획을+하나의+온톨로지로+묶어+정원+충족률과+계획+영향을+묻는다&max_lag=2&datasource=ora_toe&schema=&datasource=up_plan&schema=&datasource=my_pers&schema=",
+      "recommended": "doc_reverse_bind",
+      "reason": "문서와 데이터소스가 함께 있습니다. 문서가 정의한 엔티티에 데이터소스를 역으로 찾아 바인딩합니다.",
+      "datasources": [
+        "ora_toe",
+        "up_plan",
+        "my_pers"
+      ]
+    }
+  ],
+  "note": "k3-scripts/brief.js --schema-chips: 데이터소스 칩을 누른 뒤 함께 골라진 스키마 칩을 다시 눌러 뺌(문서 3개는 앞 실행에서 올린 것이 세션에 남아 있음)"
+}

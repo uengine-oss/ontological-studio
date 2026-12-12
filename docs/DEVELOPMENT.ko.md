@@ -346,6 +346,14 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 - 안전장치는 엔진 것이다: 가상 노드가 읽고 있는 데이터소스 해제, 관계가 잇고 있는 노드 삭제는 엔진이 거절하고, 화면은 그 메시지를 한국어 안내로 바꿔 원문과 함께 보인다.
 - 원천 엔진: PostgreSQL · MySQL/MariaDB · Oracle · SQL Server(아래 「바깥 데이터베이스」). 연결 폼은 엔진마다 필요한 칸을 바꾼다
   (Oracle 은 서비스 이름·소유자 스키마). 데이터소스 이름은 엔진 규칙대로 영문 소문자·숫자·밑줄.
+- **구축 브리프에서 고르기** (`patches/studio-frontend/0024`, `patches/studio-backend/0018`): 패브릭 데이터소스 하나는 「스키마」 하나다
+  (브리지 `/api/datasources/<이름>/schemas` 가 데이터소스와 같은 이름의 스키마 하나를 돌려준다 — Oracle·MySQL 이어도 같다). 그래서 브리프 1단계에서
+  데이터소스 칩을 누르면 그 아래 하나뿐인 스키마 칩도 함께 골라진다(다시 누르면 빠지고, 그래도 데이터소스는 고른 것으로 센다). 3단계 「권장 전략」은
+  고른 데이터소스를 **모두** `datasource`·`schema` 짝으로 보내고(스키마 없이 고른 것은 `schema` 빈 값), 백엔드는 데이터소스가 하나라도 있으면
+  데이터소스가 있는 것으로, 인과 발견의 시계열 검사는 고른 스키마를 차례로(최대 20개) 보아 하나라도 맞으면 된 것으로 본다(이 검사는 `build_strategy.timeseries_over_targets` — 구축 에이전트 도구 `build_strategy_recommend` 도 같이 쓴다). 카드에 「대상 데이터소스 N개」와
+  이름이 나온다. 0.1.4 까지는 (데이터소스, 스키마) 짝의 **첫째만** 보냈고, 스키마 칩을 따로 누르지 않으면 짝이 없어 데이터소스 9개를 골라도
+  「바인딩할 데이터소스가 없습니다」였다(구축 프롬프트에는 데이터소스가 그대로 들어가 구축은 됐다). 「테이블 구조로 바로 생성」의 대상 목록도 같은
+  짝을 쓰므로 이제 데이터소스를 고르면 바로 나온다. 화면 검사: `node scripts/e2e-brief-strategy.js <Studio 주소> <결과 폴더> [--docs …] [--en]`.
 
 ### 바깥 데이터베이스 — 데이터 패브릭 엔진
 데이터 패브릭은 원천을 복사하지 않고 그 자리에서 읽는다. 원천이 어디 있든(같은 PC·사내망·인터넷) 접속만 되면 된다.
@@ -557,7 +565,9 @@ Podman VM 기본 6 GB, 문서상 권장 RAM 16 GB / 최소 8 GB 이다.
 - Studio 화면 로드 (`docs/01-studio-home.png`) — 「온톨로지 구축 › 소스」에 패브릭 데이터소스 crm · erp · wms 표시
 - `GET /api/neo4j/status` → `connected` (Studio backend → Bolt → Ontological)
 - `GET /api/datasources` → 3개, `…/wms/tables/shipment/sample` → 실제 행 (Studio → 패브릭 브리지 → Bolt → postgres_fdw → sample DB)
-- erp 선택 시 스키마(테이블 4개)와 「테이블 구조로 바로 생성」 노출 (`docs/02-studio-datasource-erp.png`)
+- erp 선택 시 스키마(테이블 4개)와 「테이블 구조로 바로 생성」 노출 (`docs/02-studio-datasource-erp.png`) — 스키마 칩은 데이터소스 칩과 함께 골라진다
+- 구축 브리프 「권장 전략」이 고른 데이터소스를 모두 보는지: 돌고 있는 Studio 에 `node scripts/e2e-brief-strategy.js <Studio 주소> <결과 폴더>`
+  (창 없이 Chromium, 데이터소스 칩만 누르고 3단계 카드 검사 — 증빙 `openspec/changes/build-brief-strategy-datasources/specs/build-brief-strategy/e2e/`)
 - 첫 화면은 홈(`docs/00-home.png`) — 최근 항목에 패브릭 데이터소스 3개. 이후는 모두 홈 카드로 연 탭에서 한다
   (구축 · 데이터소스 · 포털 세 탭이 동시에 열려 있는 것까지 확인. 스크린샷은 셸의 탭 줄과 활성 탭을 합성한 창 모습).
 - **포털 탭**에서 그래프 `sample` 을 골라 다음 질의를 입력·실행 → 4행 (`docs/03-portal-fabric-query.png`), 같은 질의를 Bolt(neo4j-driver)로 다시 보내 같은 4행 확인
