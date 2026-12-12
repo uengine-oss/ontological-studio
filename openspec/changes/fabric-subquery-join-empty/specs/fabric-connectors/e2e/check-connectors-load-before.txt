@@ -1,0 +1,8 @@
+ok postgres_fdw
+ok og_connectors
+ok databricks_fdw
+ok mysql_fdw
+ok oracle_fdw
+ok tds_fdw
+   wrappers: databricks_fdw mysql_fdw og_bigquery_fdw og_clickhouse_fdw og_elastic_fdw og_influxdb_fdw og_mongodb_fdw og_mysql_fdw og_opensearch_fdw og_snowflake_fdw og_sqlite_fdw og_sqlserver_fdw oracle_fdw postgres_fdw tds_fdw
+FAIL og_connectors: a restriction with an InitPlan's value (col = (SELECT max(col) …)) — psql:<stdin>:4: ERROR:  division by zero

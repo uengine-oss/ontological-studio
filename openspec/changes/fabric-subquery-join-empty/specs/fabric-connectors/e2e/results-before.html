@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><style>
+body{font:14px/1.5 -apple-system,"Apple SD Gothic Neo",sans-serif;margin:24px;color:#1d2330}
+h1{font-size:20px;margin:0 0 4px} .sub{color:#5b6475;margin-bottom:16px}
+table{border-collapse:collapse;width:100%} th,td{border:1px solid #d8dde6;padding:6px 8px;vertical-align:top;text-align:left}
+th{background:#f3f5f9;white-space:nowrap} td:last-child{white-space:nowrap} td.n{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+code{font:12px ui-monospace,Menlo,monospace;color:#39425a;white-space:pre-wrap;word-break:break-all}
+.ok{color:#0b7a3e;font-weight:700} .bad{color:#c62828;font-weight:700} .sum{margin-top:12px;font-weight:600}
+</style>
+<h1>여러 원천 조인 · <code>= (SELECT MAX(…))</code> 하위 쿼리 — 고치기 전 — Ontological Studio 0.1.4 의 커넥터</h1>
+<div class="sub">경로: Studio 데이터 패브릭 SQL(브리지 <code>/fabric-bridge/text2sql/direct-sql</code>, FABRIC_BRIDGE_SQL=true) · 원천: 실습 Oracle · PostgreSQL · MySQL(읽기 전용 계정) · 2026-12-12T22:00:41.880Z · og_connectors.dylib sha256 0f815a1d35a66fae…</div>
+<table><tr><th>사례</th><th>원천</th><th>하위 쿼리 모양</th><th>행 수</th><th>파생 테이블 모양(기대)</th><th>행 수</th><th>판정</th></tr>
+<tr><td><b>C1</b> 두 원천 조인(구축 에이전트가 쓴 모양) — 정원(Oracle) × 현원(MySQL), 최신 기준일</td><td>Oracle × MySQL</td><td><code>SELECT count(*) AS n FROM quota.TB09 q JOIN pers.tb33 h ON h.c001 = q.C001 AND h.c012 = q.C012 AND h.c091 = (SELECT MAX(c091) FROM pers.tb33)</code></td>
+<td class="n">0</td><td><code>SELECT count(*) AS n FROM quota.TB09 q JOIN pers.tb33 h ON h.c001 = q.C001 AND h.c012 = q.C012 JOIN (SELECT MAX(c091) AS d FROM pers.tb33) m ON h.c091 = m.d</code></td>
+<td class="n">713</td>
+<td><span class="bad">틀림(오류 없이)</span></td></tr>
+<tr><td><b>C2</b> 한 원천 · 날짜 = MAX</td><td>MySQL</td><td><code>SELECT count(*) AS n FROM pers.tb33 h WHERE h.c091 = (SELECT MAX(c091) FROM pers.tb33)</code></td>
+<td class="n">0</td><td><code>SELECT count(*) AS n FROM pers.tb33 h JOIN (SELECT MAX(c091) AS d FROM pers.tb33) m ON h.c091 = m.d</code></td>
+<td class="n">716</td>
+<td><span class="bad">틀림(오류 없이)</span></td></tr>
+<tr><td><b>C3</b> 한 원천 · 숫자 = MIN</td><td>MySQL</td><td><code>SELECT count(*) AS n FROM pers.tb33 h WHERE h.c086 = (SELECT MIN(c086) FROM pers.tb33)</code></td>
+<td class="n">0</td><td><code>SELECT count(*) AS n FROM pers.tb33 h JOIN (SELECT MIN(c086) AS v FROM pers.tb33) m ON h.c086 = m.v</code></td>
+<td class="n">445</td>
+<td><span class="bad">틀림(오류 없이)</span></td></tr>
+<tr><td><b>C4</b> 한 원천 · 날짜 &lt; MAX</td><td>MySQL</td><td><code>SELECT count(*) AS n FROM pers.tb33 h WHERE h.c091 &lt; (SELECT MAX(c091) FROM pers.tb33)</code></td>
+<td class="n">0</td><td><code>SELECT count(*) AS n FROM pers.tb33 h JOIN (SELECT MAX(c091) AS d FROM pers.tb33) m ON h.c091 &lt; m.d</code></td>
+<td class="n">728</td>
+<td><span class="bad">틀림(오류 없이)</span></td></tr>
+<tr><td><b>C5</b> 다른 원천의 MAX 를 MySQL 조건에 — 계획(PostgreSQL)의 최신 시행일 이전 현원</td><td>MySQL ← PostgreSQL</td><td><code>SELECT count(*) AS n FROM pers.tb33 h WHERE h.c091 &lt;= (SELECT MAX(c004) FROM plan.tb41)</code></td>
+<td class="n">0</td><td><code>SELECT count(*) AS n FROM pers.tb33 h JOIN (SELECT MAX(c004) AS d FROM plan.tb41) m ON h.c091 &lt;= m.d</code></td>
+<td class="n">1444</td>
+<td><span class="bad">틀림(오류 없이)</span></td></tr>
+<tr><td><b>C6</b> 상관 하위 쿼리(부대별 최신 기준일) — 원래도 맞음</td><td>MySQL</td><td><code>SELECT count(*) AS n FROM pers.tb33 h WHERE h.c091 = (SELECT MAX(x.c091) FROM pers.tb33 x WHERE x.c001 = h.c001)</code></td>
+<td class="n">726</td><td><code>SELECT count(*) AS n FROM pers.tb33 h JOIN (SELECT c001, MAX(c091) AS d FROM pers.tb33 GROUP BY c001) m ON m.c001 = h.c001 AND h.c091 = m.d</code></td>
+<td class="n">726</td>
+<td><span class="ok">일치</span></td></tr>
+<tr><td><b>C7</b> 대조 — Oracle 한 원천 · 날짜 = MAX</td><td>Oracle</td><td><code>SELECT count(*) AS n FROM toe.TB05 t WHERE t.C004 = (SELECT MAX(C004) FROM toe.TB05)</code></td>
+<td class="n">1</td><td><code>SELECT count(*) AS n FROM toe.TB05 t JOIN (SELECT MAX(C004) AS d FROM toe.TB05) m ON t.C004 = m.d</code></td>
+<td class="n">1</td>
+<td><span class="ok">일치</span></td></tr>
+<tr><td><b>C8</b> 대조 — PostgreSQL 한 원천 · 정수 = MAX</td><td>PostgreSQL</td><td><code>SELECT count(*) AS n FROM budget.tb51 b WHERE b.c090 = (SELECT MAX(c090) FROM budget.tb51)</code></td>
+<td class="n">13</td><td><code>SELECT count(*) AS n FROM budget.tb51 b JOIN (SELECT MAX(c090) AS y FROM budget.tb51) m ON b.c090 = m.y</code></td>
+<td class="n">13</td>
+<td><span class="ok">일치</span></td></tr>
+</table><div class="sum">3 / 8 일치</div>

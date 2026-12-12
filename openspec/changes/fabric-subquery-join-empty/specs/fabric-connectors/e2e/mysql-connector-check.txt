@@ -1,0 +1,15 @@
+# og_mysql_fdw 를 바로 — scripts/connectors/seed-mysql.sql 로 채운 MySQL 8.0(임시 컨테이너 oqf-k4-mysql) ·
+# 빈 PostgreSQL(패키지 runtime/pg) · IMPORT FOREIGN SCHEMA plant. fabric-engines.sql 에 넣은 my_initplan_* 와 같은 질의.
+# 기대: my_initplan_date 1 · my_initplan_number 1 · my_initplan_less 3 · join_max_ts 1
+== Ontological Studio 0.1.4 의 og_connectors
+my_initplan_date|0
+my_initplan_number|0
+my_initplan_less|0
+join_max_ts|0
+join_max_ts_nopush|0
+== 패치한 og_connectors(wants_late_begin)
+my_initplan_date|1
+my_initplan_number|1
+my_initplan_less|3
+join_max_ts|1
+join_max_ts_nopush|1

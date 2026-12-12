@@ -63,6 +63,14 @@ SELECT * FROM og_cypher('conn', 'MATCH (r:MdbReading) WHERE r.note = ''점검'' 
 SELECT og_cypher('conn', 'CREATE VIRTUAL RELATIONSHIP READING_OF FROM ChReading(equipment_id) TO LiteEquipment(id)');
 SELECT * FROM og_cypher('conn', 'MATCH (r:ChReading)-[:READING_OF]->(e:LiteEquipment) WHERE r.ts < datetime(''2024-06-01T00:10:00Z'') RETURN e.name, count(r) AS n ORDER BY e.name') r;
 
+-- A restriction compared with a value an InitPlan computes (`col = (SELECT max(col) FROM …)`) went to the source
+-- with the parameter slot's zero — the InitPlan had not run yet when the scan began — and every row that came back
+-- was rechecked away: no rows and no error (fdw/vendor/supabase-wrappers-0.2.4.patch `wants_late_begin`,
+-- ontological-studio 2026-12-13). Such a scan now starts at its first row, with the value.
+SELECT 1 / (count(*) = 1)::int AS lite_initplan_number FROM t_lite.equipment WHERE id = (SELECT max(id) FROM t_lite.equipment);
+SELECT 1 / (count(*) = 1)::int AS lite_initplan_date FROM t_lite.equipment WHERE installed = (SELECT max(installed) FROM t_lite.equipment);
+SELECT 1 / (count(*) = 2)::int AS lite_initplan_less FROM t_lite.equipment WHERE installed < (SELECT max(installed) FROM t_lite.equipment);
+
 SELECT og_fabric('REFRESH DATASOURCE t_ch');
 SELECT og_cypher('conn', 'DROP VIRTUAL RELATIONSHIP READING_OF');
 SELECT og_cypher('conn', 'DROP VIRTUAL NODE ' || l) FROM unnest(ARRAY['LiteEquipment', 'TsPower', 'MongoEquipment', 'InfluxPower', 'ChEquipment', 'ChReading', 'EsEquipment', 'OsEquipment', 'BqEquipment', 'SfEquipment', 'MyEquipment', 'MdbReading', 'MsEquipment']) l;
@@ -78,6 +86,14 @@ IMPORT FOREIGN SCHEMA plant FROM SERVER og_my INTO og_my;
 IMPORT FOREIGN SCHEMA dbo FROM SERVER og_ms INTO og_ms;
 SELECT 1 / (count(*) = 1)::int AS my_exact_text FROM og_my.equipment WHERE name = 'Switch-03';
 SELECT 1 / (count(*) = 2)::int AS ms_exact_text FROM og_ms.equipment WHERE site = '서울';
+-- the same for og_connectors' MySQL and SQL Server (see lite_initplan_* above), and across two sources in a
+-- join condition — the shape Studio's build agent wrote over the tutorial's Oracle · MySQL sources
+SELECT 1 / (count(*) = 1)::int AS my_initplan_date FROM og_my.equipment WHERE installed = (SELECT max(installed) FROM og_my.equipment);
+SELECT 1 / (count(*) = 1)::int AS my_initplan_number FROM og_my.equipment WHERE id = (SELECT max(id) FROM og_my.equipment);
+SELECT 1 / (count(*) = 3)::int AS my_initplan_less FROM og_my.equipment WHERE installed < (SELECT max(installed) FROM og_my.equipment);
+SELECT 1 / (count(*) = 1)::int AS ms_initplan_date FROM og_ms.equipment WHERE installed = (SELECT max(installed) FROM og_ms.equipment);
+SELECT 1 / (count(*) = 1)::int AS cross_initplan_join
+  FROM og_ms.equipment e JOIN og_my.reading r ON r.equipment_id = e.id AND r.ts = (SELECT max(ts) FROM og_my.reading);
 SELECT count(*), sum(value), avg(value) FROM og_my.reading;
 SELECT count(*), sum(value), avg(value) FROM og_ms.reading;
 SELECT e.name, count(*) FROM og_ms.equipment e JOIN og_my.reading r ON r.equipment_id = e.id WHERE r.ts < '2024-06-01 01:00' GROUP BY 1 ORDER BY 1;

@@ -1,0 +1,24 @@
+                                                                                                                                                                  QUERY PLAN                                                                                                                                                                  
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   Output: count(*)
+   InitPlan 1 (returns $0)
+     ->  Foreign Scan (actual rows=1 loops=1)
+           Output: (max(tb33.c091))
+           Wrappers: quals = []
+           Wrappers: tgts = [Column { name: "agg_1", num: 1, type_oid: 1082 }]
+           Wrappers: sorts = []
+           Wrappers: limit = None
+           Wrappers: aggregates = [Aggregate { kind: Max, column: Some(Column { name: "c091", num: 4, type_oid: 1082 }), distinct: false, alias: "agg_1", type_oid: 1082 }]
+           Wrappers: group_by = []
+   ->  Foreign Scan on pers.tb33 h (actual rows=0 loops=1)
+         Output: h.c001, h.c012, h.c086, h.c091
+         Filter: (h.c091 = $0)
+         Wrappers: quals = [Qual { field: "c091", operator: "=", value: Cell(Date(Date(9830))), use_or: false, param: Some(Param { kind: 1, id: 0, type_oid: 1082, eval_value: Mutex { data: Some(Cell(Date(Date(9830)))), poisoned: false, .. }, expr_eval: ExprEval { expr: 0xc51862110, expr_state: 0xc51860110 } }), value_const: None }]
+         Wrappers: tgts = [Column { name: "c091", num: 4, type_oid: 1082 }]
+         Wrappers: sorts = []
+         Wrappers: limit = None
+ Planning Time: 3.182 ms
+ Execution Time: 8.013 ms
+(20 rows)
+
