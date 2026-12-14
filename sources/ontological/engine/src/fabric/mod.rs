@@ -24,7 +24,7 @@
 //! every Cypher hop over it becomes that join.
 
 use crate::catalog::types;
-use crate::spiu::{ident, lit, one};
+use crate::spiu::{ident, lit, one, one_mut};
 use pgrx::prelude::*;
 
 pub mod profile;
@@ -484,13 +484,17 @@ fn login_opts(ds: &str, fdw: &str, user_key: &'static str, user: &str, login: &L
 ///
 /// PostgreSQL sources from `pg_catalog`; MySQL and MariaDB from
 /// `information_schema` (TABLES.TABLE_TYPE, KEY_COLUMN_USAGE of the constraint
-/// named PRIMARY), through the same server. Any other engine, a source whose
-/// catalog cannot be read, and a datasource made before this existed have none,
-/// and `SHOW TABLES` / `SHOW COLUMNS` answer null for what they do not know
-/// (`REFRESH DATASOURCE` reads it again).
-fn probe_source_catalog(srv: &str, engine: &str, remote_schema: &str) -> Option<Value> {
+/// named PRIMARY), through the same server; Oracle from the import itself (oracle_fdw
+/// marks primary key columns `key 'true'`) and `ALL_OBJECTS` for the kind. Any other
+/// engine, a source whose catalog cannot be read, and a datasource made before this
+/// existed have none, and `SHOW TABLES` / `SHOW COLUMNS` answer null for what they do
+/// not know (`REFRESH DATASOURCE` reads it again).
+fn probe_source_catalog(srv: &str, engine: &str, remote_schema: &str, local_schema: &str) -> Option<Value> {
     if family(engine) == "mysql" {
         return probe_mysql_catalog(srv, remote_schema);
+    }
+    if family(engine) == "oracle" {
+        return probe_oracle_catalog(srv, remote_schema, local_schema);
     }
     if family(engine) != "postgres" {
         return None;
@@ -532,6 +536,55 @@ fn probe_source_catalog(srv: &str, engine: &str, remote_schema: &str) -> Option<
     in_rolled_back_subtransaction(probe).flatten()
 }
 
+/// `probe_source_catalog` for an Oracle schema. The keys need no round trip: oracle_fdw's
+/// `IMPORT FOREIGN SCHEMA` sets the column option `key 'true'` on primary key columns. The
+/// kinds come from `ALL_OBJECTS` of the owner, through a query foreign table in the same
+/// throwaway schema and rolled-back subtransaction; names are folded the way the import
+/// folds them (all upper case → lower case). If the kinds cannot be read, a table with a
+/// key is a table and the rest stay unknown.
+fn probe_oracle_catalog(srv: &str, owner: &str, local_schema: &str) -> Option<Value> {
+    let kinds = in_rolled_back_subtransaction(|| -> Option<Value> {
+        let q = format!(
+            "(SELECT object_name, object_type FROM all_objects WHERE owner = '{}' \
+               AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW'))",
+            owner.replace('\'', "''")
+        );
+        Spi::run("CREATE SCHEMA og_probe").ok()?;
+        Spi::run(&format!(
+            "CREATE FOREIGN TABLE og_probe.oo (object_name text, object_type text) SERVER {} OPTIONS (table {}, readonly 'true')",
+            ident(srv),
+            lit(&q)
+        ))
+        .ok()?;
+        // a materialized view is also a TABLE object: it is aggregated last, so it wins
+        one::<JsonB>(
+            "SELECT coalesce(jsonb_object_agg(CASE WHEN object_name = upper(object_name) THEN lower(object_name) ELSE object_name END,
+                        CASE object_type WHEN 'VIEW' THEN 'view' WHEN 'MATERIALIZED VIEW' THEN 'materialized' ELSE 'table' END
+                        ORDER BY object_type = 'MATERIALIZED VIEW'), '{}'::jsonb)
+               FROM og_probe.oo",
+            &[],
+        )
+        .ok()
+        .flatten()
+        .map(|j| j.0)
+    })
+    .flatten();
+    let q = "SELECT jsonb_build_object('schema', $2::text, 'relations', coalesce(jsonb_object_agg(c.relname::text,
+                    jsonb_build_object('kind', coalesce($3::jsonb ->> c.relname::text, CASE WHEN k.cols IS NOT NULL THEN 'table' END),
+                                       'pk', coalesce(k.cols, '[]'::jsonb))), '{}'::jsonb))
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+               LEFT JOIN LATERAL (SELECT jsonb_agg(a.attname::text ORDER BY a.attnum) AS cols
+                                    FROM pg_attribute a
+                                   WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                                     AND a.attfdwoptions @> ARRAY['key=true']) k ON true
+              WHERE n.nspname = $1 AND c.relkind = 'f'";
+    let kinds = kinds.map(JsonB);
+    one::<JsonB>(q, &[local_schema.into(), owner.into(), kinds.into()])
+        .ok()
+        .flatten()
+        .map(|j| j.0)
+}
+
 /// `probe_source_catalog` for a MySQL or MariaDB database: two foreign tables
 /// over its `information_schema`, in the same throwaway schema and rolled-back
 /// subtransaction. A MySQL database has tables and views; no materialized or
@@ -541,7 +594,9 @@ fn probe_mysql_catalog(srv: &str, database: &str) -> Option<Value> {
         let s = ident(srv);
         // the table options of the connector the server uses: og_mysql_fdw names the remote
         // table whole (quoted), mysql_fdw by database and table
-        let og = one::<bool>(
+        // read-write SPI: a read-only one sees the statement's starting snapshot, without the
+        // server CREATE DATASOURCE has just made — that took og_mysql_fdw for mysql_fdw
+        let og = one_mut::<bool>(
             "SELECT w.fdwname = 'og_mysql_fdw' FROM pg_foreign_server fs JOIN pg_foreign_data_wrapper w ON w.oid = fs.srvfdw WHERE fs.srvname = $1",
             &[srv.into()],
         )
@@ -947,7 +1002,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
             protect_tables(name);
             query::after_import();
-            store_source_catalog(name, probe_source_catalog(&srv, &engine, &remote));
+            store_source_catalog(name, probe_source_catalog(&srv, &engine, &remote, name));
             Some(foreign_table_count(name))
         }
         None => None,
@@ -1464,7 +1519,7 @@ fn og_refresh_datasource(name: &str) -> String {
         .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
     protect_tables(name);
     query::after_import();
-    store_source_catalog(name, probe_source_catalog(&srv, &engine, &remote));
+    store_source_catalog(name, probe_source_catalog(&srv, &engine, &remote, name));
     let now = foreign_table_count(name);
     format!("datasource {name}: {} new tables, {now} in all", now - have.len() as i64)
 }
