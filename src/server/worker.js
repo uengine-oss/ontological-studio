@@ -15,6 +15,7 @@
 //   avoidPorts        the app's ports — the open project's, also while it is not listening on them
 //   lang              the app's language (lang.js)
 //   reap              only stop what a crashed run left in the pid folder, then exit
+// Server mode adds userKey (caller-user.js) and server: true (runtime.js — studio.env stays out of the action executor).
 const fs = require('fs')
 const net = require('net')
 const path = require('path')
@@ -59,7 +60,7 @@ process.env.OG_PROJECT_ID = project.id
 process.env.OG_PROJECTS_ROOT = userData
 
 const send = (m) => { try { if (process.connected) process.send(m) } catch {} }
-const runtime = createRuntime({ rt, dirs, log, sample: project.sample !== false, hooks: { onProgress: (phase) => send({ type: 'phase', phase }) } })
+const runtime = createRuntime({ rt, dirs, log, sample: project.sample !== false, server: !!opt.server, hooks: { onProgress: (phase) => send({ type: 'phase', phase }) } })
 
 process.on('message', async (m) => {
   if (!m || typeof m !== 'object') return

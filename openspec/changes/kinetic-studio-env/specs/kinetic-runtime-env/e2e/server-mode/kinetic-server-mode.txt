@@ -1,0 +1,9 @@
+# 서버 모드 워커(OG_WORKER server:true — src/server/index.js 가 주는 것)로 같은 데이터 폴더를 띄움 · 2026-12-13 07:46
+# studio.env 에는 PLAN_SVC_API_KEY · ERP_API_KEY 가 있다(데스크톱 시험과 같은 파일)
+
+## 프로젝트 로그
+kinetic-action: 서버 모드 — studio.env 값은 실행기에 넘기지 않음
+[ready] 준비 완료
+
+## 실행기 프로세스 환경에 PLAN_SVC_API_KEY 가 있는 줄 수
+0

@@ -1,0 +1,37 @@
+{
+  "at": "2026-12-12T22:30:29.667Z",
+  "base": "http://127.0.0.1:57778",
+  "before": true,
+  "checks": {
+    "plan-svc 조회 ($PLAN_SVC_API_KEY)": {
+      "ok": false,
+      "detail": {
+        "status": "401",
+        "text": "조회 결과 · listPlans닫기HTTP 401"
+      }
+    },
+    "plan-svc 연결 테스트 환경변수 줄": {
+      "ok": false,
+      "detail": "환경변수없음: PLAN_SVC_API_KEY"
+    },
+    "my-erp 조회 ($ERP_API_KEY — 튜토리얼 팁의 이름)": {
+      "ok": false,
+      "detail": {
+        "status": "401",
+        "text": "조회 결과 · listPlans닫기HTTP 401"
+      }
+    },
+    "sample-erp 조회 (예제 시스템 — 같은 이름 ERP_API_KEY)": {
+      "ok": true,
+      "detail": {
+        "status": "200",
+        "text": "조회 결과 · listExpediteRequests · HTTP 200 · 6ms닫기[]"
+      }
+    }
+  },
+  "failed": [
+    "plan-svc 조회 ($PLAN_SVC_API_KEY)",
+    "plan-svc 연결 테스트 환경변수 줄",
+    "my-erp 조회 ($ERP_API_KEY — 튜토리얼 팁의 이름)"
+  ]
+}

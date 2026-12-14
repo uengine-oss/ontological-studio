@@ -66,8 +66,10 @@ function dataDirs(userData, root = userData) {
  *   onProgress(step, detail)  a boot step started (the desktop shows it on the boot page)
  *   afterReady()              services are up; the desktop waits here for its first page load
  * sample: false for a project made without the sample set — no sample data sources, systems or ontology
+ * server: a project of server mode (src/server/index.js) — studio.env does not go to the action executor there
+ *         (kinetic.js start — several people use a server, as in 0.1.4)
  */
-function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
+function createRuntime({ rt, dirs, log, hooks = {}, sample = true, server = false }) {
   const T0 = Date.now()
   const timings = {}
   const mark = (k) => { timings[k] = Date.now() - T0 }
@@ -160,7 +162,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
     // and tokens to start, not kinetic-action itself.
     s.kineticEnv = externalKinetic ? null : kinetic.studioEnv(ports, sec)
-    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH, sample })
+    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH, sample, log, userEnv: !server })
       .then(async () => {
         if (sample) {
           await kinetic.repointSystems(ports, sec, log)

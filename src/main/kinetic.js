@@ -63,24 +63,67 @@ function pyEnv(rt, extra) {
   return { ...baseEnv(), PATH: process.env.PATH || process.env.Path || '', PYTHONPATH: extra ? `${site}${path.delimiter}${extra}` : site,
     PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1', PYTHON_DOTENV_DISABLED: '1', STUDIO_LANG: require('./lang').lang }
 }
-const { python, baseEnv } = require('./services')
-const secretsEnv = (sec) => ({ ERP_API_KEY: sec.erpApiKey, WMS_BASIC: sec.wmsBasic, CRM_TOKEN: sec.crmToken })
+const { python, baseEnv, readUserEnv } = require('./services')
+
+// studio.env → kinetic-action. A system registered with auth env `$NAME` has its secret read from
+// the executor's environment when it is called (kinetic-action app/sysauth.py), so what the person
+// wrote in studio.env goes there too — the published tutorial tells them to put it in that file.
+// Not the names the app decides for the executor: KINETIC_* (its database, token check, address,
+// tuning — and Studio's KINETIC_URL …), the interpreter's PYTHON*, PATH and the loader's DYLD_* / LD_*.
+// Nor the app's own settings that studio.env.example documents for Studio (agent, LLM keys, fabric SQL …):
+// the executor has no use for them and a system's secret name should not reach them
+// (test/kinetic-env.test.js keeps this list in step with studio.env.example).
+const RESERVED_FOR_KINETIC = /^(KINETIC_|PYTHON|DYLD_|LD_|OPENAI_|ANTHROPIC_|NEO4J_|FABRIC_BRIDGE_SQL)|^PATH$/i
+const STUDIO_SETTINGS = new Set(['AGENT_BACKEND', 'EXTERNAL_AGENT_ID', 'MAJOR_MODEL', 'MINOR_MODEL', 'MCP_ALLOW_DATASOURCE_EXPANSION',
+  'DATASOURCE_REMOTE_SQL', 'CODEAPP_MAP_HOSTS', 'ANSWER_TOOLS_VIA_MCP', 'ER_RERANK_URL', 'ONTOLOGICAL_ADMIN_PROD_URL'])
+const reservedForKinetic = (name) => RESERVED_FOR_KINETIC.test(name) || STUDIO_SETTINGS.has(name.toUpperCase())
+
+/** studio.env values → { passed: what the executor gets, blocked: names left out (the app's) }. */
+function userEnvForKinetic(user = {}) {
+  const passed = {}
+  const blocked = []
+  for (const [k, v] of Object.entries(user)) {
+    if (reservedForKinetic(k)) blocked.push(k)
+    else passed[k] = v
+  }
+  return { passed, blocked }
+}
+
+// The sample systems' secrets, made per install (secrets.json). Their names (ERP_API_KEY …) are also
+// the ones the tutorial uses as the example for a system of one's own: a value in studio.env under
+// such a name wins, and the sample service is started with that same value, so the sample system and
+// the executor still agree and the person's own system gets their value.
+const SAMPLE_SECRETS = { ERP_API_KEY: 'erpApiKey', WMS_BASIC: 'wmsBasic', CRM_TOKEN: 'crmToken' }
+const secretsEnv = (sec, user = {}) =>
+  Object.fromEntries(Object.entries(SAMPLE_SECRETS).map(([name, key]) => [name, user[name] || sec[key]]))
 
 /** Starts the three sample services (unless the project has no sample set) and kinetic-action; resolves when all answer. */
-async function start(rt, dirs, ports, sec, { superuser, graph, sample = true }) {
+async function start(rt, dirs, ports, sec, { superuser, graph, sample = true, log = () => {}, userEnv = true }) {
+  // read once per start: an edit to studio.env reaches the executor at the next start of the app (or project).
+  // userEnv false (server mode): not at all, as in 0.1.4 — several people use a server and studio.env also holds
+  // the app's own keys; who keeps a server's system secrets where is to be decided separately.
+  const user = userEnv ? readUserEnv(dirs.userEnv) : {}
+  const { passed, blocked } = userEnvForKinetic(user)
+  const names = Object.keys(passed)
+  if (!userEnv) log('kinetic-action: 서버 모드 — studio.env 값은 실행기에 넘기지 않음')
+  else if (names.length || blocked.length) {
+    log(`kinetic-action: studio.env 값 ${names.length}개를 실행기 환경에 넣음${names.length ? ` (${names.join(', ')})` : ''}`
+      + (blocked.length ? ` · 앱이 정하는 이름이라 뺌: ${blocked.join(', ')}` : ''))
+  }
   const svcDir = path.join(rt.resources, 'sample', 'services')
   const samples = sample ? SERVICES : []
   for (const name of samples) {
     procs.start(name, python(rt), ['-m', 'uvicorn', `${name}:app`, '--host', '127.0.0.1', '--port', String(ports[name]), '--log-level', 'warning', '--timeout-graceful-shutdown', '1'], {
       cwd: svcDir,
-      env: { ...pyEnv(rt, svcDir), ...secretsEnv(sec), SAMPLE_DSN: `postgresql://sample_svc:${encodeURIComponent(sec.svcPassword)}@127.0.0.1:${ports.pg}/sample` },
+      env: { ...pyEnv(rt, svcDir), ...secretsEnv(sec, user), SAMPLE_DSN: `postgresql://sample_svc:${encodeURIComponent(sec.svcPassword)}@127.0.0.1:${ports.pg}/sample` },
     })
   }
   const app = path.join(rt.root, 'kinetic', 'app')
   procs.start('kinetic', python(rt), ['-m', 'uvicorn', 'app.main:_default_app', '--factory', '--host', '127.0.0.1', '--port', String(ports.kinetic), '--timeout-graceful-shutdown', '1'], {
     cwd: dirs.userData,
     env: {
-      ...pyEnv(rt, app), ...secretsEnv(sec),
+      // the app's own settings come last: studio.env cannot move the executor's database, token check or address
+      ...pyEnv(rt, app), ...passed, ...secretsEnv(sec, user),
       KINETIC_DB_URL: `sqlite:///${path.join(dirs.userData, 'kinetic.db')}`,
       KINETIC_NEO4J_URI: `bolt://127.0.0.1:${ports.bolt}`, KINETIC_NEO4J_USER: superuser, KINETIC_NEO4J_PASSWORD: sec.pgPassword, KINETIC_NEO4J_DATABASE: graph,
       KINETIC_JWKS_URL: `http://127.0.0.1:${ports.web}/kinetic-idp/jwks.json`, KINETIC_AUDIENCE: AUDIENCE, KINETIC_ISSUER: ISSUER,
@@ -165,4 +208,4 @@ async function repointSystems(ports, sec, log) {
   }
 }
 
-module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, systemName }
+module.exports = { ensureSecrets, jwks, token, start, studioEnv, registerSystems, repointSystems, SERVICES, roleCatalog, systemName, userEnvForKinetic, secretsEnv }
