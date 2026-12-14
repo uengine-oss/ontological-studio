@@ -1911,7 +1911,10 @@
   "제안할 질문을 찾지 못했습니다.": "No questions to suggest were found.",
   "구축 의도를 먼저 적으면 함께 다룰 질문을 제안할 수 있습니다.": "Write the build intent first to get suggested questions.",
   "데이터소스나 문서를 먼저 고르면 함께 다룰 질문을 제안할 수 있습니다.": "Choose a data source or document first to get suggested questions.",
-  "에이전트가 제안 형식(ontology_brief_suggestions)을 반환하지 않았습니다.": "The agent did not return suggestions in the expected format (ontology_brief_suggestions)."
+  "에이전트가 제안 형식(ontology_brief_suggestions)을 반환하지 않았습니다.": "The agent did not return suggestions in the expected format (ontology_brief_suggestions).",
+  "기존 스키마의 소스 불러오기": "Load the sources of an existing schema",
+  "스키마 선택…": "Choose a schema…",
+  "og.agent(id, 입력)": "og.agent(id, input)"
  },
  "patterns": [
   [
@@ -5193,6 +5196,10 @@
   [
    "단계 {0}",
    "Steps {0}"
+  ],
+  [
+   "{0} — 시스템 {1}",
+   "{0} — {1} systems"
   ]
  ],
  "context": [
