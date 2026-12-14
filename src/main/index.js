@@ -14,6 +14,7 @@ const { readUserEnv } = require('./services')
 const { PREFERRED } = require('./ports')
 const { createWorkers, createGateway } = require('./mcp-gateway')
 const { createInterchange } = require('./interchange')
+const credentials = require('./credentials')
 const services = require('./services')
 const lang = require('./lang')
 const { tr } = lang
@@ -141,6 +142,18 @@ function openProjects() {
 // whichever that is. In the background the default project keeps those two elsewhere.
 const backgroundDir = (id) => (id === projects.DEFAULT ? path.join(userData, 'mcp-background') : projects.dirOf(id))
 const appPorts = () => { try { return Object.values(JSON.parse(fs.readFileSync(path.join(userData, 'ports.json'), 'utf8'))) } catch { return [] } }
+// A background project's worker has no keychain (it runs as Node): it asks here, over its fork channel, for one
+// secret of its own project's store — the app's own secrets (its PostgreSQL superuser …) or a datasource's
+// keychain reference. The gateway passes the project the worker was started for; only names that store keeps,
+// decrypted with this process's safeStorage. The value goes back on that channel only and is never logged.
+const KEPT_NAME = /^(app\/secrets|ds\/[a-z_][a-z0-9_]*)$/
+async function secretFor(id, name) {
+  if (!KEPT_NAME.test(name)) throw new Error('보관된 암호의 이름이 아닙니다')
+  if (!projects.get(id)) throw new Error('없는 프로젝트입니다')
+  const keeper = credentials.createKeeper({ userData: projects.dirOf(id), safeStorage, log })
+  if (!keeper.encrypted()) throw new Error('이 PC 에서는 키체인을 쓸 수 없습니다')
+  return keeper.resolve(`keychain:${name}`)
+}
 const background = createWorkers({
   userData, projects, log, script: path.join(__dirname, '..', 'server', 'worker.js'),
   idleMs: setting('STUDIO_PROJECT_IDLE_MINUTES', 30) * 60000,
@@ -151,7 +164,9 @@ const background = createWorkers({
     runDir: path.join(backgroundDir(id), 'run'), portsFile: path.join(backgroundDir(id), 'ports.json'),
     // the open project's ports stay the app's, also while nothing listens on them (a project switch)
     avoidPorts: [...new Set([...Object.values(PREFERRED), ...appPorts(), ...Object.values(st.ports || {}), gateway.port()])].filter(Boolean),
+    secrets: true, // its kept secrets come from here (secretFor) — the worker runs as Node, without the keychain
   }),
+  secretFor,
   // Electron's own binary as Node, like the portal (services.js). The worker writes its own
   // <project>/logs/project.log; what it could not (a crash before that) lands there too.
   forkOptions: (id) => {

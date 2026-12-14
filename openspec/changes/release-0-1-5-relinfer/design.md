@@ -47,6 +47,7 @@ main 열 위로 cherry-pick 해 충돌을 풀고, 커밋마다 `git diff` 를 �
 | D15 | Studio 원천: env.sh 는 개발 체크아웃이 있으면 그것을 씀 | 늘 `sources/ontology-studio`(스냅숏). 개발 체크아웃(4d6844d)은 스냅숏의 품질 파일과 달라 패치가 정확히 들어가지 않음. `ONTOLOGY_STUDIO_SRC` 로 바꿀 수 있음 | CI 와 같은 원천 |
 | D16 | `uv export --locked` 가 cliagents 9adb52b 의 dev 의존성 변화로 실패 | `--frozen`(Studio 의 잠금 파일 그대로, 실행 의존성은 같다) | |
 | D17 | 스킬 버전: ontology-brief-draft main 1.0.1 · 가지 1.1.0 | 1.1.1 | 둘 다의 변경 |
+| D18 | 열리지 않은 프로젝트(MCP 가 부르면 게이트웨이가 띄우는 백그라운드 워커, `src/server/worker.js` — Node 로 돌아 키체인이 없음)는 키체인에 보관된 것을 풀지 못했다: 앱 자신의 비밀값(PostgreSQL 슈퍼유저)까지 못 읽어 시작조차 못 했고, 예제 데이터소스를 다시 등록할 때 직접 넣은 암호가 거절됐다 | 워커는 자기 프로젝트의 보관 항목을 **앱의 메인 프로세스에 물어** 받는다(포크 채널). 아래 「백그라운드 프로젝트의 보관 암호」 | 0.1.4 에서는 열리지 않은 프로젝트도 MCP 로 읽혔다 |
 
 ## 엔진 0023 (새로)
 
@@ -60,6 +61,32 @@ main 열 위로 cherry-pick 해 충돌을 풀고, 커밋마다 `git diff` 를 �
 
 고친 뒤 9개 데이터소스에서 관계 5개(모두 정답), 틀린 것 0(verify.md).
 
+## 백그라운드 프로젝트의 보관 암호 (D18)
+
+```mermaid
+sequenceDiagram
+  participant MCP as MCP 클라이언트
+  participant Open as 열린 프로젝트 (메인 프로세스, safeStorage)
+  participant GW as 게이트웨이 (mcp-gateway.js)
+  participant W as 워커 — 열리지 않은 프로젝트 (worker.js, Node)
+  MCP->>Open: tools/call (project = 그 프로젝트)
+  Open->>GW: 전달
+  GW->>W: fork (OG_WORKER secrets: true)
+  W->>GW: { type: secret, id, name: app/secrets }
+  GW->>Open: secretFor(워커의 프로젝트 id, name)
+  Open-->>W: { type: secret-reply, id, value } (그 워커의 채널로만)
+  W->>W: PostgreSQL 시작 · SHOW CREDENTIALS → ds/<이름> 마다 같은 길로 받아 커넥터 파일(0600)
+  W-->>MCP: 원천을 읽은 답
+```
+
+- 묻는 쪽은 그 앱이 포크한 워커뿐이다 — 포크 채널은 그 자식 프로세스만 가진다. 답하는 쪽(`secretFor`)은 **게이트웨이가 기록한 워커의 프로젝트
+  id** 를 쓰고 메시지에 적힌 것은 보지 않는다. 그 프로젝트 폴더의 `credentials.json` 에 있는 이름(`app/secrets`, `ds/<데이터소스>`)만, 이 프로세스의
+  safeStorage 로 풀어 그 채널로 돌려준다. 값은 기록하지 않는다(`desktop.log` · `project.log` 에 없음을 E2E 가 확인).
+- 워커의 보관자는 읽기만 한다(`credentials.js` `remote`): 받은 값은 메모리에만 두고, `secrets.json` 을 만들지 않으며, 새 암호를 보관하지 않는다.
+  예제 데이터소스는 워커의 포트가 달라 다시 등록되는데, 이미 보관된 참조가 바로 그 암호일 때만 그 참조를 다시 쓴다. 원천 커넥터가 읽는 파일은
+  열린 프로젝트와 같은 실행 중 파일(0600)이고 워커가 멈출 때 지워진다.
+- 서버 모드의 워커는 `secrets` 를 받지 않는다 — 전과 같이 자기 폴더의 `secrets.json`(서버에는 키체인이 없음).
+
 ## 고르지 않은 안
 
 - 엔진 패치를 손으로 합친 `sources/` 를 그대로 커밋 — 다음 원천 갱신 때 다시 만들 수 없다. 패치 열을 다시 만들고 스냅숏 스크립트로 만듦.
@@ -69,6 +96,6 @@ main 열 위로 cherry-pick 해 충돌을 풀고, 커밋마다 `git diff` 를 �
 ## 남은 위험
 
 - CI 세 판(arm64 · Intel · Windows)을 이번에 돌리지 못했다(계정 결제). macOS arm64 패키지는 이 PC 에서 만들어 E2E 를 돌렸다.
-- 데스크톱의 백그라운드 프로젝트(MCP 가 부르는 열리지 않은 프로젝트)는 `safeStorage` 가 없는 워커라 키체인 참조를 펼치지 못한다 — 그 프로젝트의
-  데이터소스는 그 프로젝트를 열어야 읽힌다.
+- 예제 데이터소스가 포트가 바뀔 때마다 다시 등록되면서 그 위의 가상 노드(예제 원천 위에 사람이 만든 것 포함)가 지워진다 — 0.1.4 부터 있던 동작이고,
+  열린 프로젝트와 백그라운드 워커의 포트가 달라 백그라운드로 돌 때마다 일어난다. 사용자 원천 위의 가상 노드는 그대로다.
 - 조향(e2e-steering)과 골든 퀘스천 제안 화면은 실제 CLI 턴이 필요해 이번에 화면으로 돌리지 않았다(단위 시험 통과).

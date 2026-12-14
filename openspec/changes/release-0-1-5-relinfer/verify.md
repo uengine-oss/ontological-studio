@@ -14,7 +14,7 @@
 | relinfer 단위 | `cd resources/relinfer && python3 -m unittest test_relinfer` | 110 통과 |
 | relinfer 사본 고정 | `node scripts/check-relinfer.js` | robo-data-catalog `eaed1e8`(1.6.0)과 같음 |
 | relinfer 개발용 점수 | `python3 test/relinfer-score.py` | 5개 데이터 선언 143 · 제안 139 · 맞음 122(정밀 87.8% · 재현 85.3%) — 가지와 같음 |
-| Node 시험 | `npm test` | 66개: 통과 65 · 건너뜀 1(Vault 서버 없음) · 실패 0 |
+| Node 시험 | `npm test` | 70개: 통과 69 · 건너뜀 1(Vault 서버 없음) · 실패 0 — `test/background-secrets.test.js` 4개 포함 |
 | Studio 백엔드 시험 | 4d6844d 시험 + `patches/studio-backend-tests` 0018–0037 을 얹은 사본, pytest (`specs/build-sources/e2e/backend-pytest-merged.log`) | 1906개: 통과 1887 · 건너뜀 1 · 실패 7 · 오류 11 — 18개 모두 main 만의 열(4d6844d 시험)이나 가지에서도 실패하던 것(마켓플레이스 · 배포 점검 등 환경). 합치며 새로 깨진 것 0 |
 | behavior 실행기 | pytest `-k behavior` | 90 통과 |
 | 엔진 · 커넥터 빌드 | `build-ontological.sh` · `build-fdw.sh` · `build-connectors.sh` | 통과(경고만) |
@@ -22,9 +22,13 @@
 | 패치 열 정확성 | 42bb77b 위에 엔진 패치 24개 · 스냅숏 위에 백엔드 40 · 화면 31 | 어긋남 · 퍼지 0, 엔진 결과 = `sources/ontological` |
 | 개발 실행 E2E | `specs/build-sources/e2e/run-e2e.sh`(새 데이터 폴더 · 포트 28xxx · 시험용 키체인 항목, 끝나면 지움) | 기본 `scripts/e2e.js` 통과(첫 화면 6.9초) · 자격 증명 S1 27/27 · 관계 제안 + 답 가능성 S2·S3 11/11 · Ossie S6 10/10 · 그래프 편집 S7 18/18 · 질의 탭 제목 통과 |
 | 패키지 E2E(이 PC, macOS arm64) | `npm run dist` → `Ontological Studio-0.1.5-arm64.dmg`(243 MB), `node scripts/e2e.js` | 기본 통과(첫 화면 10.0초, 가상 노드 9행, 계획 승인 대기) · S1 27/27 · S2·S3 11/11 |
+| 열리지 않은 프로젝트 · MCP(D18) | `scripts/e2e-background-project.js`(개발 실행 · 패키지 arm64, 원천은 실습 PostgreSQL 읽기 전용 계정 — `BG_PG_*` 로 바꿈) | 12/12 두 번 모두: 두 번째 프로젝트의 원천을 키체인 참조로 연결 · 가상 노드 10행 → 기본 프로젝트로 돌아온 뒤 MCP `ontology_graph_cypher`(project=그 프로젝트)가 백그라운드 워커에서 같은 10행(2.4초), `_project` 그 프로젝트, 예제 데이터소스는 워커 포트로 보관된 참조를 다시 써 등록, `secrets.json` 없음, 로그에 암호 없음, 끈 뒤 커넥터 파일 없음 |
+| D18 뒤 다시 돌린 것 | `npm test` · 자격 증명 S1 · 기본 `e2e.js`(개발 실행과 패키지 arm64 모두) | 70/69(건너뜀 1) · S1 27/27 ×2 · 기본 통과 ×2(첫 화면 4.8초 · 패키지 다시 빌드) |
 | 영어 모드 | `scripts/i18n-check.js` | 8개 화면 남은 한글 0(0.1.4 의 연결 스키마 · Agent 안내 4곳을 이번에 번역) |
 | 실습 원천 관계 제안 | `specs/relationship-suggest/e2e/lab-suggest.js` → `lab-org-quota-result.json` | 아래 |
 | CI | `gh workflow run macos.yml · windows.yml --ref feat/release-0-1-5-relinfer` | run 49274198516(macOS) · 49274204111(Windows) — **작업이 시작되지 않음**: 「recent account payments have failed or your spending limit needs to be increased」 |
+
+D18 고치기 전에는 열리지 않은 프로젝트를 MCP 로 부르면 워커가 시작하지 못했다(앱 비밀값을 풀지 못함 → 고친 뒤 첫 실행에서는 예제 재등록이 「a password given inline is refused」로 멈춤 → 보관된 참조 재사용으로 해결).
 
 돌리지 않은 것: 조향 E2E(`scripts/e2e-steering.js`, 세 에이전트의 실제 턴), 골든 퀘스천 제안 화면 구동(`docs/design/golden-augment-evidence/drive.js
 --ui`, Claude Code 턴 + Northwind) — 단위 시험(백엔드 0035 · 0036 · 0027 의 시험 패치)은 통과.

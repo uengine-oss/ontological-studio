@@ -106,11 +106,16 @@ function createVault(env, log) {
  * @param {object} [o.safeStorage] Electron's safeStorage (absent in plain Node: keychain refs are then unavailable)
  * @param {object} [o.env]       studio.env values (VAULT_*)
  */
-function createKeeper({ userData, safeStorage = null, env = {}, log = () => {} }) {
+// `remote`: where a process without the keychain (a project the desktop app runs in the background,
+// src/server/worker.js) gets a secret of its own project's store decrypted — the app's main process,
+// over the fork channel: { get(name) → Promise<string> }. Only reads; such a keeper stores nothing.
+function createKeeper({ userData, safeStorage = null, env = {}, log = () => {}, remote = null }) {
   const storeFile = path.join(userData, 'credentials.json')
   const dir = path.join(userData, 'run', 'creds')
   const vault = createVault(env, log)
   let last = { written: [], failed: [], inline: [], at: null }
+  // secrets the remote handed over, in memory only (never written, never logged)
+  const fetched = new Map()
 
   const encrypted = () => {
     try { return !!(safeStorage && safeStorage.isEncryptionAvailable()) } catch { return false }
@@ -138,6 +143,8 @@ function createKeeper({ userData, safeStorage = null, env = {}, log = () => {} }
   function get(name) {
     const v = load().items[name]
     if (v === undefined) throw new Error(`키체인에 '${name}' 이 없습니다`)
+    if (fetched.has(name)) return fetched.get(name)
+    if (!encrypted()) throw new Error(`이 프로세스는 ${backend()} 를 쓸 수 없어 '${name}' 을 풀지 못합니다`)
     try { return safeStorage.decryptString(Buffer.from(v, 'base64')) } catch (e) {
       throw new Error(`${backend()} 에서 '${name}' 을 풀지 못했습니다 — 접근을 허용했는지 확인하세요 (${e.message})`)
     }
@@ -147,9 +154,18 @@ function createKeeper({ userData, safeStorage = null, env = {}, log = () => {} }
     if (name in store.items) { delete store.items[name]; save(store) }
   }
 
+  /** A stored secret: decrypted here, or by the remote when this process has no keychain. */
+  async function read(name) {
+    if (encrypted() || fetched.has(name) || !remote) return get(name)
+    if (load().items[name] === undefined) throw new Error(`키체인에 '${name}' 이 없습니다`)
+    const value = String(await remote.get(name))
+    fetched.set(name, value)
+    return value
+  }
+
   async function resolve(ref) {
     const [scheme, rest] = splitRef(ref)
-    if (scheme === 'keychain') return get(rest)
+    if (scheme === 'keychain') return read(rest)
     if (scheme === 'vault') return vault.read(rest)
     throw new Error(`이 앱이 읽을 수 없는 참조입니다: ${scheme}:`)
   }
@@ -169,6 +185,12 @@ function createKeeper({ userData, safeStorage = null, env = {}, log = () => {} }
     dir,
     vault,
     encrypted,
+    /** Can it read what is kept — itself (keychain) or through the remote. */
+    canRead: () => encrypted() || !!remote,
+    /** Before the app's secrets are read synchronously (pg.secrets): fetch them through the remote. */
+    async ready() {
+      if (!encrypted() && remote && load().items['app/secrets'] !== undefined) await read('app/secrets')
+    },
     backend,
     fileFor,
     resolve,
@@ -179,7 +201,15 @@ function createKeeper({ userData, safeStorage = null, env = {}, log = () => {} }
      */
     async prepare(ds, engine, row, secret) {
       let ref, password
-      if (/^vault:/.test(String(secret))) { ref = String(secret); password = await resolve(ref) } else {
+      if (/^vault:/.test(String(secret))) { ref = String(secret); password = await resolve(ref) } else if (!encrypted() && remote) {
+        // a keeper that only reads (a background project): it can register a datasource again (the sample after a
+        // port change) with the reference already kept — when that reference holds this very password
+        password = String(secret == null ? '' : secret)
+        ref = `keychain:ds/${ds}`
+        if (load().items[`ds/${ds}`] === undefined || (await read(`ds/${ds}`)) !== password) {
+          throw new Error(`이 프로세스는 ${backend()} 에 새 암호를 보관할 수 없습니다 — 프로젝트를 열고 연결하세요`)
+        }
+      } else {
         password = String(secret == null ? '' : secret)
         ref = put(`ds/${ds}`, password)
       }
@@ -217,7 +247,7 @@ function createKeeper({ userData, safeStorage = null, env = {}, log = () => {} }
     clear() { fs.rmSync(dir, { recursive: true, force: true }) },
 
     status() {
-      return { encrypted: encrypted(), backend: backend(), vault: vault.configured, dir, last }
+      return { encrypted: encrypted(), remote: !encrypted() && !!remote, backend: backend(), vault: vault.configured, dir, last }
     },
 
     // The app's own secrets (PostgreSQL superuser, sample systems, token keys): one encrypted item.

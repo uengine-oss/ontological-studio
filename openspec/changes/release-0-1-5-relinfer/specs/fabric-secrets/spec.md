@@ -27,3 +27,22 @@ tds_fdw), Oracle(oracle_fdw), Databricks, MongoDB · InfluxDB · ClickHouse · E
 - **GIVEN** 0.1.4 에서 암호를 직접 넣어 만든 데이터소스가 있는 데이터 폴더
 - **WHEN** 0.1.5 로 시작한다
 - **THEN** 그 데이터소스는 `keychain:ds/<이름>` 참조로 바뀌고 같은 행 수를 읽는다
+
+### Requirement: 열리지 않은 프로젝트도 MCP 로 부르면 보관된 참조로 원천을 읽는다
+
+MCP 가 열려 있지 않은 프로젝트를 부르면 앱은 그 프로젝트를 백그라운드로 띄우고, 그 프로젝트의 키체인 참조 데이터소스를 읽어야 한다(SHALL).
+백그라운드 프로세스는 키체인이 없으므로 앱의 메인 프로세스가 그 프로세스의 프로젝트에 보관된 항목만 풀어 넘겨야 하며(SHALL), 다른 프로젝트의 것을
+넘겨서는 안 된다(SHALL NOT). 푼 값은 파일 · 로그에 남지 않아야 한다(SHALL) — 원천 커넥터가 실행 중에만 읽는 파일 말고는.
+
+#### Scenario: 두 번째 프로젝트를 닫고 MCP 로 묻는다
+
+- **GIVEN** 예제를 넣은 두 번째 프로젝트에서 자기 원천(PostgreSQL)을 키체인 참조로 연결하고 그 표 위에 가상 노드 `BgRows` 를 만든 뒤, 기본 프로젝트로 돌아왔다
+- **WHEN** 열린 프로젝트의 MCP 로 `ontology_graph_cypher` 를 `project = <두 번째 프로젝트>` 로 `MATCH (s:BgRows) RETURN count(s)` 를 부른다
+- **THEN** 게이트웨이가 그 프로젝트를 백그라운드로 띄우고, 답의 `_project` 는 그 프로젝트이며, 열려 있을 때와 같은 행 수(10)가 온다
+- **AND** 그 프로젝트 폴더에 `secrets.json` 이 생기지 않고, `project.log` · `desktop.log` 에 그 프로젝트의 PostgreSQL 암호 · 예제 원천 암호 · 원천 암호가 없다
+- **AND** 앱을 끄면 그 프로젝트의 커넥터 파일 폴더가 사라진다
+
+#### Scenario: 워커는 자기 프로젝트 것만 받는다
+
+- **WHEN** 백그라운드 워커가 다른 프로젝트 id 를 적거나 보관 항목이 아닌 이름(`../../etc`)으로 묻는다
+- **THEN** 앱은 워커를 띄운 프로젝트의 것으로만 찾고, 항목 이름이 아니면 값 없이 거절한다(`test/background-secrets.test.js`)

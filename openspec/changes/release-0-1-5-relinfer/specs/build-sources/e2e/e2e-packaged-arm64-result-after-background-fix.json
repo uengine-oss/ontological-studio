@@ -1,0 +1,268 @@
+{
+  "mode": "packaged",
+  "checks": {
+    "homeRows": 4,
+    "neo4jStatus": {
+      "status": "connected"
+    },
+    "datasources": {
+      "datasources": [
+        {
+          "name": "crm",
+          "engine": "postgres",
+          "display_name": "crm",
+          "database": "crm"
+        },
+        {
+          "name": "erp",
+          "engine": "postgres",
+          "display_name": "erp",
+          "database": "erp"
+        },
+        {
+          "name": "wms",
+          "engine": "postgres",
+          "display_name": "wms",
+          "database": "wms"
+        }
+      ],
+      "count": 3
+    },
+    "sample": {
+      "columns": [
+        "delay_days",
+        "eta",
+        "priority",
+        "ref_po_no",
+        "ship_status",
+        "shipment_no",
+        "vendor_code"
+      ],
+      "rows": [
+        [
+          0,
+          "2026-08-20",
+          "NORMAL",
+          "PO-001",
+          "DELIVERED",
+          "SHP-01",
+          "S-CN-01"
+        ],
+        [
+          7,
+          "2026-09-12",
+          "NORMAL",
+          "PO-001",
+          "IN_TRANSIT",
+          "SHP-02",
+          "S-CN-01"
+        ],
+        [
+          9,
+          "2026-09-15",
+          "NORMAL",
+          "PO-002",
+          "CUSTOMS_HOLD",
+          "SHP-03",
+          "S-CN-01"
+        ]
+      ]
+    },
+    "columns": {
+      "columns": [
+        {
+          "name": "po_id",
+          "type": "text",
+          "nullable": false,
+          "primary_key": true,
+          "description": ""
+        },
+        {
+          "name": "supplier_id",
+          "type": "text",
+          "nullable": false,
+          "primary_key": false,
+          "description": ""
+        },
+        {
+          "name": "order_date",
+          "type": "date",
+          "nullable": false,
+          "primary_key": false,
+          "description": ""
+        },
+        {
+          "name": "amount_usd",
+          "type": "numeric(12,2)",
+          "nullable": false,
+          "primary_key": false,
+          "description": ""
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "primary_key": false,
+          "description": ""
+        }
+      ]
+    },
+    "virtualNodeRows": 9,
+    "virtualNodeDropped": "virtual node PoLine dropped",
+    "kinetic": {
+      "url": "http://127.0.0.1:28530",
+      "identity": {
+        "configured": true,
+        "sub": "lite-user",
+        "roles": [
+          "kinetic_admin",
+          "kinetic_approver",
+          "scm_operator"
+        ]
+      },
+      "reachable": true
+    },
+    "systems": [
+      "sample-crm",
+      "sample-erp",
+      "sample-wms"
+    ],
+    "sampleSchema": true,
+    "codeapps": {
+      "suppliers": 5,
+      "writeStatus": 403,
+      "sdk": 200
+    },
+    "plan": {
+      "status": "awaiting_approval",
+      "allowed": [
+        "SHP-02",
+        "SHP-03"
+      ]
+    },
+    "tabs": {
+      "active": "t3",
+      "tabs": [
+        {
+          "id": "t1",
+          "title": "온톨로지 구축",
+          "kind": "studio",
+          "view": "build",
+          "loading": false
+        },
+        {
+          "id": "t2",
+          "title": "데이터소스",
+          "kind": "studio",
+          "view": "datasources",
+          "loading": false
+        },
+        {
+          "id": "t3",
+          "title": "Ontological Portal",
+          "kind": "portal",
+          "view": "",
+          "loading": false
+        }
+      ]
+    },
+    "bolt": [
+      {
+        "shipment": "SHP-03",
+        "status": "CUSTOMS_HOLD",
+        "delay": 9,
+        "po": "PO-002",
+        "supplier": "Shenzhen Goldline PCB"
+      },
+      {
+        "shipment": "SHP-02",
+        "status": "IN_TRANSIT",
+        "delay": 7,
+        "po": "PO-001",
+        "supplier": "Shenzhen Goldline PCB"
+      },
+      {
+        "shipment": "SHP-06",
+        "status": "IN_TRANSIT",
+        "delay": 3,
+        "po": "PO-005",
+        "supplier": "Ningbo Magnetics"
+      },
+      {
+        "shipment": "SHP-05",
+        "status": "DELIVERED",
+        "delay": 1,
+        "po": "PO-004",
+        "supplier": "대성케이블"
+      }
+    ]
+  },
+  "uiReadyMs": 9159,
+  "status": {
+    "phase": "ready",
+    "timings": {
+      "postgres": 934,
+      "bootstrap": 1248,
+      "ontological": 1442,
+      "fabricSeed": 1634,
+      "kinetic": 3439,
+      "studio": 4073,
+      "sampleOntology": 5722,
+      "uiLoaded": 5790
+    },
+    "ports": {
+      "pg": 28432,
+      "bolt": 28687,
+      "portal": 28474,
+      "backend": 28500,
+      "mcp": 28510,
+      "web": 28600,
+      "kinetic": 28530,
+      "erp": 28541,
+      "wms": 28542,
+      "crm": 28543
+    },
+    "userData": "/Users/uengine/worktrees/rel015/ud/pkg-base",
+    "error": null,
+    "pids": [
+      {
+        "name": "postgres",
+        "pid": 40156
+      },
+      {
+        "name": "bolt",
+        "pid": 40308
+      },
+      {
+        "name": "portal",
+        "pid": 40309
+      },
+      {
+        "name": "erp",
+        "pid": 40430
+      },
+      {
+        "name": "wms",
+        "pid": 40431
+      },
+      {
+        "name": "crm",
+        "pid": 40432
+      },
+      {
+        "name": "kinetic",
+        "pid": 40433
+      },
+      {
+        "name": "mcp",
+        "pid": 40434
+      },
+      {
+        "name": "backend",
+        "pid": 40435
+      }
+    ]
+  },
+  "ok": true,
+  "quitMs": 3483
+}

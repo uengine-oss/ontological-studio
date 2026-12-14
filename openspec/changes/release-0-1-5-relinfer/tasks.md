@@ -16,6 +16,7 @@
 - [x] 2.2 MCP 서버는 0.1.4 의 프로젝트 범위 도구 그대로, 가지의 배포 구성(Neo4j + MindsDB) 등록은 에이전트 다리에만
 - [x] 2.3 자격 증명 파일은 데이터소스 이름으로 — 접속 정보별 서버 공유(0010)와 함께, og_connectors · databricks_fdw 가 `password_file` 을 읽음
 - [x] 2.4 Windows 의 Oracle 은 0.1.4 와 같은 연결 방식(공식 oracle_fdw 에 `password_file` 이 없음)
+- [x] 2.6 열리지 않은 프로젝트(백그라운드 워커)의 보관 암호를 앱 메인 프로세스가 풀어 줌 — D18, `secretFor` · `worker.js secrets` · `credentials.js remote`
 - [x] 2.5 엔진 0023 — Oracle · og_mysql_fdw 원천의 표 종류 · 기본 키(관계 제안이 기댐)
 
 ## 3. 시험
@@ -27,6 +28,7 @@
 - [x] 3.5 개발 실행 E2E 6종 — 기본 · 자격 증명 S1(27) · 관계 제안 + 답 가능성 S2·S3(11) · Ossie S6(10) · 그래프 편집 S7(18) · 질의 탭 제목
 - [x] 3.6 패키지(macOS arm64, 이 PC) E2E — 기본 · S1 · S2·S3, 영어 모드 남은 한글 0(8개 화면)
 - [x] 3.7 실습 원천(조직 · 정원 관리, Oracle 5 · PostgreSQL 2 · MySQL 2)에서 관계 제안 — 정답지와 대조(verify.md)
+- [x] 3.10 `scripts/e2e-background-project.js` — 열리지 않은 두 번째 프로젝트를 MCP 로, 키체인 참조 원천 읽기(개발 · 패키지 12/12), `test/background-secrets.test.js` 4개, `npm test` · S1 · 기본 E2E 다시
 - [ ] 3.8 CI(macOS arm64 · Intel, Windows) — `gh workflow run` 이 계정 결제 · 지출 한도 때문에 시작되지 않음(run 49274198516 · 49274204111). 결제가 풀리면 다시 돌린다
 - [ ] 3.9 조향(e2e-steering) · 골든 퀘스천 제안 화면 구동(drive.js --ui) — 실제 CLI 턴이 필요해 이번에는 돌리지 않음(단위 시험은 통과)
 

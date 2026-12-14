@@ -173,6 +173,13 @@ STUDIO_MCP_BACKGROUND_PROJECTS=2          # 데스크톱 앱만: 열린 프로�
 - **에이전트 변경**(메뉴 런타임 › 에이전트): 백그라운드 워커를 내린다 — 다음 호출 때 새 설정으로 뜬다.
 - 백그라운드 프로젝트는 창·탭이 없고 MCP 로만 쓴다. 로그는 그 프로젝트의 `logs/`(`project.log` 등), 띄우고 내린 기록은 `logs/desktop.log`.
 
+### 2.5 백그라운드 프로젝트의 보관 암호 (데스크톱, 0.1.5)
+
+데스크톱 앱의 백그라운드 워커는 Electron 바이너리를 Node 로 띄우므로 키체인(safeStorage)이 없다. 워커는 자기 프로젝트의 보관 항목(앱 비밀값
+`app/secrets`, 데이터소스 참조 `ds/<이름>`)을 포크 채널로 앱 메인 프로세스에 묻는다 — `{ type: 'secret', id, name }` → `{ type: 'secret-reply', id, value | error }`.
+메인은 그 워커를 띄운 프로젝트 id 로만 그 폴더의 `credentials.json` 을 풀어 그 채널로 돌려준다(`src/main/index.js` `secretFor`). 값은 워커 메모리에만
+있고 기록 · `secrets.json` 에 남지 않는다. 서버 모드 워커는 묻지 않는다(키체인 없음, 전과 같음). 시험: `scripts/e2e-background-project.js`.
+
 ## 3. 구현
 
 | 파일 | 구분 | 내용 |

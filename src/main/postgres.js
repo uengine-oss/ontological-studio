@@ -24,6 +24,11 @@ const SAMPLE_DB = 'sample'
 function secrets(userData, keeper) {
   const f = path.join(userData, 'secrets.json')
   const plain = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null
+  // a keeper that only reads (a background project's worker: the app's main process decrypts) uses what is kept
+  if (keeper && !keeper.encrypted() && keeper.canRead && keeper.canRead()) {
+    const kept = keeper.getApp()
+    if (kept) return kept
+  }
   if (keeper && keeper.encrypted()) {
     const kept = keeper.getApp()
     if (kept) { if (plain) fs.rmSync(f, { force: true }); return kept }
@@ -105,7 +110,8 @@ const INLINE_PASSWORDS = ['allow', 'refuse']
 // `inlineEngines`: engines whose connector here cannot read a password file — their datasources keep the
 // password inline, so the engine must take one (0.1.4's behaviour for them)
 function inlinePasswordsFor(keeper, { inlineEngines = [] } = {}) {
-  return keeper && keeper.encrypted() && !inlineEngines.length ? 'refuse' : 'allow'
+  const keeps = keeper && (keeper.encrypted() || (keeper.canRead && keeper.canRead()))
+  return keeps && !inlineEngines.length ? 'refuse' : 'allow'
 }
 
 /** The server settings this app passes at every start, as `-c name=value` pairs (Windows: inside pg_ctl's -o). */

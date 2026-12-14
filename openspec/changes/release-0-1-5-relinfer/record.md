@@ -11,6 +11,11 @@
 - 2026-12-14 · 0.1.5 버전, 제3자 고지, 영어 사전 4곳. macOS arm64 패키지를 이 PC 에서 만들어 패키지 E2E 3종 통과.
 - 2026-12-14 · 가지 푸시, CI 수동 실행 → 계정 결제 · 지출 한도로 두 워크플로 모두 작업 시작 안 됨(run 49274198516 · 49274204111). 결제가 풀리면 같은 명령으로 다시.
 
+- 2026-12-14 · 오케스트레이터 요청: 열리지 않은 프로젝트(MCP → 게이트웨이 → 백그라운드 워커)가 키체인 참조를 풀지 못하는 회귀. 확인해 보니 워커는 앱
+  비밀값(PostgreSQL 슈퍼유저)도 못 읽어 시작하지 못했다. 워커가 포크 채널로 메인 프로세스에 자기 프로젝트 항목을 묻고(`secretFor`, 워커의 프로젝트
+  id 로만), 보관자는 읽기 전용 `remote` 로 받음. 예제 재등록은 보관된 참조가 같은 암호일 때 다시 씀. 새 E2E · 단위 시험, npm · S1 · 기본 E2E
+  개발 · 패키지 다시 — 모두 통과(D18, verify.md).
+
 ## 시험 증빙 (`specs/*/e2e/`)
 
 | 파일 | 무엇 |
@@ -19,6 +24,8 @@
 | `relationship-suggest/e2e/lab-suggest.js` | 위를 다시 만드는 스크립트(앱 개발 실행, `LAB_RO_PASSWORD`) |
 | `relationship-suggest/e2e/grounding-result.json` · `e2e-grounding.log` | S2 관계 제안(예제 erp · wms · crm) · S3 답 가능성, 개발 실행 |
 | `fabric-secrets/e2e/credentials-result.json` · `e2e-credentials.log` | S1 원천 암호 참조 27개 확인(예전 평문 데이터소스 옮기기 포함) |
+| `fabric-secrets/e2e/background-project-{dev,packaged}-result.json` · `e2e-background-project-*.log` | 열리지 않은 프로젝트를 MCP 로 — 키체인 참조 원천 읽기 12/12(개발 · 패키지 arm64) |
+| `fabric-secrets/e2e/e2e-credentials*-after-background-fix.log` · `build-sources/e2e/*-after-background-fix.json` | D18 뒤 S1 · 기본 E2E 다시(개발 · 패키지) |
 | `ontology-behaviors/e2e/pytest-behaviors.txt` | behavior 관련 백엔드 시험 90 통과 |
 | `build-sources/e2e/e2e-dev-result.json` · `04-datasource-tab.png` · `e2e-base.log` | 기본 E2E(개발 실행) |
 | `build-sources/e2e/e2e-packaged-arm64-*.{json,log}` | 패키지(macOS arm64, 이 PC) E2E — 기본 · S1 · S2·S3 |

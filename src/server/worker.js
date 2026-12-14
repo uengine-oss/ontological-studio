@@ -15,6 +15,9 @@
 //   avoidPorts        the app's ports — the open project's, also while it is not listening on them
 //   lang              the app's language (lang.js)
 //   reap              only stop what a crashed run left in the pid folder, then exit
+//   secrets           the parent decrypts this project's kept secrets (the app's own, its datasources'
+//                     keychain references) — this process has no keychain:
+//                     worker → parent { type: 'secret', id, name } · parent → worker { type: 'secret-reply', id, value | error }
 const fs = require('fs')
 const net = require('net')
 const path = require('path')
@@ -59,11 +62,30 @@ process.env.OG_PROJECT_ID = project.id
 process.env.OG_PROJECTS_ROOT = userData
 
 const send = (m) => { try { if (process.connected) process.send(m) } catch {} }
-const runtime = createRuntime({ rt, dirs, log, sample: project.sample !== false, hooks: { onProgress: (phase) => send({ type: 'phase', phase }) } })
+// secrets of this project, decrypted by the parent (the desktop app's main process has the keychain); the
+// parent answers for this worker's own project only. Kept in memory by the keeper (credentials.js).
+const asked = new Map()
+let askSeq = 0
+const secretSource = opt.secrets ? {
+  get: (name) => new Promise((resolve, reject) => {
+    if (!process.connected) return reject(new Error('앱과의 연결이 없어 보관된 암호를 풀 수 없습니다'))
+    const id = ++askSeq
+    const t = setTimeout(() => { asked.delete(id); reject(new Error(`보관된 암호를 앱에서 받지 못했습니다 (${name})`)) }, 20000)
+    asked.set(id, { resolve, reject, t })
+    send({ type: 'secret', id, name: String(name) })
+  }),
+} : null
+const runtime = createRuntime({ rt, dirs, log, sample: project.sample !== false, secretSource, hooks: { onProgress: (phase) => send({ type: 'phase', phase }) } })
 
 process.on('message', async (m) => {
   if (!m || typeof m !== 'object') return
   if (m.type === 'shutdown') return exit(0)
+  if (m.type === 'secret-reply') {
+    const a = asked.get(m.id)
+    if (!a) return
+    asked.delete(m.id); clearTimeout(a.t)
+    return typeof m.value === 'string' ? a.resolve(m.value) : a.reject(new Error(m.error || '보관된 암호를 받지 못했습니다'))
+  }
   if (m.type !== 'call') return
   try {
     let result

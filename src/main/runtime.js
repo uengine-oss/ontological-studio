@@ -70,8 +70,9 @@ function dataDirs(userData, root = userData) {
  * sample: false for a project made without the sample set — no sample data sources, systems or ontology
  */
 // `safeStorage`: Electron's (desktop) — source passwords and the app's secrets are kept encrypted (credentials.js);
-// without it (server mode) they stay as before.
-function createRuntime({ rt, dirs, log, hooks = {}, sample = true, safeStorage = null }) {
+// without it (server mode) they stay as before. `secretSource`: a project the desktop app runs in the background
+// (src/server/worker.js) has no keychain — the app's main process decrypts its secrets for it ({ get(name) }).
+function createRuntime({ rt, dirs, log, hooks = {}, sample = true, safeStorage = null, secretSource = null }) {
   const T0 = Date.now()
   const timings = {}
   const mark = (k) => { timings[k] = Date.now() - T0 }
@@ -111,10 +112,11 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true, safeStorage =
     const ports = s.ports = await ports_.allocate(saved)
     fs.writeFileSync(dirs.portsFile, JSON.stringify(ports, null, 2))
     log(`ports ${JSON.stringify(ports)}`)
-    const keeper = s.keeper = credentials.createKeeper({ userData: dirs.userData, safeStorage, env: services.readUserEnv(dirs.userEnv), log })
+    const keeper = s.keeper = credentials.createKeeper({ userData: dirs.userData, safeStorage, env: services.readUserEnv(dirs.userEnv), log, remote: secretSource })
+    await keeper.ready() // the app's own secrets, through secretSource when this process has no keychain
     const sec = s.sec = pg.secrets(dirs.userData, keeper)
     if (kinetic.ensureSecrets(sec)) pg.saveSecrets(dirs.userData, sec, keeper)
-    log(`credentials: ${keeper.encrypted() ? keeper.backend() : '암호화 저장소 없음 — 비밀값이 파일에 평문으로 남습니다'}${keeper.vault.configured ? ' · Vault ' + keeper.vault.addr : ''}`)
+    log(`credentials: ${keeper.encrypted() ? keeper.backend() : secretSource ? `${keeper.backend()} (앱이 풀어 줌)` : '암호화 저장소 없음 — 비밀값이 파일에 평문으로 남습니다'}${keeper.vault.configured ? ' · Vault ' + keeper.vault.addr : ''}`)
 
     progress('postgres', 'PostgreSQL 시작')
     const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)

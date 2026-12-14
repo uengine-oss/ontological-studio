@@ -1,0 +1,99 @@
+{
+  "mode": "packaged",
+  "checks": {
+    "the second project's sample datasource keeps a keychain reference": {
+      "ok": true,
+      "detail": {
+        "name": "erp",
+        "engine": "postgres",
+        "user": "fabric_ro",
+        "host": "127.0.0.1",
+        "credentials": "keychain:ds/erp",
+        "kind": "keychain"
+      }
+    },
+    "its own datasource keeps a keychain reference": {
+      "ok": true,
+      "detail": {
+        "name": "bgsrc",
+        "engine": "postgres",
+        "user": "fabric_ro",
+        "host": "127.0.0.1",
+        "credentials": "keychain:ds/bgsrc",
+        "kind": "keychain"
+      }
+    },
+    "while open, the virtual node reads the source": {
+      "ok": true,
+      "detail": 10
+    },
+    "the default project is the open one again": {
+      "ok": true
+    },
+    "MCP answered from the second project, not the open one": {
+      "ok": true,
+      "detail": {
+        "id": "p-63c751",
+        "name": "백그라운드 시험",
+        "via": "argument"
+      }
+    },
+    "the not-open project reads its keychain-referenced datasource": {
+      "ok": true,
+      "detail": {
+        "n": 10,
+        "expected": 10
+      }
+    },
+    "it ran in the background (the gateway's worker)": {
+      "ok": true,
+      "detail": {
+        "id": "p-63c751",
+        "name": "백그라운드 시험",
+        "phase": "ready"
+      }
+    },
+    "no secrets.json written in its folder": {
+      "ok": true
+    },
+    "no decrypted secret in its project.log or the app's desktop.log": {
+      "ok": true,
+      "detail": {
+        "found": 0
+      }
+    },
+    "the worker said where its secrets came from": {
+      "ok": true
+    },
+    "the worker registered the sample again with the kept references (its own port)": {
+      "ok": true,
+      "detail": [
+        "2026-12-14T11:46:59.724Z PostgreSQL 포트가 28432 → 54341 로 바뀌어 예제 데이터소스를 다시 등록합니다"
+      ]
+    },
+    "after quit, the background project's connector files are gone": {
+      "ok": true
+    }
+  },
+  "steps": {
+    "openSecondMs": 6037,
+    "expectedRows": 10,
+    "switchBackMs": 3514,
+    "mcpCallMs": 3410
+  },
+  "mcp": {
+    "rows": [
+      {
+        "n": 10
+      }
+    ],
+    "row_count": 1,
+    "truncated": false,
+    "_project": {
+      "id": "p-63c751",
+      "name": "백그라운드 시험",
+      "via": "argument"
+    }
+  },
+  "ms": 19771
+}

@@ -281,7 +281,8 @@ async function seedFabric(rt, dirs, ports, sec, driver, log, keeper) {
       log(`예제 가상 노드를 ${GRAPH} 그래프에서 ${SAMPLE_GRAPH} 그래프로 옮깁니다`)
       await dropSampleTypes(session, GRAPH)
     }
-    const useKeeper = !!(keeper && keeper.encrypted())
+    // a background project's keeper only reads: it reuses the references the open app made (credentials.js prepare)
+    const useKeeper = !!(keeper && (keeper.encrypted() || (keeper.canRead && keeper.canRead())))
     for (let q of stmts) {
       // the sample's read-only password goes to the keychain and the connector's file; the
       // statement carries only its reference
