@@ -81,7 +81,7 @@ const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*
 // `directSqlToken`: a random value made at each start (index.js). The SQL path answers only under
 // /k/<token>/… — the address Studio's backend is given as TEXT2SQL_BASE_URL (services.js) — and is a 404
 // anywhere else. Without it (tests, a caller that sets none) the path is open as before.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, keeper = null, inlinePasswords = null, log = () => {}, suggest = null, sourceSql = null, directSqlToken = '' } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, keeper = null, inlinePasswords = null, inlineEngines = [], log = () => {}, suggest = null, sourceSql = null, directSqlToken = '' } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())) } finally { await s.close() }
@@ -251,7 +251,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
       const vals = Object.fromEntries(spec.keys.map((k) => [k, value(k)]))
       // The password goes to the keychain (or stays in Vault) and the statement carries a reference;
       // only where neither is possible does it go into the database, as before. No password, no reference.
-      const cred = spec.keys.includes('password') && (vals.password || (typeof b.vault === 'string' && b.vault.trim())) ? credentialsPlan(name, b) : null
+      const cred = spec.keys.includes('password') && !inlineEngines.includes(engine) && (vals.password || (typeof b.vault === 'string' && b.vault.trim())) ? credentialsPlan(name, b) : null
       const keys = spec.keys.filter((k) => vals[k] !== undefined && vals[k] !== '').filter((k) => !(cred && k === 'password'))
       if (cred) keys.push('credentials')
       const params = Object.fromEntries(keys.map((k) => [k, k === 'port' ? neo4j.int(port) : k === 'credentials' ? cred.ref : vals[k]]))
@@ -271,7 +271,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
       const row = (await credentialRows()).find((r) => r.name === name)
       if (!row) throw bad(`데이터소스 ${name} 가 없습니다`, 404)
       const user = typeof b.user === 'string' && b.user ? b.user : row.user
-      const cred = credentialsPlan(name, b)
+      const cred = inlineEngines.includes(row.engine) ? null : credentialsPlan(name, b)
       const head = `ALTER DATASOURCE ${name} SET CREDENTIALS = `
       if (!cred) {
         return { text: head + '{user: $user, password: $password}', params: { user, password: String(b.password || '') }, shown: head + `{user: '${user}', password: '••••'}` }

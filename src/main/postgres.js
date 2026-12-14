@@ -102,8 +102,10 @@ async function initdb(rt, dataDir, password, log) {
  * cannot encrypt (no OS keychain): those paths then fall back to an inline password, as before.
  */
 const INLINE_PASSWORDS = ['allow', 'refuse']
-function inlinePasswordsFor(keeper) {
-  return keeper && keeper.encrypted() ? 'refuse' : 'allow'
+// `inlineEngines`: engines whose connector here cannot read a password file — their datasources keep the
+// password inline, so the engine must take one (0.1.4's behaviour for them)
+function inlinePasswordsFor(keeper, { inlineEngines = [] } = {}) {
+  return keeper && keeper.encrypted() && !inlineEngines.length ? 'refuse' : 'allow'
 }
 
 /** The server settings this app passes at every start, as `-c name=value` pairs (Windows: inside pg_ctl's -o). */

@@ -47,7 +47,7 @@ test('the setting goes on the server command line with the credentials folder', 
 test('the app starts PostgreSQL with what the keeper allows', () => {
   // the services boot in runtime.js (shared with server mode since 0.1.4); the desktop app hands it safeStorage
   const src = fs.readFileSync(path.join(ROOT, 'src', 'main', 'runtime.js'), 'utf8')
-  assert.match(src, /s\.inlinePasswords = pg\.inlinePasswordsFor\(keeper\)/)
+  assert.match(src, /s\.inlinePasswords = pg\.inlinePasswordsFor\(keeper, \{ inlineEngines \}\)/)
   assert.match(src, /pg\.start\(rt, dirs\.dataDir, ports\.pg, keeper\.dir, \{ inlinePasswords: s\.inlinePasswords \}\)/)
   assert.match(fs.readFileSync(path.join(ROOT, 'src', 'main', 'index.js'), 'utf8'), /safeStorage,\n/)
 })

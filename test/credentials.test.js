@@ -39,6 +39,22 @@ test('render: passfile escapes : and \\, option file quotes, bare password other
   assert.throws(() => render('postgres', { user: 'u' }, 'two\nlines'), /줄바꿈/)
 })
 
+test('render by file kind: a bare password file may hold a key over several lines (og_connectors)', () => {
+  // the engine names the file (SHOW CREDENTIALS `file`); its extension says what the connector reads
+  assert.equal(render('pw', { user: 'ro' }, 'tiger'), 'tiger\n')
+  assert.equal(render('pw', {}, '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----'), '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n')
+  assert.throws(() => render('cnf', { host: 'h', user: 'u' }, 'a\nb'), /줄바꿈/)
+  assert.throws(() => render('mysql', { host: 'h', user: 'u' }, 'a\nb'), /줄바꿈/)
+})
+
+test('PostgreSQL takes inline passwords where a connector cannot read a file (Oracle on Windows)', () => {
+  const pg = require('../src/main/postgres')
+  const k = { encrypted: () => true }
+  assert.equal(pg.inlinePasswordsFor(k), 'refuse')
+  assert.equal(pg.inlinePasswordsFor(k, { inlineEngines: ['oracle'] }), 'allow')
+  assert.equal(pg.inlinePasswordsFor({ encrypted: () => false }), 'allow')
+})
+
 test('sanitize follows the engine (og_ds_ + ASCII alnum lowercased, else _)', () => {
   assert.equal(sanitize('ERP-2'), 'erp_2')
   assert.equal(sanitize('wms'), 'wms')

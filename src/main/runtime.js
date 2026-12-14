@@ -119,9 +119,12 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true, safeStorage =
     progress('postgres', 'PostgreSQL 시작')
     const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)
     keeper.clear() // a hard-killed run leaves its files; write them afresh below
+    // the Windows build carries oracle_fdw's own release, which has no password_file option
+    // (scripts/win/build-windows.sh): Oracle datasources there keep their password inline, as in 0.1.4
+    const inlineEngines = process.platform === 'win32' ? ['oracle'] : []
     // every datasource this app makes carries a reference when the keeper can encrypt — then the engine refuses an
     // inline password from anywhere else too (the portal, a Bolt client): ontological.fabric_inline_passwords
-    s.inlinePasswords = pg.inlinePasswordsFor(keeper)
+    s.inlinePasswords = pg.inlinePasswordsFor(keeper, { inlineEngines })
     log(`credentials: 데이터소스 암호 직접 넣기 ${s.inlinePasswords === 'refuse' ? '거절(참조만)' : '허용 — 키체인을 쓸 수 없어 암호가 DB 에 평문으로 남습니다'} (ontological.fabric_inline_passwords=${s.inlinePasswords})`)
     pg.start(rt, dirs.dataDir, ports.pg, keeper.dir, { inlinePasswords: s.inlinePasswords })
     await pg.waitReady(rt, ports.pg); mark('postgres')
@@ -164,7 +167,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true, safeStorage =
     services.setBridgeToken(directSqlToken)
     const bridge = createBridge(() => s.driver, pg.GRAPH, {
       sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null,
-      keeper, inlinePasswords: s.inlinePasswords, log, sourceSql: s.sourceSql, directSqlToken,
+      keeper, inlinePasswords: s.inlinePasswords, inlineEngines, log, sourceSql: s.sourceSql, directSqlToken,
       // relationship suggestions: resources/relinfer (the pinned robo-data-catalog copy) over Bolt fabric statements
       suggest: async (body) => JSON.parse(await services.runStudioScript(rt, dirs, s.ports, s.sec, s.kineticEnv,
         path.join(rt.resources, 'relinfer', 'suggest.py'), log, JSON.stringify(body))),
