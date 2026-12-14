@@ -1,0 +1,38 @@
+<!doctype html><meta charset="utf-8"><title>실행 역할</title>
+<style>body{font:14px/1.5 -apple-system,'Apple SD Gothic Neo',sans-serif;margin:24px;background:#111418;color:#e6e6e6}h1{font-size:18px}h2{font-size:15px;margin-top:20px;color:#7fd1c7}
+pre{background:#1b2027;padding:10px;border-radius:6px;white-space:pre-wrap}table{border-collapse:collapse}td,th{border:1px solid #333;padding:4px 8px;text-align:left}.ok{color:#5fd38d}.bad{color:#ff7b72}</style>
+<h1>실행 역할 — 고친 뒤 · 2026-12-12 23:03</h1>
+<h2>역할 출처</h2><pre>kinetic-roles.json: org_planner, quota_manager
+뺀 것: 클레임은 데스크톱 토큰에 값이 없어 뺌: quota_manager (org_unit)</pre>
+<h2>구축 에이전트가 받는 프롬프트의 [실행 역할] 절 (골든 커맨드가 있는 브리프)</h2><pre>[실행 역할] — 액션 정책 roles 에는 이 이름만 쓴다
+- org_planner: 편제 담당 — 부대 편제 개정안을 올린다
+- quota_manager: 정원 관리 책임자 — 정원 증감 계획을 승인한다</pre>
+<h2>토큰의 역할</h2><table><tr><th>신원</th><th>roles</th></tr><tr><td>Studio (lite-user · 화면의 사람)</td><td>kinetic_admin, kinetic_approver, org_planner, quota_manager, scm_operator</td></tr><tr><td>에이전트 (lite-agent)</td><td>org_planner, quota_manager, scm_operator</td></tr></table>
+<h2>정책 역할이 org_planner 인 시험 액션 Shipment.expediteShipmentRoleTest — 에이전트 신원 dry-run</h2><pre>{
+  "error": null,
+  "summary": {
+    "plan_id": "pln_0ebe0fc28a844070",
+    "status": "awaiting_approval",
+    "requires_approval": true,
+    "allowed": 2,
+    "denied": 0,
+    "allowed_keys": [
+      "SHP-02",
+      "SHP-03"
+    ],
+    "denied_reasons": [],
+    "preview_calls": 4,
+    "where": [
+      {
+        "prop": "delay_days",
+        "op": "&gt;",
+        "value": 3
+      }
+    ],
+    "params": {
+      "reason": "역할 시험"
+    }
+  },
+  "verified": true
+}</pre>
+<h2>판정</h2><table><tr><td>구축 에이전트의 [실행 역할]에 설정한 역할</td><td class="ok">통과</td></tr><tr><td>[실행 역할]에 scm_operator 없음(설정했을 때)</td><td class="ok">통과</td></tr><tr><td>에이전트 토큰에 설정한 역할</td><td class="ok">통과</td></tr><tr><td>Studio 토큰에 설정한 역할</td><td class="ok">통과</td></tr><tr><td>에이전트 dry-run — 정책 역할 org_planner 액션 허용</td><td class="ok">통과</td></tr></table>

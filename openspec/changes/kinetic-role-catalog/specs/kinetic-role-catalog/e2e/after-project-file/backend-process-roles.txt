@@ -1,0 +1,8 @@
+# 프로젝트 폴더의 kinetic-roles.json 이 studio.env KINETIC_ROLES 보다 먼저 — Studio 백엔드 프로세스 · 2026-12-13 08:04
+KINETIC_ROLE_CATALOG roles: ['org_planner', 'quota_manager']
+KINETIC_STUDIO_TOKEN sub lite-user roles ['kinetic_admin', 'kinetic_approver', 'org_planner', 'quota_manager', 'scm_operator']
+KINETIC_AGENT_TOKEN sub lite-agent roles ['org_planner', 'quota_manager', 'scm_operator']
+
+# 프로젝트 로그
+실행 역할(kinetic-roles.json): org_planner, quota_manager
+실행 역할: 클레임은 데스크톱 토큰에 값이 없어 뺌: quota_manager (org_unit)

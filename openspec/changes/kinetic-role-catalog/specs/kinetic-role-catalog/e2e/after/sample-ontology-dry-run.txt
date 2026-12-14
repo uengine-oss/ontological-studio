@@ -1,0 +1,4 @@
+# 역할을 설정한 데이터 폴더(studio.env KINETIC_ROLES=quota_manager; plan_officer)를 처음 띄울 때 예제 온톨로지 시드의 골든 커맨드 dry-run
+# 예제 정책은 scm_operator — 토큰에 호환 역할로 늘 있어 그대로 허용된다 · 2026-12-13 07:58
+실행 역할(studio.env KINETIC_ROLES): quota_manager, plan_officer
+"dry_run": {"expediteShipment": {"verified": true, "allowed": 2, "error": null}, "holdPurchaseOrder": {"verified": true, "allowed": 2, "error": null}, "notifyCustomer": {"verified": true, "allowed": 1, "error": null}}}

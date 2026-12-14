@@ -232,7 +232,19 @@ Studio 는 그것을 받아 온 뒤에 이어서 일한다.
   정책: 역할 `scm_operator`(에이전트 토큰), 입고 끝난 선적·미결 아닌 발주는 제외. 모든 계획은 사람 승인이 필요하다(`confirm_threshold` 0).
   골든 커맨드 3개는 시드 때 dry-run 으로 검증해 둔다(빌드 보고서의 검증 표시).
 - **신원** — 이 패키지에는 IdP 가 없다. 앱이 RSA 키 하나(`secrets.json`)로 토큰을 발급하고 공개키를 `/kinetic-idp/jwks.json` 에 둔다.
-  Studio(승인·시스템 등록) `lite-user`: kinetic_admin·kinetic_approver, 에이전트 `lite-agent`: scm_operator. 토큰 수명 30일(시작할 때마다 새로).
+  Studio(승인·시스템 등록) `lite-user`: kinetic_admin·kinetic_approver + 실행 역할, 에이전트 `lite-agent`: 실행 역할. 토큰 수명 30일(시작할 때마다 새로).
+- **실행 역할** — 액션 정책 `roles` 에 쓸 수 있는 이름과 뜻. 구축 에이전트는 프롬프트의 `[실행 역할]` 목록(`KINETIC_ROLE_CATALOG`)에서만 고르고
+  (지어내지 않게), 데스크톱의 두 토큰이 그 역할을 갖는다(`kinetic.js` `roleCatalog` · `studioEnv`). 어디서 오는지(먼저 있는 것):
+  1. 프로젝트 데이터 폴더의 `kinetic-roles.json` — 그 프로젝트만. JSON 배열
+     `[{"role": "quota_manager", "description": "정원 관리 책임자 — …"}, "plan_officer", …]`
+  2. `studio.env` 의 `KINETIC_ROLES` — 앱 전체. `quota_manager=정원 관리 책임자 — …; plan_officer=부대계획 담당 — …`(`;` 나 줄바꿈으로 나눔, JSON 도 받음)
+  3. 아무것도 없으면 예전 그대로 `scm_operator`(공급망 운영 담당 — 예제).
+  역할 이름은 영문 · 숫자 · `_ . : -`(영문으로 시작, 64자까지), 설명에 `;` 가 들어가면 JSON 으로 쓴다. 잘못 적은 항목은 빼고 까닭을 프로젝트 로그에 남기며,
+  남는 역할이 없으면 다음 출처로 간다(앱은 멈추지 않는다). `kinetic_admin` · `kinetic_approver` 는 실행기의 관리 역할이라 목록에 넣지 않는다.
+  `claims` 는 적어도 뺀다(로그에 남김) — 데스크톱 토큰에는 클레임 값이 없어, 클레임으로 범위를 건 정책은 아무에게도 맞지 않는다.
+  **`scm_operator` 는 목록과 상관없이 두 토큰에 늘 있다**(호환 역할) — 예제 온톨로지의 정책과 이 설정이 생기기 전에 만든 정책이 그대로 동작한다.
+  데스크톱은 한 사람이 계획 · 승인 · 실행을 모두 하므로 역할이 하나 더 있어도 넓어지는 권한이 없다. 목록은 Studio 가 뜰 때 읽는다 — 고친 뒤 앱을
+  다시 시작하거나 프로젝트를 다시 연다. 이미 만든 정책의 역할 이름은 바꾸지 않는다(필요하면 액션 편집 › 정책에서 고친다).
 - **바깥 시스템·데이터소스** — 둘 다 된다(실측). kinetic-action 은 직접 모드라 등록한 base_url 을 그대로 부른다:
   공개 API(Swagger Petstore)를 등록해 연결 테스트(스펙 19개 operation, health 200, 207 ms)와 조회 호출이 됐다.
   데이터소스는 postgres_fdw 로 네트워크 너머 PostgreSQL 에 붙는다: EBI RNAcentral 공개 DB 에서 118개 테이블을 들여와
@@ -316,7 +328,7 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
     본문은 JSON 안의 base64 라 `/codeapps/api/agent` 만 한도가 크다(`BODY_LIMIT` ≈ 11.7MB). 서버 모드 게이트웨이는 본문을 그대로 흘려보낸다. og-api(코딩 에이전트의 시험)는 파일을 넘기지 않는다.
   - **코드 앱 생성 멈춤**: `POST /codeapps/api/apps/<id>/stop`(Studio 화면만) → `code_app_turn.py` 가 CLI 의 프로세스 그룹을 끝낸다(Windows `taskkill /T`). 턴은 `stopped: true`, 파일은 그대로.
     시험: `npm test`(`test/codeapp-agents.test.js` — 가짜 백엔드로 실행·호출자 규칙·승인 경계·CSP·서버 모드 열쇠·사람별 이력).
-  - 행위자: 데스크톱의 한 사람이 운영자이자 승인자다 — Studio 토큰(`lite-user`)에 예제 정책 역할(`scm_operator`)을 더했다(`kinetic.js`). 계획·승인·실행 모두 이 신원.
+  - 행위자: 데스크톱의 한 사람이 운영자이자 승인자다 — Studio 토큰(`lite-user`)에 실행 역할(기본 · 호환 `scm_operator`, 위 「실행 역할」)을 더했다(`kinetic.js`). 계획·승인·실행 모두 이 신원.
   - 실측(`demo/app-actions`): S-KR-01 막대 → 허용 PO-008 · 거부 PO-003(미결 발주만) → 승인 · 실행 → ERP ON_HOLD, 차트 다시 그림 → 취소 → OPEN.
     코드 앱 「지연 선적 조치」 102초, 행마다 「긴급 처리」 → SHP-03 WMS URGENT · ERP 독촉 → 앱이 다시 읽어 「긴급」.
 - **낮/밤 테마**: 보드는 원래 다크 고정 색 155곳이었다 → `--bd-*` 토큰(`lite-theme.css`)으로 바꿔 앱 테마를 따른다. 차트(ECharts, 캔버스라 CSS 변수를 못 읽음)는

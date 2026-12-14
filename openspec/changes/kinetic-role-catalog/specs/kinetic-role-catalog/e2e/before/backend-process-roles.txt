@@ -1,0 +1,4 @@
+# 고치기 전(0.1.4) Studio 백엔드 프로세스의 KINETIC_ROLE_CATALOG 와 토큰 역할 — studio.env 에 KINETIC_ROLES 가 있어도 · 2026-12-13 07:58
+KINETIC_ROLE_CATALOG roles: ['scm_operator']
+KINETIC_STUDIO_TOKEN sub lite-user roles ['kinetic_admin', 'kinetic_approver', 'scm_operator']
+KINETIC_AGENT_TOKEN sub lite-agent roles ['scm_operator']

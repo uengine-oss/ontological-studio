@@ -1,0 +1,131 @@
+{
+  "at": "2026-12-12T23:04:32.268Z",
+  "before": false,
+  "role": "quota_manager",
+  "source": "studio.env KINETIC_ROLES",
+  "role_catalog": [
+    {
+      "role": "quota_manager",
+      "description": "정원 관리 책임자 — 정원 증감 계획을 승인한다",
+      "claims": []
+    },
+    {
+      "role": "plan_officer",
+      "description": "부대계획 담당 — 정원 증감 계획 초안을 올린다",
+      "claims": []
+    }
+  ],
+  "prompt_section": "[실행 역할] — 액션 정책 roles 에는 이 이름만 쓴다\n- quota_manager: 정원 관리 책임자 — 정원 증감 계획을 승인한다\n- plan_officer: 부대계획 담당 — 정원 증감 계획 초안을 올린다",
+  "studio_token_roles": [
+    "kinetic_admin",
+    "kinetic_approver",
+    "quota_manager",
+    "plan_officer",
+    "scm_operator"
+  ],
+  "agent_token_roles": [
+    "quota_manager",
+    "plan_officer",
+    "scm_operator"
+  ],
+  "agent_dry_run": {
+    "error": null,
+    "summary": {
+      "plan_id": "pln_05bc1d2512324ea6",
+      "status": "awaiting_approval",
+      "requires_approval": true,
+      "allowed": 2,
+      "denied": 0,
+      "allowed_keys": [
+        "SHP-02",
+        "SHP-03"
+      ],
+      "denied_reasons": [],
+      "preview_calls": 4,
+      "where": [
+        {
+          "prop": "delay_days",
+          "op": ">",
+          "value": 3
+        }
+      ],
+      "params": {
+        "reason": "역할 시험"
+      }
+    },
+    "verified": true
+  },
+  "ui_allowed": 2,
+  "checks": {
+    "구축 에이전트의 [실행 역할]에 설정한 역할": {
+      "ok": true,
+      "detail": [
+        "quota_manager",
+        "plan_officer"
+      ]
+    },
+    "[실행 역할]에 scm_operator 없음(설정했을 때)": {
+      "ok": true,
+      "detail": [
+        "quota_manager",
+        "plan_officer"
+      ]
+    },
+    "에이전트 토큰에 설정한 역할": {
+      "ok": true,
+      "detail": [
+        "quota_manager",
+        "plan_officer",
+        "scm_operator"
+      ]
+    },
+    "Studio 토큰에 설정한 역할": {
+      "ok": true,
+      "detail": [
+        "kinetic_admin",
+        "kinetic_approver",
+        "quota_manager",
+        "plan_officer",
+        "scm_operator"
+      ]
+    },
+    "에이전트 dry-run — 정책 역할 quota_manager 액션 허용": {
+      "ok": true,
+      "detail": {
+        "error": null,
+        "summary": {
+          "plan_id": "pln_05bc1d2512324ea6",
+          "status": "awaiting_approval",
+          "requires_approval": true,
+          "allowed": 2,
+          "denied": 0,
+          "allowed_keys": [
+            "SHP-02",
+            "SHP-03"
+          ],
+          "denied_reasons": [],
+          "preview_calls": 4,
+          "where": [
+            {
+              "prop": "delay_days",
+              "op": ">",
+              "value": 3
+            }
+          ],
+          "params": {
+            "reason": "역할 시험"
+          }
+        },
+        "verified": true
+      }
+    },
+    "화면(Studio 토큰) dry-run — 허용 대상 있음": {
+      "ok": true,
+      "detail": {
+        "allowed": 2,
+        "text": "Dry-run (발행된 정의 기준)조건 추가=!=>>=<<=incontainsstarts_withis_nullnot_null삭제파라미터 (JSON)계획 만들기 (dry-run)실행 계획Shipment.expediteShipmentRoleTest승인 대기새로고침 허용 2건 · 거부 0건 · 사람 승인 필요 · 만료 8:14:28 AM · 작성 lite-user구분대상 키delay_daysetaname사유허용SHP-0272026-09-12SHP-02허용SHP-0392026-09-15SHP-03호출 미리보기 (4건){ \"target_ke"
+      }
+    }
+  },
+  "failed": []
+}

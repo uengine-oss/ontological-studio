@@ -1,0 +1,7 @@
+# Studio 백엔드 프로세스(실제로 뜬 것)의 KINETIC_ROLE_CATALOG 와 토큰 역할 · 2026-12-13 08:04
+KINETIC_ROLE_CATALOG roles: ['quota_manager', 'plan_officer']
+KINETIC_STUDIO_TOKEN sub lite-user roles ['kinetic_admin', 'kinetic_approver', 'quota_manager', 'plan_officer', 'scm_operator']
+KINETIC_AGENT_TOKEN sub lite-agent roles ['quota_manager', 'plan_officer', 'scm_operator']
+
+# 프로젝트 로그
+실행 역할(studio.env KINETIC_ROLES): quota_manager, plan_officer
