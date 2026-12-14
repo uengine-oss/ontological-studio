@@ -6,14 +6,24 @@ const path = require('path')
 const procs = require('./procs')
 const { SUPERUSER, GRAPH_DB, GRAPH } = require('./postgres')
 
-function startBolt(rt, ports) {
+/** The Bolt gateway's environment. `userEnv` is studio.env: OG_BOLT_STATEMENT_TIMEOUT there ("300s", "5min",
+ *  120000 ms, "0" = none) is the time limit of every statement the gateway runs — the gateway reads it only
+ *  from its own environment, and without it the engine's default (two minutes) applies. */
+function boltEnv(ports, userEnv = {}) {
+  const env = {
+    ...process.env,
+    OG_BOLT_PGHOST: '127.0.0.1', OG_BOLT_PGPORT: String(ports.pg), OG_BOLT_PGDATABASE: GRAPH_DB,
+    OG_BOLT_GRAPH: GRAPH, OG_BOLT_LISTEN: `127.0.0.1:${ports.bolt}`, OG_BOLT_ADVERTISED: `127.0.0.1:${ports.bolt}`,
+    OG_BOLT_MAX_SESSIONS: '32',
+  }
+  const limit = String(userEnv.OG_BOLT_STATEMENT_TIMEOUT || '').trim()
+  if (limit) env.OG_BOLT_STATEMENT_TIMEOUT = limit
+  return env
+}
+
+function startBolt(rt, ports, userEnv = {}) {
   procs.start('bolt', path.join(rt.bin, process.platform === 'win32' ? 'ontological-bolt.exe' : 'ontological-bolt'), [], {
-    env: {
-      ...process.env,
-      OG_BOLT_PGHOST: '127.0.0.1', OG_BOLT_PGPORT: String(ports.pg), OG_BOLT_PGDATABASE: GRAPH_DB,
-      OG_BOLT_GRAPH: GRAPH, OG_BOLT_LISTEN: `127.0.0.1:${ports.bolt}`, OG_BOLT_ADVERTISED: `127.0.0.1:${ports.bolt}`,
-      OG_BOLT_MAX_SESSIONS: '32',
-    },
+    env: boltEnv(ports, userEnv),
   })
   return procs.waitFor('Bolt 게이트웨이', () => procs.probeTcp(ports.bolt), { name: 'bolt', timeoutMs: 30000 })
 }
@@ -114,6 +124,12 @@ function baseEnv() {
   return { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
 }
 
+// This run's token for the bridge's SQL path (index.js makes it, fabric-bridge.js checks it): the backend's
+// TEXT2SQL_BASE_URL carries it, so Studio's SQL tools reach /fabric-bridge/k/<token>/text2sql/direct-sql
+// without any change on the backend's side.
+let bridgeToken = ''
+function setBridgeToken(token) { bridgeToken = String(token || '') }
+
 function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
   const user = readUserEnv(dirs.userEnv)
   const bridge = `http://127.0.0.1:${ports.web}/fabric-bridge`
@@ -136,7 +152,11 @@ function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
     ER_RERANK_URL: user.ER_RERANK_URL || 'http://127.0.0.1:9',
     // data-fabric / text2sql endpoints are served by the shell's fabric bridge, which reads
     // the Ontological fabric catalog over Bolt (no MindsDB, no separate service).
-    DATAFABRIC_BASE_URL: bridge, TEXT2SQL_BASE_URL: bridge,
+    DATAFABRIC_BASE_URL: bridge, TEXT2SQL_BASE_URL: bridgeToken ? `${bridge}/k/${bridgeToken}` : bridge,
+    // Deployment variant (reports/dual-variation/DESIGN.md §4.4): this package is the Ontological DB alone —
+    // its graph, fabric bridge and source SQL above are that variant's. Backend and MCP check it against
+    // the graph at start-up and refuse to start on a mismatch.
+    DEPLOY_VARIANT: 'ontological',
     AGENT_BACKEND: agent.backend, EXTERNAL_AGENT_ID: agent.agentId,
     SANDBOX_BACKEND: 'local', LOCAL_SANDBOX_ROOT: dirs.sandbox, SANDBOX_WORKDIR: '/workspace',
     BACKEND_HOST: '127.0.0.1', BACKEND_PORT: String(ports.backend),
@@ -247,7 +267,7 @@ async function dropSampleTypes(session, graph) {
 }
 
 /** First run: wire the sample DB into the fabric, statement by statement, over Bolt. */
-async function seedFabric(rt, dirs, ports, sec, driver, log) {
+async function seedFabric(rt, dirs, ports, sec, driver, log, keeper) {
   const marker = path.join(dirs.dataDir, '.ontology-lite-fabric')
   const ownGraph = path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph')
   if (fs.existsSync(marker) && fs.existsSync(ownGraph)) return false
@@ -261,9 +281,18 @@ async function seedFabric(rt, dirs, ports, sec, driver, log) {
       log(`예제 가상 노드를 ${GRAPH} 그래프에서 ${SAMPLE_GRAPH} 그래프로 옮깁니다`)
       await dropSampleTypes(session, GRAPH)
     }
-    for (const q of stmts) {
+    // a background project's keeper only reads: it reuses the references the open app made (credentials.js prepare)
+    const useKeeper = !!(keeper && (keeper.encrypted() || (keeper.canRead && keeper.canRead())))
+    for (let q of stmts) {
+      // the sample's read-only password goes to the keychain and the connector's file; the
+      // statement carries only its reference
+      const ds = /CREATE DATASOURCE (\w+)/i.exec(q)
+      let cred = null
+      if (ds && useKeeper) {
+        cred = await keeper.prepare(ds[1], 'postgres', { user: 'fabric_ro', host: '127.0.0.1', port: ports.pg, database: 'sample' }, sec.fabricPassword)
+      } else if (ds) q = q.replace('credentials: $cred', 'password: $pw')
       try {
-        const r = await session.run(q, { pw: sec.fabricPassword, port: require('neo4j-driver').int(ports.pg) })
+        const r = await session.run(q, { pw: sec.fabricPassword, cred, port: require('neo4j-driver').int(ports.pg) })
         log(`fabric: ${r.records[0] ? JSON.stringify(r.records[0].toObject()) : q.slice(0, 60)}`)
       } catch (e) {
         if (!/already exists/i.test(String(e.message))) throw e
@@ -313,4 +342,4 @@ async function resetSampleFabric(driver, log, dirs, why) {
   fs.rmSync(path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph'), { force: true })
 }
 
-module.exports = { python, baseEnv, augmentedPath, startBolt, startPortal, startStudio, runStudioScript, spawnStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }
+module.exports = { python, baseEnv, augmentedPath, boltEnv, setBridgeToken, studioEnv, startBolt, startPortal, startStudio, runStudioScript, spawnStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }

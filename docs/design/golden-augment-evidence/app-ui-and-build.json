@@ -1,0 +1,17 @@
+{
+  "ports": {
+    "pg": 29432,
+    "bolt": 29687,
+    "portal": 29474,
+    "backend": 29800,
+    "mcp": 29810,
+    "web": 29900,
+    "kinetic": 29830,
+    "erp": 29841,
+    "wms": 29842,
+    "crm": 29843
+  },
+  "boot_ms": 2860,
+  "sample_suppressed": true,
+  "lang": "ko"
+}

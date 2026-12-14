@@ -1,0 +1,208 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0023 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_session/test_brief_suggest.py b/backend/tests/modules/agent_session/test_brief_suggest.py
+new file mode 100644
+index 0000000..b90d56b
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_brief_suggest.py
+@@ -0,0 +1,201 @@
++"""골든 퀘스천 보강 제안 — 지시문은 스킬에, 값은 코드에 (Ontological Studio 패치 0023).
++
++초안(`test_brief_draft.py`)과 같은 두 가지를 지킨다.
++
++1. `_compose_brief_suggest_prompt` 는 **값만** 낸다. 무엇을 어떻게 제안할지는
++   `skills/ontology-brief-suggest/SKILL.md` 에만 있다.
++2. 두 에이전트 백엔드가 같은 스킬·같은 도구에 닿는다(읽기 전용, 초안과 같은 목록).
++
++그리고 제안은 후보일 뿐이라는 것 — 저장하지 않고, 실패는 값으로 돌려준다.
++"""
++
++from __future__ import annotations
++
++import pytest
++from langchain_core.messages import AIMessage
++
++from backend.src.modules.agent_bridge_mcp import router
++from backend.src.modules.agent_bridge_mcp.server import tools_for
++from backend.src.modules.agent_session import service
++from backend.src.modules.agent_session import skill_registry as reg
++from backend.src.modules.agent_session.cliagents_backend import CliAgentAdapter
++from backend.src.modules.agent_session.service import (
++    _BRIEF_DRAFT_TOOLS,
++    _BRIEF_SUGGEST_TOOLS,
++    _compose_brief_suggest_prompt,
++    _parse_brief_suggestions,
++    suggest_golden_questions,
++)
++
++DATASOURCES = [{"name": "trade", "schemas": ["public"]}]
++QUESTIONS = ["지난해 매출 1위 담당자는?", "거래처 A 가 주문한 품목은?"]
++
++
++def compose(**kwargs) -> str:
++    base = {"intent": "담당자가 거래 실적을 챙긴다.", "questions": QUESTIONS, "datasources": DATASOURCES,
++            "documents": [], "target_schema": "", "catalog": "trade.orders(order_id integer PK, staff_id integer)"}
++    base.update(kwargs)
++    return _compose_brief_suggest_prompt(**base)
++
++
++# -- 값만 낸다 ----------------------------------------------------------------
++
++def test_values_are_labelled() -> None:
++    prompt = compose()
++    assert "[구축 의도]\n담당자가 거래 실적을 챙긴다." in prompt
++    assert "[골든 퀘스천]\n1. 지난해 매출 1위 담당자는?\n2. 거래처 A 가 주문한 품목은?" in prompt
++    assert "[연결 데이터소스]\n1. trade (스키마: public)" in prompt
++    assert "[데이터소스 카탈로그]\ntrade.orders(order_id integer PK, staff_id integer)" in prompt
++
++
++def test_absent_values_emit_no_label() -> None:
++    prompt = compose(questions=[], catalog="", documents=[], target_schema="")
++    for label in ("[골든 퀘스천]", "[데이터소스 카탈로그]", "[업로드 문서]", "[대상 스키마]"):
++        assert label not in prompt
++
++
++@pytest.mark.parametrize(
++    "instruction_word",
++    ["제안", "만드세요", "반드시", "5~7", "ontology_brief_suggestions", "읽기 전용", "일반화", "이웃"],
++)
++def test_no_instruction_sentence_is_assembled_in_python(instruction_word: str) -> None:
++    prompt = compose(documents=["규정.pdf"], target_schema="거래")
++    assert instruction_word not in prompt
++
++
++def test_the_instructions_live_in_the_skill() -> None:
++    body = reg.load_skill("ontology-brief-suggest").body
++    for label in ("[구축 의도]", "[골든 퀘스천]", "[연결 데이터소스]", "[업로드 문서]", "[데이터소스 카탈로그]"):
++        assert label in body, f"스킬이 {label} 을 받을 항목으로 선언하지 않았습니다"
++    for word in ("ontology_brief_suggestions", '"generalised"', '"neighbour"', "5~7"):
++        assert word in body
++    assert "표현 바꾸기는 일반화가 아닙니다" in body
++
++
++def test_the_draft_skill_points_to_the_suggestion_skill_and_still_forbids_paraphrases() -> None:
++    body = reg.load_skill("ontology-brief-draft").body
++    assert "ontology-brief-suggest" in body
++    assert "말만 바꾼" in body
++
++
++# -- 두 백엔드 · 같은 스킬 · 같은 도구 ---------------------------------------
++
++def test_cli_backend_resolves_the_suggestion_skill() -> None:
++    assert CliAgentAdapter._SKILL_BY_MODE["brief_suggest"] == "ontology-brief-suggest"
++    assert reg.load_skill("ontology-brief-suggest").name == "ontology-brief-suggest"
++
++
++def test_bridge_serves_the_same_read_only_tools_as_the_draft() -> None:
++    assert "brief_suggest" in router._MODES
++    assert tools_for("brief_suggest") == list(_BRIEF_SUGGEST_TOOLS) == list(_BRIEF_DRAFT_TOOLS)
++    names = {tool.__name__ for tool in tools_for("brief_suggest")}
++    assert not names & {"schema_group_create", "class_bind_datasource", "datasource_sql_query", "schema_publish"}
++
++
++# -- 출력 파싱 ----------------------------------------------------------------
++
++def _block(body: str) -> str:
++    return f"요약.\n\n```ontology_brief_suggestions\n{body}\n```"
++
++
++def test_suggestion_block_is_parsed_and_shaped() -> None:
++    text = _block(
++        '{"suggestions": ['
++        '{"kind": "generalised", "from_question": 1, "question": "연도별 담당자 매출 순위는?", "reason": "r", "evidence": ["t.c"]},'
++        '{"kind": "neighbour", "from_question": null, "question": "거래처별 주문 건수는?", "why": "w", "evidence": "o.customer_id"},'
++        '{"kind": "paraphrase", "from_question": 1, "question": "작년 매출 최고 담당자는?"},'
++        '{"kind": "generalised", "from_question": 9, "question": "번호가 없는 일반화"},'
++        '{"kind": "neighbour", "from_question": 7, "question": "범위 밖 번호의 이웃"}'
++        '], "note": "n"}'
++    )
++    parsed = _parse_brief_suggestions(text, question_count=2)
++    assert parsed["parsed"] is True and parsed["note"] == "n"
++    assert [s["question"] for s in parsed["suggestions"]] == ["연도별 담당자 매출 순위는?", "거래처별 주문 건수는?", "범위 밖 번호의 이웃"]
++    assert parsed["suggestions"][1] == {"kind": "neighbour", "from_question": None, "question": "거래처별 주문 건수는?",
++                                        "reason": "w", "evidence": ["o.customer_id"]}
++    assert parsed["suggestions"][2]["from_question"] is None
++
++
++@pytest.mark.parametrize("text", ["", "형식 없는 답", "```ontology_brief_suggestions\n{깨짐}\n```", _block("[1, 2]")])
++def test_a_missing_or_broken_block_yields_nothing(text: str) -> None:
++    parsed = _parse_brief_suggestions(text, question_count=2)
++    assert parsed["parsed"] is False and parsed["suggestions"] == []
++
++
++# -- 실패는 값이다 · 저장하지 않는다 ------------------------------------------
++
++def test_no_intent_or_no_source_returns_a_note() -> None:
++    assert suggest_golden_questions(intent="", golden_questions=QUESTIONS, datasources=DATASOURCES)["note"]
++    result = suggest_golden_questions(intent="의도", golden_questions=QUESTIONS)
++    assert result["suggestions"] == [] and result["note"] and not result["error"]
++
++
++def test_agent_failure_is_returned_as_a_value(monkeypatch) -> None:
++    monkeypatch.setattr(service, "_datasource_catalog_text", lambda ds: "")
++
++    def boom(_mode):
++        raise RuntimeError("에이전트 없음")
++
++    monkeypatch.setattr(service, "get_agent", boom)
++    result = suggest_golden_questions(intent="의도", golden_questions=QUESTIONS, datasources=DATASOURCES)
++    assert result == {"suggestions": [], "note": "", "error": "에이전트 없음"}
++
++
++class _FakeAgent:
++    def __init__(self, text: str) -> None:
++        self.text = text
++        self.prompts: list[str] = []
++
++    def invoke(self, payload, config=None):
++        self.prompts.append(payload["messages"][0].content)
++        return {"messages": [AIMessage(content=self.text)]}
++
++
++def test_suggestions_come_back_numbered_capped_and_without_given_questions(monkeypatch) -> None:
++    rows = [f'{{"kind": "neighbour", "question": "이웃 질문 {i}", "reason": "r", "evidence": ["t.c"]}}' for i in range(9)]
++    rows.insert(0, '{"kind": "generalised", "from_question": 1, "question": "지난해  매출 1위 담당자는?", "reason": "같은 문장"}')
++    agent = _FakeAgent(_block('{"suggestions": [' + ",".join(rows) + '], "note": ""}'))
++    modes = []
++    monkeypatch.setattr(service, "get_agent", lambda mode: modes.append(mode) or agent)
++    monkeypatch.setattr(service, "_datasource_catalog_text", lambda ds: "trade.orders(order_id integer PK)")
++
++    result = suggest_golden_questions(intent="의도", golden_questions=QUESTIONS, datasources=DATASOURCES)
++
++    assert modes == ["brief_suggest"]
++    assert result["error"] == ""
++    assert [s["id"] for s in result["suggestions"]] == [f"S{i}" for i in range(1, 8)]  # 7개에서 자른다
++    assert all(s["question"] != QUESTIONS[0] for s in result["suggestions"])  # 이미 적힌 문장(공백만 다름)은 빠진다
++    assert "[데이터소스 카탈로그]\ntrade.orders(order_id integer PK)" in agent.prompts[0]
++
++
++def test_an_answer_without_the_block_is_an_error_value(monkeypatch) -> None:
++    monkeypatch.setattr(service, "get_agent", lambda mode: _FakeAgent("형식 없는 답"))
++    monkeypatch.setattr(service, "_datasource_catalog_text", lambda ds: "")
++    result = suggest_golden_questions(intent="의도", golden_questions=QUESTIONS, documents=["규정.pdf"])
++    assert result["suggestions"] == [] and "ontology_brief_suggestions" in result["error"]
++
++
++# -- 카탈로그 글 ----------------------------------------------------------------
++
++def test_catalog_text_lists_tables_and_columns_and_marks_truncation(monkeypatch) -> None:
++    from backend.src.modules.ontology import datafabric_client as dfc
++
++    tables = [{"name": f"public.t{i}", "schema": "public"} for i in range(3)]
++    monkeypatch.setattr(dfc, "safe_call", lambda fn, *a, **k: fn(*a, **k))
++    monkeypatch.setattr(dfc, "list_tables", lambda ds, schema="", source="neo4j": tables)
++    monkeypatch.setattr(dfc, "list_columns", lambda ds, table, schema="": [
++        {"name": "id", "type": "integer", "primary_key": True}, {"name": "label", "type": "text", "primary_key": False}])
++
++    text = service._datasource_catalog_text(DATASOURCES)
++    assert text.splitlines()[0] == "trade.t0(id integer PK, label text)"
++    assert len(text.splitlines()) == 3
++
++    monkeypatch.setattr(service, "_CATALOG_MAX_TABLES", 2)
++    assert service._datasource_catalog_text(DATASOURCES).splitlines()[-1] == "…(잘림)"
++
++
++def test_catalog_outage_gives_empty_text(monkeypatch) -> None:
++    from backend.src.modules.ontology import datafabric_client as dfc
++
++    monkeypatch.setattr(dfc, "safe_call", lambda fn, *a, **k: {"degraded": True})
++    assert service._datasource_catalog_text(DATASOURCES) == ""

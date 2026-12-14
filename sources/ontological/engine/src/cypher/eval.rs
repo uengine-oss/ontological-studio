@@ -151,6 +151,51 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
             }
             Value::Object(out)
         }
+        // `list[from..to]` over a list already in hand.
+        Expr::Slice { list, from, to } => {
+            let Value::Array(items) = eval(list, env, params)? else { return Ok(Value::Null) };
+            let n = items.len() as i64;
+            let bound = |b: &Option<Box<Expr>>, default: i64| -> Result<Option<i64>, String> {
+                Ok(match b {
+                    None => Some(default),
+                    Some(e) => num(&eval(e, env, params)?).map(|f| {
+                        let i = f as i64;
+                        (if i < 0 { n + i } else { i }).clamp(0, n)
+                    }),
+                })
+            };
+            match (bound(from, 0)?, bound(to, n)?) {
+                (Some(a), Some(b)) if a < b => Value::Array(items[a as usize..b as usize].to_vec()),
+                (Some(_), Some(_)) => Value::Array(vec![]),
+                _ => Value::Null,
+            }
+        }
+        // The write path's rows carry only the concrete type name, so a label
+        // predicate here is that name (as `labels()` is, below).
+        Expr::HasLabels { var, alts } => match env.get(var).and_then(|v| v.get("_type")) {
+            Some(Value::String(t)) => json!(alts.iter().any(|alt| alt.iter().all(|l| l == t))),
+            _ => Value::Null,
+        },
+        Expr::Reduce { acc, init, var, list, expr } => {
+            let mut value = eval(init, env, params)?;
+            let items = match eval(list, env, params)? {
+                Value::Array(xs) => xs,
+                Value::Null => return Ok(Value::Null),
+                other => return Err(format!("reduce() needs a list, got {other}")),
+            };
+            let mut local = env.clone();
+            for item in items {
+                local.insert(acc.clone(), value);
+                local.insert(var.clone(), item);
+                value = eval(expr, &local, params)?;
+            }
+            value
+        }
+        Expr::Subquery { .. } => {
+            return Err("a pattern (EXISTS { … }, COUNT { … }, a pattern predicate or comprehension) \
+                        cannot be evaluated in a write clause — compute it in a WITH before the write"
+                .into())
+        }
         Expr::Star => Value::Null,
     })
 }
@@ -177,8 +222,13 @@ fn num(v: &Value) -> Option<f64> {
 fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
     use BinOp::*;
     match op {
-        Add => match (num(a), num(b)) {
-            (Some(x), Some(y)) => json!(x + y),
+        Add => match (a, b) {
+            // Lists concatenate (a single value is appended or prepended).
+            (Value::Array(x), Value::Array(y)) => Value::Array(x.iter().chain(y).cloned().collect()),
+            (Value::Array(x), y) => Value::Array(x.iter().cloned().chain(std::iter::once(y.clone())).collect()),
+            (x, Value::Array(y)) => Value::Array(std::iter::once(x.clone()).chain(y.iter().cloned()).collect()),
+            (Value::Null, _) | (_, Value::Null) => Value::Null,
+            (Value::Number(_), Value::Number(_)) => arith_add(a, b),
             _ => json!(format!("{}{}", as_str(a), as_str(b))),
         },
         Sub | Mul | Div | Mod | Pow => match (num(a), num(b)) {
@@ -237,6 +287,14 @@ fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
     }
 }
 
+/// `+` over two numbers: an integer while both are.
+fn arith_add(a: &Value, b: &Value) -> Value {
+    match (a.as_i64(), b.as_i64()) {
+        (Some(x), Some(y)) => x.checked_add(y).map(|v| json!(v)).unwrap_or_else(|| json!(x as f64 + y as f64)),
+        _ => json!(num(a).unwrap_or(0.0) + num(b).unwrap_or(0.0)),
+    }
+}
+
 fn as_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -283,9 +341,116 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         "size" | "length" => match &a[0] {
             Value::Array(xs) => json!(xs.len()),
             Value::String(s) => json!(s.chars().count()),
+            Value::Object(o) if o.contains_key("_path") => {
+                json!(o.get("relationships").and_then(Value::as_array).map_or(0, |r| r.len()))
+            }
+            Value::Null => Value::Null,
+            other => return Err(format!("{name}() takes a string or a list, got {other}")),
+        },
+        "nodes" => a[0].get("nodes").cloned().unwrap_or(Value::Null),
+        "relationships" | "rels" => match &a[0] {
+            Value::Array(_) => a[0].clone(),
+            v => v.get("relationships").cloned().unwrap_or(Value::Null),
+        },
+        "startnode" | "endnode" => {
+            let end = if name.eq_ignore_ascii_case("startnode") { "_src" } else { "_dst" };
+            match a[0].get(end).and_then(Value::as_i64) {
+                Some(id) => crate::spiu::one::<pgrx::JsonB>("SELECT og_node_json($1)", &[id.into()])
+                    .ok()
+                    .flatten()
+                    .map(|j| j.0)
+                    .unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        }
+        "range" => {
+            let n = |i: usize| a.get(i).and_then(num).map(|f| f as i64);
+            let (Some(from), Some(to)) = (n(0), n(1)) else { return Ok(Value::Null) };
+            let step = if a.len() > 2 { n(2).unwrap_or(0) } else { 1 };
+            if step == 0 {
+                return Err("range(): the step cannot be zero".into());
+            }
+            let mut out = Vec::new();
+            let mut v = from;
+            while (step > 0 && v <= to) || (step < 0 && v >= to) {
+                out.push(json!(v));
+                if out.len() > 10_000_000 {
+                    return Err("range(): too many elements".into());
+                }
+                v += step;
+            }
+            Value::Array(out)
+        }
+        "left" | "right" => match (&a[0], a.get(1).and_then(num)) {
+            (Value::String(s), Some(k)) => {
+                let k = k.max(0.0) as usize;
+                let chars: Vec<char> = s.chars().collect();
+                let n = k.min(chars.len());
+                let part: String = if name.eq_ignore_ascii_case("left") {
+                    chars[..n].iter().collect()
+                } else {
+                    chars[chars.len() - n..].iter().collect()
+                };
+                json!(part)
+            }
+            _ => Value::Null,
+        },
+        "ltrim" => json!(as_str(&a[0]).trim_start()),
+        "rtrim" => json!(as_str(&a[0]).trim_end()),
+        "reverse" => match &a[0] {
+            Value::String(s) => json!(s.chars().rev().collect::<String>()),
+            Value::Array(xs) => Value::Array(xs.iter().rev().cloned().collect()),
+            _ => Value::Null,
+        },
+        "sign" => num(&a[0]).map(|f| json!(if f > 0.0 { 1 } else if f < 0.0 { -1 } else { 0 })).unwrap_or(Value::Null),
+        "nullif" => {
+            if a.first() == a.get(1) {
+                Value::Null
+            } else {
+                a.first().cloned().unwrap_or(Value::Null)
+            }
+        }
+        "isempty" => match &a[0] {
+            Value::Array(xs) => json!(xs.is_empty()),
+            Value::Object(o) => json!(o.is_empty()),
+            Value::String(s) => json!(s.is_empty()),
+            _ => Value::Null,
+        },
+        "toboolean" => match &a[0] {
+            Value::Bool(b) => json!(b),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" => json!(true),
+                "false" => json!(false),
+                _ => Value::Null,
+            },
+            Value::Number(n) => json!(n.as_f64().is_some_and(|f| f != 0.0)),
+            _ => Value::Null,
+        },
+        "properties" => match &a[0] {
+            Value::Object(o) => {
+                let element = o.contains_key("_id");
+                Value::Object(
+                    o.iter()
+                        .filter(|(k, _)| !(element && matches!(k.as_str(), "_id" | "_type" | "_src" | "_dst")))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )
+            }
             _ => Value::Null,
         },
         "abs" => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
+        "head" => match &a[0] {
+            Value::Array(xs) => xs.first().cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "last" => match &a[0] {
+            Value::Array(xs) => xs.last().cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "tail" => match &a[0] {
+            Value::Array(xs) => Value::Array(xs.iter().skip(1).cloned().collect()),
+            _ => Value::Null,
+        },
         "id" => a[0].get("_id").cloned().unwrap_or(Value::Null),
         "elementid" => a[0]
             .get("_id")
@@ -300,7 +465,10 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
             None => Value::Null,
         },
         "keys" => match &a[0] {
-            Value::Object(o) => json!(o.keys().collect::<Vec<_>>()),
+            Value::Object(o) => {
+                let element = o.contains_key("_id");
+                json!(o.keys().filter(|k| !(element && matches!(k.as_str(), "_id" | "_type" | "_src" | "_dst"))).collect::<Vec<_>>())
+            }
             _ => Value::Null,
         },
         // `SET n.created_at = datetime()` is the single most common write-clause
@@ -310,21 +478,29 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         // 쓰기 절의 SET 값은 SQL 로 컴파일되지 않고 여기서 평가된다.
         // 없으면 `ON CREATE SET n.id = randomUUID()` 가 조용히 null 이 된다.
         "randomuuid" => json!(random_uuid()),
-        // With an argument the value is that instant, not now — `CREATE (:T {at: datetime('…')})`
-        // used to store the time of the write.
-        "datetime" | "date" | "localdatetime" if !a.is_empty() => {
-            let Some(text) = a[0].as_str() else {
-                return Err(format!("{name}() in a write clause takes a string, e.g. {name}('2026-11-10')"));
+        "datetime" if a.is_empty() => json!(now_iso()),
+        // `SET o.due = date('2024-03-05')`, `date()`: PostgreSQL reads the value
+        // (and refuses one that is not a date), so a write stores what a read
+        // of `date(…)` would compare against.
+        "date" | "datetime" | "localdatetime" => {
+            let (ty, now) = match name.to_ascii_lowercase().as_str() {
+                "date" => ("date", "current_date"),
+                "datetime" => ("timestamptz", "now()"),
+                _ => ("timestamp", "localtimestamp"),
             };
-            let lname = name.to_ascii_lowercase();
-            let cast = match lname.as_str() { "date" => "date", "localdatetime" => "timestamp", _ => "timestamptz" };
-            crate::spiu::one::<String>(&format!("SELECT to_jsonb(($1)::{cast}) #>> '{{}}'"), &[text.into()])
-                .map_err(|e| format!("{name}('{text}'): {e}"))?
-                .map(Value::String)
-                .unwrap_or(Value::Null)
+            // ISO 8601, the form a read of the same function returns.
+            let sql = match a.first() {
+                None => format!("SELECT to_jsonb({now}) #>> '{{}}'"),
+                Some(Value::Null) => return Ok(Value::Null),
+                Some(_) => format!("SELECT to_jsonb(($1::text)::{ty}) #>> '{{}}'"),
+            };
+            let arg = a.first().map(|v| as_str(v).to_string());
+            let got = match &arg {
+                None => crate::spiu::one::<String>(&sql, &[]),
+                Some(t) => crate::spiu::one::<String>(&sql, &[t.as_str().into()]),
+            };
+            got.map_err(|e| format!("{name}(): {e}"))?.map(Value::String).unwrap_or(Value::Null)
         }
-        "datetime" => json!(now_iso()),
-        "date" => json!(now_iso().get(..10).unwrap_or_default()),
         other => return Err(format!("function '{other}' is not available in a write clause")),
     })
 }

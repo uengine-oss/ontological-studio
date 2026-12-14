@@ -3,10 +3,15 @@
 
 use crate::packstream::{self as ps, map, string, Value};
 use crate::Config;
-use postgres::{Client, NoTls};
-use std::collections::BTreeMap;
+use postgres::error::SqlState;
+use postgres::{CancelToken, Client, NoTls};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const MAGIC: [u8; 4] = [0x60, 0x60, 0xB0, 0x17];
 /// Bolt 4.4, encoded as the protocol does it: major in the low byte.
@@ -34,6 +39,8 @@ const FAILURE: u8 = 0x7F;
 // graph structures
 const NODE: u8 = 0x4E;
 const RELATIONSHIP: u8 = 0x52;
+const UNBOUND_RELATIONSHIP: u8 = 0x72;
+const PATH: u8 = 0x50;
 
 #[derive(PartialEq)]
 enum State {
@@ -65,6 +72,15 @@ struct Session<'a> {
     /// Settings from the open transaction's `tx_metadata` (spec 014 FR-010,
     /// spec 013 FR-009), re-applied with every RUN inside it.
     tx_meta: Vec<(String, String)>,
+    /// Bytes the client sent while a query ran. They were read so that a
+    /// closed connection could be seen (see [`Watch`]); the message loop
+    /// consumes them before reading the socket again.
+    early: VecDeque<u8>,
+    /// The session's statement limit in milliseconds, as the engine reports it
+    /// (`og_statement_timeout()`); 0 when there is none or it is unknown.
+    timeout_ms: i64,
+    /// The open transaction's own limit, from BEGIN's `tx_timeout`.
+    tx_timeout_ms: Option<i64>,
 }
 
 /// The `tx_metadata` keys the gateway understands, and the setting each one
@@ -87,6 +103,14 @@ const TX_SETTINGS: &[(&str, &str)] = &[
     ("validTo", "og.valid_to"),
 ];
 
+/// A driver's transaction timeout — `extra.tx_timeout`, in milliseconds, which
+/// Neo4j drivers send for `Query(…, timeout=…)` and `begin_transaction(timeout=…)`.
+/// It becomes the engine's `og.statement_timeout` for that transaction; 0 means
+/// no limit, as it does for Neo4j.
+fn tx_timeout(extra: &Value) -> Option<i64> {
+    extra.map_get("tx_timeout").and_then(Value::as_i64).filter(|ms| *ms >= 0)
+}
+
 /// `extra.tx_metadata` → (setting, value) pairs.
 fn tx_settings(extra: &Value) -> Vec<(String, String)> {
     let Some(Value::Map(meta)) = extra.map_get("tx_metadata") else { return Vec::new() };
@@ -97,8 +121,9 @@ fn tx_settings(extra: &Value) -> Vec<(String, String)> {
             Value::String(s) => s.clone(),
             Value::Null => continue,
             other => match to_json(other) {
-                serde_json::Value::String(s) => s,
-                j => j.to_string(),
+                Ok(serde_json::Value::String(s)) => s,
+                Ok(j) => j.to_string(),
+                Err(_) => continue,
             },
         };
         if !out.iter().any(|(s, _): &(String, String)| s == setting) {
@@ -125,8 +150,31 @@ pub fn serve(mut stream: TcpStream, config: &Config) -> io::Result<()> {
         cursor: 0,
         qtype: "r",
         tx_meta: Vec::new(),
+        early: VecDeque::new(),
+        timeout_ms: 0,
+        tx_timeout_ms: None,
     };
     sess.run(&mut stream)
+}
+
+/// The message loop's view of the connection: bytes read ahead first, then
+/// the socket.
+struct Incoming<'a> {
+    early: &'a mut VecDeque<u8>,
+    stream: &'a mut TcpStream,
+}
+
+impl Read for Incoming<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.early.is_empty() {
+            return self.stream.read(buf);
+        }
+        let n = buf.len().min(self.early.len());
+        for (slot, byte) in buf.iter_mut().zip(self.early.drain(..n)) {
+            *slot = byte;
+        }
+        Ok(n)
+    }
 }
 
 /// Magic preamble plus four proposed versions; we answer with the one we speak
@@ -159,7 +207,7 @@ fn speaks(proposal: u32) -> bool {
 impl Session<'_> {
     fn run(&mut self, stream: &mut TcpStream) -> io::Result<()> {
         loop {
-            let msg = ps::read_message(stream)?;
+            let msg = ps::read_message(&mut Incoming { early: &mut self.early, stream: &mut *stream })?;
             let Value::Struct(sig, fields) = msg else {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "bolt: not a message"));
             };
@@ -187,7 +235,7 @@ impl Session<'_> {
     ) -> io::Result<Option<Value>> {
         let result = match sig {
             HELLO => self.hello(fields.pop().unwrap_or(Value::Null)),
-            RUN => self.run_query(fields),
+            RUN => self.run_query(fields, stream),
             PULL => return self.pull(fields.pop().unwrap_or(Value::Null), stream, true),
             DISCARD => return self.pull(fields.pop().unwrap_or(Value::Null), stream, false),
             BEGIN => self.begin(fields.pop().unwrap_or(Value::Null)),
@@ -219,9 +267,16 @@ impl Session<'_> {
         let password =
             extra.map_get("credentials").and_then(Value::as_str).unwrap_or("").to_string();
 
-        let client = self.connect(&user, &password).map_err(|e| {
+        let mut client = self.connect(&user, &password).map_err(|e| {
             Failure::client("Neo.ClientError.Security.Unauthorized", pg_message(&e))
         })?;
+        // If this process dies mid-query its PostgreSQL connection closes, but a
+        // busy backend only finds out when it next writes — after the query, which
+        // may be never. With a check interval it looks while it works. Windows
+        // has no way to ask, and refuses the setting; that is not worth failing
+        // a login over.
+        let _ = client.batch_execute("SET client_connection_check_interval = '2s'");
+        self.session_limits(&mut client)?;
         self.pg = Some(client);
         self.login = Some((user, password));
 
@@ -231,6 +286,23 @@ impl Session<'_> {
             ("connection_id", string(format!("bolt-{}", std::process::id()))),
             ("hints", Value::Map(BTreeMap::new())),
         ]))
+    }
+
+    /// The statement time limit of this gateway, on a new PostgreSQL connection (at HELLO, and
+    /// again when `revive` reconnects).
+    fn session_limits(&mut self, client: &mut Client) -> Result<(), Failure> {
+        if let Some(limit) = &self.config.statement_timeout {
+            client
+                .execute("SELECT set_config('og.statement_timeout', $1, false)", &[limit])
+                .map_err(|e| Failure::from_pg(&e))?;
+        }
+        // What the limit is, to say so when it is hit and to stand behind it
+        // (see `Watch`). An engine without the function simply has none here.
+        self.timeout_ms = client
+            .query_one("SELECT og_statement_timeout()", &[])
+            .map(|r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        Ok(())
     }
 
     fn connect(&self, user: &str, password: &str) -> Result<Client, postgres::Error> {
@@ -258,7 +330,9 @@ impl Session<'_> {
             return Ok(());
         }
         let Some((user, password)) = self.login.clone() else { return Ok(()) };
-        let client = self.connect(&user, &password).map_err(|e| Failure::from_pg(&e))?;
+        let mut client = self.connect(&user, &password).map_err(|e| Failure::from_pg(&e))?;
+        let _ = client.batch_execute("SET client_connection_check_interval = '2s'");
+        self.session_limits(&mut client)?;
         self.pg = Some(client);
         Ok(())
     }
@@ -272,6 +346,8 @@ impl Session<'_> {
             }
             self.in_tx = false;
         }
+        self.tx_meta.clear();
+        self.tx_timeout_ms = None;
         self.state = State::Ready;
         Ok(Value::Map(BTreeMap::new()))
     }
@@ -282,6 +358,10 @@ impl Session<'_> {
         self.sql("BEGIN")?;
         self.in_tx = true;
         self.tx_meta = tx_settings(&extra);
+        self.tx_timeout_ms = tx_timeout(&extra);
+        if let Some(ms) = self.tx_timeout_ms {
+            self.tx_meta.push(("og.statement_timeout".into(), ms.to_string()));
+        }
         let meta = self.tx_meta.clone();
         self.apply_settings(&meta)?;
         Ok(Value::Map(BTreeMap::new()))
@@ -301,6 +381,7 @@ impl Session<'_> {
         self.sql(verb)?;
         self.in_tx = false;
         self.tx_meta.clear();
+        self.tx_timeout_ms = None;
         Ok(map(vec![("bookmark", string("ontological:0"))]))
     }
 
@@ -325,7 +406,7 @@ impl Session<'_> {
 
     // --------------------------------------------------------------- query
 
-    fn run_query(&mut self, mut fields: Vec<Value>) -> Result<Value, Failure> {
+    fn run_query(&mut self, mut fields: Vec<Value>, stream: &mut TcpStream) -> Result<Value, Failure> {
         let extra = if fields.len() > 2 { fields.remove(2) } else { Value::Null };
         let params = if fields.len() > 1 { fields.remove(1) } else { Value::Null };
         let query = fields
@@ -337,7 +418,11 @@ impl Session<'_> {
             .to_string();
         self.select_graph(&extra);
 
-        let params_json = to_json(&params).to_string();
+        // A parameter the engine has no JSON form for (a point) is refused
+        // here, by name, rather than stored as a placeholder string.
+        let params_json = to_json(&params)
+            .map_err(|e| Failure::client("Neo.ClientError.Statement.TypeError", e))?
+            .to_string();
 
         // `EXPLAIN` / `PROFILE` prefix a query to ask what it *would* do. Neo4j
         // answers with a plan and no records; the one field of that answer that
@@ -385,9 +470,18 @@ impl Session<'_> {
             row.get(0)
         };
 
-        // An auto-commit RUN may carry its own tx_metadata. Settings are
-        // transaction-local, so the query gets a transaction to hold them.
-        let own = if self.in_tx { Vec::new() } else { tx_settings(&extra) };
+        // An auto-commit RUN may carry its own tx_metadata and timeout. Settings
+        // are transaction-local, so the query gets a transaction to hold them.
+        let (own, limit_ms) = if self.in_tx {
+            (Vec::new(), self.tx_timeout_ms.unwrap_or(self.timeout_ms))
+        } else {
+            let mut own = tx_settings(&extra);
+            let limit = tx_timeout(&extra);
+            if let Some(ms) = limit {
+                own.push(("og.statement_timeout".into(), ms.to_string()));
+            }
+            (own, limit.unwrap_or(self.timeout_ms))
+        };
         let wrap = !own.is_empty();
         if wrap {
             self.sql("BEGIN")?;
@@ -399,11 +493,17 @@ impl Session<'_> {
         let rows = {
             let graph = self.graph.clone();
             let pg = self.client()?;
-            pg.query(
+            // While PostgreSQL works this thread is blocked, so another one
+            // watches the client: a closed connection or a RESET cancels the
+            // query, which otherwise ran on with nobody left to read it.
+            let watch = Watch::start(stream, pg.cancel_token(), limit_ms);
+            let result = pg.query(
                 "SELECT og_cypher($1::text, $2::text, $3::text::jsonb)::text",
                 &[&graph, &query, &params_json],
-            )
-            .map_err(|e| Failure::from_pg(&e))
+            );
+            let seen = watch.finish(stream);
+            self.early.extend(seen.bytes);
+            result.map_err(|e| Failure::from_query(&e, seen.interrupt, limit_ms))
         };
         let rows = match (rows, wrap) {
             (Ok(r), true) => {
@@ -591,21 +691,30 @@ impl Session<'_> {
 fn split_plan_prefix(query: &str) -> (&str, bool) {
     let trimmed = query.trim_start();
     for kw in ["explain", "profile"] {
-        if trimmed.len() > kw.len()
-            && trimmed[..kw.len()].eq_ignore_ascii_case(kw)
-            && trimmed.as_bytes()[kw.len()].is_ascii_whitespace()
-        {
+        if starts_with_keyword(trimmed, kw) {
+            // The keyword and the whitespace after it are ASCII, so this is a
+            // character boundary.
             let rest = trimmed[kw.len()..].trim_start();
             // `EXPLAIN FABRIC <query>` is a statement of its own — it runs the
             // query and reports what each source was sent — not a request for
             // a plan with no records.
-            if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("fabric") && rest.as_bytes()[6].is_ascii_whitespace() {
+            if starts_with_keyword(rest, "fabric") {
                 return (query, false);
             }
             return (rest, true);
         }
     }
     (query, false)
+}
+
+/// Whether `s` begins with the ASCII keyword `kw` (any case) followed by
+/// whitespace. Compared as bytes: a query whose first bytes hold a multibyte
+/// character (`// 소스 …`, `WITH '🙂' …`) is simply not a match — slicing the
+/// `str` at `kw.len()` there would not be on a character boundary and panics
+/// the session thread.
+fn starts_with_keyword(s: &str, kw: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > kw.len() && b[..kw.len()].eq_ignore_ascii_case(kw.as_bytes()) && b[kw.len()].is_ascii_whitespace()
 }
 
 // ------------------------------------------------------------------ values
@@ -647,6 +756,11 @@ fn to_bolt(v: &serde_json::Value) -> Value {
                         .collect(),
                 )
             };
+            if m.get("_path").and_then(serde_json::Value::as_bool) == Some(true) {
+                if let Some(p) = path(m) {
+                    return p;
+                }
+            }
             match (id, ty, src, dst) {
                 (Some(id), Some(ty), Some(src), Some(dst)) => Value::Struct(
                     RELATIONSHIP,
@@ -668,23 +782,355 @@ fn to_bolt(v: &serde_json::Value) -> Value {
     }
 }
 
+/// A path — `{"_path": true, "nodes": […], "relationships": […]}` from the
+/// engine — as Bolt's Path structure: the distinct nodes, the distinct
+/// relationships (unbound), and the walk as indices into both (a relationship
+/// index is negative when the walk crosses it against its direction).
+/// `None` when the value is not shaped like one; it then goes out as a map.
+fn path(m: &serde_json::Map<String, serde_json::Value>) -> Option<Value> {
+    let nodes = m.get("nodes")?.as_array()?;
+    let rels = m.get("relationships")?.as_array()?;
+    if nodes.len() != rels.len() + 1 {
+        return None;
+    }
+    let id = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_i64);
+    let mut node_ids: Vec<i64> = Vec::new();
+    let mut node_vals: Vec<Value> = Vec::new();
+    let mut walk: Vec<i64> = Vec::new();
+    let mut node_index = |n: &serde_json::Value| -> Option<i64> {
+        let nid = id(n, "_id")?;
+        Some(match node_ids.iter().position(|x| *x == nid) {
+            Some(i) => i as i64,
+            None => {
+                node_ids.push(nid);
+                node_vals.push(to_bolt(n));
+                (node_ids.len() - 1) as i64
+            }
+        })
+    };
+    node_index(&nodes[0])?;
+    let mut rel_ids: Vec<i64> = Vec::new();
+    let mut rel_vals: Vec<Value> = Vec::new();
+    for (i, r) in rels.iter().enumerate() {
+        let (rid, src) = (id(r, "_id")?, id(r, "_src")?);
+        let ty = r.get("_type").and_then(serde_json::Value::as_str)?;
+        let at = match rel_ids.iter().position(|x| *x == rid) {
+            Some(k) => k,
+            None => {
+                rel_ids.push(rid);
+                let props = r
+                    .as_object()?
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with('_'))
+                    .map(|(k, v)| (k.clone(), to_bolt(v)))
+                    .collect();
+                rel_vals.push(Value::Struct(UNBOUND_RELATIONSHIP, vec![Value::Int(rid), string(ty), Value::Map(props)]));
+                rel_ids.len() - 1
+            }
+        } as i64
+            + 1;
+        let forward = id(&nodes[i], "_id")? == src;
+        walk.push(if forward { at } else { -at });
+        walk.push(node_index(&nodes[i + 1])?);
+    }
+    Some(Value::Struct(
+        PATH,
+        vec![
+            Value::List(node_vals),
+            Value::List(rel_vals),
+            Value::List(walk.into_iter().map(Value::Int).collect()),
+        ],
+    ))
+}
+
 /// Parameters travel to `og_cypher()` as jsonb, never interpolated into the
 /// query text — the injection guarantee is spec 003's FR-026, unchanged here.
-fn to_json(v: &Value) -> serde_json::Value {
-    match v {
+///
+/// Temporal values arrive as Bolt structures. They become the ISO 8601 text
+/// the engine reads dates and times from (`date($d)`, `datetime($t)`, a
+/// comparison with a date column) and that Neo4j prints them as. They used to
+/// become the string `"<unsupported struct 0x64>"` and were stored like that.
+/// Points have no form here and are refused.
+fn to_json(v: &Value) -> Result<serde_json::Value, String> {
+    Ok(match v {
         Value::Null => serde_json::Value::Null,
         Value::Bool(b) => serde_json::Value::Bool(*b),
         Value::Int(i) => serde_json::Value::from(*i),
         Value::Float(f) => serde_json::Value::from(*f),
         Value::String(s) => serde_json::Value::String(s.clone()),
-        Value::List(xs) => serde_json::Value::Array(xs.iter().map(to_json).collect()),
-        Value::Map(m) => {
-            serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
+        Value::List(xs) => serde_json::Value::Array(xs.iter().map(to_json).collect::<Result<_, _>>()?),
+        Value::Map(m) => serde_json::Value::Object(
+            m.iter().map(|(k, v)| Ok((k.clone(), to_json(v)?))).collect::<Result<_, String>>()?,
+        ),
+        Value::Struct(sig, fields) => serde_json::Value::String(temporal_text(*sig, fields)?),
+    })
+}
+
+/// A Bolt 4.4 temporal structure as ISO 8601 text.
+fn temporal_text(sig: u8, f: &[Value]) -> Result<String, String> {
+    let int = |i: usize| f.get(i).and_then(Value::as_i64).ok_or_else(|| format!("malformed structure 0x{sig:02X}"));
+    Ok(match sig {
+        // Date: days since 1970-01-01.
+        0x44 => civil_date(int(0)?),
+        // LocalTime: nanoseconds since midnight.
+        0x74 => clock(int(0)?),
+        // Time: nanoseconds since midnight, offset in seconds.
+        0x54 => format!("{}{}", clock(int(0)?), offset(int(1)?)),
+        // LocalDateTime: seconds since the epoch (as if UTC) and nanoseconds.
+        0x64 => date_time(int(0)?, int(1)?),
+        // DateTime (4.4): local seconds and nanoseconds, offset in seconds.
+        0x46 => format!("{}{}", date_time(int(0)?, int(1)?), offset(int(2)?)),
+        // DateTime (4.4): local seconds and nanoseconds, zone id. Written the
+        // way Neo4j prints it, less the offset, which needs the zone database
+        // to know — PostgreSQL reads this form as that local time in the zone.
+        0x66 => {
+            let zone = f.get(2).and_then(Value::as_str).ok_or("malformed DateTime structure")?;
+            format!("{}[{zone}]", date_time(int(0)?, int(1)?))
         }
-        // Drivers can send temporal/spatial structures; 4.4 support for those is
-        // out of scope (spec 011), and silently mangling them would be worse.
-        Value::Struct(sig, _) => serde_json::Value::String(format!("<unsupported struct 0x{sig:02X}>")),
+        // DateTime (5.x / utc patch): UTC seconds, nanoseconds, offset or zone.
+        0x49 => format!("{}{}", date_time(int(0)? + int(2)?, int(1)?), offset(int(2)?)),
+        // … with a zone id: the instant, in UTC (the local time needs the
+        // zone database).
+        0x69 => format!("{}Z", date_time(int(0)?, int(1)?)),
+        // Duration: months, days, seconds, nanoseconds.
+        0x45 => duration(int(0)?, int(1)?, int(2)?, int(3)?),
+        0x58 | 0x59 => return Err("point parameters are not supported".into()),
+        other => return Err(format!("parameters of Bolt structure 0x{other:02X} are not supported")),
+    })
+}
+
+/// Days since 1970-01-01 → `YYYY-MM-DD` (proleptic Gregorian).
+fn civil_date(days: i64) -> String {
+    // Howard Hinnant's days_from_civil, inverted.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    if (0..=9999).contains(&y) {
+        format!("{y:04}-{m:02}-{d:02}")
+    } else {
+        format!("{y:+05}-{m:02}-{d:02}")
     }
+}
+
+/// Nanoseconds since midnight → `HH:MM:SS[.fraction]`.
+fn clock(nanos: i64) -> String {
+    let secs = nanos.div_euclid(1_000_000_000);
+    let frac = nanos.rem_euclid(1_000_000_000);
+    format!("{:02}:{:02}:{:02}{}", secs / 3600, (secs / 60) % 60, secs % 60, fraction(frac))
+}
+
+fn date_time(seconds: i64, nanos: i64) -> String {
+    let day = seconds.div_euclid(86_400);
+    let tod = seconds.rem_euclid(86_400);
+    format!("{}T{}", civil_date(day), clock(tod * 1_000_000_000 + nanos))
+}
+
+/// `.123`, `.000000001`; nothing for whole seconds.
+fn fraction(nanos: i64) -> String {
+    if nanos == 0 {
+        return String::new();
+    }
+    let s = format!(".{nanos:09}");
+    s.trim_end_matches('0').to_string()
+}
+
+/// Seconds east of UTC → `Z` or `+HH:MM[:SS]`.
+fn offset(secs: i64) -> String {
+    if secs == 0 {
+        return "Z".into();
+    }
+    let sign = if secs < 0 { '-' } else { '+' };
+    let a = secs.abs();
+    if a % 60 == 0 {
+        format!("{sign}{:02}:{:02}", a / 3600, (a / 60) % 60)
+    } else {
+        format!("{sign}{:02}:{:02}:{:02}", a / 3600, (a / 60) % 60, a % 60)
+    }
+}
+
+/// An ISO 8601 duration, the way Neo4j prints one (`P1Y2M3DT4H5M6.5S`).
+fn duration(months: i64, days: i64, seconds: i64, nanos: i64) -> String {
+    let mut out = String::from("P");
+    let (y, m) = (months / 12, months % 12);
+    if y != 0 {
+        out.push_str(&format!("{y}Y"));
+    }
+    if m != 0 {
+        out.push_str(&format!("{m}M"));
+    }
+    if days != 0 {
+        out.push_str(&format!("{days}D"));
+    }
+    let total = seconds as i128 * 1_000_000_000 + nanos as i128;
+    if total != 0 || out == "P" {
+        out.push('T');
+        let neg = total < 0;
+        let a = total.abs();
+        let secs = (a / 1_000_000_000) as i64;
+        let frac = (a % 1_000_000_000) as i64;
+        let (h, mi, s) = (secs / 3600, (secs / 60) % 60, secs % 60);
+        let sign = if neg { "-" } else { "" };
+        if h != 0 {
+            out.push_str(&format!("{sign}{h}H"));
+        }
+        if mi != 0 {
+            out.push_str(&format!("{sign}{mi}M"));
+        }
+        if s != 0 || frac != 0 || (h == 0 && mi == 0) {
+            out.push_str(&format!("{sign}{s}{}S", fraction(frac)));
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ watching
+
+/// Why a running query was cancelled from this side.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Interrupt {
+    /// The client closed the connection, or it broke.
+    ClientGone,
+    /// The client sent RESET: Bolt's way of interrupting what is running.
+    Reset,
+    /// The engine's own limit should have ended it by now and has not.
+    Deadline,
+}
+
+/// What a watch saw: the bytes it read, and whether it cancelled the query.
+struct Seen {
+    bytes: Vec<u8>,
+    interrupt: Option<Interrupt>,
+}
+
+/// A second thread that reads the client while the session thread waits on
+/// PostgreSQL.
+///
+/// Before this, a query outlived everyone who wanted it. The session thread
+/// sat in `query()` and read nothing, so a client that gave up — a driver
+/// timeout, Ctrl-C, a closed tab — went unnoticed; the gateway never asked
+/// PostgreSQL to stop, and PostgreSQL, whose client (this gateway) was still
+/// connected, had no reason to. A cartesian product over two source tables
+/// ran until the source finished.
+///
+/// Reading is the only way to see a close: the driver has usually pipelined
+/// PULL behind RUN, so the end of the stream sits behind bytes that must be
+/// consumed first. They are kept and handed back to the message loop.
+///
+/// The deadline is a backstop. The engine cancels at `og.statement_timeout`
+/// itself; this cancels a few seconds later only if that did not happen.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<Seen>>,
+}
+
+/// How long past the engine's limit the gateway waits before cancelling itself.
+const DEADLINE_GRACE: Duration = Duration::from_secs(5);
+/// How often the watcher looks at the socket and the clock. It waits by
+/// parking, and `finish` unparks it: a statement's end never waits out a tick.
+/// (It used to sleep, and `finish` joined the sleeping thread — every
+/// statement over Bolt cost up to one tick, ~100 ms, even `RETURN 1`.)
+const WATCH_TICK: Duration = Duration::from_millis(100);
+
+impl Watch {
+    fn start(stream: &TcpStream, token: CancelToken, limit_ms: i64) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        // Non-blocking rather than a read timeout: on Windows a timed-out
+        // receive leaves the socket in an undefined state. The session thread
+        // is blocked in PostgreSQL and does not touch the socket meanwhile.
+        let sock = match stream.try_clone() {
+            Ok(s) if s.set_nonblocking(true).is_ok() => s,
+            // No second handle on the socket: run unwatched, as before.
+            _ => return Watch { stop, handle: None },
+        };
+        let deadline = (limit_ms > 0)
+            .then(|| Instant::now() + Duration::from_millis(limit_ms as u64) + DEADLINE_GRACE);
+        let flag = stop.clone();
+        let handle = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut interrupt = None;
+            while !flag.load(Ordering::SeqCst) {
+                match (&sock).read(&mut buf) {
+                    Ok(0) => interrupt = Some(Interrupt::ClientGone),
+                    Ok(n) => {
+                        bytes.extend_from_slice(&buf[..n]);
+                        if holds_reset(&bytes) {
+                            interrupt = Some(Interrupt::Reset);
+                        }
+                    }
+                    // Parked, not asleep: `finish` sets the flag and unparks,
+                    // and the loop ends at once (an unpark that comes first
+                    // makes this return immediately).
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(WATCH_TICK),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => interrupt = Some(Interrupt::ClientGone),
+                }
+                if interrupt.is_none() && deadline.is_some_and(|d| Instant::now() >= d) {
+                    interrupt = Some(Interrupt::Deadline);
+                }
+                if interrupt.is_some() {
+                    // The query may have finished a moment ago; a cancel request
+                    // that finds the backend idle is ignored.
+                    if !flag.load(Ordering::SeqCst) {
+                        let _ = token.cancel_query(NoTls);
+                    }
+                    break;
+                }
+            }
+            Seen { bytes, interrupt }
+        });
+        Watch { stop, handle: Some(handle) }
+    }
+
+    /// Stop watching and take what was read. Restores blocking reads.
+    fn finish(mut self, stream: &TcpStream) -> Seen {
+        let watched = self.handle.is_some();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = &self.handle {
+            h.thread().unpark();
+        }
+        let seen = self
+            .handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or(Seen { bytes: Vec::new(), interrupt: None });
+        // The mode was set through the clone, but it belongs to the socket.
+        if watched {
+            let _ = stream.set_nonblocking(false);
+        }
+        seen
+    }
+}
+
+/// Does this run of Bolt chunks hold a complete RESET message?
+fn holds_reset(buf: &[u8]) -> bool {
+    let mut i = 0;
+    let mut message_start = true;
+    while i + 2 <= buf.len() {
+        let n = u16::from_be_bytes([buf[i], buf[i + 1]]) as usize;
+        i += 2;
+        if n == 0 {
+            message_start = true;
+            continue;
+        }
+        if i + n > buf.len() {
+            return false;
+        }
+        // A message is one structure: its marker (0xB0 | field count), then
+        // its signature.
+        if message_start && n >= 2 && buf[i] & 0xF0 == 0xB0 && buf[i + 1] == RESET {
+            return true;
+        }
+        message_start = false;
+        i += n;
+    }
+    false
 }
 
 // ----------------------------------------------------------------- failures
@@ -699,6 +1145,35 @@ struct Failure {
 impl Failure {
     fn client(code: &str, message: String) -> Self {
         Failure { code: code.to_string(), message, closed: false }
+    }
+
+    /// A query that did not finish because it was cancelled says why, under the
+    /// code a Neo4j driver expects for that reason: over its time limit, or
+    /// stopped (a RESET, or someone cancelling the backend). Anything else is
+    /// [`Failure::from_pg`].
+    fn from_query(e: &postgres::Error, interrupt: Option<Interrupt>, limit_ms: i64) -> Self {
+        if e.code() != Some(&SqlState::QUERY_CANCELED) {
+            return Failure::from_pg(e);
+        }
+        let message = pg_message(e);
+        let timed_out = message.contains("statement timeout") || interrupt == Some(Interrupt::Deadline);
+        if timed_out {
+            let limit = if limit_ms > 0 {
+                format!("its time limit ({} s, og.statement_timeout)", (limit_ms + 999) / 1000)
+            } else {
+                "its time limit (og.statement_timeout)".to_string()
+            };
+            return Failure::client(
+                "Neo.ClientError.Transaction.TransactionTimedOut",
+                format!(
+                    "the query ran past {limit} and was cancelled, here and at the source. \
+                     Narrow it — label every node, connect the patterns through relationships \
+                     (comma-separated patterns are a cartesian product), filter early, add LIMIT — \
+                     or give this transaction a longer timeout. ({message})"
+                ),
+            );
+        }
+        Failure::client("Neo.TransientError.Transaction.Terminated", message)
     }
 
     /// The compiler's message is the valuable part — it names the construct and
@@ -748,19 +1223,7 @@ impl Failure {
             }
         }
 
-        let code = if message.contains("not supported")
-            || message.contains("expected")
-            || message.contains("unknown label")
-            || message.contains("is not defined")
-        {
-            "Neo.ClientError.Statement.SyntaxError"
-        } else if message.contains("does not exist") {
-            "Neo.ClientError.Database.DatabaseNotFound"
-        } else if message.contains("permission denied") {
-            "Neo.ClientError.Security.Forbidden"
-        } else {
-            "Neo.ClientError.Statement.ArgumentError"
-        };
+        let code = error_code(e.code(), &message);
         Failure::client(code, message)
     }
 
@@ -772,8 +1235,107 @@ impl Failure {
     }
 }
 
+/// The Neo4j status code for a failed statement.
+///
+/// The SQLSTATE decides where PostgreSQL gives one that means something to a
+/// Cypher client. The message used to decide alone, and "does not exist" read
+/// as a missing database — so `function sum(jsonb) does not exist` and
+/// `operator does not exist: boolean = integer` reached drivers as
+/// `DatabaseNotFound`, which says to look for a different database rather than
+/// to fix the query. Only a missing database or graph is that now.
+fn error_code(state: Option<&SqlState>, message: &str) -> &'static str {
+    if let Some(state) = state {
+        let by_state = match state.code() {
+            // invalid_catalog_name: the database itself
+            "3D000" => Some("Neo.ClientError.Database.DatabaseNotFound"),
+            "42501" => Some("Neo.ClientError.Security.Forbidden"),
+            // no function/operator for these types, mismatched types, a value
+            // that does not read as its type, an ambiguous call
+            "42883" | "42804" | "42846" | "42725" | "22P02" | "2202E" => {
+                Some("Neo.ClientError.Statement.TypeError")
+            }
+            "22012" | "22003" => Some("Neo.ClientError.Statement.ArithmeticError"),
+            // the compiled SQL names a relation or column that is not there:
+            // the engine's state, not the query's spelling
+            "42P01" | "42703" => Some("Neo.DatabaseError.Statement.ExecutionFailed"),
+            _ => None,
+        };
+        if let Some(code) = by_state {
+            return code;
+        }
+    }
+    // The engine's own errors (XX000) carry no telling SQLSTATE; read them.
+    if message.contains("does not exist")
+        && (message.contains("graph '") || message.contains("database \""))
+    {
+        "Neo.ClientError.Database.DatabaseNotFound"
+    } else if message.contains("not supported")
+        || message.contains("expected")
+        || message.contains("unknown label")
+        || message.contains("unknown function")
+        || message.contains("is not defined")
+    {
+        "Neo.ClientError.Statement.SyntaxError"
+    } else if message.contains("permission denied") {
+        "Neo.ClientError.Security.Forbidden"
+    } else if message.contains("does not exist") {
+        "Neo.ClientError.Statement.SemanticError"
+    } else {
+        "Neo.ClientError.Statement.ArgumentError"
+    }
+}
+
+
 fn pg_message(e: &postgres::Error) -> String {
     e.as_db_error().map(|d| d.message().to_string()).unwrap_or_else(|| e.to_string())
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::*;
+
+    #[test]
+    fn type_errors_are_not_a_missing_database() {
+        let undefined = SqlState::from_code("42883");
+        assert_eq!(
+            error_code(Some(&undefined), "function sum(jsonb) does not exist"),
+            "Neo.ClientError.Statement.TypeError"
+        );
+        assert_eq!(
+            error_code(Some(&undefined), "operator does not exist: boolean = integer"),
+            "Neo.ClientError.Statement.TypeError"
+        );
+        assert_eq!(
+            error_code(Some(&SqlState::from_code("22P02")), "invalid input syntax for type numeric: \"x\""),
+            "Neo.ClientError.Statement.TypeError"
+        );
+        assert_eq!(
+            error_code(Some(&SqlState::from_code("22012")), "division by zero"),
+            "Neo.ClientError.Statement.ArithmeticError"
+        );
+    }
+
+    #[test]
+    fn a_missing_graph_or_database_still_is() {
+        let internal = SqlState::from_code("XX000");
+        assert_eq!(
+            error_code(Some(&internal), "graph 'nope' does not exist"),
+            "Neo.ClientError.Database.DatabaseNotFound"
+        );
+        assert_eq!(
+            error_code(Some(&SqlState::from_code("3D000")), "database \"x\" does not exist"),
+            "Neo.ClientError.Database.DatabaseNotFound"
+        );
+        // Anything else that "does not exist" is about the query.
+        assert_eq!(
+            error_code(Some(&internal), "type 'Nope' does not exist in this graph"),
+            "Neo.ClientError.Statement.SemanticError"
+        );
+        assert_eq!(
+            error_code(Some(&internal), "cypher error: unknown function 'nope'. supported: …"),
+            "Neo.ClientError.Statement.SyntaxError"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -802,5 +1364,130 @@ mod tx_metadata_tests {
     fn no_metadata_no_settings() {
         assert!(tx_settings(&Value::Null).is_empty());
         assert!(tx_settings(&map(vec![("db", string("g"))])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    /// `msg` as one Bolt chunk plus the end marker.
+    fn chunked(msg: &[u8]) -> Vec<u8> {
+        let mut out = (msg.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(msg);
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn reset_is_found_behind_a_pipelined_pull() {
+        // PULL {n: -1}, then RESET.
+        let mut buf = chunked(&[0xB1, PULL, 0xA1, 0x81, b'n', 0xFF]);
+        assert!(!holds_reset(&buf));
+        buf.extend(chunked(&[0xB0, RESET]));
+        assert!(holds_reset(&buf));
+    }
+
+    #[test]
+    fn a_reset_byte_inside_another_message_is_not_a_reset() {
+        // A RUN whose query text happens to contain 0xB0 0x0F.
+        let buf = chunked(&[0xB3, RUN, 0x82, 0xB0, RESET, 0xA0, 0xA0]);
+        assert!(!holds_reset(&buf));
+        // An incomplete chunk is not a message yet.
+        assert!(!holds_reset(&[0x00, 0x02, 0xB0]));
+    }
+
+    #[test]
+    fn driver_timeout_is_milliseconds_and_zero_means_none() {
+        assert_eq!(tx_timeout(&map(vec![("tx_timeout", Value::Int(1500))])), Some(1500));
+        assert_eq!(tx_timeout(&map(vec![("tx_timeout", Value::Int(0))])), Some(0));
+        assert_eq!(tx_timeout(&map(vec![("tx_timeout", Value::Int(-1))])), None);
+        assert_eq!(tx_timeout(&map(vec![("db", string("g"))])), None);
+    }
+}
+
+#[cfg(test)]
+mod plan_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn plan_prefixes_are_stripped() {
+        assert_eq!(split_plan_prefix("EXPLAIN MATCH (n) RETURN n"), ("MATCH (n) RETURN n", true));
+        assert_eq!(split_plan_prefix("  profile\tRETURN 1"), ("RETURN 1", true));
+        assert_eq!(split_plan_prefix("EXPLAIN FABRIC MATCH (n) RETURN n"), ("EXPLAIN FABRIC MATCH (n) RETURN n", false));
+        assert_eq!(split_plan_prefix("explainer"), ("explainer", false));
+        assert_eq!(split_plan_prefix("RETURN 1"), ("RETURN 1", false));
+    }
+
+    #[test]
+    fn multibyte_characters_in_the_first_bytes_do_not_panic() {
+        // A character that straddles byte 7 (`explain`/`profile`) or byte 6 (`fabric`).
+        for q in [
+            "// 소스 확인\nMATCH (n) RETURN n",
+            "WITH {수량: 3} AS m RETURN m.수량",
+            "WITH '🙂' AS f RETURN f",
+            "//🙂🙂\nRETURN 1",
+            "가나다",
+            "é",
+        ] {
+            assert_eq!(split_plan_prefix(q), (q, false), "{q}");
+        }
+        assert_eq!(split_plan_prefix("EXPLAIN //소스\nMATCH (n) RETURN n"), ("//소스\nMATCH (n) RETURN n", true));
+        assert_eq!(split_plan_prefix("PROFILE 🙂🙂"), ("🙂🙂", true));
+        assert_eq!(split_plan_prefix("EXPLAIN fabri🙂 x"), ("fabri🙂 x", true));
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+
+    #[test]
+    fn temporal_parameters_become_iso_text() {
+        // 2024-03-05 = 19787 days after the epoch.
+        assert_eq!(temporal_text(0x44, &[Value::Int(19_787)]).unwrap(), "2024-03-05");
+        assert_eq!(temporal_text(0x44, &[Value::Int(-1)]).unwrap(), "1969-12-31");
+        let t = 19_787 * 86_400 + 3_600 * 13 + 60 * 4 + 5;
+        assert_eq!(temporal_text(0x64, &[Value::Int(t), Value::Int(120_000_000)]).unwrap(), "2024-03-05T13:04:05.12");
+        assert_eq!(
+            temporal_text(0x46, &[Value::Int(t), Value::Int(0), Value::Int(9 * 3600)]).unwrap(),
+            "2024-03-05T13:04:05+09:00"
+        );
+        assert_eq!(
+            temporal_text(0x66, &[Value::Int(t), Value::Int(0), Value::String("Asia/Seoul".into())]).unwrap(),
+            "2024-03-05T13:04:05[Asia/Seoul]"
+        );
+        // UTC seconds plus an offset (Bolt 5): the local time is shown.
+        assert_eq!(
+            temporal_text(0x49, &[Value::Int(t), Value::Int(0), Value::Int(-3600)]).unwrap(),
+            "2024-03-05T12:04:05-01:00"
+        );
+        assert_eq!(temporal_text(0x74, &[Value::Int(1_000_000_001)]).unwrap(), "00:00:01.000000001");
+        assert_eq!(temporal_text(0x54, &[Value::Int(0), Value::Int(0)]).unwrap(), "00:00:00Z");
+        assert_eq!(
+            temporal_text(0x45, &[Value::Int(14), Value::Int(3), Value::Int(3_725), Value::Int(500_000_000)]).unwrap(),
+            "P1Y2M3DT1H2M5.5S"
+        );
+        assert_eq!(temporal_text(0x45, &[Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)]).unwrap(), "PT0S");
+        assert!(temporal_text(0x58, &[Value::Int(4326), Value::Float(1.0), Value::Float(2.0)]).is_err());
+        let p = Value::Map([("d".to_string(), Value::Struct(0x44, vec![Value::Int(0)]))].into_iter().collect());
+        assert_eq!(to_json(&p).unwrap(), serde_json::json!({"d": "1970-01-01"}));
+    }
+
+    #[test]
+    fn a_path_becomes_a_path_structure() {
+        let v = serde_json::json!({
+            "_path": true,
+            "nodes": [{"_id": 1, "_type": "A", "k": 1}, {"_id": 2, "_type": "A"}, {"_id": 1, "_type": "A", "k": 1}],
+            "relationships": [{"_id": 10, "_type": "R", "_src": 1, "_dst": 2}, {"_id": 10, "_type": "R", "_src": 1, "_dst": 2}]
+        });
+        let Value::Struct(sig, f) = to_bolt(&v) else { panic!("not a structure") };
+        assert_eq!(sig, PATH);
+        let (Value::List(nodes), Value::List(rels), Value::List(walk)) = (&f[0], &f[1], &f[2]) else { panic!() };
+        assert_eq!((nodes.len(), rels.len()), (2, 1));
+        // out along 10 to node 1 (index 1), back against it to node 0.
+        assert_eq!(walk, &vec![Value::Int(1), Value::Int(1), Value::Int(-1), Value::Int(0)]);
+        // Not shaped like a path: a map.
+        assert!(matches!(to_bolt(&serde_json::json!({"_path": true, "nodes": []})), Value::Map(_)));
     }
 }

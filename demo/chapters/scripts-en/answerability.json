@@ -1,0 +1,165 @@
+{
+ "say": {
+  "SHIPPED BY": "SHIPPED_BY"
+ },
+ "scenes": [
+  {
+   "show": [
+    "@title"
+   ],
+   "text": "Chapter twenty-four: Checking answerability first. Before the query agent builds an answer, it checks whether the published ontology can answer the question at all. Let's see how."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Missing data, or a missing concept?",
+      "md": "Ask about a concept the ontology doesn't have, and an agent can easily —\n\n1. write a plausible Cypher query,\n2. get 0 rows back,\n3. and say “there is no data”\n\nBut **having no data** and **the ontology not knowing the concept** are different things."
+     }
+    }
+   ],
+   "text": "Ask about a concept the ontology doesn't have, and an agent can easily write a plausible Cypher query, get zero rows, and say there's no data. But having no data and the ontology not knowing the concept are two different things."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "ontology_check_answerable",
+      "md": "After reading the schema, the query skills call it **once** for every question.\n\n| Checks | What |\n|---|---|\n| Vocabulary | Do the words reach published classes, properties, relationships, Golden Questions? |\n| Instances | Does a constant such as `S-KR-01` really exist? |\n| Path | Are the classes joined by relationships within 3 hops? |\n\nRules, no LLM — well under a second in our tests"
+     }
+    }
+   ],
+   "text": "So the query skills call a check first, for every question. By rules, it looks at whether the words reach published terms, whether named constants are real instances, and whether the classes are joined by relationships. It calls no LLM."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Five statuses",
+      "md": "| `status` | What the agent does |\n|---|---|\n| `answerable` | Queries by the golden behavior or the path |\n| `partially_answerable` | Answers the covered part, names the gaps |\n| `not_yet_answerable` | **Stops without querying** |\n| `needs_clarification` | Shows the candidates and asks |\n| `not_published` | Tells you to publish first |"
+     }
+    }
+   ],
+   "text": "There are five statuses: answerable, partially answerable, not yet answerable, needs clarification, and not published. When it's not yet answerable, the agent stops without querying."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "For comparison — NVIDIA Auto Ontology",
+      "md": "| | NVIDIA `check_answerable` | This tool |\n|---|---|---|\n| Returns | One number: share covered (0–1) | One of five statuses + reasons |\n| Reasons | None | Uncovered words, nearest terms, path, Golden Question |"
+     }
+    }
+   ],
+   "text": "For comparison, NVIDIA Auto Ontology's check returns a single number, the share covered. This tool returns a status, together with the reasons behind it."
+  },
+  {
+   "show": [
+    "tut:answerability-notyet-tool"
+   ],
+   "text": "In the Ask and Act tab, ask: what was our advertising spend last quarter? When the answer arrives, expand the tools used above it, and click Show result under the check."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "The check — advertising spend last quarter?",
+      "md": "```json\n{\n  \"status\": \"not_yet_answerable\",\n  \"coverage\": 0,\n  \"uncovered\": [{\"text\": \"advertising spend\", \"nearest\": [\n    {\"class\": \"PurchaseOrder\", \"name\": \"status\", \"score\": 0.437},\n    {\"class\": \"Claim\", \"name\": \"opened_date\", \"score\": 0.378}]}]\n}\n```"
+     }
+    }
+   ],
+   "text": "The status is not yet answerable. Advertising spend doesn't reach any term in the published ontology, and the nearest terms are weak and unrelated."
+  },
+  {
+   "show": [
+    "tut:answerability-notyet-answer"
+   ],
+   "text": "So the agent writes no Cypher. It says it can't answer from the current ontology and ran no queries, lists what the ontology does cover, and says what would be needed to answer."
+  },
+  {
+   "show": [
+    "tut:answerability-golden-tool"
+   ],
+   "text": "Now a Golden Question. Ask which inbound shipments are more than three days late, and which supplier they're for. The check says answerable, and then the graph query tool runs."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "The check — a Golden Question",
+      "md": "```json\n{\n  \"status\": \"answerable\",\n  \"route\": \"graph\",\n  \"golden_match\": {\"score\": 0.798, \"question\":\n    \"Which inbound shipments are more than 3 days late, …\"},\n  \"path\": [\"Shipment\", \"Supplier\"],\n  \"path_relationships\": [{\"name\": \"SHIPPED_BY\"}]\n}\n```"
+     }
+    }
+   ],
+   "text": "The result says the question matches a Golden Question verified at build time, and gives the path from shipment to supplier through the SHIPPED BY relationship."
+  },
+  {
+   "show": [
+    "tut:answerability-golden-answer"
+   ],
+   "text": "The agent follows that path to answer. Two shipments are late, and both come from Shenzhen Goldline PCB."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "A constant — open purchase orders of supplier S-KR-01?",
+      "md": "```json\n{\n  \"status\": \"answerable\",\n  \"mentions\": [{\"text\": \"S-KR-01\", \"kind\": \"constant\",\n    \"instance\": {\"status\": \"resolved\",\n                 \"class\": \"Supplier\", \"label\": \"Hanbit Precision\"}}],\n  \"path\": [\"Supplier\", \"PurchaseOrder\"]\n}\n```"
+     }
+    }
+   ],
+   "text": "When a question contains a constant, like a supplier number, the check looks it up among the instances. This one is confirmed as the supplier Hanbit Precision, and the agent starts its query from that key."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "When it can't answer — grow the ontology",
+      "md": "`not_yet_answerable` is not a failure; it tells you **what to do next**.\n\n1. Connect the data as a data source (Chapter 5)\n2. Add the question to the build intent and the Golden Questions\n3. Build and publish again (Chapter 12)"
+     }
+    }
+   ],
+   "text": "Not yet answerable isn't a failure; it tells you what to do next. Connect the data you need, add the question to the Golden Questions, then build and publish again."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Check yourself",
+      "md": "1. Why did the agent run no Cypher for “What was our advertising spend last quarter?”\n2. Does the check call an LLM? What does it base its judgement on?\n3. Ask “What are the open purchase orders of supplier S-KR-01?” in the **Ask & Act** tab. What is the status, and what is `S-KR-01` confirmed as?"
+     }
+    }
+   ],
+   "text": "Time to check yourself. Pause the video and think about these three questions. For the third, ask it yourself.",
+   "hold": 4
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Answers",
+      "md": "1. The check returned `not_yet_answerable`. On that status, the query skills stop without querying.\n2. No. By rules: vocabulary, instances, and the relationship path."
+     }
+    }
+   ],
+   "text": "Here are the answers. One: the check returned not yet answerable, and on that status the skills stop without querying. Two: no LLM; it checks vocabulary, instances and the relationship path, by rules."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "Answers",
+      "md": "**3.** `answerable` — `S-KR-01` is the supplier **Hanbit Precision**, and the path is `PurchaseOrder -[:ORDERED_FROM]-> Supplier`. Its one open purchase order is `PO-008` ($27,000)."
+     }
+    }
+   ],
+   "text": "Three: answerable. The number is the supplier Hanbit Precision, and it has one open purchase order."
+  },
+  {
+   "show": [
+    "@next"
+   ],
+   "text": "That's the end of the advanced features. The appendix has a cheat sheet of the Cypher and fabric statements you'll use most."
+  }
+ ]
+}

@@ -1,6 +1,7 @@
-diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
---- a/backend/src/modules/board/ask.py	2026-10-24 22:22:54
-+++ b/backend/src/modules/board/ask.py	2026-10-24 22:22:54
+diff --git a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
+index 1f476f8..899de76 100644
+--- a/backend/src/modules/board/ask.py
++++ b/backend/src/modules/board/ask.py
 @@ -11,6 +11,7 @@
  
  from __future__ import annotations
@@ -9,7 +10,7 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
  import json
  import re
  from typing import Any
-@@ -318,6 +319,23 @@
+@@ -318,6 +319,23 @@ def stream_cli(system: str, user: str):
      yield "final", {"text": "\n".join(collected)}
  
  
@@ -33,7 +34,7 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
  def _call_openai(system: str, user: str) -> str:
      """`AGENT_BACKEND=deepagents` 일 때의 경로. API 키를 쓴다."""
  
-@@ -390,7 +408,8 @@
+@@ -390,7 +408,8 @@ async def ask(dashboard_id: str, question: str, widget_id: str = "") -> dict:
      user = f"[사용자 요청]\n{question}\n\n" + _context_block(
          spec, graph_map, profiles, widget_id)
  
@@ -43,7 +44,7 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
      parsed = _extract_json(raw)
      if parsed is None:
          # 에이전트가 패치 대신 말로 답했다 — 대개 요청을 거절한 것이다. 그대로 전한다.
-@@ -406,6 +425,7 @@
+@@ -406,6 +425,7 @@ async def ask(dashboard_id: str, question: str, widget_id: str = "") -> dict:
                  "note": parsed.get("note", ""), "question": question}
  
      patch = await _engine_owns_widget_kind(patch)
@@ -51,7 +52,7 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
  
      result = spec_store.apply_patch(spec, patch, graph_map)
      result.pop("draft", None)
-@@ -447,17 +467,17 @@
+@@ -447,17 +467,17 @@ async def ask_stream(dashboard_id: str, question: str, widget_id: str = ""):
      raw = ""
      if backend == "deepagents":
          yield "tool_start", {"name": "openai.chat", "args": {"model": "major"}}
@@ -72,7 +73,7 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
  
      parsed = _extract_json(raw)
      if parsed is None:
-@@ -475,6 +495,7 @@
+@@ -475,6 +495,7 @@ async def ask_stream(dashboard_id: str, question: str, widget_id: str = ""):
          return
  
      patch = await _engine_owns_widget_kind(patch)
@@ -80,12 +81,10 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
  
      result = spec_store.apply_patch(spec, patch, graph_map)
      result.pop("draft", None)
-@@ -483,6 +504,41 @@
-     result["note"] = parsed.get("note", "")
-     result["question"] = question
+@@ -485,6 +506,41 @@ async def ask_stream(dashboard_id: str, question: str, widget_id: str = ""):
      yield "result", result
-+
-+
+ 
+ 
 +def _kind_follows_axes(patch: list, spec: DashboardSpec, profiles: dict) -> list:
 +    """축을 바꾸는 패치는 위젯 종류도 따라가게 한다 (Ontological Studio 패치).
 +
@@ -119,12 +118,15 @@ diff -ruN a/backend/src/modules/board/ask.py b/backend/src/modules/board/ask.py
 +        if axes[w.id].get("time_grain", w.time_grain):
 +            out.append({"op": "set", "widget_id": w.id, "field": "time_grain", "value": None})
 +    return out
- 
- 
++
++
  async def _engine_owns_widget_kind(patch: list) -> list:
-diff -ruN a/backend/src/modules/board/compose.py b/backend/src/modules/board/compose.py
---- a/backend/src/modules/board/compose.py	2026-10-24 22:22:54
-+++ b/backend/src/modules/board/compose.py	2026-10-24 22:22:54
+     """위젯을 **더하는** 패치는 종류를 엔진에게 다시 묻는다.
+ 
+diff --git a/backend/src/modules/board/compose.py b/backend/src/modules/board/compose.py
+index 95a0251..eea6acb 100644
+--- a/backend/src/modules/board/compose.py
++++ b/backend/src/modules/board/compose.py
 @@ -18,6 +18,7 @@
  
  from __future__ import annotations
@@ -133,7 +135,7 @@ diff -ruN a/backend/src/modules/board/compose.py b/backend/src/modules/board/com
  import json
  from typing import Any
  
-@@ -128,9 +129,10 @@
+@@ -128,9 +129,10 @@ async def _agent_selection(model: dict, made: list, emit) -> dict | None:
      try:
          backend = (ask_module.get_settings().agent_backend or "").strip().lower()
          if backend == "deepagents":

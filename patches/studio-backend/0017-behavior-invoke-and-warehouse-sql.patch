@@ -1,6 +1,8 @@
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index d3dc2d9..662748b 100644
 --- a/backend/src/modules/agent_session/mcp_answer_tools.py
 +++ b/backend/src/modules/agent_session/mcp_answer_tools.py
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,7 @@ DATASOURCE_TOOL_NAMES = (
      "ontology_graph_cypher",
      "ontology_get_datasource_schema",
      "ontology_query_datasource_sql",
@@ -8,7 +10,7 @@
  )
  
  #: 답변 모드가 **절대 등록하지 않는** MCP 도구. 이 도구가 답변 에이전트를 구동하므로,
-@@ -270,6 +271,23 @@
+@@ -270,6 +271,23 @@ def ontology_query_datasource_sql(sql: str, limit: int = 0) -> str:
      return _call("ontology_query_datasource_sql", sql=sql, limit=limit)
  
  
@@ -32,7 +34,7 @@
  #: MCP 표면 전체. 순서는 SKILL.md 의 단계 순서를 따른다.
  ALL_TOOLS = (
      ontology_graph_schema,
-@@ -279,6 +297,7 @@
+@@ -279,6 +297,7 @@ ALL_TOOLS = (
      ontology_resolve_entity,
      ontology_graph_cypher,
      ontology_get_datasource_schema,
@@ -40,9 +42,11 @@
      ontology_query_datasource_sql,
  )
  
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index d90152e..05a6407 100644
 --- a/backend/src/modules/agent_session/service.py
 +++ b/backend/src/modules/agent_session/service.py
-@@ -263,6 +263,7 @@
+@@ -263,6 +263,7 @@ _DATASOURCE_TOOL_NAMES = {
  _DATASOURCE_CHIP_TOOLS = _DATASOURCE_TOOL_NAMES | {
      "ontology_get_datasource_schema",
      "ontology_query_datasource_sql",
@@ -50,9 +54,11 @@
  }
  
  #: 궤적(그래프 하이라이트)을 만드는 조회 도구.
+diff --git a/backend/src/modules/ontology/datasource_exec.py b/backend/src/modules/ontology/datasource_exec.py
+index f65baa9..a88a6d6 100644
 --- a/backend/src/modules/ontology/datasource_exec.py
 +++ b/backend/src/modules/ontology/datasource_exec.py
-@@ -24,7 +24,9 @@
+@@ -24,7 +24,9 @@ long fetches).
  from __future__ import annotations
  
  import logging
@@ -62,7 +68,7 @@
  from datetime import date, datetime
  from typing import Any
  
-@@ -341,10 +343,14 @@
+@@ -341,10 +343,14 @@ def _extract_sql_tables(sql: str) -> set[str]:
  def allowed_tables(binding: dict) -> set[str]:
      """Return every table this binding may touch, as bare lowercase names."""
  
@@ -79,7 +85,7 @@
          else:
              names.add(_bare_table_name(str(extra)))
      return {name for name in names if name}
-@@ -580,6 +586,19 @@
+@@ -580,6 +586,19 @@ def _rows_to_dicts(columns: list, rows: list) -> list[dict]:
      return result
  
  
@@ -99,7 +105,7 @@
  def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
      """Execute read-only SQL through neo4j-text2sql.
  
-@@ -625,12 +644,71 @@
+@@ -625,12 +644,71 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
      }
      url = f"{settings.text2sql_base_url}/text2sql/direct-sql"
  
@@ -172,7 +178,7 @@
      except httpx.HTTPError as exc:
          logger.warning("direct-sql transport failure: %s", exc)
          return {
-@@ -665,9 +743,20 @@
+@@ -665,9 +743,20 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
          }
  
      if str(body.get("status") or "").lower() not in {"success", "ok"}:
@@ -194,7 +200,10 @@
              "columns": [],
              "rows": [],
              "row_count": 0,
---- a/backend/src/modules/ontology/remote_sql.py
+diff --git a/backend/src/modules/ontology/remote_sql.py b/backend/src/modules/ontology/remote_sql.py
+new file mode 100644
+index 0000000..e859503
+--- /dev/null
 +++ b/backend/src/modules/ontology/remote_sql.py
 @@ -0,0 +1,499 @@
 +"""PostgreSQL → Databricks SQL, for a query whose tables are all on one Databricks warehouse.
@@ -696,9 +705,11 @@
 +                                body.get("rows") or [], catalog["timezone"])
 +    body["remote_sql"] = remote
 +    return body
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index 8f1fc00..bd3087a 100644
 --- a/backend/src/modules/ontology_mcp/runtime_adapters.py
 +++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
-@@ -154,7 +154,9 @@
+@@ -154,7 +154,9 @@ def graph_schema_resource() -> dict:
              "relationships": len(relationships),
          },
          "usage": "데이터성 질문은 ontology_get_datasource_schema(class_name) 로 그 클래스의 "
@@ -709,7 +720,7 @@
      }
  
  
-@@ -435,7 +437,9 @@
+@@ -435,7 +437,9 @@ def get_datasource_schema(class_name: str, schema_name: str = "") -> dict:
          "columns": columns,
          "column_count": len(columns),
          "behaviors": behaviors,
@@ -720,7 +731,7 @@
                   "limit 인자로 넘기세요.",
      }
  
-@@ -482,4 +486,94 @@
+@@ -482,4 +486,94 @@ def query_datasource_sql(sql: str, limit: int = 0) -> dict:
          "truncated": outcome.get("truncated", False),
          "sql": prepared,
          "source": {"datasource": datasource or "mindsdb"},
@@ -815,9 +826,11 @@
 +        "sql": sql,
 +        **({"executed_on": "warehouse"} if outcome.get("remote") else {}),
      }
+diff --git a/backend/src/modules/ontology_mcp/server.py b/backend/src/modules/ontology_mcp/server.py
+index d94c528..2e1c0a1 100644
 --- a/backend/src/modules/ontology_mcp/server.py
 +++ b/backend/src/modules/ontology_mcp/server.py
-@@ -37,6 +37,7 @@
+@@ -37,6 +37,7 @@ DATASOURCE_TOOL_NAMES = (
      "ontology_graph_cypher",
      "ontology_get_datasource_schema",
      "ontology_query_datasource_sql",
@@ -825,7 +838,7 @@
  )
  
  
-@@ -213,7 +214,7 @@
+@@ -213,7 +214,7 @@ def build_server():
  
          Each project is a separate workspace — its own graph, ontologies, data sources and
          dashboards. Returns every project's `id`, `name`, `description`, whether it is
@@ -834,7 +847,7 @@
          server serves itself (`current`, used when no `project` is given). Pass a project's
          `id` or `name` as the `project` argument of any other tool, or put `?project=<id>` on
          the MCP URL to make it the connection's default.
-@@ -392,4 +393,27 @@
+@@ -392,4 +393,27 @@ def build_server():
              lambda: runtime_adapters.query_datasource_sql(sql, limit), ctx,
          )
  
@@ -862,9 +875,11 @@
 +        )
 +
      return mcp
+diff --git a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+index 1fbbc02..28485d5 100644
 --- a/skills/ontologic-agentic-rag/SKILL.md
 +++ b/skills/ontologic-agentic-rag/SKILL.md
-@@ -34,6 +34,8 @@
+@@ -34,6 +34,8 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
    `ontology_get_datasource_schema`, `ontology_query_datasource_sql`
  - `ontology_list_entities`, `ontology_list_schemas`, `ontology_get_schema` — 문서·개념
    기반 조회용. 수치가 아니라 **무엇이 있는지**를 물을 때 여기서 시작합니다.
@@ -873,7 +888,7 @@
  
  **하나라도 없으면 추측하지 말고 다음을 알린 뒤 멈추세요:**
  
-@@ -65,12 +67,17 @@
+@@ -65,12 +67,17 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
     질문이면 아래 단계로 내려가지 않습니다.
  1. `graph://schema` 를 **한 번** 읽어 어떤 클래스가 있고 어느 것이 데이터소스를 갖는지 봅니다
  2. 질문이 대상을 **이름으로** 부르면(`고정밀 베어링 A형`, `낙동강 유역`)
@@ -893,7 +908,7 @@
  
  ## 작업 경로
  
-@@ -96,6 +103,12 @@
+@@ -96,6 +103,12 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
      수치인지 드러내세요. 원본 값을 인용하지 않고 결과만 적으면 검증할 수 없습니다.
    - 한 번의 SQL 로 끝낼 수 있으면 SQL 에서 끝내는 편이 낫습니다.
  - **`LIMIT` 을 SQL 에 직접 쓰지 마세요.** `limit` 인자로 넘기면 상한이 적용됩니다.
@@ -906,6 +921,8 @@
  - **근거를 밝히세요** — 그래프 근거는 노드 이름/번호로, 데이터 근거는
    `datasource.table` 과 **행 수**로.
  - `base_conditions` 가 있으면 그 클래스는 **항상 그 조건이 걸린 모집단**입니다. 답변에
+diff --git a/skills/ontologic-agentic-rag/references/two-step-retrieval.md b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
+index 0d18045..6236ff0 100644
 --- a/skills/ontologic-agentic-rag/references/two-step-retrieval.md
 +++ b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
 @@ -24,7 +24,8 @@
@@ -918,7 +935,7 @@
  
  ```
  ontology_resolve_entity("고정밀 베어링 A형", class_name="MfgProduct")
-@@ -84,11 +85,26 @@
+@@ -84,11 +85,26 @@ ontology_get_datasource_schema("MfgDailyEquipment")
    용어이고 SQL 에 넣으면 거부된다.
  - `key_columns` — 조인·식별에 쓸 키.
  - `base_conditions` — 이 클래스의 **모든** 조회에 항상 걸리는 조건. 모집단의 정의다.
@@ -946,7 +963,7 @@
  ## 3단계: DB 가 집계하게 한다 — `ontology_query_datasource_sql`
  
  ```sql
-@@ -109,6 +125,15 @@
+@@ -109,6 +125,15 @@ ORDER BY utilization_rate ASC
  **행을 받아와 직접 계산하지 않는다.** 500행을 컨텍스트로 끌어와 평균 내는 것이 정확히 이
  설계가 피하려는 것이다. `AVG`·`MAX`·`GROUP BY` 를 SQL 에 쓴다.
  

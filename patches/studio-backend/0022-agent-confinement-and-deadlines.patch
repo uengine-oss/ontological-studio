@@ -1,0 +1,808 @@
+# 0.1.5: feat/golden-augment's studio-backend 0009, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index dfeba48..0ac0256 100644
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -21,6 +21,7 @@ from __future__ import annotations
+ import json
+ import os
+ import queue
++import threading
+ import uuid
+ from dataclasses import dataclass, field
+ from pathlib import Path
+@@ -29,13 +30,15 @@ from cliagents import ArtifactBundle, DirectorySink, ManagedProcess, Surface, re
+ 
+ from ...shared.kernel.settings import get_settings
+ from ...shared.logging import SmartLogger
++from .deadlines import turn_timeout_message, turn_timeout_seconds
+ from .skill_registry import environment_binding_block, load_skill
+ 
+ #: Name the MCP server is registered under; the agent sees its tools prefixed
+ #: with this, so it appears in transcripts and allow-lists.
+ MCP_SERVER_NAME = "ontology-studio"
+ 
+-#: How long a single agent turn may take before it is killed.
++#: How long to wait for the CLI to exit once its output has ended. The turn as
++#: a whole is bounded separately (`deadlines.turn_timeout_seconds`).
+ TURN_TIMEOUT_SECONDS = 1800
+ 
+ #: Claude Code's built-in "ask the human" tool. Reported to the UI as its own
+@@ -49,6 +52,102 @@ TURN_TIMEOUT_SECONDS = 1800
+ ASK_USER_TOOL = "AskUserQuestion"
+ 
+ 
++# ---------------------------------------------------------------------------
++# Confinement: the workspace folder and the studio's tools, nothing else
++# ---------------------------------------------------------------------------
++
++#: `0`/`false`/`off` runs the CLI unconfined, as before (every permission
++#: bypassed) — for diagnosing a confined turn, not for normal use.
++CONFINE_ENV = "AGENT_CLI_CONFINE"
++#: Which Claude Code settings files load. Default `project` = the workspace's
++#: own `.claude/` (where the skill is emitted) and nothing from the user's home:
++#: no user permission rules, hooks, plugins, skills or CLAUDE.md.
++SETTING_SOURCES_ENV = "AGENT_CLI_SETTING_SOURCES"
++DEFAULT_SETTING_SOURCES = "project"
++#: More folders the agent may read and write besides the workspace
++#: (`os.pathsep`-separated). Empty by default — uploads are in the workspace.
++ADD_DIRS_ENV = "AGENT_CLI_ADD_DIRS"
++
++#: Built-in tools a confined agent never gets: the ones that run commands or
++#: code (code is run through the studio's own `execute` tool) and the web.
++#: Names that a given CLI version does not have are simply inert.
++DENIED_BUILTIN_TOOLS = (
++    "Bash", "BashOutput", "KillShell", "KillBash", "PowerShell", "Monitor",
++    "WebSearch", "WebFetch",
++)
++#: The user's own Claude memory — auto memory under each project folder and the
++#: global CLAUDE.md. Denied even where a mode or a rule would allow it: a build
++#: agent once wrote what it learned about this app into the user's memory.
++#: And the workspace's own `.claude/` (relative to the cwd): its settings load
++#: as the `project` source, so writing there would widen the next turn.
++DENIED_PATHS = (
++    "Read(~/.claude/projects/*/memory/**)",
++    "Edit(~/.claude/projects/*/memory/**)",
++    "Read(~/.claude/CLAUDE.md)",
++    "Edit(~/.claude/**)",
++    "Edit(./.claude/**)",
++)
++#: Settings handed over inline (`--settings`): auto memory off.
++CONFINED_SETTINGS = {"autoMemoryEnabled": False}
++#: Environment for the child: auto memory off for CLI versions that read only this.
++CONFINED_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
++
++
++@dataclass(frozen=True)
++class Confinement:
++    """How a Claude Code turn is kept to its workspace and the studio's tools.
++
++    * `--permission-mode acceptEdits`: reads and edits inside the working
++      directories (the workspace, plus `add_dirs`) go ahead; anything else would
++      ask, and a headless turn has nobody to ask — so it is refused. Unlike
++      `bypassPermissions`, nothing outside the workspace is granted silently.
++    * `--allowedTools mcp__<server>`: the studio's tools, pre-approved.
++    * `--disallowedTools`: commands, code, the web and the user's memory, refused
++      outright (deny rules win over every mode).
++    * `--setting-sources`: the user's own settings do not load (their allow
++      rules would widen this; their hooks and plugins would run).
++    """
++
++    allowed_tools: tuple[str, ...]
++    disallowed_tools: tuple[str, ...]
++    add_dirs: tuple[str, ...] = ()
++    setting_sources: str = DEFAULT_SETTING_SOURCES
++
++    def claude_args(self) -> list[str]:
++        args = [
++            "--permission-mode", "acceptEdits",
++            "--allowedTools", ",".join(self.allowed_tools),
++            "--disallowedTools", ",".join(self.disallowed_tools),
++            "--setting-sources", self.setting_sources,
++            "--settings", json.dumps(CONFINED_SETTINGS),
++        ]
++        for folder in self.add_dirs:
++            args += ["--add-dir", folder]
++        return args
++
++    def env(self, base: dict) -> dict:
++        return {**base, **CONFINED_ENV}
++
++
++def confinement_from_env() -> Confinement | None:
++    """The confinement every CLI turn runs under, or None when switched off."""
++
++    if os.environ.get(CONFINE_ENV, "").strip().lower() in ("0", "false", "off", "no"):
++        return None
++    add_dirs = tuple(
++        str(Path(d).expanduser())
++        for d in os.environ.get(ADD_DIRS_ENV, "").split(os.pathsep)
++        if d.strip()
++    )
++    sources = os.environ.get(SETTING_SOURCES_ENV)
++    return Confinement(
++        allowed_tools=(f"mcp__{MCP_SERVER_NAME}",),
++        disallowed_tools=(*DENIED_BUILTIN_TOOLS, *DENIED_PATHS),
++        add_dirs=add_dirs,
++        setting_sources=DEFAULT_SETTING_SOURCES if sources is None else sources.strip(),
++    )
++
++
+ # ---------------------------------------------------------------------------
+ # LangGraph-shaped return values, without depending on LangGraph
+ # ---------------------------------------------------------------------------
+@@ -314,6 +413,12 @@ def _claude_code_turn(ctx: "_TurnContext"):
+     MCP is passed inline with `--mcp-config` plus `--strict-mcp-config` so the
+     turn cannot inherit unrelated servers from the user's machine, and the
+     session id carries conversation history across turns.
++
++    The agent runs on the host with the studio's workspace as its cwd, so its
++    own Read/Write/Edit work directly on the files the studio serves — and,
++    confined (`ctx.confinement`, the default), on nothing else: a build agent
++    left unconfined read the app's source, searched the web and wrote into the
++    user's Claude memory.
+     """
+ 
+     mcp_config = json.dumps(
+@@ -327,13 +432,14 @@ def _claude_code_turn(ctx: "_TurnContext"):
+         "--verbose",
+         "--mcp-config", mcp_config,
+         "--strict-mcp-config",
+-        # No tool allow-list: the agent runs on the host with the studio's
+-        # workspace as its cwd, so its own Read/Write/Bash operate directly on
+-        # the files the studio serves. Forcing every file touch through the
+-        # sandbox tools would only add the `/workspace` indirection back.
+-        "--permission-mode", "bypassPermissions",
+-        "--append-system-prompt", ctx.system_prompt,
+     ]
++    if ctx.confinement is None:
++        argv += ["--permission-mode", "bypassPermissions"]
++        env = ctx.env
++    else:
++        argv += ctx.confinement.claude_args()
++        env = ctx.confinement.env(ctx.env)
++    argv += ["--append-system-prompt", ctx.system_prompt]
+     if ctx.session_id:
+         argv += ["--resume", ctx.session_id]
+     else:
+@@ -346,8 +452,8 @@ def _claude_code_turn(ctx: "_TurnContext"):
+ 
+     # Token use so far in this conversation (its earlier turns), then live per message.
+     meter = _UsageMeter(_session_usage(ctx.session_id, ctx.env))
+-    proc = _run(argv, ctx.workspace, ctx.env)
+-    ctx.procs.append(proc)
++    proc = _run(argv, ctx.workspace, env)
++    ctx.stop.attach(proc)
+     try:
+         _send(proc, ctx.prompt)
+         #: Messages pushed in that the agent has not answered yet.
+@@ -507,7 +613,7 @@ def _codex_turn(ctx: "_TurnContext"):
+         argv = [ctx.executable, "exec", *options, prompt]
+ 
+     proc = _run(argv, ctx.workspace, ctx.env)
+-    ctx.procs.append(proc)
++    ctx.stop.attach(proc)
+     try:
+         # The prompt is an argv argument here, but Codex still treats an open
+         # pipe as more input to come and blocks until it closes. It has no
+@@ -662,6 +768,44 @@ _CODEX_SERVER_KEY = MCP_SERVER_NAME.replace("-", "_")
+ _STEERABLE = frozenset({"claude-code"})
+ 
+ 
++class _Stop:
++    """A turn's off switch, flipped from another thread (turn deadline, `cancel`).
++
++    Stopping closes the CLI process the turn started — its group goes with it —
++    so the runner's read loop ends on its own and its cleanup runs as usual.
++    """
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._event = threading.Event()
++        self._processes: list = []
++        self.reason = ""
++
++    def attach(self, proc) -> None:
++        with self._lock:
++            self._processes.append(proc)
++            already = self._event.is_set()
++        if already:
++            proc.close()
++
++    def __call__(self, reason: str = "cancelled") -> bool:
++        with self._lock:
++            if self._event.is_set():
++                return False
++            self.reason = reason
++            self._event.set()
++            processes = list(self._processes)
++        for proc in processes:
++            try:
++                proc.close()
++            except Exception:  # noqa: BLE001 - stopping is best effort; the turn is over either way
++                pass
++        return True
++
++    def is_set(self) -> bool:
++        return self._event.is_set()
++
++
+ @dataclass(frozen=True)
+ class _TurnContext:
+     agent_id: str
+@@ -677,8 +821,11 @@ class _TurnContext:
+     env: dict
+     #: Messages the user sent while this turn was already running.
+     steering: "queue.Queue[str]" = field(default_factory=lambda: queue.Queue())
+-    #: The CLI processes this turn started, so the stop button can close them.
+-    procs: list = field(default_factory=list)
++    #: How the CLI is kept to the workspace and the studio's tools (Claude Code).
++    #: None = unconfined, every permission bypassed.
++    confinement: Confinement | None = None
++    #: Stops the turn from another thread.
++    stop: _Stop = field(default_factory=_Stop)
+ 
+     def drain_steering(self) -> list[str]:
+         """Take everything queued right now, without blocking."""
+@@ -728,7 +875,7 @@ class CliAgentAdapter:
+         #: Threads with a turn in flight — a steering message only has somewhere
+         #: to go while one is.
+         self._running: set[str] = set()
+-        #: The turn context per running thread — `cancel` closes its processes.
++        #: The turn in flight per thread, so it can be stopped from outside.
+         self._turns: dict[str, _TurnContext] = {}
+ 
+     # -- wiring ----------------------------------------------------------
+@@ -869,18 +1016,32 @@ class CliAgentAdapter:
+             session_id=self._cli_sessions.get(thread_id, ""),
+             env=self.provider.launch_env(dict(os.environ)),
+             steering=self._steering_for(thread_id),
++            # Confinement is Claude Code's flags; Codex keeps its own runner.
++            confinement=confinement_from_env() if self.agent_id == "claude-code" else None,
+         )
+ 
+         collected = []
+         # Steering can only be delivered while this is set.
+         self._running.add(thread_id)
+         self._turns[thread_id] = ctx
++        # The turn deadline holds for every caller — the studio's stream, but also
++        # one-shot `invoke` (MCP `ontology_query`, the brief draft).
++        limit = turn_timeout_seconds()
++        watchdog = None
++        if limit > 0:
++            watchdog = threading.Timer(limit, ctx.stop, kwargs={"reason": "turn_timeout"})
++            watchdog.daemon = True
++            watchdog.start()
+         try:
+             for event in self._runner(ctx):
+                 if event.kind == "session":
+                     self._cli_sessions[thread_id] = event.data["session_id"]
+                     _update_cli_sessions({thread_id: event.data["session_id"]})
+                     continue
++                if ctx.stop.is_set() and event.kind in ("error", "final"):
++                    # The process was closed under the turn; "exited with -15" is
++                    # not why it ended. The reason is reported below.
++                    continue
+                 if event.kind == "final":
+                     collected.append(event.data["text"])
+                     yield "cli", {"kind": "token", "text": event.data["text"]}
+@@ -888,9 +1049,19 @@ class CliAgentAdapter:
+                     if event.kind == "token":
+                         collected.append(event.data.get("text", ""))
+                     yield "cli", {"kind": event.kind, **event.data}
++            if ctx.stop.is_set():
++                if ctx.stop.reason == "turn_timeout":
++                    yield "cli", {"kind": "error", "code": "turn_timeout",
++                                  "message": turn_timeout_message(limit)}
++                else:
++                    yield "cli", {"kind": "error", "code": ctx.stop.reason or "cancelled",
++                                  "message": "agent turn was stopped"}
+         finally:
++            if watchdog is not None:
++                watchdog.cancel()
+             self._running.discard(thread_id)
+-            self._turns.pop(thread_id, None)
++            if self._turns.get(thread_id) is ctx:
++                del self._turns[thread_id]
+             # Anything still queued was never delivered; drop it rather than
+             # letting it surface in an unrelated later turn.
+             ctx.drain_steering()
+@@ -941,27 +1112,31 @@ class CliAgentAdapter:
+         )
+         return True
+ 
+-    def cancel(self, session_id: str, mode: str) -> bool:
+-        """Close the CLI running this session's turn (the stop button).
++    def is_running(self, session_id: str, mode: str) -> bool:
++        return f"{session_id}:{mode}" in self._running
++
++    def cancel(self, session_id: str, mode: str, reason: str = "cancelled") -> bool:
++        """Stop the turn running on this conversation, if any. Returns whether one was.
+ 
+-        The build mode runs a follow-up on a suffixed thread (`<session>:<mode>:<id>`),
+-        so match the conversation key as a prefix too. Closing the process ends its
+-        output, which ends the turn's stream on the agent thread.
++        The studio's stream calls this when the turn deadline passes, so the CLI
++        does not go on working (and changing the graph) after the user was told
++        the turn ended.
+         """
+ 
+-        key = f"{session_id}:{mode}"
++        thread_id = f"{session_id}:{mode}"
+         stopped = False
+-        for thread_id, ctx in list(self._turns.items()):
+-            if thread_id != key and not thread_id.startswith(key + ":"):
+-                continue
+-            for proc in list(ctx.procs):
+-                proc.close()
+-                stopped = True
++        for key, ctx in list(self._turns.items()):
++            if key == thread_id or key.startswith(thread_id + ":"):
++                stopped = ctx.stop(reason) or stopped
++        if stopped:
++            SmartLogger.log(
++                "WARNING",
++                "CLI agent turn stopped",
++                category="agent_backend",
++                params={"agent_id": self.agent_id, "thread_id": thread_id, "reason": reason},
++            )
+         return stopped
+ 
+-    def is_running(self, session_id: str, mode: str) -> bool:
+-        return f"{session_id}:{mode}" in self._running
+-
+     def forget_session(self, session_id: str) -> None:
+         """Drop this session's CLI conversation so the next turn starts fresh.
+ 
+diff --git a/backend/src/modules/agent_session/deadlines.py b/backend/src/modules/agent_session/deadlines.py
+new file mode 100644
+index 0000000..cb787a8
+--- /dev/null
++++ b/backend/src/modules/agent_session/deadlines.py
+@@ -0,0 +1,216 @@
++"""Deadlines for agent work: one tool call, and one whole turn.
++
++A Cypher over virtual nodes can run for as long as the source takes — a
++cartesian product of two fabric tables ran past ten minutes and only stopped
++when the backend was killed, with the agent turn waiting on it the whole time.
++The engine has (or will have) its own statement limit; these are the backend's,
++so a turn ends with an answer no matter what the engine does:
++
++* **tool deadline** (`AGENT_TOOL_TIMEOUT_SECONDS`, default 150 — a little longer
++  than the engine's statement limit, so the engine's own error normally arrives
++  first). Past it the tool *returns* a timeout result telling the agent to narrow
++  the query and try again; the turn goes on.
++* **turn deadline** (`AGENT_TURN_TIMEOUT_SECONDS`, default 900). Past it the
++  agent is stopped and the stream says so.
++
++`0` (or a negative number) switches a deadline off.
++
++No langchain here: the external-CLI backend imports this module.
++"""
++
++from __future__ import annotations
++
++import contextvars
++import functools
++import json
++import os
++import socket
++import threading
++from typing import Any, Callable
++
++from ...shared.logging import SmartLogger
++from .skill_registry import english_mode
++
++TOOL_TIMEOUT_ENV = "AGENT_TOOL_TIMEOUT_SECONDS"
++TURN_TIMEOUT_ENV = "AGENT_TURN_TIMEOUT_SECONDS"
++DEFAULT_TOOL_TIMEOUT_SECONDS = 150.0
++DEFAULT_TURN_TIMEOUT_SECONDS = 900.0
++
++
++def _seconds(env: str, default: float) -> float:
++    raw = os.environ.get(env, "").strip()
++    if not raw:
++        return default
++    try:
++        return float(raw)
++    except ValueError:
++        return default
++
++
++def tool_timeout_seconds() -> float:
++    """Seconds one Cypher tool call may take. `<= 0` means no deadline."""
++
++    return _seconds(TOOL_TIMEOUT_ENV, DEFAULT_TOOL_TIMEOUT_SECONDS)
++
++
++def turn_timeout_seconds() -> float:
++    """Seconds one agent turn may take. `<= 0` means no deadline."""
++
++    return _seconds(TURN_TIMEOUT_ENV, DEFAULT_TURN_TIMEOUT_SECONDS)
++
++
++def _whole(seconds: float) -> str:
++    return f"{seconds:g}"
++
++
++# ---------------------------------------------------------------------------
++# What the agent and the user read
++# ---------------------------------------------------------------------------
++
++def tool_timeout_result(tool: str, seconds: float) -> str:
++    """The tool result for a call that ran past its deadline.
++
++    An `error` key, like every other tool failure, so the run summary counts it
++    as one — plus `timeout` so a caller can tell it from a wrong query. The hint
++    is what the agent should do next; it is a result, not an exception, so the
++    turn carries on.
++    """
++
++    if english_mode():
++        error = f"Timed out: {tool} did not finish within {_whole(seconds)} seconds and was stopped."
++        hint = ("Narrow the query and try again: start from fewer nodes (filter on a key or a value), "
++                "add LIMIT, shorten variable-length paths, avoid unconnected MATCH patterns (a cartesian "
++                "product). Do not send the same query again.")
++    else:
++        error = f"시간 초과: {tool} 이(가) {_whole(seconds)}초 안에 끝나지 않아 멈췄습니다."
++        hint = ("범위를 좁혀 다시 시도하세요 — 시작 노드를 조건(키·값)으로 줄이고, LIMIT 을 걸고, 가변 길이 "
++                "경로를 짧게 하고, 서로 이어지지 않은 MATCH(카티전 곱)를 피하세요. 같은 질의를 그대로 다시 "
++                "보내지 마세요.")
++    return json.dumps(
++        {"error": error, "timeout": True, "timeout_seconds": seconds, "tool": tool, "hint": hint},
++        ensure_ascii=False,
++    )
++
++
++def turn_timeout_message(seconds: float) -> str:
++    """What the stream says when a whole turn ran past its deadline."""
++
++    minutes = seconds / 60
++    span = f"{minutes:g}분" if seconds >= 60 else f"{_whole(seconds)}초"
++    if english_mode():
++        span = f"{minutes:g} min" if seconds >= 60 else f"{_whole(seconds)} s"
++        return (f"This turn ran past its time limit ({span}) and was stopped. Work already done is kept. "
++                "Ask again with a narrower request.")
++    return (f"이 턴이 시간 제한({span})을 넘겨 멈췄습니다. 이미 한 작업은 남아 있습니다. "
++            "범위를 좁혀 다시 요청하세요.")
++
++
++# ---------------------------------------------------------------------------
++# Running a call against a deadline
++# ---------------------------------------------------------------------------
++
++#: Ways to stop the work of the call now running on this context's deadline.
++#: Set only inside `run_with_deadline`'s worker, so `on_deadline` is a no-op
++#: anywhere else (no deadline → nothing to stop).
++_cancellers: contextvars.ContextVar[list | None] = contextvars.ContextVar(
++    "agent_tool_deadline_cancellers", default=None,
++)
++
++
++def on_deadline(cancel: Callable[[], None]) -> None:
++    """Say how to stop the work in progress if its deadline passes.
++
++    The query helpers register "close this Bolt connection": the worker blocked
++    on it gets an error instead of waiting for a result nobody will read, and
++    the server sees the client go.
++    """
++
++    registered = _cancellers.get()
++    if registered is not None:
++        registered.append(cancel)
++
++
++def run_with_deadline(name: str, fn: Callable[..., Any], args: tuple = (),
++                      kwargs: dict | None = None, *, seconds: float | None = None) -> Any:
++    """`fn(*args, **kwargs)`, or `tool_timeout_result(name, …)` once `seconds` pass.
++
++    The call runs on a worker thread so the caller can stop waiting; the worker
++    carries the caller's context (the workspace session lives in a ContextVar).
++    Exceptions from `fn` reach the caller unchanged. The arguments travel as a
++    tuple and a dict so a tool's own `name` or `seconds` parameter cannot
++    collide with this function's.
++    """
++
++    kwargs = kwargs or {}
++    limit = tool_timeout_seconds() if seconds is None else seconds
++    if limit <= 0:
++        return fn(*args, **kwargs)
++
++    context = contextvars.copy_context()
++    cancels: list[Callable[[], None]] = []
++    context.run(_cancellers.set, cancels)
++    box: dict[str, Any] = {}
++    done = threading.Event()
++
++    def worker() -> None:
++        try:
++            box["value"] = context.run(fn, *args, **kwargs)
++        except BaseException as exc:  # noqa: BLE001 - handed back to the caller below
++            box["error"] = exc
++        finally:
++            done.set()
++
++    threading.Thread(target=worker, name=f"tool-deadline:{name}", daemon=True).start()
++    if not done.wait(limit):
++        for cancel in list(cancels):
++            try:
++                cancel()
++            except Exception:  # noqa: BLE001 - best effort; the result is already decided
++                pass
++        SmartLogger.log(
++            "WARNING",
++            "Agent tool call ran past its deadline",
++            category="agent_backend",
++            params={"tool": name, "timeout_seconds": limit, "cancelled": len(cancels)},
++        )
++        return tool_timeout_result(name, limit)
++    if "error" in box:
++        raise box["error"]
++    return box.get("value")
++
++
++def tool_deadline(fn: Callable[..., str]) -> Callable[..., str]:
++    """Decorator: the agent tool `fn` answers within the tool deadline.
++
++    `functools.wraps` keeps the name, docstring and signature — the agent's tool
++    schema (LangChain and FastMCP both read them) does not change.
++    """
++
++    @functools.wraps(fn)
++    def wrapper(*args: Any, **kwargs: Any) -> str:
++        return run_with_deadline(fn.__name__, fn, args, kwargs)
++
++    return wrapper
++
++
++def abort_bolt_session(session: Any) -> None:
++    """Close a neo4j driver session's connection from another thread, hard.
++
++    The session is not thread-safe, so it is not *closed* — its socket is shut
++    down, which makes the read the worker is blocked in fail at once and tells
++    the server the client is gone. Driver internals are reached with `getattr`
++    and every step may be missing: then this does nothing.
++    """
++
++    connection = getattr(session, "_connection", None)
++    if connection is None:
++        return
++    raw = getattr(getattr(connection, "socket", None), "_socket", None)
++    if raw is not None:
++        try:
++            raw.shutdown(socket.SHUT_RDWR)
++        except OSError:
++            pass
++    kill = getattr(connection, "kill", None)
++    if callable(kill):
++        kill()
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index f2cec48..2bf3e89 100644
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -27,6 +27,7 @@ from ...shared.kernel.mcp_client import (
+     run_sync,
+ )
+ from ...shared.kernel.settings import get_settings
++from .deadlines import run_with_deadline
+ from .skill_registry import in_reply_language
+ 
+ #: 답변 모드의 환경변수 접두사. `ANSWER_MCP_TRANSPORT` · `ANSWER_MCP_URL` ·
+@@ -149,10 +150,13 @@ def _call(tool: str, **arguments: Any) -> str:
+     연결 실패는 `{"error": ...}` 로 바꿔 준다. 도구가 예외를 던지면 LangChain 이 턴을
+     끊어 버리고, 사용자는 "왜" 를 못 본다 — 에이전트가 읽고 사용자에게 옮길 수 있는 값이
+     돼야 한다 (spec 012 US3).
++
++    도구 마감(`AGENT_TOOL_TIMEOUT_SECONDS`)을 넘기면 시간 초과 결과를 돌려준다 — 가상 노드
++    Cypher 가 끝나지 않아도 턴은 그 결과를 읽고 이어 간다.
+     """
+ 
+     try:
+-        return _dump(run_sync(get_client().call(tool, **arguments)))
++        return run_with_deadline(tool, _call_now, (tool, arguments))
+     except McpUnavailable as exc:
+         return json.dumps(
+             {
+@@ -166,6 +170,10 @@ def _call(tool: str, **arguments: Any) -> str:
+         return json.dumps({"error": f"{tool} 호출이 실패했습니다: {exc}"}, ensure_ascii=False)
+ 
+ 
++def _call_now(tool: str, arguments: dict) -> str:
++    return _dump(run_sync(get_client().call(tool, **arguments)))
++
++
+ # ---------------------------------------------------------------------------
+ # 도구. 이름은 MCP 서버의 도구 이름과 **같아야 한다** — SKILL.md 가 그 이름으로 쓰였다.
+ # ---------------------------------------------------------------------------
+diff --git a/backend/src/modules/agent_session/sandbox_tools.py b/backend/src/modules/agent_session/sandbox_tools.py
+index 13237b4..89fa668 100644
+--- a/backend/src/modules/agent_session/sandbox_tools.py
++++ b/backend/src/modules/agent_session/sandbox_tools.py
+@@ -52,12 +52,33 @@ def sandbox_ls(path: str = "/workspace/uploads") -> str:
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++def _file_text(file_data) -> str:
++    """The text of a sandbox read result.
++
++    The sandbox backends give `file_data` as a dict (`{"content": …}`, the
++    content a string or a list of lines) — returned as is, the tool answered a
++    dict where its signature promises text, and the MCP layer refused it. A
++    confined CLI agent has no other way to read an upload outside its own
++    workspace, so this is its only door.
++    """
++
++    if file_data is None:
++        return ""
++    if isinstance(file_data, dict):
++        file_data = file_data.get("content", "")
++    if isinstance(file_data, (list, tuple)):
++        return "\n".join(str(line) for line in file_data)
++    return str(file_data)
++
++
+ def sandbox_read(file_path: str, offset: int = 0, limit: int = 200) -> str:
+     """Read file contents from the sandbox."""
+ 
+     try:
+         result = _get_backend().read(file_path, offset=offset, limit=limit)
+-        content = result.file_data or ""
++        if getattr(result, "error", None):
++            return json.dumps({"error": str(result.error)}, ensure_ascii=False)
++        content = _file_text(result.file_data)
+         if len(content) > 3000:
+             content = content[:3000] + "\n... [truncated]"
+         return content
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index 356ce91..dbb4857 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -75,6 +75,7 @@ from ...shared.kernel.settings import get_session_db_path, get_settings
+ from ...shared.sandbox import get_sandbox_backend
+ from . import skill_registry as _skill_registry
+ from . import skill_sync
++from .deadlines import turn_timeout_message, turn_timeout_seconds
+ from .sandbox_tools import (
+     ensure_sandbox_ready,
+     execute,
+@@ -1451,6 +1452,18 @@ def is_agent_running(session_id: str, mode: AgentMode) -> bool:
+     return bool(probe(session_id, mode)) if probe is not None else False
+ 
+ 
++def stop_running_agent(session_id: str, mode: AgentMode, reason: str = "cancelled") -> bool:
++    """Stop the turn running on this session, where the backend can.
++
++    The external-CLI backend closes its process. The in-process graph has no way
++    to stop mid-turn — it runs to the end on its thread with nobody reading.
++    """
++
++    agent = _agents.get(mode)
++    cancel = getattr(agent, "cancel", None)
++    return bool(cancel(session_id, mode, reason)) if cancel is not None else False
++
++
+ def _has_existing_checkpoint(session_id: str, mode: AgentMode) -> bool:
+     """Check if a previous checkpoint exists for this session+mode thread."""
+     try:
+@@ -2430,8 +2443,38 @@ async def generate_sse(
+                 update_count=node_update_counts[node_name],
+             )
+ 
++    # The turn deadline (AGENT_TURN_TIMEOUT_SECONDS): past it the agent is stopped
++    # and the stream says so — a turn waiting on a query that never ends would
++    # otherwise hold the conversation for good.
++    turn_limit = turn_timeout_seconds()
++    turn_deadline = run_started_at + turn_limit if turn_limit > 0 else None
+     while True:
+-        item = await queue.get()
++        if turn_deadline is None:
++            item = await queue.get()
++        else:
++            try:
++                item = await asyncio.wait_for(
++                    queue.get(), timeout=max(0.0, turn_deadline - time.perf_counter())
++                )
++            except asyncio.TimeoutError:
++                run_failed = True
++                error_message = turn_timeout_message(turn_limit)
++                stopped = stop_running_agent(session_id, mode, "turn_timeout")
++                log_agent_event(
++                    "ERROR",
++                    "agent_turn_timeout",
++                    run_id=run_id,
++                    session_id=session_id,
++                    mode=mode,
++                    timeout_seconds=turn_limit,
++                    agent_stopped=stopped,
++                )
++                yield _format_sse("error_event", {
++                    "message": error_message,
++                    "code": "turn_timeout",
++                    "timeout_seconds": turn_limit,
++                })
++                break
+         if item is _SENTINEL:
+             break
+ 
+@@ -2577,7 +2620,10 @@ async def generate_sse(
+             elif kind == "error":
+                 run_failed = True
+                 error_message = payload.get("message", "")
+-                yield _format_sse("error_event", {"message": error_message})
++                event = {"message": error_message}
++                if payload.get("code"):
++                    event["code"] = payload["code"]
++                yield _format_sse("error_event", event)
+ 
+         elif event_mode == "updates":
+             stream_event_counts["updates"] += 1
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 7acb13f..92d70a9 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -11,6 +11,9 @@ from typing import Any
+ from neo4j import GraphDatabase, READ_ACCESS
+ 
+ from ...shared.kernel.settings import get_settings
++# The agent's Cypher tools answer within a deadline (AGENT_TOOL_TIMEOUT_SECONDS): past it they
++# return "timed out, narrow it" instead of holding the turn while a virtual-node query runs on.
++from ..agent_session.deadlines import abort_bolt_session, on_deadline, tool_deadline
+ 
+ _driver = None
+ _READONLY_CYPHER_FORBIDDEN = re.compile(
+@@ -56,6 +59,7 @@ def _run_query(query: str, params: dict | None = None) -> list[dict]:
+ 
+     driver = get_driver()
+     with driver.session(**session_kwargs()) as session:
++        on_deadline(lambda: abort_bolt_session(session))
+         result = session.run(query, params or {})
+         return [record.data() for record in result]
+ 
+@@ -78,6 +82,7 @@ def _run_readonly_query(query: str, params: dict | None = None) -> list[dict]:
+ 
+     driver = get_driver()
+     with driver.session(**session_kwargs(default_access_mode=READ_ACCESS)) as session:
++        on_deadline(lambda: abort_bolt_session(session))
+         result = session.run(query, params or {})
+         rows = []
+         has_node_obj = False
+@@ -205,6 +210,7 @@ def _is_readonly_cypher(query: str) -> bool:
+     return _READONLY_CYPHER_FORBIDDEN.search(sanitized) is None
+ 
+ 
++@tool_deadline
+ def neo4j_cypher(query: str, params: str = "{}") -> str:
+     """Execute an arbitrary Cypher query against Neo4j."""
+ 
+@@ -216,6 +222,7 @@ def neo4j_cypher(query: str, params: str = "{}") -> str:
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++@tool_deadline
+ def neo4j_cypher_readonly(query: str, params: str = "{}") -> str:
+     """Execute a read-only Cypher query against Neo4j."""
+ 
+@@ -999,6 +1006,7 @@ def _virtual_class_stats() -> list[dict]:
+         return []
+ 
+ 
++@tool_deadline
+ def graph_stats() -> str:
+     """Return graph-wide statistics: node counts by class, relationship counts by type."""
+ 
+@@ -2626,6 +2634,7 @@ def _agent_row_preview(rows: list[dict]) -> tuple[list[dict], bool]:
+     return rows[:cap], True
+ 
+ 
++@tool_deadline
+ def behavior_invoke(
+     class_name: str,
+     behavior_name: str,
+@@ -3510,6 +3519,7 @@ def causal_discover(
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
++@tool_deadline
+ def ontology_run_behavior(
+     class_name: str, behavior_name: str, params: str = "{}", schema_name: str = "", limit: int = 0,
+ ) -> str:

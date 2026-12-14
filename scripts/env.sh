@@ -15,6 +15,14 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 export HOST_ARCH="$(uname -m)"
 export HOST_OS="$(uname -s)"   # Darwin (the desktop app) or Linux (server mode)
 export NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
-# Sources: the developer checkouts when they exist, otherwise the committed snapshot (sources/).
-[ -d /Users/uengine/ontologic/ontology-studio ] || export ONTOLOGY_STUDIO_SRC="${ONTOLOGY_STUDIO_SRC:-$ROOT/sources/ontology-studio}"
+# cliagents in the Studio backend: a pinned commit, not whatever the Studio checkout's submodule holds —
+# uengine-oss/cliagents feat/steerable-turns (open_turn: steering for Claude Code and Codex) merged with
+# the process management (ManagedProcess) the Studio runners also import. patches/studio-backend/0027
+# needs it. CLIAGENTS_SRC: any clone of that repository that has the commit.
+export CLIAGENTS_SRC="${CLIAGENTS_SRC:-/Users/uengine/worktrees/cliagents-steer}"
+export CLIAGENTS_REV="${CLIAGENTS_REV:-9adb52b26c83d9bd4c1bd2ee8da52125aa6b5be9}"
+# Sources: Studio always from the committed snapshot (sources/) — patches/studio-* are made against it, and the
+# build applies them exactly (a developer checkout differs: sources/SOURCES.md). ONTOLOGY_STUDIO_SRC=<checkout>
+# to try one. Kinetic-action: the developer checkout when it exists, otherwise the snapshot.
+export ONTOLOGY_STUDIO_SRC="${ONTOLOGY_STUDIO_SRC:-$ROOT/sources/ontology-studio}"
 [ -d /Users/uengine/ontologic/kinetic-action ] || export KINETIC_ACTION_SRC="${KINETIC_ACTION_SRC:-$ROOT/sources/kinetic-action}"

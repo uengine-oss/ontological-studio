@@ -11,6 +11,7 @@ publish · action_dry_run)를 쓴다 — 사람이 화면에서 만든 것과 �
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -189,6 +190,9 @@ EN = {
     "공급망 운영 담당자가 늦어진 입고·품질 문제를 묻고, 긴급 처리·발주 보류·고객 안내를 시스템에 요청한다":
         "A supply chain operator asks about late shipments and quality issues, and asks the systems to expedite "
         "shipments, hold purchase orders and notify customers",
+    "지연 일수가 기준을 넘는 입고 선적과 그 발주 · 협력사":
+        "Inbound shipments delayed beyond a threshold, with their purchase order and supplier",
+    "지연 일수 기준": "Delay threshold in days",
 }
 
 
@@ -225,6 +229,51 @@ def read_fabric() -> dict[str, list[dict]]:
             names = [p for p, _, _ in props]
             rows = s.run(f"MATCH (n:{label}) RETURN " + ", ".join(f"n.{p} AS {p}" for p in names)).data()
             out[cls] = [{k: plain(v) for k, v in r.items()} for r in rows]
+    return out
+
+
+# The words people use for each class besides its own name (Studio patch 0006's glossary): the answerability
+# check matches them, so "공급사별 발주 금액" finds Supplier.
+SYNONYMS = {
+    "Supplier": ["공급사", "공급업체", "벤더", "업체", "vendor"],
+    "Item": ["부품", "자재", "품번", "SKU", "part"],
+    "PurchaseOrder": ["구매 주문", "발주서", "PO", "purchase order"],
+    "Shipment": ["입고", "배송", "inbound shipment"],
+    "Customer": ["거래처", "고객사", "바이어", "buyer"],
+    "SalesOrder": ["수주", "판매 주문", "고객 주문", "sales order"],
+    "Claim": ["컴플레인", "불만", "품질 이슈", "complaint"],
+}
+# A verified metric for the first golden question, as a read-only Cypher behavior (patch 0006).
+LATE_SHIPMENTS = {
+    "class_name": "Shipment", "behavior_name": "late_inbound_shipments",
+    "description": "지연 일수가 기준을 넘는 입고 선적과 그 발주 · 협력사",
+    "cypher_template": ("MATCH (sh:Shipment)-[:SHIPS]->(po:PurchaseOrder)-[:ORDERED_FROM]->(s:Supplier) "
+                        "WHERE sh.delay_days > $min_days "
+                        "RETURN sh.shipment_no AS shipment, sh.delay_days AS delay_days, po.po_id AS po, s.name AS supplier "
+                        "ORDER BY sh.delay_days DESC"),
+    "parameters": [{"name": "min_days", "type": "integer", "default": 3, "description": "지연 일수 기준"}],
+}
+
+
+def seed_glossary(sid: str) -> dict:
+    """Synonyms, the verified Cypher behavior and its certification — only where Studio has them (0006)."""
+    out = {}
+    if hasattr(ss, "set_glossary_synonyms"):
+        for cls, words in SYNONYMS.items():
+            ss.set_glossary_synonyms(sid, "class", ss.glossary_key("class", cls), words)
+        out["synonyms"] = len(SYNONYMS)
+    if "cypher_template" in inspect.signature(tools.behavior_create).parameters:
+        b = LATE_SHIPMENTS
+        r = json.loads(tools.behavior_create(
+            b["class_name"], b["behavior_name"], description=_l(b["description"]), cypher_template=b["cypher_template"],
+            parameters=json.dumps(_l(b["parameters"]), ensure_ascii=False), golden_question=GOLDEN_QUESTIONS[0], schema_name=SCHEMA))
+        out["behavior"] = r.get("error") or "ok"
+        if not r.get("error") and hasattr(ss, "set_glossary_certification"):
+            ss.set_glossary_certification(sid, "behavior", ss.glossary_key("behavior", b["class_name"], b["behavior_name"]),
+                                          True, "sample seed")
+            for cls in CLASSES:
+                ss.set_glossary_certification(sid, "class", ss.glossary_key("class", cls), True, "sample seed")
+            out["certified"] = len(CLASSES) + 1
     return out
 
 
@@ -272,6 +321,7 @@ def main() -> None:
             policy=a["policy"], writeback_property=a["writeback_property"], golden_command=a["golden_command"],
             system=a["steps"][0]["system"], operation_id=a["steps"][0]["operation_id"], arg_mapping=a["steps"][0]["arg_mapping"],
         )
+    glossary = seed_glossary(sid)
     pub = publish.publish(sid)
 
     checks = {}
@@ -283,7 +333,8 @@ def main() -> None:
                                     "error": r.get("error")}
     print(json.dumps({"schema_id": sid, "nodes": ingest.get("nodes_created"), "relationships": ingest.get("relationships_created"),
                       "ingest_errors": (ingest.get("errors") or [])[:3], "quarantined": ingest.get("quarantined"),
-                      "publish": pub.get("status"), "kinetic_refresh": pub.get("kinetic_refresh"), "dry_run": checks},
+                      "publish": pub.get("status"), "kinetic_refresh": pub.get("kinetic_refresh"), "dry_run": checks,
+                      "glossary": glossary},
                      ensure_ascii=False, default=str))
     if not all(c["verified"] for c in checks.values()):
         sys.exit(2)

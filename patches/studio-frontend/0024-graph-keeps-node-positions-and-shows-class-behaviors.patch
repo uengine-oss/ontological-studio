@@ -1,0 +1,1208 @@
+# 0.1.5: feat/golden-augment's studio-frontend 0010, rebased onto the 0.1.4 series.
+diff --git a/src/features/kinetic/ClassActionsPanel.vue b/src/features/kinetic/ClassActionsPanel.vue
+index 3667119..2a582fc 100644
+--- a/src/features/kinetic/ClassActionsPanel.vue
++++ b/src/features/kinetic/ClassActionsPanel.vue
+@@ -250,6 +250,8 @@ const EMPTY_PARAMS = '{\n  "type": "object",\n  "properties": {}\n}'
+ const props = defineProps({
+   className: { type: String, required: true },
+   apiBase: { type: String, default: undefined },
++  // 가리켜 열렸을 때 바로 편집 칸에 올릴 액션 이름
++  initialAction: { type: String, default: '' },
+ })
+ 
+ const api = useKineticApi(props.apiBase)
+@@ -660,6 +662,8 @@ watch(() => props.className, () => { resetForm(); loadActions() })
+ onMounted(async () => {
+   api.health().then((h) => { health.value = h }).catch(() => {})
+   await Promise.all([loadActions(), loadSystems()])
++  const target = props.initialAction && actions.value.find((a) => a.name === props.initialAction)
++  if (target) await selectAction(target)
+ })
+ </script>
+ 
+diff --git a/src/features/ontology/DataSourceBindingPanel.vue b/src/features/ontology/DataSourceBindingPanel.vue
+index d52d026..d9e4d5f 100644
+--- a/src/features/ontology/DataSourceBindingPanel.vue
++++ b/src/features/ontology/DataSourceBindingPanel.vue
+@@ -187,7 +187,12 @@
+     <!-- ------------------------------------------------------------------ -->
+     <!-- Actions tab (spec 014)                                              -->
+     <!-- ------------------------------------------------------------------ -->
+-    <ClassActionsPanel v-else-if="tab === 'actions'" :class-name="className" :api-base="apiBase" />
++    <ClassActionsPanel
++      v-else-if="tab === 'actions'"
++      :class-name="className"
++      :api-base="apiBase"
++      :initial-action="initialTab === 'actions' ? initialItem : ''"
++    />
+ 
+     <!-- ------------------------------------------------------------------ -->
+     <!-- Behavior tab                                                        -->
+@@ -320,8 +325,9 @@ const props = defineProps({
+   datasources: { type: Array, default: () => [] },
+   api: { type: Object, required: true },
+   apiBase: { type: String, default: undefined },
+-  // 그래프의 「액션 편집」 은 'actions' 로 연다.
++  // 다른 화면(그래프의 클래스 편집)이 행위·액션 하나를 가리켜 열 때: 'binding' | 'behavior' | 'actions'
+   initialTab: { type: String, default: 'binding' },
++  initialItem: { type: String, default: '' },
+ })
+ 
+ defineEmits(['close'])
+@@ -332,7 +338,9 @@ defineEmits(['close'])
+ const panelEl = ref(null)
+ onMounted(() => nextTick(() => panelEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })))
+ 
+-const tab = ref(props.initialTab)
++const tab = ref(['binding', 'behavior', 'actions'].includes(props.initialTab) ? props.initialTab : 'binding')
++// the same element under the name the item scrolling uses
++const rootEl = panelEl
+ const busy = ref(false)
+ const message = ref('')
+ const messageIsError = ref(false)
+@@ -634,4 +642,11 @@ async function onDeleteBehavior() {
+ }
+ 
+ watch(() => props.className, loadBinding, { immediate: true })
++
++// 가리켜 열렸으면 보이게 하고, 그 행위를 편집 칸에 올린다.
++onMounted(async () => {
++  if (props.initialTab === 'binding') return
++  rootEl.value?.scrollIntoView({ block: 'start', behavior: 'smooth' })
++  if (props.initialTab === 'behavior' && props.initialItem) await selectBehavior({ name: props.initialItem })
++})
+ </script>
+diff --git a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
+index aa1e079..471ecff 100644
+--- a/src/features/ontology/OntologyGraphPanel.vue
++++ b/src/features/ontology/OntologyGraphPanel.vue
+@@ -11,9 +11,10 @@
+         >{{ vm.label }}</button>
+       </div>
+       <div class="graph-actions">
+-        <select v-model="layoutName" class="layout-select" @change="applyLayout">
++        <select v-model="layoutName" class="layout-select" title="배치 방식 — 고르면 지금 방식으로 다시 놓습니다" @change="applyLayout">
+           <option v-for="lo in layoutOptions" :key="lo.key" :value="lo.key">{{ lo.label }}</option>
+         </select>
++        <button class="btn-icon-sm" data-testid="graph-relayout" title="다시 배치 — 끌어 놓은 자리를 버리고 지금 방식으로 새로 놓습니다" @click="applyLayout">⟲</button>
+         <button class="btn-icon-sm" title="Fit to screen" @click="fitGraph">⊞</button>
+         <button class="btn-icon-sm" title="새로고침" @click="$emit('refresh')">↻</button>
+       </div>
+@@ -202,6 +203,52 @@
+             <button class="btn-icon-sm" @click="nodeClassForm.properties.splice(pi, 1)">✕</button>
+           </div>
+           <button class="node-edit-add-btn" @click="nodeClassForm.properties.push({ name: '', type: 'string' })">+ 속성 추가</button>
++
++          <!-- 행위: 클래스 저장과 따로 저장된다(행위마다 바로). Cypher 는 여기서, SQL·액션은 정보 탭의 편집기에서 고친다. -->
++          <label class="node-edit-label">행위</label>
++          <div class="behavior-list" data-testid="class-behaviors-edit">
++            <div v-for="it in classBehaviorItems" :key="it.kind + ':' + it.name" class="behavior-edit-row" :data-behavior="it.name">
++              <span class="behavior-kind" :class="'kind-' + it.kind">{{ it.kindLabel }}</span>
++              <span class="behavior-name" :title="it.description">{{ it.name }}</span>
++              <button class="btn-icon-sm" :title="it.kind === 'cypher' ? '여기서 편집' : '편집기에서 열기'" @click="editBehaviorItem(it)">✎</button>
++              <button class="btn-icon-sm" title="삭제" @click="deleteBehaviorItem(it)">✕</button>
++            </div>
++            <div v-if="!classBehaviorItems.length" class="behavior-empty">등록된 행위가 없습니다</div>
++          </div>
++          <div v-if="cypherForm.open" class="behavior-editor" data-testid="cypher-behavior-editor">
++            <div class="behavior-editor-title">{{ cypherForm.existing ? 'Cypher 행위 편집' : '새 Cypher 행위' }}</div>
++            <label class="node-edit-label">이름</label>
++            <input v-model="cypherForm.name" class="node-edit-input" placeholder="late_shipments (소문자·숫자·밑줄)" :disabled="cypherForm.existing" />
++            <label class="node-edit-label">설명</label>
++            <input v-model="cypherForm.description" class="node-edit-input" placeholder="에이전트에게 보이는 설명" />
++            <label class="node-edit-label">골든 퀘스천</label>
++            <input v-model="cypherForm.golden_question" class="node-edit-input" placeholder="이 행위가 답하는 질문" />
++            <label class="node-edit-label">매개변수</label>
++            <div v-for="(p, pi) in cypherForm.parameters" :key="pi" class="node-edit-prop-row">
++              <input v-model="p.name" class="node-edit-input prop-input" placeholder="이름" />
++              <select v-model="p.type" class="node-edit-select">
++                <option v-for="t in behaviorParamTypes(p.type)" :key="t" :value="t">{{ t }}</option>
++              </select>
++              <input v-model="p.default" class="node-edit-input prop-input" placeholder="기본값" />
++              <button class="btn-icon-sm" @click="cypherForm.parameters.splice(pi, 1)">✕</button>
++            </div>
++            <button class="node-edit-add-btn" @click="cypherForm.parameters.push({ name: '', type: 'string', default: '' })">+ 매개변수</button>
++            <label class="node-edit-label">Cypher — 읽기 전용, 매개변수는 $이름</label>
++            <textarea v-model="cypherForm.cypher_template" class="node-edit-input node-edit-textarea behavior-cypher" rows="6" spellcheck="false" />
++            <div v-if="cypherForm.certified" class="behavior-hint">인증된 행위입니다 — Cypher·매개변수를 바꾸면 인증이 풀립니다.</div>
++            <div v-if="cypherForm.message" class="behavior-msg" :class="{ error: cypherForm.error }">{{ cypherForm.message }}</div>
++            <div class="node-edit-actions">
++              <button class="btn-save-node" :disabled="cypherForm.busy" data-testid="cypher-behavior-save" @click="saveCypherBehavior">{{ cypherForm.busy ? '시험 실행 중…' : '행위 저장' }}</button>
++              <button class="btn-cancel-node" @click="cypherForm.open = false">닫기</button>
++            </div>
++          </div>
++          <div class="behavior-add-row">
++            <button class="node-edit-add-btn" data-testid="cypher-behavior-new" @click="newCypherBehavior">+ Cypher 행위</button>
++            <button v-if="selectedClassIsBound" class="node-edit-add-btn" @click="openClassEditor('behavior', '')">+ SQL 행위</button>
++            <button class="node-edit-add-btn" @click="openClassEditor('actions', '')">+ 액션</button>
++          </div>
++          <div v-if="behaviorNotice.text" class="behavior-msg" :class="{ error: behaviorNotice.error }">{{ behaviorNotice.text }}</div>
++
+           <div class="node-edit-actions">
+             <button class="btn-save-node" @click="submitEditNodeClass">저장</button>
+             <button class="btn-cancel-node" @click="editingNodeClass = false">취소</button>
+@@ -215,34 +262,45 @@
+         <div class="node-detail-badges">
+           <span v-for="l in selectedNode.labels" :key="l" class="node-badge">{{ l }}</span>
+         </div>
+-        <!-- 클래스에 붙은 액션 (spec 014). 정의·편집은 「정보」 탭의 편집 창 「액션」 탭에서 한다. -->
+-        <div v-if="isOntologyClass" class="node-class-actions" data-testid="graph-class-actions">
+-          <div class="node-class-actions-head">
+-            <span class="node-prop-key">액션</span>
+-            <button class="btn-edit-actions" data-testid="graph-edit-actions"
+-                    @click="emit('open-actions', selectedNode.label)">액션 편집</button>
+-          </div>
+-          <div v-if="classActionsState === 'loading'" class="node-class-actions-note">불러오는 중…</div>
+-          <div v-else-if="classActionsState === 'error'" class="node-class-actions-note">액션 목록을 불러오지 못했습니다.</div>
+-          <div v-else-if="!classActions.length" class="node-class-actions-note">정의된 액션이 없습니다.</div>
+-          <!-- 설명은 길다(정책·취소 동작까지 담는다) — 이름만 보이고, 누르면 펼친다. -->
+-          <ul v-else class="node-class-actions-list">
+-            <li v-for="a in classActions" :key="a.name" class="node-action"
+-                :class="{ open: openActions.has(a.name) }" @click="toggleActionDesc(a.name)">
+-              <div class="node-action-name">
+-                <span class="node-action-caret">{{ openActions.has(a.name) ? '▾' : '▸' }}</span>
+-                {{ a.name }} <span class="node-action-ver">v{{ a.version }}</span>
+-              </div>
+-              <div v-if="openActions.has(a.name)" class="node-action-desc">{{ a.description || '설명이 없습니다.' }}</div>
+-            </li>
+-          </ul>
+-        </div>
+         <div class="node-detail-props">
+           <div v-for="(val, key) in displayProps" :key="key" class="node-prop-row">
+             <span class="node-prop-key">{{ key }}</span>
+             <span class="node-prop-val">{{ truncate(formatPropValue(val), 120) }}</span>
+           </div>
+         </div>
++        <template v-if="isOntologyClass">
++          <div class="node-section">
++            <div class="node-section-title">속성 <span class="node-section-count">{{ classPropertyList.length }}</span></div>
++            <div v-for="p in classPropertyList" :key="p.name" class="node-prop-row">
++              <span class="node-prop-key">{{ p.name }}</span>
++              <span class="node-prop-val">{{ p.type || 'string' }}</span>
++            </div>
++            <div v-if="!classPropertyList.length" class="behavior-empty">속성이 없습니다</div>
++          </div>
++          <div class="node-section" data-testid="class-behaviors">
++            <div class="node-section-title">
++              행위 <span class="node-section-count">{{ classBehaviorItems.length }}</span>
++              <button class="btn-edit-actions" data-testid="graph-edit-actions"
++                      @click="emit('open-actions', selectedNode.label)">액션 편집</button>
++              <span v-if="classActions.loading" class="node-section-note">액션 불러오는 중…</span>
++            </div>
++            <div v-for="it in classBehaviorItems" :key="it.kind + ':' + it.name" class="behavior-item" :data-behavior="it.name">
++              <div class="behavior-item-head">
++                <span class="behavior-kind" :class="'kind-' + it.kind">{{ it.kindLabel }}</span>
++                <span class="behavior-name">{{ it.name }}</span>
++                <span v-if="it.certified" class="behavior-flag certified" title="인증된 지표">인증</span>
++                <span v-else-if="it.verified" class="behavior-flag" title="저장 전 시험 실행을 통과했습니다">검증</span>
++              </div>
++              <div v-if="it.description" class="behavior-desc">{{ truncate(it.description, 160) }}</div>
++              <div v-if="it.params.length" class="behavior-meta">매개변수 {{ it.params.join(', ') }}</div>
++              <div v-if="it.extra.length" class="behavior-meta">
++                <template v-for="(part, pi) in it.extra" :key="pi"><span v-if="pi"> · </span><span>{{ part }}</span></template>
++              </div>
++              <div v-if="it.question" class="behavior-meta behavior-question">“{{ it.question }}”</div>
++            </div>
++            <div v-if="!classBehaviorItems.length && !classActions.loading" class="behavior-empty">등록된 행위가 없습니다 — ✎ 편집에서 추가할 수 있습니다</div>
++          </div>
++        </template>
+         <div v-if="!selectedNode.labels?.includes('_Virtual')" class="node-detail-actions">
+           <button
+             class="btn-traverse"
+@@ -262,7 +320,6 @@
+ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+ import cytoscape from 'cytoscape'
+ import { useTheme } from '../../shared/hooks/useTheme.js'
+-import { useKineticApi } from '../kinetic/useKineticApi.js'
+ 
+ const { theme } = useTheme()
+ 
+@@ -291,7 +348,7 @@ const props = defineProps({
+   traversedNodeIds: { type: Array, default: () => [] },
+ })
+ 
+-const emit = defineEmits(['refresh', 'filter', 'schema-filter', 'save-class', 'delete-class', 'save-relationship', 'delete-schema-entities', 'delete-schema', 'open-actions'])
++const emit = defineEmits(['refresh', 'filter', 'schema-filter', 'save-class', 'delete-class', 'save-relationship', 'delete-schema-entities', 'delete-schema', 'open-actions', 'open-class-editor', 'schema-changed'])
+ 
+ const viewModes = [
+   { key: 'schema', label: '스키마' },
+@@ -346,8 +403,11 @@ function getClassColor(className, classes) {
+ const displayProps = computed(() => {
+   if (!selectedNode.value?.properties) return {}
+   const skip = new Set(['name', 'embedding'])
++  // A class lists its properties and behaviors in sections of their own below.
++  const classNode = isOntologyClass.value
+   const result = {}
+   for (const [k, v] of Object.entries(selectedNode.value.properties)) {
++    if (classNode && (k === '속성' || k === '동작' || k.startsWith('[속성] '))) continue
+     if (!skip.has(k) && v !== null && v !== undefined && v !== '') {
+       result[k] = v
+     }
+@@ -365,33 +425,6 @@ const isOntologyClass = computed(() => {
+          selectedNode.value?.labels?.includes('_OntologyClass')
+ })
+ 
+-// ── 선택한 클래스의 액션 목록 ──
+-// 클래스를 고를 때마다 정의 저장소에서 다시 받는다 — 편집 창에서 고친 것이 바로 보이게.
+-const kineticApi = useKineticApi(props.apiBase)
+-const classActions = ref([])
+-const classActionsState = ref('')
+-const openActions = ref(new Set())
+-function toggleActionDesc(name) {
+-  const next = new Set(openActions.value)
+-  if (next.has(name)) next.delete(name)
+-  else next.add(name)
+-  openActions.value = next
+-}
+-watch(() => (isOntologyClass.value ? selectedNode.value?.label : ''), async (className) => {
+-  classActions.value = []
+-  openActions.value = new Set()
+-  classActionsState.value = className ? 'loading' : ''
+-  if (!className) return
+-  try {
+-    const data = await kineticApi.listActions(className)
+-    if (selectedNode.value?.label !== className) return // 그새 다른 노드를 골랐다
+-    classActions.value = data.actions || []
+-    classActionsState.value = ''
+-  } catch {
+-    if (selectedNode.value?.label === className) classActionsState.value = 'error'
+-  }
+-})
+-
+ const isEntity = computed(() => {
+   // rows of a virtual class are read from the source, not stored: nothing to edit
+   if (selectedNode.value?.labels?.includes('_Virtual')) return false
+@@ -399,6 +432,249 @@ const isEntity = computed(() => {
+          (selectedNode.value?.labels && !isOntologyClass.value && selectedNode.value.labels.some(l => l !== 'Relationship'))
+ })
+ 
++// ── Behaviors of the selected class ──
++// 클래스의 행위: 스키마가 싣고 오는 behavior(SQL·Cypher)와 따로 저장된 키네틱 액션.
++// 보기에서도 편집에서도 속성 아래에 보인다.
++const selectedClassName = computed(() =>
++  isOntologyClass.value ? (selectedNode.value?.properties?.name || selectedNode.value?.label || '') : ''
++)
++const selectedClassDef = computed(() =>
++  (props.schema.classes || []).find((c) => c.name === selectedClassName.value) || null
++)
++const classPropertyList = computed(() => selectedClassDef.value?.properties || selectedNode.value?.schemaProperties || [])
++const selectedClassIsBound = computed(() => selectedClassDef.value?.binding_kind === 'virtual')
++const classActions = reactive({ className: '', list: [], loading: false })
++const behaviorNotice = reactive({ text: '', error: false })
++
++function schemaNameOf(className) {
++  for (const s of props.schemas) {
++    if ((s.classes || []).some((c) => c.class_name === className)) return s.name
++  }
++  return ''
++}
++
++const enc = encodeURIComponent
++
++async function loadClassActions(className) {
++  if (!className) { classActions.className = ''; classActions.list = []; return }
++  if (classActions.className !== className) classActions.list = []
++  classActions.className = className
++  classActions.loading = true
++  try {
++    const res = await fetch(`${props.apiBase}/api/schema/classes/${enc(className)}/actions`)
++    const out = await res.json()
++    if (classActions.className === className) classActions.list = out.actions || []
++  } catch {
++    if (classActions.className === className) classActions.list = []
++  } finally {
++    if (classActions.className === className) classActions.loading = false
++  }
++}
++
++watch(selectedClassName, (name) => {
++  behaviorNotice.text = ''
++  cypherForm.open = false
++  loadClassActions(name)
++})
++
++function paramLabel(p) {
++  const d = p.default === undefined || p.default === null || p.default === '' ? '' : ` = ${p.default}`
++  return `${p.name}: ${p.type || 'string'}${d}`
++}
++
++const classBehaviorItems = computed(() => {
++  const items = []
++  for (const b of selectedClassDef.value?.behaviors || []) {
++    const kind = (b.behavior_type || 'sql') === 'cypher' ? 'cypher' : 'sql'
++    items.push({
++      kind,
++      kindLabel: kind === 'cypher' ? 'Cypher' : 'SQL',
++      name: b.name,
++      description: b.description || '',
++      params: (b.parameters || []).map(paramLabel),
++      question: b.golden_question || '',
++      certified: Boolean(b.certified),
++      verified: Boolean(b.verified_at),
++      extra: [],
++    })
++  }
++  if (classActions.className === selectedClassName.value) {
++    for (const a of classActions.list) {
++      const schemaProps = a.parameters?.properties || {}
++      const steps = a.steps || []
++      items.push({
++        kind: 'action',
++        kindLabel: '액션',
++        name: a.name,
++        description: a.description || '',
++        params: Object.entries(schemaProps).map(([k, v]) => `${k}: ${v?.type || 'string'}`),
++        question: a.golden_command || '',
++        certified: false,
++        verified: Boolean(a.verified_at),
++        extra: [
++          a.effect === 'read' ? '읽기' : '쓰기',
++          ...(steps.length
++            ? [`단계 ${steps.length}`, steps.map((st) => st.system).filter(Boolean).join(' → ')]
++            : [a.system, a.operation_id]),
++        ].filter(Boolean),
++      })
++    }
++  }
++  return items
++})
++
++function notice(text, error = false) {
++  behaviorNotice.text = text
++  behaviorNotice.error = error
++}
++
++/** SQL 행위와 액션은 정보 탭의 클래스 편집기(바인딩 패널)에서 고친다. */
++function openClassEditor(tab, item) {
++  emit('open-class-editor', { className: selectedClassName.value, tab, item })
++}
++
++function editBehaviorItem(it) {
++  if (it.kind === 'cypher') return openCypherEditor(it.name)
++  openClassEditor(it.kind === 'action' ? 'actions' : 'behavior', it.name)
++}
++
++async function deleteBehaviorItem(it) {
++  const what = it.kind === 'action' ? '액션' : '행위'
++  if (!confirm(`${what} '${it.name}' 을(를) 지울까요? 다음 발행에서 그래프에서도 사라집니다.`)) return
++  const cls = selectedClassName.value
++  const schemaName = schemaNameOf(cls)
++  const path = it.kind === 'action' ? 'actions' : 'behaviors'
++  const q = schemaName ? `?schema_name=${enc(schemaName)}` : ''
++  try {
++    const res = await fetch(`${props.apiBase}/api/schema/classes/${enc(cls)}/${path}/${enc(it.name)}${q}`, { method: 'DELETE' })
++    const out = await res.json().catch(() => ({}))
++    if (!res.ok || out.error) throw new Error(out.error || `HTTP ${res.status}`)
++    if (cypherForm.open && cypherForm.name === it.name) cypherForm.open = false
++    notice(`${what} '${it.name}' 을(를) 지웠습니다.`)
++    if (it.kind === 'action') loadClassActions(cls)
++    emit('schema-changed')
++  } catch (err) {
++    notice(`지우지 못했습니다 — ${err.message}`, true)
++  }
++}
++
++// ── Cypher 행위 편집 (바인딩이 없어도 붙는 행위라 바인딩 편집기에는 자리가 없다) ──
++const BEHAVIOR_PARAM_TYPES = ['string', 'integer', 'float', 'boolean', 'date', 'datetime', 'string_list', 'integer_list']
++const cypherForm = reactive({
++  open: false, existing: false, name: '', description: '', golden_question: '',
++  cypher_template: '', parameters: [], certified: false, busy: false, message: '', error: false,
++})
++// 불러온 정의의 템플릿·매개변수 — 이것이 바뀌어야 인증이 풀린다(설명만 고치면 그대로).
++let cypherLoaded = ''
++const sortedKeys = (_, x) => (x && typeof x === 'object' && !Array.isArray(x)
++  ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
++  : x)
++const definitionOf = (template, parameters) => JSON.stringify([(template || '').trim(), parameters || []], sortedKeys)
++
++function behaviorParamTypes(current) {
++  return current && !BEHAVIOR_PARAM_TYPES.includes(current) ? [current, ...BEHAVIOR_PARAM_TYPES] : BEHAVIOR_PARAM_TYPES
++}
++
++function newCypherBehavior() {
++  const cls = selectedClassName.value
++  Object.assign(cypherForm, {
++    open: true, existing: false, name: '', description: '', golden_question: '',
++    cypher_template: `MATCH (n:${cls})\nRETURN n.name AS name`, parameters: [],
++    certified: false, busy: false, message: '', error: false,
++  })
++  cypherLoaded = ''
++}
++
++async function openCypherEditor(name) {
++  const cls = selectedClassName.value
++  const schemaName = schemaNameOf(cls)
++  Object.assign(cypherForm, {
++    open: true, existing: true, name, description: '', golden_question: '', cypher_template: '',
++    parameters: [], certified: false, busy: true, message: '불러오는 중…', error: false,
++  })
++  try {
++    const q = schemaName ? `?schema_name=${enc(schemaName)}` : ''
++    const res = await fetch(`${props.apiBase}/api/schema/classes/${enc(cls)}/behaviors/${enc(name)}${q}`)
++    const out = await res.json()
++    if (out.error || !out.behavior) throw new Error(out.error || `HTTP ${res.status}`)
++    const b = out.behavior
++    Object.assign(cypherForm, {
++      description: b.description || '',
++      golden_question: b.golden_question || '',
++      cypher_template: b.cypher_template || '',
++      parameters: (b.parameters || []).map((p) => ({ ...p, default: p.default ?? '' })),
++      certified: Boolean(b.certified),
++      message: '',
++    })
++    cypherLoaded = definitionOf(b.cypher_template, b.parameters)
++  } catch (err) {
++    Object.assign(cypherForm, { message: `불러오지 못했습니다 — ${err.message}`, error: true })
++  } finally {
++    cypherForm.busy = false
++  }
++}
++
++function typedDefault(type, value) {
++  if (typeof value !== 'string') return value
++  const v = value.trim()
++  if (type === 'integer' && /^-?\d+$/.test(v)) return Number(v)
++  if (type === 'float' && v !== '' && !Number.isNaN(Number(v))) return Number(v)
++  if (type === 'boolean' && (v === 'true' || v === 'false')) return v === 'true'
++  return v
++}
++
++async function saveCypherBehavior() {
++  const cls = selectedClassName.value
++  const name = cypherForm.name.trim()
++  if (!name || !cypherForm.cypher_template.trim()) {
++    Object.assign(cypherForm, { message: '이름과 Cypher 를 채우세요.', error: true })
++    return
++  }
++  const parameters = cypherForm.parameters
++    .filter((p) => (p.name || '').trim())
++    .map(({ default: d, ...rest }) => {
++      const out = { ...rest, name: rest.name.trim() }
++      const value = typedDefault(rest.type, d)
++      if (value !== '' && value !== undefined && value !== null) out.default = value
++      return out
++    })
++  Object.assign(cypherForm, { busy: true, message: '', error: false })
++  try {
++    const res = await fetch(`${props.apiBase}/api/schema/classes/${enc(cls)}/behaviors/${enc(name)}`, {
++      method: 'PUT',
++      headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({
++        cypher_template: cypherForm.cypher_template,
++        description: cypherForm.description,
++        golden_question: cypherForm.golden_question,
++        parameters,
++        schema_name: schemaNameOf(cls),
++      }),
++    })
++    const out = await res.json()
++    if (out.error) {
++      Object.assign(cypherForm, { message: out.detail ? `${out.error} — ${out.detail}` : out.error, error: true })
++      return
++    }
++    const ran = out.smoke_test === 'passed'
++      ? '시험 실행을 통과했습니다'
++      : '기본값 없는 매개변수가 있어 시험 실행은 건너뛰었습니다'
++    const saved = definitionOf(cypherForm.cypher_template, parameters)
++    const revoked = cypherForm.certified && saved !== cypherLoaded
++    cypherLoaded = saved
++    Object.assign(cypherForm, {
++      existing: true, certified: cypherForm.certified && !revoked,
++      message: `저장했습니다 — ${ran}.${revoked ? ' 정의가 바뀌어 인증이 풀렸습니다.' : ''} 다음 발행부터 질의에 쓰입니다.`,
++      error: false,
++    })
++    emit('schema-changed')
++  } catch (err) {
++    Object.assign(cypherForm, { message: `저장하지 못했습니다 — ${err.message}`, error: true })
++  } finally {
++    cypherForm.busy = false
++  }
++}
++
+ // ── Entity editing ──
+ const editingEntity = ref(false)
+ const entityForm = reactive({})
+@@ -470,13 +746,9 @@ function submitEditNodeClass() {
+   const validProps = nodeClassForm.properties.filter(p => p.name.trim())
+   // Find which schema this class belongs to
+   const originalName = selectedNode.value?.properties?.name || selectedNode.value?.label || ''
+-  let schemaName = ''
+-  for (const s of props.schemas) {
+-    if ((s.classes || []).some(c => c.class_name === originalName)) {
+-      schemaName = s.name
+-      break
+-    }
+-  }
++  const schemaName = schemaNameOf(originalName)
++  const newName = nodeClassForm.name.trim()
++  if (newName !== originalName) renameRemembered(`class:${originalName}`, `class:${newName}`)
+   emit('save-class', {
+     name: nodeClassForm.name.trim(),
+     original_name: originalName,
+@@ -600,7 +872,8 @@ async function executeSearch() {
+         }
+         const added = cy.nodes('.search-match')
+         cy.elements().not(added).addClass('faded')
+-        cy.layout(getLayoutConfig(layoutName.value)).run()
++        placeNewNodes(added.filter((n) => !remembered(n.id())))
++        rememberPositions()
+         searchResultInfo.value = `${searchResultInfo.value ? searchResultInfo.value + ' — ' : ''}${matchedNodes.length}개 노드 추가됨`
+       }
+     }
+@@ -879,6 +1152,7 @@ async function confirmNewNode() {
+       },
+       position: newNodeInput.modelPos,
+     })
++    rememberPositions()
+ 
+     pendingCreation.active = true
+     pendingCreation.sourceId = dragSourceId.value
+@@ -912,6 +1186,7 @@ async function confirmNewNode() {
+         },
+         position: newNodeInput.modelPos,
+       })
++      rememberPositions()
+ 
+       pendingCreation.active = true
+       pendingCreation.sourceId = dragSourceId.value
+@@ -1232,9 +1507,12 @@ function getLayout() {
+   return getLayoutConfig(layoutName.value)
+ }
+ 
++/** 사람이 고른 배치(방식 선택·다시 배치 버튼) — 끌어 놓은 자리를 버리고 결과를 새로 기억한다. */
+ function applyLayout() {
+   if (!cy) return
+-  cy.layout(getLayoutConfig(layoutName.value)).run()
++  const layout = cy.layout(getLayoutConfig(layoutName.value))
++  layout.one('layoutstop', () => rememberPositions())
++  layout.run()
+ }
+ 
+ function getCytoscapeStyle() {
+@@ -1405,6 +1683,17 @@ function getCytoscapeStyle() {
+         'z-index': 10,
+       },
+     },
++    {
++      // 방금 생긴 노드 — 어디에 들어왔는지 잠시 보인다.
++      selector: 'node.just-added',
++      style: {
++        'border-width': 4,
++        'border-color': '#18b6a0',
++        'border-style': 'solid',
++        'background-opacity': 1,
++        'z-index': 10,
++      },
++    },
+     {
+       selector: 'node.search-match',
+       style: {
+@@ -1453,10 +1742,258 @@ function destroyCy() {
+   cy = null
+ }
+ 
++// ── 노드 자리 기억 ──
++// 스키마·그래프가 바뀔 때마다 그래프를 지우고 무작위 배치를 다시 돌리면, 사람이 끌어 놓은 자리와 방금
++// 고친 노드가 어디 있었는지를 잃는다. 노드마다 자리를 기억해(뷰·스키마 필터별, 이 화면의 저장소)
++// 다시 그릴 때 그 자리에 놓고, 바뀐 데이터는 그래프를 지우지 않고 제자리에서 고친다. 새 노드만
++// 이웃 곁의 빈자리에 들어온다. 자동 배치는 기억이 하나도 없을 때와 사람이 고를 때만 돈다.
++const POSITIONS_PREFIX = 'ontology-graph-positions:v1:'
++const MAX_REMEMBERED = 3000
++const NODE_GAP = 90
++let positions = {}
++let savedViewport = null
++let positionsKey = ''
++let writeTimer = null
++
++const currentPositionsKey = () => `${POSITIONS_PREFIX}${viewMode.value}:${schemaFilter.value || '*'}`
++const remembered = (id) => Boolean(positions[id])
++
++function loadPositions() {
++  positionsKey = currentPositionsKey()
++  positions = {}
++  savedViewport = null
++  try {
++    const raw = JSON.parse(localStorage.getItem(positionsKey) || 'null')
++    if (raw && typeof raw === 'object') {
++      positions = raw.nodes && typeof raw.nodes === 'object' ? raw.nodes : {}
++      savedViewport = raw.viewport || null
++    }
++  } catch {
++    // 저장소를 못 쓰는 창(사생활 모드 등)에서는 이 화면이 떠 있는 동안만 기억한다.
++  }
++}
++
++function writePositions() {
++  clearTimeout(writeTimer)
++  writeTimer = null
++  if (!positionsKey) return
++  if (Object.keys(positions).length > MAX_REMEMBERED && cy) {
++    const live = new Set(cy.nodes().map((n) => n.id()))
++    for (const id of Object.keys(positions)) if (!live.has(id)) delete positions[id]
++  }
++  const viewport = cy && !cy.destroyed() ? { zoom: cy.zoom(), pan: { ...cy.pan() } } : savedViewport
++  try {
++    localStorage.setItem(positionsKey, JSON.stringify({ nodes: positions, viewport }))
++  } catch {
++    // 저장소가 가득 찼거나 막혔다 — 기억은 메모리에 남는다.
++  }
++}
++
++function scheduleWrite() {
++  clearTimeout(writeTimer)
++  writeTimer = setTimeout(writePositions, 250)
++}
++
++/** 지금 그려진 노드의 자리를 기억한다(사라진 노드의 자리는 남겨 둔다 — 다시 나타나면 제자리로). */
++function rememberPositions() {
++  if (!cy || cy.destroyed()) return
++  cy.nodes().forEach((n) => {
++    const id = n.id()
++    if (id.startsWith('__ghost')) return
++    const pos = n.position()
++    positions[id] = { x: Math.round(pos.x), y: Math.round(pos.y) }
++  })
++  scheduleWrite()
++}
++
++function renameRemembered(fromId, toId) {
++  if (!positions[fromId] && cy) {
++    const ele = cy.getElementById(fromId)
++    if (ele.length) positions[fromId] = { ...ele.position() }
++  }
++  if (positions[fromId]) {
++    positions[toId] = positions[fromId]
++    scheduleWrite()
++  }
++  pendingRename = { from: fromId, to: toId }
++}
++let pendingRename = null
++
++/**
++ * 자리가 없는 노드를 놓는다: 자리가 있는 이웃 곁의 빈자리(이웃의 이웃으로 차례로 번진다), 이웃이
++ * 없으면 그림 아래 줄. 이미 놓인 노드는 건드리지 않는다.
++ */
++function placeNewNodes(fresh) {
++  if (!cy || !fresh || fresh.length === 0) return
++  const freshIds = new Set(fresh.map((n) => n.id()))
++  const occupied = cy.nodes().filter((n) => !freshIds.has(n.id()) && !n.id().startsWith('__ghost'))
++    .map((n) => ({ ...n.position() }))
++  if (!occupied.length) {
++    // 기댈 곳이 없다 — 새 노드끼리만 배치한다.
++    const layout = fresh.layout({ ...getLayoutConfig(layoutName.value), animate: false, fit: false })
++    layout.one('layoutstop', () => rememberPositions())
++    layout.run()
++    return
++  }
++  const isFree = (pt) => occupied.every((o) => Math.hypot(o.x - pt.x, o.y - pt.y) >= NODE_GAP)
++  const spotNear = (c) => {
++    for (let ring = 1; ring <= 6; ring++) {
++      const r = NODE_GAP * 1.4 * ring
++      const steps = 8 * ring
++      for (let i = 0; i < steps; i++) {
++        const a = (2 * Math.PI * i) / steps + Math.PI / 6
++        const pt = { x: c.x + r * Math.cos(a), y: c.y + r * Math.sin(a) }
++        if (isFree(pt)) return pt
++      }
++    }
++    return { x: c.x + NODE_GAP * 7, y: c.y }
++  }
++  const placed = new Set()
++  let queue = fresh.toArray()
++  let progressed = true
++  while (queue.length && progressed) {
++    progressed = false
++    const rest = []
++    for (const n of queue) {
++      const anchor = n.neighborhood('node').filter((m) => !freshIds.has(m.id()) || placed.has(m.id()))[0]
++      if (!anchor) { rest.push(n); continue }
++      const pt = spotNear(anchor.position())
++      n.position(pt)
++      occupied.push(pt)
++      placed.add(n.id())
++      progressed = true
++    }
++    queue = rest
++  }
++  if (!queue.length) return
++  const xs = occupied.map((o) => o.x)
++  const ys = occupied.map((o) => o.y)
++  const left = Math.min(...xs)
++  const width = Math.max(Math.max(...xs) - left, NODE_GAP * 6)
++  let x = left
++  let y = Math.max(...ys) + NODE_GAP * 1.5
++  for (const n of queue) {
++    n.position({ x, y })
++    occupied.push({ x, y })
++    x += NODE_GAP * 1.3
++    if (x > left + width) { x = left; y += NODE_GAP }
++  }
++}
++
++function flashNodes(nodes) {
++  if (!nodes || !nodes.length) return
++  nodes.addClass('just-added')
++  setTimeout(() => { if (cy && !cy.destroyed()) nodes.removeClass('just-added') }, 2500)
++}
++
++/**
++ * 바뀐 데이터를 지금 그래프에 제자리로 반영한다 — 지우고 다시 그리지 않으므로 끌어 놓은 자리, 보던
++ * 화면(확대·이동), 선택이 그대로다. 이름이 바뀐 노드(하나 사라지고 하나 생김)는 옛 자리를 물려받는다.
++ */
++function syncCytoscape() {
++  if (!cy || cy.destroyed() || positionsKey !== currentPositionsKey()) { initCytoscape(); return }
++  const elements = viewMode.value === 'schema' ? buildSchemaElements() : buildEntityElements()
++  if (!elements.length) { initCytoscape(); return }
++  rememberPositions()
++
++  const wanted = new Map(elements.map((e) => [e.data.id, e]))
++  const keep = new Set()
++  for (const ids of expandedNodes.values()) for (const id of ids) keep.add(id)
++  const stays = (ele) => wanted.has(ele.id()) || keep.has(ele.id()) || ele.id().startsWith('__ghost')
++    || ele.id() === pendingCreation.newNodeId || ele.hasClass('search-match')
++  const leaving = cy.elements().filter((ele) => !stays(ele))
++  const removedNodes = leaving.nodes().map((n) => ({ id: n.id(), pos: { ...n.position() } }))
++  const before = cy.nodes().length - removedNodes.length
++
++  cy.batch(() => {
++    leaving.remove()
++    for (const e of elements) {
++      const ele = cy.getElementById(e.data.id)
++      if (!ele.length) continue
++      const { id, source, target, ...rest } = e.data
++      ele.data(rest)
++    }
++  })
++
++  const addedNodes = elements.filter((e) => !e.data.source && cy.getElementById(e.data.id).length === 0)
++  if (addedNodes.length === 1 && removedNodes.length === 1 && !remembered(addedNodes[0].data.id)) {
++    positions[addedNodes[0].data.id] = removedNodes[0].pos
++    pendingRename = pendingRename || { from: removedNodes[0].id, to: addedNodes[0].data.id }
++  }
++  const fresh = cy.add(addedNodes.map((e) => (remembered(e.data.id) ? { ...e, position: { ...positions[e.data.id] } } : e)))
++  cy.add(elements.filter((e) => e.data.source && cy.getElementById(e.data.id).length === 0
++    && cy.getElementById(e.data.source).length && cy.getElementById(e.data.target).length))
++
++  const unplaced = fresh.filter((n) => !remembered(n.id()))
++  if (before === 0 && fresh.length === unplaced.length) {
++    // 남은 노드도 기억도 없다 — 처음 그리는 것과 같다.
++    const layout = cy.layout(getLayout())
++    layout.one('layoutstop', () => rememberPositions())
++    layout.run()
++  } else {
++    placeNewNodes(unplaced)
++    flashNodes(fresh)
++    rememberPositions()
++  }
++  refreshSelection()
++}
++
++/** 다시 그린 뒤 선택한 노드의 자세히 보기를 새 데이터로 고친다(이름이 바뀌었으면 새 이름을 따라간다). */
++function refreshSelection() {
++  if (!selectedNode.value || !cy) return
++  let id = selectedNode.value.id
++  if (pendingRename && pendingRename.from === id) id = pendingRename.to
++  const ele = cy.getElementById(id)
++  if (!ele.length) {
++    // 이름을 바꾸는 중이면 저장이 끝나 새 노드가 올 때까지 지금 보던 것을 둔다.
++    if (pendingRename && pendingRename.from === selectedNode.value.id) return
++    selectedNode.value = null
++    editingNodeClass.value = false
++    hideOverlay()
++    return
++  }
++  if (pendingRename && pendingRename.to === id) pendingRename = null
++  const data = ele.data()
++  selectedNode.value = {
++    ...selectedNode.value,
++    id: data.id,
++    label: data.label,
++    labels: data.labels || [data.type],
++    properties: data.properties || { description: data.description, count: data.count },
++    schemaProperties: data.schemaProperties || [],
++  }
++  if (ele.isNode()) {
++    if (overlayVisible.value) showOverlay(id)
++    if (!searchResultInfo.value) {
++      cy.elements().removeClass('highlighted faded')
++      const neighborhood = ele.neighborhood().add(ele)
++      cy.elements().not(neighborhood).addClass('faded')
++      neighborhood.addClass('highlighted')
++    }
++  }
++  if (selectedClassName.value) loadClassActions(selectedClassName.value)
++}
++
++let syncTimer = null
++/** 한 번의 새로고침이 스키마·개수·그래프를 차례로 바꾼다 — 묶어서 한 번만 반영한다. */
++function scheduleSync() {
++  clearTimeout(syncTimer)
++  syncTimer = setTimeout(() => {
++    syncTimer = null
++    if (cy && !cy.destroyed()) syncCytoscape()
++    else initCytoscape()
++  }, 40)
++}
++
+ function initCytoscape() {
+   if (!cyContainer.value) return
+ 
++  if (cy) {
++    rememberPositions()
++    writePositions()
++  }
+   destroyCy()
++  loadPositions()
+ 
+   const elements = viewMode.value === 'schema'
+     ? buildSchemaElements()
+@@ -1464,11 +2001,16 @@ function initCytoscape() {
+ 
+   if (elements.length === 0) return
+ 
++  const restoring = elements.some((e) => !e.data.source && remembered(e.data.id))
++  if (restoring) {
++    for (const e of elements) if (!e.data.source && remembered(e.data.id)) e.position = { ...positions[e.data.id] }
++  }
++
+   cy = cytoscape({
+     container: cyContainer.value,
+     elements,
+     style: getCytoscapeStyle(),
+-    layout: getLayout(),
++    layout: restoring ? { name: 'preset', fit: false } : getLayout(),
+     minZoom: 0.3,
+     maxZoom: 3,
+     wheelSensitivity: 0.3,
+@@ -1557,11 +2099,25 @@ function initCytoscape() {
+     }
+   })
+ 
+-  // Apply traversal highlighting if there are active traversed nodes
+-  if (props.traversedNodeIds.length > 0) {
+-    cy.one('layoutstop', () => {
+-      highlightTraversedNodes(props.traversedNodeIds)
+-    })
++  // 사람이 끌어 놓은 자리와 보던 화면을 기억한다.
++  cy.on('dragfree', 'node', () => rememberPositions())
++  cy.on('viewport', () => scheduleWrite())
++
++  if (restoring) {
++    placeNewNodes(cy.nodes().filter((n) => !remembered(n.id())))
++    if (savedViewport?.zoom) cy.viewport({ zoom: savedViewport.zoom, pan: savedViewport.pan })
++    else cy.fit(undefined, 30)
++    rememberPositions()
++    refreshSelection()
++    if (props.traversedNodeIds.length > 0) highlightTraversedNodes(props.traversedNodeIds)
++  } else {
++    cy.one('layoutstop', () => rememberPositions())
++    // Apply traversal highlighting if there are active traversed nodes
++    if (props.traversedNodeIds.length > 0) {
++      cy.one('layoutstop', () => {
++        highlightTraversedNodes(props.traversedNodeIds)
++      })
++    }
+   }
+ }
+ 
+@@ -1635,8 +2191,10 @@ async function expandNode(nodeId) {
+     // Track what was added so we can collapse later
+     expandedNodes.set(nodeId, addedIds)
+ 
+-    // Re-run layout
+-    cy.layout(getLayoutConfig(layoutName.value)).run()
++    // 새 이웃만 그 노드 곁에 놓는다 — 나머지는 제자리.
++    const fresh = cy.nodes().filter((n) => addedIds.has(n.id()) && !remembered(n.id()))
++    placeNewNodes(fresh)
++    rememberPositions()
+ 
+     // Highlight the expanded node and its neighbors
+     nextTick(() => {
+@@ -1684,15 +2242,16 @@ function collapseNode(nodeId) {
+   expandedNodes.delete(nodeId)
+   selectedNode.value = null
+   cy.elements().removeClass('highlighted faded')
+-
+-  // Re-run layout
+-  cy.layout(getLayoutConfig(layoutName.value)).run()
+ }
+ 
+-watch(() => [props.graphData, props.schema, props.entityCounts, schemaFilter.value], () => {
+-  nextTick(() => initCytoscape())
++watch(() => [props.graphData, props.schema, props.entityCounts], () => {
++  scheduleSync()
+ }, { deep: true })
+ 
++watch(schemaFilter, () => {
++  nextTick(() => initCytoscape())
++})
++
+ // Restyle the graph in place when the theme changes.
+ watch(theme, () => {
+   if (cy) cy.style(getCytoscapeStyle()).update()
+@@ -1792,23 +2351,13 @@ async function ensureTraversedNodesLoaded(ids) {
+     ...cy.nodes().map((n) => n.data('id')),
+     ...added.filter((e) => e.group === 'nodes').map((e) => e.data.id),
+   ])
+-  cy.add(added.filter((e) => e.group === 'nodes'
+-    || (nodeIds.has(e.data.source) && nodeIds.has(e.data.target))))
++  const fresh = cy.add(added.filter((e) => e.group === 'nodes'
++    || (nodeIds.has(e.data.source) && nodeIds.has(e.data.target)))).nodes()
+ 
+-  // 레이아웃이 끝나기 전에 화면을 맞추면 옛 좌표에 맞춰지고, 노드가 자리를 옮긴 뒤에는
+-  // 화면 밖이나 가장자리에 걸린다. 끝날 때까지 기다린다.
+-  const layout = cy.layout(getLayoutConfig(layoutName.value))
+-  await new Promise((resolve) => {
+-    let settled = false
+-    const finish = () => {
+-      if (settled) return
+-      settled = true
+-      resolve()
+-    }
+-    layout.one('layoutstop', finish)
+-    layout.run()
+-    setTimeout(finish, 3000)   // 레이아웃이 이벤트를 안 내는 경우의 안전장치
+-  })
++  // 그래프 전체를 다시 배치하지 않는다 — 가져온 노드만 이웃 곁에 놓아, 사람이 놓은 자리와 화면을 지킨다.
++  // 놓기는 동기라 화면 맞추기가 옛 좌표를 볼 일이 없다.
++  placeNewNodes(fresh.filter((n) => !remembered(n.id())))
++  rememberPositions()
+ }
+ 
+ function applyTraversalHighlight(ids) {
+@@ -1846,5 +2395,143 @@ onMounted(() => {
+   nextTick(() => initCytoscape())
+ })
+ 
+-onUnmounted(() => destroyCy())
++onUnmounted(() => {
++  clearTimeout(syncTimer)
++  if (cy) {
++    rememberPositions()
++    writePositions()
++  }
++  destroyCy()
++})
+ </script>
++
++<style scoped>
++.node-section {
++  margin-top: 10px;
++  padding-top: 8px;
++  border-top: 1px solid var(--border);
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++.node-section-title {
++  font-size: 0.68rem;
++  font-weight: 600;
++  color: var(--text-muted);
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++.node-section-count {
++  font-weight: 500;
++  opacity: 0.8;
++}
++.node-section-note {
++  font-weight: 400;
++  opacity: 0.7;
++}
++.behavior-item {
++  padding: 5px 7px;
++  border: 1px solid var(--border);
++  border-radius: 4px;
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++.behavior-item-head,
++.behavior-edit-row {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  font-size: 0.74rem;
++}
++.behavior-name {
++  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
++  color: var(--text);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++.behavior-edit-row .behavior-name {
++  flex: 1;
++  min-width: 0;
++}
++.behavior-kind {
++  flex-shrink: 0;
++  font-size: 0.6rem;
++  font-weight: 600;
++  padding: 1px 5px;
++  border-radius: 3px;
++  border: 1px solid currentColor;
++}
++.behavior-kind.kind-cypher { color: #18b6a0; }
++.behavior-kind.kind-sql { color: #4c8bf5; }
++.behavior-kind.kind-action { color: #e5a03b; }
++.behavior-flag {
++  font-size: 0.6rem;
++  padding: 0 5px;
++  border-radius: 3px;
++  background: rgba(127, 127, 127, 0.18);
++  color: var(--text-muted);
++}
++.behavior-flag.certified {
++  background: rgba(24, 182, 160, 0.18);
++  color: #18b6a0;
++}
++.behavior-desc {
++  font-size: 0.7rem;
++  color: var(--text);
++  line-height: 1.4;
++}
++.behavior-meta {
++  font-size: 0.66rem;
++  color: var(--text-muted);
++  word-break: break-word;
++}
++.behavior-question {
++  font-style: italic;
++}
++.behavior-empty {
++  font-size: 0.7rem;
++  color: var(--text-muted);
++}
++.behavior-list {
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++}
++.behavior-editor {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  padding: 8px;
++  border: 1px solid var(--border);
++  border-radius: 4px;
++}
++.behavior-editor-title {
++  font-size: 0.72rem;
++  font-weight: 600;
++  color: var(--text);
++}
++.behavior-cypher {
++  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
++  font-size: 11px;
++}
++.behavior-add-row {
++  display: flex;
++  gap: 12px;
++  flex-wrap: wrap;
++}
++.behavior-hint {
++  font-size: 0.66rem;
++  color: #e5a03b;
++}
++.behavior-msg {
++  font-size: 0.68rem;
++  color: #18b6a0;
++  white-space: pre-wrap;
++}
++.behavior-msg.error {
++  color: #e06c75;
++}
++</style>
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 5ea85c7..9e0982f 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -367,6 +367,8 @@
+           @delete-schema-entities="handleDeleteSchemaEntities"
+           @delete-schema="handleDeleteSchemaFull"
+           @open-actions="openActionsEditor"
++          @open-class-editor="openClassEditor"
++          @schema-changed="refreshSchema"
+         />
+       </div>
+       <div v-else-if="rightTab === 'release'" class="right-panel-scroll">
+@@ -402,9 +404,10 @@
+         />
+         <DataSourceBindingPanel
+           v-if="bindingEditorOpen"
+-          :key="`${bindingEditorClass}:${bindingEditorOpenCount}`"
++          :key="bindingEditorKey"
+           :class-name="bindingEditorClass"
+-          :initial-tab="bindingEditorTab"
++          :initial-tab="bindingEditorFocus.tab"
++          :initial-item="bindingEditorFocus.item"
+           :datasources="datasources"
+           :api="bindingApi"
+           :api-base="apiBase"
+@@ -559,6 +562,7 @@ const {
+   panelOpen,
+   refFiles,
+   refreshAll,
++  refreshSchema,
+   removeBuildGoldenQuestion,
+   resetSession,
+   schema,
+@@ -606,6 +610,17 @@ function openFile({ kind, name }) {
+   }
+ }
+ 
++// 클래스 편집기(바인딩·SQL 행위·액션)를 정보 탭에 연다. 그래프의 클래스 편집이 행위·액션 하나를
++// 가리켜 부르면 그 탭과 그 항목이 열린 채로 뜬다.
++const bindingEditorFocus = ref({ tab: 'binding', item: '', seq: 0 })
++const bindingEditorKey = computed(() => `${bindingEditorClass.value}:${bindingEditorFocus.value.seq}`)
++
++function openClassEditor({ className, tab = 'binding', item = '' }) {
++  bindingEditorFocus.value = { tab, item, seq: bindingEditorFocus.value.seq + 1 }
++  openBindingEditor(className)
++  if (tab !== 'binding') selectRightTab('info')
++}
++
+ // Bundled so the binding editor takes one prop instead of fifteen.
+ const bindingApi = {
+   loadDatasourceSchemas,
+@@ -893,22 +908,14 @@ function startResize(e) {
+  * 데이터소스 탭은 iframe 안에 사이드바 + 테이블 그리드가 들어가므로 기본 680px 로는
+  * 좁다. 처음 열 때만 최대 폭까지 넓히고, 사용자가 줄인 뒤에는 그대로 둔다.
+  */
+-// 편집 창을 어느 탭으로 열지. 열 때마다 새로 만들어(:key) 그 탭에서 시작하고, 창으로 스크롤한다.
+-const bindingEditorTab = ref('binding')
+-const bindingEditorOpenCount = ref(0)
+-
++// 편집 창을 어느 탭으로 열지 — 열 때마다 새로 만들어(:key) 그 탭에서 시작하고, 창으로 스크롤한다.
+ function openBindingFromSchema(className) {
+-  bindingEditorTab.value = 'binding'
+-  bindingEditorOpenCount.value += 1
+-  openBindingEditor(className)
++  openClassEditor({ className })
+ }
+ 
+ /** 그래프에서 클래스의 「액션 편집」 — 편집 창은 「정보」 탭에 있으므로 그리로 옮겨 연다. */
+ function openActionsEditor(className) {
+-  bindingEditorTab.value = 'actions'
+-  bindingEditorOpenCount.value += 1
+-  selectRightTab('info')
+-  openBindingEditor(className)
++  openClassEditor({ className, tab: 'actions' })
+ }
+ 
+ function selectRightTab(tab) {
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index 22a78b4..77afb1c 100644
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
+@@ -2432,6 +2432,7 @@ export function useOntologyStudio() {
+     panelOpen,
+     refFiles,
+     refreshAll,
++    refreshSchema,
+     removeBuildGoldenQuestion,
+     resetSession,
+     saveClass,

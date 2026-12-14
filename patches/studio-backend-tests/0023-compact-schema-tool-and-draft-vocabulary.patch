@@ -1,0 +1,811 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0010 (tests only, not used by the build).
+diff --git a/backend/tests/modules/ontology/test_draft_vocabulary.py b/backend/tests/modules/ontology/test_draft_vocabulary.py
+new file mode 100644
+index 0000000..5f808db
+--- /dev/null
++++ b/backend/tests/modules/ontology/test_draft_vocabulary.py
+@@ -0,0 +1,360 @@
++"""초안의 낱말(이름 경계·동의어·설명), from-tables 의 동의어 칸, 그리고 문장 수 줄이기.
++
++- 이름: 관계 제안의 `name_parts` 를 쓰고, 덩어리로 남은 이름은 같은 카탈로그의 낱말로 다시 자른다.
++- 동의어·설명: 이름 낱말에서 결정적으로(LLM 없음). 사람이 검토한 동의어는 from-tables 한 번에.
++- 속도: 데스크톱 Bolt 는 문장마다 왕복 시간이 고정으로 든다(실측 약 0.1초). 하위 타입 선언을 묶고,
++  열 읽기를 겹쳐 보내고, 발행 레지스트리를 묶음(UNWIND) 문장으로 쓴다.
++
++가짜 엔진은 `test_from_tables.FakeEngine` 에 묶음 문장 셋을 더한 것이다.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from pathlib import Path
++
++import pytest
++
++from backend.src.modules.ontology import from_tables, naming, ontology_draft, publish, tools
++from backend.tests.modules.ontology.test_from_tables import GRAPH, FakeEngine
++
++# 만든 예제 — 붙여 쓴 이름(구분자 없음)과 밑줄 이름이 섞인 시설 관리 카탈로그
++SOURCES = {
++    "fm.contracts": [("contractid", "integer"), ("contractname", "character varying(80)"),
++                     ("isactive", "boolean"), ("signedon", "date")],
++    "fm.contractlines": [("contractlineid", "integer"), ("contractid", "integer"), ("assetid", "integer"),
++                         ("lineamount", "numeric(12,2)")],
++    "fm.assets": [("assetid", "integer"), ("assetname", "character varying(80)"), ("homecityid", "integer")],
++    "fm.warehousebins": [("warehousebinid", "integer"), ("warehouseid", "integer"), ("binid", "integer")],
++    "fm.work_orders": [("work_order_id", "integer"), ("asset_id", "integer"), ("is_closed", "boolean")],
++}
++
++
++class BatchEngine(FakeEngine):
++    """묶음 문장도 받는 가짜 엔진 — 여러 노드를 한 CREATE 로, 라벨별 MATCH 여럿을 한 DELETE 로, UNWIND 행."""
++
++    def _dispatch(self, q: str, p: dict):
++        m = re.match(r"CREATE ((?:\(n\d+:_Entity:`\w+`\)(?:, )?)+) RETURN (.+)$", q)
++        if m and m.group(1).count("(") > 1:
++            out = {}
++            for i, label in re.findall(r"\(n(\d+):_Entity:`(\w+)`\)", m.group(1)):
++                if label in self.vnodes:
++                    raise RuntimeError(f"cannot insert into view og_data.n_{label}")
++                self.types.setdefault("_Entity", {})
++                self.types.setdefault(label, {})
++                self.parents.setdefault(label, "_Entity")
++                self._eid += 1
++                out[f"e{i}"] = f"4:{self._eid}"
++            return [out]
++        if re.match(r"MATCH \(n0:`\w+`\) WHERE elementId\(n0\) = \$e0", q):
++            assert all(p.get(f"e{i}") for i in range(q.count("MATCH (")))
++            return []
++        if "UNWIND $rows AS row" in q:
++            for row in p["rows"]:
++                merged = {k: v for k, v in p.items() if k != "rows"} | row
++                if "CREATE (c:_OntologyClass" in q:
++                    self.registry[p["schema_id"]]["classes"][row["class_name"]] = merged
++                elif "CREATE (b:_OntologyBinding" in q:
++                    self.registry[p["schema_id"]]["bindings"][row["class_name"]] = merged
++            return []
++        return super()._dispatch(q, p)
++
++
++@pytest.fixture
++def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
++    from backend.src.modules.agent_session import session_store as mod
++
++    monkeypatch.setattr(mod, "_DB_PATH", tmp_path / "sessions.db")
++    monkeypatch.setattr(mod, "_local", type(mod._local)())
++    mod.init_db()
++    yield mod
++    conn = getattr(mod._local, "conn", None)
++    if conn is not None:
++        conn.close()
++
++
++def _engine(monkeypatch, cls=BatchEngine):
++    eng = cls(SOURCES)
++    for mod in (publish, from_tables, tools):
++        monkeypatch.setattr(mod, "get_driver", lambda: eng)
++    monkeypatch.setattr(publish, "_graph_name", lambda: GRAPH)
++    from backend.src.modules.kinetic import client
++
++    monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
++    return eng
++
++
++@pytest.fixture
++def engine(monkeypatch):
++    return _engine(monkeypatch)
++
++
++@pytest.fixture
++def schema(store):
++    return store.create_schema("시설", "")
++
++
++TABLES = [{"datasource_table": t} for t in SOURCES]
++RELS = [
++    {"from_table": "fm.contractlines", "from_column": "contractid", "to_table": "fm.contracts", "to_column": "contractid"},
++    {"from_table": "fm.contractlines", "from_column": "assetid", "to_table": "fm.assets", "to_column": "assetid"},
++    {"from_table": "fm.work_orders", "from_column": "asset_id", "to_table": "fm.assets", "to_column": "assetid"},
++]
++
++
++# ---------------------------------------------------------------------------
++# 1. 낱말
++# ---------------------------------------------------------------------------
++
++def test_vocabulary_cuts_a_lump_only_when_the_catalog_has_the_words() -> None:
++    vocab = naming.vocabulary(["contracts", "contractid", "lineitems", "lineid", "warehouseid", "binid"])
++    assert vocab.split("contractline") == ["contract", "line"]
++    assert vocab.split("warehousebins") == ["warehouse", "bin"]          # 복수형은 단수로 자른다
++    assert vocab.split("contracts") == ["contracts"]                     # 자기 자신으로는 자르지 않는다
++    assert vocab.split("customerpayments") == ["customerpayments"]       # 근거 없는 자르기는 하지 않는다
++    assert vocab.split("contractlineid") == ["contract", "line", "id"]   # 끝의 키 표시
++    # 같은 입력이면 같은 결과(넣은 순서와 무관)
++    again = naming.vocabulary(["binid", "warehouseid", "lineid", "lineitems", "contractid", "contracts"])
++    assert again.split("contractline") == vocab.split("contractline")
++
++
++def test_loose_cut_allows_one_unknown_piece_but_not_affixes_or_short_or_plural_words() -> None:
++    vocab = naming.vocabulary(["contracts", "parts", "states", "assets"])
++    assert vocab.split("contractline", loose=True) == ["contract", "line"]
++    assert vocab.split("assettype", loose=True) == ["asset", "type"]
++    assert vocab.split("failurecode", loose=True) == ["failure", "code"]
++    assert vocab.split("contractline") == ["contractline"]                # 엄격하면 모르는 조각을 쓰지 않는다
++    assert vocab.split("partners", loose=True) == ["partners"]            # part 는 짧다(우연한 앞부분)
++    assert vocab.split("statement", loose=True) == ["statement"]          # ment 는 어미
++    assert vocab.split("partstock", loose=True) == ["partstock"]          # parts + tock 은 하지 않는다
++
++
++def test_synonyms_and_description_come_from_the_name_words() -> None:
++    words = naming.name_words("fm.contractlines", ["contract", "lines"])
++    assert naming.pascal(words) == "ContractLine"
++    assert naming.table_synonyms("fm.contractlines", words, "ContractLine") == [
++        "contract line", "contract lines", "contractlines"]
++    ko = naming.class_description(words, "fm.contractlines", "contractlineid", ["Contract", "Asset"])
++    assert ko == "contract line — 원천 표 fm.contractlines 의 한 행(키 contractlineid). 관련: Asset, Contract"
++    en = naming.class_description(words, "fm.contractlines", "contractlineid", [], english=True)
++    assert en == "contract line — one row of source table fm.contractlines (key contractlineid)"
++    assert naming.column_spaced("signed_on") == "signed on" and naming.column_spaced("amount") == ""
++    assert naming.column_spaced("contractid", naming.vocabulary(["contracts"])) == "contract id"
++
++
++# ---------------------------------------------------------------------------
++# 2. 초안 — 이름 경계·동의어·설명
++# ---------------------------------------------------------------------------
++
++def _fused_suggestions() -> dict:
++    tables = {
++        "fm.contracts": ["contract"], "fm.contractlines": ["contractline"], "fm.assets": ["asset"],
++        "fm.assettypes": ["assettype"], "fm.warehousebins": ["warehousebin"],
++    }
++    return {
++        "datasources": ["fm"],
++        "relationships": [
++            {"child_table": "fm.contractlines", "child_column": "contractid", "parent_table": "fm.contracts",
++             "parent_column": "contractid", "confidence": 0.95, "suggested_name": "CONTRACT",
++             "evidence": {"name_parts": ["contract", "id"]}},
++            {"child_table": "fm.assets", "child_column": "assettypeid", "parent_table": "fm.assettypes",
++             "parent_column": "assettypeid", "confidence": 0.9, "suggested_name": "ASSETTYPE"},
++        ],
++        "junctions": [], "rejected": [],
++        "tables": {t: {"kind": "table", "archive_of": None, "view_of": None, "junction": False,
++                       "name_parts": parts, "key_candidates": [t.split(".")[1][:-1] + "id"]}
++                   for t, parts in tables.items()},
++    }
++
++
++def test_draft_plan_puts_word_boundaries_into_lumped_class_names() -> None:
++    plan = ontology_draft.plan_draft(_fused_suggestions())
++    names = {c["table"]: c["class_name"] for c in plan["classes"]}
++    assert names == {"fm.contracts": "Contract", "fm.contractlines": "ContractLine", "fm.assets": "Asset",
++                     "fm.assettypes": "AssetType", "fm.warehousebins": "Warehousebin"}   # 근거 없으면 그대로
++    line = next(c for c in plan["classes"] if c["table"] == "fm.contractlines")
++    assert line["display_name"] == "contract line"
++    assert line["synonyms"] == ["contract line", "contract lines", "contractlines"]
++
++
++def test_draft_request_carries_synonyms_and_a_description_that_opens_with_the_name() -> None:
++    plan = ontology_draft.plan_draft(_fused_suggestions())
++    tables, _rels = ontology_draft.draft_request(plan)
++    line = next(t for t in tables if t["datasource_table"] == "fm.contractlines")
++    assert line["description"].startswith("contract line — 자동 초안(원천 표 fm.contractlines · 키 ")
++    assert line["description"].endswith("관련: Contract")
++    assert line["synonyms"] == ["contract line", "contract lines", "contractlines"]
++    assert line["name_parts"] == ["contract", "line"]
++
++
++def test_redraft_recognises_a_table_raised_under_the_old_name() -> None:
++    """이름 규칙이 바뀌어도 이미 올린 표는 그 클래스로 알아본다(새 이름으로 또 만들지 않는다)."""
++
++    context = {"classes": {"Contractline": {"schema": "초안", "source": "fm.contractlines"}},
++               "virtual_nodes": {}, "stored": set()}
++    plan = ontology_draft.plan_draft(_fused_suggestions(), context=context, target_schema="초안")
++    entry = next(c for c in plan["classes"] if c["table"] == "fm.contractlines")
++    assert entry["class_name"] == "Contractline" and entry["create"] is False
++
++
++# ---------------------------------------------------------------------------
++# 3. from-tables — 새 클래스의 동의어·설명, 사람이 검토한 동의어 한 번에
++# ---------------------------------------------------------------------------
++
++def test_new_classes_get_synonyms_descriptions_and_spaced_property_descriptions(store, engine, schema) -> None:
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    assert out["status"] == "ok", out
++    names = [c["class_name"] for c in out["classes"]]
++    # 이 요청의 열 이름이 낱말을 준다: warehouseid·binid → warehouse·bin
++    assert names == ["Contract", "Contractline", "Asset", "WarehouseBin", "WorkOrder"]
++    cls = {c["class_name"]: c for c in store.get_schema(schema["id"])["classes"]}
++    assert cls["WarehouseBin"]["synonyms"] == ["warehouse bin", "warehouse bins", "warehousebins"]
++    assert cls["WorkOrder"]["synonyms"] == ["work order", "work orders", "work_orders"]
++    assert cls["Asset"]["description"] == (
++        "asset — 원천 표 fm.assets 의 한 행(키 assetid). 관련: Contractline, WorkOrder")
++    props = {p["name"]: p for p in cls["Contract"]["properties"]}
++    assert props["signedon"]["description"] == ""                        # 근거 없는 덩어리는 그대로
++    assert props["contractid"]["description"] == "contract id"
++    wo = {p["name"]: p for p in cls["WorkOrder"]["properties"]}
++    assert wo["is_closed"]["description"] == "is closed" and wo["is_closed"]["type"] == "boolean"
++    # 발행물에도 실린다(답변 관문·지도가 읽는다)
++    reg = engine.registry[schema["id"]]["classes"]["WarehouseBin"]
++    assert json.loads(reg["synonyms"]) == ["warehouse bin", "warehouse bins", "warehousebins"]
++
++
++def test_reviewed_synonyms_for_tables_and_properties_in_one_call(store, engine, schema) -> None:
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    before = store.get_schema(schema["id"])
++    human = next(c for c in before["classes"] if c["class_name"] == "Asset")
++    store.add_class_to_schema(schema["id"], "Asset", "설비 — 사람이 고쳐 쓴 설명", "[]")
++
++    out = from_tables.classes_from_tables_for_schema(schema["id"], [
++        {"datasource_table": "fm.assets", "synonyms": ["equipment", "설비"],
++         "properties": ["assetid", {"column": "homecityid", "synonyms": ["home city", "거점 도시"]}]},
++        {"datasource_table": "fm.contracts", "synonyms": "agreement, 계약"},
++    ], [])
++    assert out["status"] == "ok", out
++    assert {c["class_name"]: c["synonyms"] for c in out["classes"]} == {
++        "Asset": ["equipment", "설비"], "Contract": ["agreement", "계약"]}
++    cls = {c["class_name"]: c for c in store.get_schema(schema["id"])["classes"]}
++    assert cls["Asset"]["synonyms"] == ["equipment", "설비"]
++    assert cls["Asset"]["description"] == "설비 — 사람이 고쳐 쓴 설명"     # 있던 설명은 그대로
++    assert human["description"] != cls["Asset"]["description"]
++    city = next(p for p in cls["Asset"]["properties"] if p["name"] == "homecityid")
++    assert city["synonyms"] == ["home city", "거점 도시"]
++
++    # 동의어를 주지 않고 다시 보내면 사람이 준 동의어는 그대로
++    again = from_tables.classes_from_tables_for_schema(schema["id"], [{"datasource_table": "fm.assets"}], [])
++    assert again["status"] == "ok"
++    after = {c["class_name"]: c for c in store.get_schema(schema["id"])["classes"]}
++    assert after["Asset"]["synonyms"] == ["equipment", "설비"]
++
++
++def test_rest_body_documents_synonyms(store, engine, schema) -> None:
++    import asyncio
++
++    from backend.src.modules.ontology import api
++
++    body = api.FromTablesBody(tables=[{"datasource_table": "fm.contracts", "synonyms": ["agreement"]}])
++    out = asyncio.run(api.classes_from_tables_endpoint(schema["id"], body))
++    assert out["status"] == "ok" and out["classes"][0]["synonyms"] == ["agreement"]
++    bad = api.FromTablesBody(tables=[{"datasource_table": "fm.contracts", "synonyms": {"a": 1}}])
++    assert asyncio.run(api.classes_from_tables_endpoint(schema["id"], bad)).status_code == 400
++
++
++def test_an_existing_class_bound_to_the_table_keeps_its_name(store, engine, schema) -> None:
++    """예전 규칙으로 올린 표(`Warehousebin`)를 다시 보내면 새 규칙 이름(`WarehouseBin`)을 또 만들지 않는다."""
++
++    from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": "fm.warehousebins", "class_name": "Warehousebin"}], [])
++    out = from_tables.classes_from_tables_for_schema(schema["id"], [{"datasource_table": "fm.warehousebins"}], [])
++    assert [c["class_name"] for c in out["classes"]] == ["Warehousebin"]
++    assert set(engine.vnodes) == {"Warehousebin"}
++
++
++# ---------------------------------------------------------------------------
++# 4. 문장 수 — 하위 타입 선언 묶기, 열 동시 읽기, 레지스트리 묶음 쓰기
++# ---------------------------------------------------------------------------
++
++def test_subtypes_are_declared_in_one_statement_and_cleaned_up_in_one(store, engine, schema) -> None:
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    creates = [q for q in engine.calls if q.startswith("CREATE (n0:_Entity:")]
++    deletes = [q for q in engine.calls if q.startswith("MATCH (n0:`")]
++    assert len(creates) == 1 and len(deletes) == 1
++    assert not [q for q in engine.calls if re.match(r"CREATE \(n:_Entity:`", q)]   # 라벨마다 하던 것은 없다
++    assert all(engine.parents[c] == "_Entity" for c in engine.vnodes)
++    first_node = next(i for i, q in enumerate(engine.calls) if q.startswith("CREATE VIRTUAL NODE"))
++    assert engine.calls.index(creates[0]) < first_node                            # 가상 노드보다 먼저
++
++
++def test_declaring_falls_back_to_one_label_at_a_time(store, monkeypatch, schema) -> None:
++    """묶음 CREATE 를 받지 않는 저장소(행이 없음)에서는 예전처럼 라벨마다 — 결과는 같다."""
++
++    eng = _engine(monkeypatch, FakeEngine)
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    assert out["status"] == "ok", out
++    assert len([q for q in eng.calls if re.match(r"CREATE \(n:_Entity:`", q)]) == len(TABLES)
++    assert all(eng.parents[c] == "_Entity" for c in eng.vnodes)
++    assert not [w for w in out["warnings"] if w["code"] == "declare_subtype_failed"]
++
++
++def test_one_bad_label_in_a_batch_is_named_exactly(store, engine, schema) -> None:
++    engine.fail_declare.add("Asset")
++    real = engine._dispatch
++
++    def dispatch(q, p):
++        if q.startswith("CREATE (n0:_Entity:") and "`Asset`" in q:
++            raise RuntimeError("no node can carry the labels (:_Entity:Asset) at once")
++        return real(q, p)
++
++    engine._dispatch = dispatch
++    out = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    failed = [w["class"] for w in out["warnings"] if w["code"] == "declare_subtype_failed"]
++    assert failed == ["Asset"] and out["status"] == "ok"
++
++
++def test_columns_are_read_side_by_side_and_errors_stay_per_table(store, engine) -> None:
++    fabric = from_tables.Fabric(engine, GRAPH)
++    got = fabric.columns_many([("fm", "contracts"), ("fm", "assets"), ("fm", "nosuch")])
++    assert [c["name"] for c in got[("fm", "contracts")]] == ["contractid", "contractname", "isactive", "signedon"]
++    assert isinstance(got[("fm", "nosuch")], Exception)
++    serial = from_tables.Fabric(engine, GRAPH).columns_many([("fm", "assets")], workers=1)
++    assert serial[("fm", "assets")] == got[("fm", "assets")]
++
++
++def test_declared_properties_are_read_once_per_call(store, engine, schema) -> None:
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    engine.calls.clear()
++    again = from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    assert again["status"] == "ok"
++    assert len([q for q in engine.calls if "apoc.meta.schema" in q]) == 1
++
++
++def test_registry_is_written_in_a_few_batched_statements(store, engine, schema) -> None:
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS, publish=False)
++    engine.calls.clear()
++    publish.publish(schema["id"])
++    registry_writes = [q for q in engine.calls if "CREATE (c:_OntologyClass" in q or "CREATE (b:_OntologyBinding" in q
++                       or "CREATE (r:_OntologyRelationship" in q]
++    assert len(registry_writes) == 3                                   # 클래스·바인딩·관계 각 한 문장
++    reg = engine.registry[schema["id"]]
++    assert set(reg["classes"]) == {"Contract", "Contractline", "Asset", "WarehouseBin", "WorkOrder"}
++    assert reg["bindings"]["Asset"]["virtual_node"] == "Asset"
++
++
++def test_batched_registry_matches_the_one_by_one_registry(store, monkeypatch, schema) -> None:
++    """묶음 문장을 받지 않는 저장소에서는 하나씩 — 레지스트리 내용은 같다."""
++
++    batch = _engine(monkeypatch)
++    from_tables.classes_from_tables_for_schema(schema["id"], TABLES, RELS)
++    batched = {k: {n: {f: v for f, v in p.items() if f not in ("published_at",)} for n, p in d.items()}
++               for k, d in batch.registry[schema["id"]].items()}
++
++    single = _engine(monkeypatch, FakeEngine)
++    single.vnodes = dict(batch.vnodes)
++    single.types = json.loads(json.dumps(batch.types))
++    publish.publish(schema["id"])
++    one_by_one = {k: {n: {f: v for f, v in p.items() if f not in ("published_at",)} for n, p in d.items()}
++                  for k, d in single.registry[schema["id"]].items()}
++    assert batched == one_by_one
+diff --git a/backend/tests/modules/ontology/test_from_tables.py b/backend/tests/modules/ontology/test_from_tables.py
+index d4f82c6..a0d0b8e 100644
+--- a/backend/tests/modules/ontology/test_from_tables.py
++++ b/backend/tests/modules/ontology/test_from_tables.py
+@@ -692,7 +692,9 @@ def test_draft_is_made_pending_review(store, engine) -> None:
+     for cls in schema["classes"]:
+         assert cls["certified"] is False
+         assert cls["certification_note"] == ontology_draft.PENDING_NOTE
+-        assert cls["description"].startswith("자동 초안(")
++        # 첫머리는 띄어 쓴 이름(답변 가능 검사가 설명의 첫 용어를 쓴다), 그 뒤에 자동 초안 표시
++        assert "자동 초안(" in cls["description"]
++        assert not cls["description"].startswith("자동 초안(")
+     rels = {r["name"]: r for r in schema["relationships"]}
+     assert set(rels) == {"TRADEITEM", "ORDER"}
+     assert rels["TRADEITEM"]["certified"] is False
+@@ -718,7 +720,7 @@ def test_english_mode_writes_the_draft_in_english(store, engine, monkeypatch) ->
+     for item in schema["classes"] + schema["relationships"]:
+         assert item["certified"] is False
+         assert item["certification_note"] == ontology_draft.PENDING_NOTE_EN
+-        assert item["description"].startswith("Automatic draft (")
++        assert "Automatic draft (" in item["description"]
+         texts += [item["certification_note"], item["description"]]
+     assert not [t for t in texts if re.search("[가-힣]", t or "")]
+ 
+diff --git a/backend/tests/modules/ontology/test_glossary_store.py b/backend/tests/modules/ontology/test_glossary_store.py
+index 3f5c162..fe31fef 100644
+--- a/backend/tests/modules/ontology/test_glossary_store.py
++++ b/backend/tests/modules/ontology/test_glossary_store.py
+@@ -383,7 +383,10 @@ def test_publish_carries_glossary_and_hangs_cypher_behaviors_on_the_class(store,
+     monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
+     publish.publish(scm["id"])
+ 
+-    class_write = next(p for q, p in session.calls if "CREATE (c:_OntologyClass" in q and p["class_name"] == "Supplier")
++    # 클래스·관계는 묶음 문장(UNWIND $rows)으로 쓰인다 — 행마다 펼쳐 본다
++    writes = [(q, {**p, **row}) for q, p in session.calls
++              for row in (p["rows"] if isinstance(p.get("rows"), list) else [{}])]
++    class_write = next(p for q, p in writes if "CREATE (c:_OntologyClass" in q and p["class_name"] == "Supplier")
+     assert json.loads(class_write["synonyms"]) == ["공급사", "vendor"]
+     assert class_write["certified"] is True and class_write["certified_by"] == "김"
+     props = json.loads(class_write["properties"])
+@@ -397,7 +400,7 @@ def test_publish_carries_glossary_and_hangs_cypher_behaviors_on_the_class(store,
+     assert "CREATE (c)-[:HAS_BEHAVIOR]->(h)" in query and "_OntologyBinding" not in query
+     assert params["cypher_template"] == TEMPLATE and params["certified"] is True
+     assert "CREATE (b)-[:HAS_BEHAVIOR]->(h)" in sql[0][0] and sql[0][1]["certified"] is False
+-    rel_write = next(p for q, p in session.calls if "_OntologyRelationship" in q and "CREATE (r" in q)
++    rel_write = next(p for q, p in writes if "_OntologyRelationship" in q and "CREATE (r" in q)
+     assert json.loads(rel_write["synonyms"]) == [] and rel_write["certified"] is False
+ 
+ 
+diff --git a/backend/tests/modules/ontology_runtime/test_answerability_candidates.py b/backend/tests/modules/ontology_runtime/test_answerability_candidates.py
+new file mode 100644
+index 0000000..f957237
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_answerability_candidates.py
+@@ -0,0 +1,99 @@
++"""답변 관문 — "없는 말"이어도 이름·원천 열·동의어로 찾을 수 있는 후보를 싣고, 조회해도 된다고 말한다.
++
++판정(status)은 바꾸지 않는다. 후보가 없으면 예전과 같다 — 지어내지 말라는 규칙은 그대로다.
++붙여 쓴 이름(`homecityid`)은 점수 색인이 영어 글자 조각을 쓰지 않아 "city" 에 닿지 못한다.
++"""
++
++from __future__ import annotations
++
++from backend.src.modules.ontology_runtime import answerability as A
++from backend.tests.modules.ontology_runtime.test_answerability import FakeProber, FakeRegistry, NoEmbedding
++
++
++def _cls(name, props, synonyms=(), column_map=(), certified=False, description=""):
++    return {"schema_name": "S", "class_name": name, "description": description, "binding_kind": "virtual",
++            "virtual_node": name, "certified": certified,
++            "properties": [{"name": p, "type": t, **({"key": True} if i == 0 else {}), **extra}
++                           for i, (p, t, *rest) in enumerate(props) for extra in [rest[0] if rest else {}]],
++            "synonyms": list(synonyms), "column_map": list(column_map), "key_columns": [], "behaviors": []}
++
++
++SNAPSHOT = {
++    "classes": [
++        _cls("Servicerequest", [("servicerequestid", "integer"), ("homecityid", "integer"),
++                                ("isescalated", "boolean"), ("openedon", "date"),
++                                ("handler", "integer", {"source_column": "assignedtechnicianid"})]),
++        _cls("Technician", [("technicianid", "integer"), ("fullname", "string")], synonyms=["field engineer"]),
++        _cls("Areacode", [("areacodeid", "integer"), ("label", "string")], synonyms=["지역 번호"]),
++    ],
++    "relationships": [],
++}
++MODELS = [{"schema_id": "s", "name": "S", "golden_questions": [], "format_version": 1, "published_at": 9.0}]
++
++
++def check(mentions, snapshot=None, **kw):
++    A.reset_cache()
++    return A.check_answerable("q?", mentions, registry=FakeRegistry(models=MODELS, snapshot=snapshot or SNAPSHOT),
++                              prober=FakeProber(rows={}), embedder=NoEmbedding(), **kw)
++
++
++def test_not_found_verdict_carries_name_part_candidates_and_says_querying_is_allowed() -> None:
++    r = check(["city"])
++    assert r["status"] == "not_yet_answerable"                  # 판정은 그대로
++    assert [(c["class"], c["name"], c["via"]) for c in r["query_candidates"]] == [
++        ("Servicerequest", "homecityid", "name")]
++    assert r["query_candidates"][0]["mention"] == "city"
++    assert r["uncovered"][0]["candidates"][0]["name"] == "homecityid"
++    assert "Servicerequest.homecityid" in r["reason"]
++    assert "조회해 확인해도 됩니다" in r["reason"] and "지어내지" in r["reason"]
++
++
++def test_source_column_names_are_searched_too() -> None:
++    """속성 이름을 바꿔 올린 열(`assignedtechnicianid` → `handler`)도 원천 열 이름으로 찾는다."""
++
++    r = check(["assigned"])
++    assert r["status"] == "not_yet_answerable"
++    names = [(c["class"], c["name"]) for c in r["query_candidates"]]
++    assert names == [("Servicerequest", "handler")]
++
++
++def test_hangul_mentions_match_hangul_synonyms_by_containment() -> None:
++    r = check(["번호 체계"])
++    assert r["status"] == "not_yet_answerable"
++    assert ("Areacode", "Areacode", "synonym") in [(c["class"], c["name"], c["via"]) for c in r["query_candidates"]]
++
++
++def test_unrelated_terms_still_stop_without_candidates() -> None:
++    """지어내지 말라는 규칙은 그대로 — 이름 어디에도 없는 말은 후보 없이 멈춘다."""
++
++    r = check(["weather forecast"])
++    assert r["status"] == "not_yet_answerable"
++    assert r["query_candidates"] == [] and "candidates" not in r["uncovered"][0]
++    assert "조회해 확인해도" not in r["reason"]
++
++
++def test_constants_get_no_schema_candidates() -> None:
++    r = check(["SR-9912"])
++    assert r["query_candidates"] == []
++
++
++def test_partially_answerable_names_candidates_for_the_uncovered_part() -> None:
++    r = check(["technician", "city"])
++    assert r["status"] == "partially_answerable"
++    assert [c["mention"] for c in r["query_candidates"]] == ["city"]
++    assert "Servicerequest.homecityid" in r["reason"]
++
++
++def test_certified_only_offers_only_certified_candidates() -> None:
++    r = check(["city"], certified_only=True)
++    assert r["query_candidates"] == []
++    snap = {"classes": [_cls("Servicerequest", [("servicerequestid", "integer"), ("homecityid", "integer")],
++                             certified=True)], "relationships": []}
++    snap["classes"][0]["properties"][1]["certified"] = True
++    r = check(["city"], snapshot=snap, certified_only=True)
++    assert [c["name"] for c in r["query_candidates"]] == ["homecityid"]
++
++
++def test_covered_questions_are_unchanged() -> None:
++    r = check(["technician"])
++    assert r["status"] == "answerable" and r["query_candidates"] == []
+diff --git a/backend/tests/modules/ontology_runtime/test_schema_compact.py b/backend/tests/modules/ontology_runtime/test_schema_compact.py
+new file mode 100644
+index 0000000..db9e7b7
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_schema_compact.py
+@@ -0,0 +1,284 @@
++"""요약형 지도(`graph://schema/compact`)와 클래스 상세(`graph://schema/classes/{names}`).
++
++합성 스키마(클래스 40개 · 관계 80개, 클래스마다 속성 14개·설명·동의어)로 크기를 잰다. 그래프는 읽지
++않는다 — `graph_schema._read` 를 레지스트리 행으로 흉내 내므로 예전 지도(`graph_schema_resource`)와
++요약형이 **같은 list_classes / list_relationships 코드**를 지난다.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import re
++
++import pytest
++
++from backend.src.modules.ontology_mcp import runtime_adapters
++from backend.src.modules.ontology_runtime import graph_schema, schema_compact
++
++NOUNS = [
++    "Campus", "Building", "Floor", "Room", "Desk", "Department", "Staff", "Role", "Course", "Section",
++    "Enrollment", "Student", "Advisor", "Grade", "Term", "Exam", "Venue", "Booking", "Resource", "Device",
++    "License", "Ticket", "Queue", "Agent", "Article", "Tag", "Library", "Shelf", "Volume", "Loan",
++    "Member", "Fine", "Notice", "Event", "Speaker", "Session", "Survey", "Answer", "Badge", "Locker",
++]
++
++
++def _snake(name: str) -> str:
++    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
++
++
++def _synthetic(n_classes: int = 40, rels_per_class: int = 2) -> tuple[list[dict], list[dict], list[dict]]:
++    """레지스트리 행 — (모델, 클래스 행, 관계 행). 관계는 클래스마다 둘(i → i+1, i → i+7)."""
++
++    names = [NOUNS[i % len(NOUNS)] + ("" if i < len(NOUNS) else str(i // len(NOUNS))) for i in range(n_classes)]
++    class_rows, rel_rows = [], []
++    for i, name in enumerate(names):
++        snake = _snake(name)
++        targets = [names[(i + 1) % n_classes], names[(i + 7) % n_classes]][:rels_per_class]
++        props = [
++            {"name": f"{snake}_id", "type": "integer", "key": True,
++             "description": f"{name} 의 고유 번호 — 원천 표의 기본 키", "source_column": f"{snake}_id"},
++            {"name": f"{snake}_name", "type": "string", "description": f"{name} 의 이름(화면 표시용, 최대 80자)"},
++            {"name": "is_active", "type": "boolean", "description": "사용 중이면 true — 폐기·중지된 행은 false"},
++            {"name": "is_archived", "type": "boolean", "description": "보관 처리된 행이면 true"},
++            {"name": "opened_on", "type": "date", "description": "처음 등록된 날짜(업무 기준일)"},
++            {"name": "updated_at", "type": "datetime", "description": "마지막으로 바뀐 시각(원천 시스템 기록)"},
++            {"name": "capacity", "type": "integer", "description": "수용 가능한 최대 수량", "values": ["10", "20"]},
++            {"name": "status_code", "type": "string", "description": "상태 코드 ACTIVE/HOLD/CLOSED"},
++            {"name": "remarks", "type": "string", "description": "자유 기재 메모 — 사람이 적은 비고"},
++            {"name": "priority_level", "type": "integer", "description": "우선순위(1 이 가장 높다)"},
++            {"name": "external_reference", "type": "string", "description": "다른 시스템의 참조 번호"},
++            {"name": "contact_email", "type": "string", "description": "담당 연락처", "pii": True,
++             "values": ["someone@example.invalid"]},
++        ] + [
++            {"name": f"{_snake(t)}_id", "type": "integer", "description": f"연결된 {t} 의 번호(참조 열)"}
++            for t in targets
++        ]
++        class_rows.append({
++            "schema_name": "합성", "class_name": name,
++            "description": f"{name} — 합성 시험 스키마의 클래스. 원천 표 src.{snake}s 의 한 행이 인스턴스 하나다. "
++                           f"관련: {', '.join(targets)}",
++            "binding_kind": "virtual", "properties": json.dumps(props, ensure_ascii=False),
++            "synonyms": json.dumps([snake.replace("_", " "), snake.replace("_", " ") + "s", f"{snake}s"]),
++            "certified": False, "datasource": "src", "source_schema": "", "table_name": f"{snake}s",
++            "key_columns": json.dumps([f"{snake}_id"]), "virtual_node": name, "behavior_count": 0,
++        })
++        for t in targets:
++            rname = f"{_snake(t).upper()}_OF_{snake.upper()}"
++            rel_rows.append({
++                "schema_name": "합성", "name": rname, "from_class": name, "to_class": t,
++                "description": f"src.{snake}s.{_snake(t)}_id → src.{_snake(t)}s.{_snake(t)}_id 값으로 잇는 관계"
++                               "(데이터 패브릭 가상 관계)",
++                "properties": json.dumps([{"name": "join", "type": "string",
++                                           "description": f"{name}.{_snake(t)}_id = {t}.{_snake(t)}_id"}]),
++            })
++    models = [{"schema_id": "s1", "name": "합성", "description": "", "intent": "", "golden_questions": "[]",
++               "golden_commands": "[]", "format_version": 1, "published_at": 1.0}]
++    return models, class_rows, rel_rows
++
++
++@pytest.fixture
++def registry(monkeypatch: pytest.MonkeyPatch):
++    """`graph_schema._read` 를 합성 레지스트리로. 크기를 바꾸려면 `registry(n)` 을 부른다."""
++
++    state: dict = {}
++
++    def load(n_classes: int = 40, rels_per_class: int = 2):
++        state["models"], state["classes"], state["rels"] = _synthetic(n_classes, rels_per_class)
++        return state
++
++    def read(cypher: str, params=None):
++        q = " ".join(cypher.split())
++        if "HAS_CLASS" in q and "c.properties AS properties" in q:
++            return [dict(r) for r in state["classes"]]
++        if "HAS_RELATIONSHIP" in q:
++            return [dict(r) for r in state["rels"]]
++        if q.startswith("MATCH (m:_OntologyModel) RETURN"):
++            return [dict(m) for m in state["models"]]
++        if "HAS_BEHAVIOR" in q:
++            return []
++        return []
++
++    monkeypatch.setattr(graph_schema, "_read", read)
++    monkeypatch.setattr(graph_schema, "schema_api_classes", lambda: {})
++    monkeypatch.setattr(graph_schema, "schema_api_properties", lambda: {})
++    monkeypatch.setattr(graph_schema, "schema_api_relationships", lambda: [])
++    load()
++    return load
++
++
++def _chars(value) -> int:
++    return len(json.dumps(value, ensure_ascii=False, default=str))
++
++
++# ---------------------------------------------------------------------------
++# 1. 크기 — 클래스 40개·관계 80개에서 2만 자 이하
++# ---------------------------------------------------------------------------
++
++def test_compact_map_of_40_classes_and_80_relationships_fits_in_20000_chars(registry) -> None:
++    full = runtime_adapters.graph_schema_resource()
++    compact = runtime_adapters.graph_schema_compact_resource()
++
++    assert compact["format"] == "compact"
++    assert compact["counts"] == {"classes": 40, "virtual_classes": 40, "relationships": 80}
++    print(f"\nfull={_chars(full)} compact={_chars(compact)} truncated={compact.get('truncated', '')!r}")
++    assert _chars(full) > 20_000                      # 예전 지도는 한도를 넘는다
++    assert _chars(compact) <= schema_compact.DEFAULT_MAX_CHARS
++    # 클래스마다 한 줄, 관계마다 한 줄
++    assert [line.split(" | ")[0] for line in compact["classes"]] == sorted(NOUNS)
++    assert len(compact["relationships"]) == 80
++    assert "Campus -BUILDING_OF_CAMPUS-> Building on building_id = building_id" in compact["relationships"]
++
++
++def test_compact_lines_flag_boolean_and_date_and_keep_key_and_joins(registry) -> None:
++    compact = runtime_adapters.graph_schema_compact_resource()
++    line = next(line for line in compact["classes"] if line.startswith("Campus |"))
++    assert "virtual src.campuss" in line and "key campus_id" in line
++    assert "syn: campus" in line
++    props = line.split("props: ", 1)[1]
++    # 키·조인 열·BOOLEAN·DATE 는 줄여도 남는다
++    for kept in ("campus_id:int", "building_id:int", "role_id:int", "is_active:BOOLEAN", "opened_on:DATE"):
++        assert kept in props, (kept, line)
++    assert "BOOLEAN" in compact["legend"] and "참조 열" in compact["state_hint"]
++    assert "classes=[" in compact["detail"]
++
++
++def test_property_lists_are_cut_with_an_explicit_note_when_over_the_limit(registry) -> None:
++    out = runtime_adapters.graph_schema_compact_resource(max_chars=9_000)
++    assert _chars(out) <= 9_000
++    assert "classes=[" in out["truncated"]
++    assert any(re.search(r"\(\+\d+ more — ask with classes=\[\w+\]\)", line) for line in out["classes"])
++    assert len(out["classes"]) == 40              # 클래스는 빠지지 않는다
++
++
++def test_a_very_large_schema_still_fits_and_names_what_it_left_out(registry) -> None:
++    registry(160, 2)
++    out = runtime_adapters.graph_schema_compact_resource()
++    assert _chars(out) <= schema_compact.DEFAULT_MAX_CHARS
++    assert out["counts"]["classes"] == 160
++    if len(out["classes"]) < 160:                 # 줄로 못 쓴 클래스는 이름이라도 남긴다
++        assert "줄로 못 쓴 클래스" in out["truncated"]
++        assert all(name in out["truncated"] for name in ("Volume3", "Ticket3"))
++
++
++def test_old_full_map_is_unchanged(registry) -> None:
++    """`graph://schema`(예전 전체 지도)는 그대로 — 보드 팔레트와 외부 클라이언트가 읽는다."""
++
++    full = runtime_adapters.graph_schema_resource()
++    assert set(full) == {"models", "classes", "relationships", "counts", "usage"}
++    entry = full["classes"][0]
++    assert "property_defs" not in entry and "property_names" in entry and "reads" in entry
++    assert "observed_in_graph" in full["relationships"][0]
++
++
++def test_not_published_says_so(monkeypatch) -> None:
++    monkeypatch.setattr(graph_schema, "published_models", lambda: [])
++    out = runtime_adapters.graph_schema_compact_resource()
++    assert out["classes"] == [] and "발행" in out["note"]
++    assert "발행" in runtime_adapters.graph_schema_classes_resource("A")["note"]
++
++
++# ---------------------------------------------------------------------------
++# 2. 상세 — 이름을 댄 클래스만
++# ---------------------------------------------------------------------------
++
++def test_class_detail_carries_descriptions_samples_and_joins(registry) -> None:
++    out = runtime_adapters.graph_schema_classes_resource("campus, room%2Cnosuchclass,locker s")
++    assert [c["class_name"] for c in out["classes"]] == ["Campus", "Room", "Locker"]   # 대소문자·동의어
++    assert out["unknown"] == [{"name": "nosuchclass", "nearest": []}]
++    campus = out["classes"][0]
++    props = {p["name"]: p for p in campus["properties"]}
++    assert props["is_active"]["type_short"] == "BOOLEAN" and props["is_active"]["description"]
++    assert props["capacity"]["values"] == ["10", "20"]                 # 표본 값
++    assert "values" not in props["contact_email"]                      # 개인정보 속성은 표본 없이
++    assert campus["key"] == "campus_id" and campus["source"]["table"] == "campuss"
++    lines = [r["line"] for r in campus["relationships"]]
++    assert "Campus -BUILDING_OF_CAMPUS-> Building on building_id = building_id" in lines
++    assert all(r.get("join") for r in campus["relationships"])
++    assert _chars(out) < 20_000
++
++
++def test_detail_is_capped_at_ten_classes(registry) -> None:
++    out = runtime_adapters.graph_schema_classes_resource(",".join(NOUNS[:13]))
++    assert len(out["classes"]) == schema_compact.MAX_DETAIL_CLASSES
++    assert "나머지" in out["truncated"]
++
++
++def test_short_type_flags_state_and_time() -> None:
++    assert [schema_compact.short_type(t) for t in ("boolean", "DATE", "timestamp with time zone", "numeric(12,2)",
++                                                   "character varying(80)", "", "geometry")] == [
++        "BOOLEAN", "DATE", "DATETIME", "num", "character", "", "geometry"]
++
++
++# ---------------------------------------------------------------------------
++# 3. MCP 표면 — 리소스 둘과, 답변 에이전트의 도구 하나
++# ---------------------------------------------------------------------------
++
++def test_server_declares_compact_resource_and_class_template(monkeypatch) -> None:
++    pytest.importorskip("mcp")
++    from backend.src.modules.ontology_mcp import server
++
++    monkeypatch.setattr(runtime_adapters, "graph_schema_compact_resource", lambda: {"format": "compact"})
++    seen = {}
++
++    def detail(names):
++        seen["names"] = names
++        return {"format": "detail", "classes": []}
++
++    monkeypatch.setattr(runtime_adapters, "graph_schema_classes_resource", detail)
++    built = server.build_server()
++    resources = {str(r.uri): r for r in built._resource_manager.list_resources()}
++    assert resources["graph://schema/compact"].mime_type == "application/json"
++    assert "graph://schema" in resources                            # 예전 지도도 그대로
++    templates = {t.uri_template: t for t in built._resource_manager.list_templates()}
++    assert templates["graph://schema/classes/{names}"].mime_type == "application/json"
++
++    async def read(uri):
++        return [json.loads(c.content) for c in await built.read_resource(uri)]
++
++    assert asyncio.run(read("graph://schema/compact")) == [{"format": "compact"}]
++    asyncio.run(read("graph://schema/classes/Supplier,%EA%B3%B5%EA%B8%89%EC%82%AC"))
++    assert seen["names"] == "Supplier,%EA%B3%B5%EA%B8%89%EC%82%AC"   # 어댑터가 푼다
++
++
++def test_classes_resource_unquotes_names(registry) -> None:
++    out = runtime_adapters.graph_schema_classes_resource("Campus%2CRoom")
++    assert [c["class_name"] for c in out["classes"]] == ["Campus", "Room"]
++
++
++def test_answer_tool_reads_compact_by_default_and_detail_when_named(monkeypatch) -> None:
++    from backend.src.modules.agent_session import mcp_answer_tools as mat
++
++    uris: list[str] = []
++
++    class Client:
++        async def read_resource(self, uri):
++            uris.append(uri)
++            return {"uri": uri}
++
++    monkeypatch.setattr(mat, "get_client", lambda: Client())
++    assert json.loads(mat.ontology_graph_schema())["uri"] == "graph://schema/compact"
++    mat.ontology_graph_schema(classes=["Supplier", "공급사"])
++    mat.ontology_graph_schema(classes='["Item"]')
++    mat.ontology_graph_schema(classes="Item, Shipment")
++    mat.ontology_graph_schema(detail=True)
++    assert uris[1:] == [
++        "graph://schema/classes/Supplier,%EA%B3%B5%EA%B8%89%EC%82%AC",
++        "graph://schema/classes/Item",
++        "graph://schema/classes/Item,Shipment",
++        "graph://schema",
++    ]
++
++
++def test_answer_tool_schema_exposes_classes_and_detail() -> None:
++    pytest.importorskip("mcp")
++    from mcp.server.fastmcp import FastMCP
++
++    from backend.src.modules.agent_session import mcp_answer_tools as mat
++
++    m = FastMCP("t")
++    m.add_tool(mat.ontology_graph_schema)
++    tool = asyncio.run(m.list_tools())[0]
++    assert set(tool.inputSchema["properties"]) == {"classes", "detail"}
++    assert "classes=" in tool.description and "요약형" in tool.description

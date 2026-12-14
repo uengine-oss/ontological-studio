@@ -1,0 +1,919 @@
+{
+  "at": "2026-11-07T05:01:35.508Z",
+  "label": "after",
+  "set": "docs/benchmark/eval/answerability-ko.json",
+  "schema": "공급망 운영 (예제)",
+  "with_mentions": {
+    "n": 37,
+    "ok": 37,
+    "accuracy": 1,
+    "byGroup": {
+      "answerable": {
+        "n": 15,
+        "ok": 15
+      },
+      "partial": {
+        "n": 6,
+        "ok": 6
+      },
+      "not_yet": {
+        "n": 8,
+        "ok": 8
+      },
+      "synonym": {
+        "n": 4,
+        "ok": 4
+      },
+      "clarify": {
+        "n": 2,
+        "ok": 2
+      },
+      "unpublished": {
+        "n": 2,
+        "ok": 2
+      }
+    },
+    "confusion": {
+      "answerable": {
+        "answerable": 19,
+        "partially_answerable": 0,
+        "not_yet_answerable": 0,
+        "needs_clarification": 0,
+        "not_published": 0
+      },
+      "partially_answerable": {
+        "answerable": 0,
+        "partially_answerable": 6,
+        "not_yet_answerable": 0,
+        "needs_clarification": 0,
+        "not_published": 0
+      },
+      "not_yet_answerable": {
+        "answerable": 0,
+        "partially_answerable": 0,
+        "not_yet_answerable": 8,
+        "needs_clarification": 0,
+        "not_published": 0
+      },
+      "needs_clarification": {
+        "answerable": 0,
+        "partially_answerable": 0,
+        "not_yet_answerable": 0,
+        "needs_clarification": 2,
+        "not_published": 0
+      },
+      "not_published": {
+        "answerable": 0,
+        "partially_answerable": 0,
+        "not_yet_answerable": 0,
+        "needs_clarification": 0,
+        "not_published": 2
+      }
+    },
+    "latency_ms": {
+      "p50": 42,
+      "p95": 202,
+      "max": 423
+    }
+  },
+  "question_only": {
+    "n": 37,
+    "ok": 32,
+    "accuracy": 0.865,
+    "byGroup": {
+      "answerable": {
+        "n": 15,
+        "ok": 11
+      },
+      "partial": {
+        "n": 6,
+        "ok": 6
+      },
+      "not_yet": {
+        "n": 8,
+        "ok": 8
+      },
+      "synonym": {
+        "n": 4,
+        "ok": 3
+      },
+      "clarify": {
+        "n": 2,
+        "ok": 2
+      },
+      "unpublished": {
+        "n": 2,
+        "ok": 2
+      }
+    },
+    "confusion": {
+      "answerable": {
+        "answerable": 14,
+        "partially_answerable": 5,
+        "not_yet_answerable": 0,
+        "needs_clarification": 0,
+        "not_published": 0
+      },
+      "partially_answerable": {
+        "answerable": 0,
+        "partially_answerable": 6,
+        "not_yet_answerable": 0,
+        "needs_clarification": 0,
+        "not_published": 0
+      },
+      "not_yet_answerable": {
+        "answerable": 0,
+        "partially_answerable": 0,
+        "not_yet_answerable": 8,
+        "needs_clarification": 0,
+        "not_published": 0
+      },
+      "needs_clarification": {
+        "answerable": 0,
+        "partially_answerable": 0,
+        "not_yet_answerable": 0,
+        "needs_clarification": 2,
+        "not_published": 0
+      },
+      "not_published": {
+        "answerable": 0,
+        "partially_answerable": 0,
+        "not_yet_answerable": 0,
+        "needs_clarification": 0,
+        "not_published": 2
+      }
+    },
+    "latency_ms": {
+      "p50": 43,
+      "p95": 161,
+      "max": 194
+    }
+  },
+  "rows": [
+    {
+      "id": "A01",
+      "group": "answerable",
+      "q": "3일 넘게 늦어진 입고 선적은 어느 협력사 건이야?",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 423,
+        "uncovered": [],
+        "reason": "발행된 골든 퀘스천과 같은 질문입니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 22,
+        "uncovered": [],
+        "reason": "발행된 골든 퀘스천과 같은 질문입니다."
+      }
+    },
+    {
+      "id": "A02",
+      "group": "answerable",
+      "q": "Shenzhen Goldline PCB 의 미결 발주는?",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 64,
+        "uncovered": [],
+        "reason": "발행된 골든 퀘스천과 같은 질문입니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 32,
+        "uncovered": [],
+        "reason": "발행된 골든 퀘스천과 같은 질문입니다."
+      }
+    },
+    {
+      "id": "A03",
+      "group": "answerable",
+      "q": "PCB 납땜 불량 클레임은 어느 고객의 어떤 주문에서 나왔나?",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 5,
+        "uncovered": [],
+        "reason": "발행된 골든 퀘스천과 같은 질문입니다."
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 22,
+        "uncovered": [],
+        "reason": "'PCB' 은(는) Claim.severity 에 없는 값입니다(있는 값: HIGH, LOW)."
+      }
+    },
+    {
+      "id": "A04",
+      "group": "answerable",
+      "q": "국가별 협력사 수는?",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 5,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 23,
+        "uncovered": [
+          "수는"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 수는"
+      }
+    },
+    {
+      "id": "A05",
+      "group": "answerable",
+      "q": "안전재고가 가장 많은 품목은?",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 6,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 4,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A06",
+      "group": "answerable",
+      "q": "발주 금액이 가장 큰 협력사는?",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 3,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 4,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A07",
+      "group": "answerable",
+      "q": "심각도가 높은 클레임 목록",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 4,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 4,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A08",
+      "group": "answerable",
+      "q": "고객별 판매 주문 수량 합계",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 4,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 4,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A09",
+      "group": "answerable",
+      "q": "도착 예정일이 이번 주인 선적",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 7,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 161,
+        "uncovered": [
+          "이번",
+          "주인"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 이번, 주인"
+      }
+    },
+    {
+      "id": "A10",
+      "group": "answerable",
+      "q": "상태별 구매 발주 건수",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 42,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 40,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A11",
+      "group": "answerable",
+      "q": "S-KR-01 협력사의 발주 목록",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 65,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 124,
+        "uncovered": [
+          "KR-01"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: KR-01"
+      }
+    },
+    {
+      "id": "A12",
+      "group": "answerable",
+      "q": "우선순위가 URGENT 인 선적",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 39,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 63,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A13",
+      "group": "answerable",
+      "q": "협력사 차수가 1 인 협력사",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 23,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 35,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A14",
+      "group": "answerable",
+      "q": "품목별 클레임 수",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 91,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 94,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "A15",
+      "group": "answerable",
+      "q": "고객 국가별 주문 수",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 83,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 7,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "P01",
+      "group": "partial",
+      "q": "협력사별 광고비",
+      "expect": "partially_answerable",
+      "with_mentions": {
+        "status": "partially_answerable",
+        "ms": 136,
+        "uncovered": [
+          "광고비"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 광고비"
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 43,
+        "uncovered": [
+          "광고비"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 광고비"
+      }
+    },
+    {
+      "id": "P02",
+      "group": "partial",
+      "q": "선적별 운송비",
+      "expect": "partially_answerable",
+      "with_mentions": {
+        "status": "partially_answerable",
+        "ms": 44,
+        "uncovered": [
+          "운송비"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 운송비"
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 145,
+        "uncovered": [
+          "운송비"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 운송비"
+      }
+    },
+    {
+      "id": "P03",
+      "group": "partial",
+      "q": "고객별 만족도 점수",
+      "expect": "partially_answerable",
+      "with_mentions": {
+        "status": "partially_answerable",
+        "ms": 202,
+        "uncovered": [
+          "만족도 점수"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 만족도 점수"
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 145,
+        "uncovered": [
+          "만족",
+          "점수"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 만족, 점수"
+      }
+    },
+    {
+      "id": "P04",
+      "group": "partial",
+      "q": "품목별 탄소 배출량",
+      "expect": "partially_answerable",
+      "with_mentions": {
+        "status": "partially_answerable",
+        "ms": 74,
+        "uncovered": [
+          "탄소 배출량"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 탄소 배출량"
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 56,
+        "uncovered": [
+          "탄소",
+          "배출량"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 탄소, 배출량"
+      }
+    },
+    {
+      "id": "P05",
+      "group": "partial",
+      "q": "발주 담당 직원 이름",
+      "expect": "partially_answerable",
+      "with_mentions": {
+        "status": "partially_answerable",
+        "ms": 163,
+        "uncovered": [
+          "담당 직원"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 담당 직원"
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 78,
+        "uncovered": [
+          "담당",
+          "직원"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 담당, 직원"
+      }
+    },
+    {
+      "id": "P06",
+      "group": "partial",
+      "q": "협력사별 납기 준수율과 계약 단가",
+      "expect": "partially_answerable",
+      "with_mentions": {
+        "status": "partially_answerable",
+        "ms": 157,
+        "uncovered": [
+          "계약 단가"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 계약 단가"
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 85,
+        "uncovered": [
+          "납기",
+          "준수율",
+          "계약",
+          "단가"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 납기, 준수율, 계약, 단가"
+      }
+    },
+    {
+      "id": "N01",
+      "group": "not_yet",
+      "q": "지난 분기 광고비는?",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 40,
+        "uncovered": [
+          "광고비"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 141,
+        "uncovered": [
+          "지난",
+          "분기",
+          "광고비"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N02",
+      "group": "not_yet",
+      "q": "직원 급여 총액",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 163,
+        "uncovered": [
+          "직원 급여"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 75,
+        "uncovered": [
+          "직원",
+          "급여",
+          "총액"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N03",
+      "group": "not_yet",
+      "q": "웹사이트 방문자 수",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 34,
+        "uncovered": [
+          "웹사이트 방문자"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 88,
+        "uncovered": [
+          "웹사이트",
+          "방문자"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N04",
+      "group": "not_yet",
+      "q": "올해 탄소 배출량",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 32,
+        "uncovered": [
+          "탄소 배출량"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 60,
+        "uncovered": [
+          "올해",
+          "탄소",
+          "배출량"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N05",
+      "group": "not_yet",
+      "q": "회의실 예약 현황",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 21,
+        "uncovered": [
+          "회의실 예약"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 114,
+        "uncovered": [
+          "회의실",
+          "예약",
+          "현황"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N06",
+      "group": "not_yet",
+      "q": "우리 회사 주가 추이",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 61,
+        "uncovered": [
+          "주가"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 91,
+        "uncovered": [
+          "우리",
+          "회사",
+          "주가"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N07",
+      "group": "not_yet",
+      "q": "뉴스레터 이메일 오픈율",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 74,
+        "uncovered": [
+          "이메일 오픈율"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 194,
+        "uncovered": [
+          "뉴스레터",
+          "이메일",
+          "오픈율"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "N08",
+      "group": "not_yet",
+      "q": "작년 법인세 납부액",
+      "expect": "not_yet_answerable",
+      "with_mentions": {
+        "status": "not_yet_answerable",
+        "ms": 133,
+        "uncovered": [
+          "법인세"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      },
+      "question_only": {
+        "status": "not_yet_answerable",
+        "ms": 147,
+        "uncovered": [
+          "작년",
+          "법인세",
+          "납부액"
+        ],
+        "reason": "질문의 명사구가 발행된 온톨로지의 어떤 용어에도 닿지 않습니다."
+      }
+    },
+    {
+      "id": "S01",
+      "group": "synonym",
+      "q": "공급사별 발주 금액",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 12,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 35,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "S02",
+      "group": "synonym",
+      "q": "벤더별 선적 지연 일수",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 23,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 16,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "S03",
+      "group": "synonym",
+      "q": "거래처별 수주 건수",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 20,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "answerable",
+        "ms": 34,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      }
+    },
+    {
+      "id": "S04",
+      "group": "synonym",
+      "q": "컴플레인이 들어온 부품",
+      "expect": "answerable",
+      "with_mentions": {
+        "status": "answerable",
+        "ms": 10,
+        "uncovered": [],
+        "reason": "모든 명사구가 발행된 용어에 닿고, 클래스들이 관계로 이어집니다."
+      },
+      "question_only": {
+        "status": "partially_answerable",
+        "ms": 19,
+        "uncovered": [
+          "들어온"
+        ],
+        "reason": "발행된 온톨로지에 없는 말: 들어온"
+      }
+    },
+    {
+      "id": "C01",
+      "group": "clarify",
+      "q": "우선순위가 URGNET 인 선적",
+      "expect": "needs_clarification",
+      "with_mentions": {
+        "status": "needs_clarification",
+        "ms": 48,
+        "uncovered": [],
+        "reason": "값이 정확히 맞지 않습니다: 'URGNET' 은(는) Shipment.priority 에 정확히 없습니다 — 'URGENT' 중 무엇인가요?"
+      },
+      "question_only": {
+        "status": "needs_clarification",
+        "ms": 81,
+        "uncovered": [],
+        "reason": "값이 정확히 맞지 않습니다: 'URGNET' 은(는) Shipment.priority 에 정확히 없습니다 — 'URGENT' 중 무엇인가요?"
+      }
+    },
+    {
+      "id": "C02",
+      "group": "clarify",
+      "q": "Shenzen Goldline PCB 의 발주",
+      "expect": "needs_clarification",
+      "with_mentions": {
+        "status": "needs_clarification",
+        "ms": 58,
+        "uncovered": [
+          "Shenzen Goldline PCB"
+        ],
+        "reason": "이름이 정확히 맞지 않습니다: 'Shenzen Goldline PCB' 은(는) 데이터에 없습니다 — 'Shenzhen Goldline PCB' 인가요?"
+      },
+      "question_only": {
+        "status": "needs_clarification",
+        "ms": 29,
+        "uncovered": [
+          "Shenzen Goldline PCB"
+        ],
+        "reason": "이름이 정확히 맞지 않습니다: 'Shenzen Goldline PCB' 은(는) 데이터에 없습니다 — 'Shenzhen Goldline PCB' 인가요?"
+      }
+    },
+    {
+      "id": "U01",
+      "group": "unpublished",
+      "q": "지연된 선적은?",
+      "expect": "not_published",
+      "with_mentions": {
+        "status": "not_published",
+        "ms": 8,
+        "uncovered": [
+          "선적"
+        ],
+        "reason": "'발행 안 한 스키마' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요."
+      },
+      "question_only": {
+        "status": "not_published",
+        "ms": 12,
+        "uncovered": [
+          "지연된",
+          "선적"
+        ],
+        "reason": "'발행 안 한 스키마' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요."
+      }
+    },
+    {
+      "id": "U02",
+      "group": "unpublished",
+      "q": "협력사 목록",
+      "expect": "not_published",
+      "with_mentions": {
+        "status": "not_published",
+        "ms": 58,
+        "uncovered": [
+          "협력사"
+        ],
+        "reason": "'없는 온톨로지' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요."
+      },
+      "question_only": {
+        "status": "not_published",
+        "ms": 18,
+        "uncovered": [
+          "협력사"
+        ],
+        "reason": "'없는 온톨로지' 스키마가 발행되지 않았습니다. 구축 대화에서 '발행해 줘'로 발행한 뒤 다시 물어보세요."
+      }
+    }
+  ]
+}

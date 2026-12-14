@@ -78,6 +78,8 @@ stage() {
   done
   # mysql_fdw dlopen()s the client library by name: point it at the copy installed next to PostgreSQL
   ( cd "$W/b"/mysql_fdw-* && sed -i "s|^PG_CPPFLAGS += -D _MYSQL_LIBNAME=.*|PG_CPPFLAGS += -D _MYSQL_LIBNAME=\\\\\"$PG_PREFIX/lib/libmariadb.so.3\\\\\"|" Makefile )
+  # as on macOS (build-fdw.sh): a password_file user mapping option, no password in tds_fdw's logs
+  for p in "$ROOT"/patches/fdw/*.patch; do ( cd "$W/b" && patch -p1 --forward --quiet < "$p" ); done
   for f in mysql oracle tds; do fdw_make $f >/dev/null; done
   ls -la "$W/b"/*/*_fdw.so | awk '{print $5, $NF}'
 }

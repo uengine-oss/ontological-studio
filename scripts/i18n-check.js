@@ -28,7 +28,7 @@ async function korean(page) {
 
 async function main() {
   fs.mkdirSync(OUT, { recursive: true })
-  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: 'en' }
+  const env = { ...process.env, ONTOLOGY_LITE_USER_DATA: UD, ONTOLOGICAL_STUDIO_LANG: 'en', ONTOLOGY_LITE_KEYCHAIN_NAME: process.env.ONTOLOGY_LITE_KEYCHAIN_NAME || 'Ontological Studio Test i18n' }
   delete env.ELECTRON_RUN_AS_NODE
   const app = dev ? await electron.launch({ args: [ROOT], cwd: ROOT, env }) : await electron.launch({ executablePath: APP, env })
   const report = {}

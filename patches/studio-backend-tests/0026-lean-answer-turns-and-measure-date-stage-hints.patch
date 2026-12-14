@@ -1,0 +1,613 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0013 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_session/test_answer_turn_options.py b/backend/tests/modules/agent_session/test_answer_turn_options.py
+new file mode 100644
+index 0000000..f789421
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_answer_turn_options.py
+@@ -0,0 +1,150 @@
++"""Answering turns start lean (2026-11-15, round 4 — speed).
++
++Measured on the sample ontology with Claude Code: started with its defaults, a question turn carried ~30
++built-in tools (~44k prompt tokens per request) and the studio's MCP tools were deferred — the model's first
++request was a `ToolSearch` to load them, the first studio tool call came at 3.7 s instead of 2.1 s. Every
++question also wrote ~15k tokens to the prompt cache afresh, because the system prompt named the
++conversation's own folder. These tests read the argv and environment a turn is spawned with — no CLI runs.
++"""
++
++from __future__ import annotations
++
++import os
++import stat
++
++import pytest
++
++from backend.src.modules.agent_session import cliagents_backend as mod
++from backend.src.shared.kernel import settings as settings_mod
++from backend.tests.modules.agent_session.test_cli_confinement import CONFINE_VARS, _flag, _spawned
++
++ANSWER_VARS = (mod.ANSWER_TOOLS_ENV, mod.ANSWER_EFFORT_ENV, mod.ANSWER_TOOL_SEARCH_ENV)
++
++
++def _adapter(monkeypatch, tmp_path, mode: str, flags=frozenset(mod._OPTIONAL_FLAGS)):
++    monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++    monkeypatch.setenv("EXTERNAL_AGENT_ID", "claude-code")
++    monkeypatch.setenv("SANDBOX_BACKEND", "local")
++    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
++    for name in (*CONFINE_VARS, *ANSWER_VARS):
++        monkeypatch.delenv(name, raising=False)
++    settings_mod.get_settings.cache_clear()
++
++    class _Layout:
++        skill_path = ".claude/skills/{name}/SKILL.md"
++
++    class _Provider:
++        id = "claude-code"
++        layout = _Layout()
++
++        def resolve_executable(self, **_kw):
++            return "/usr/bin/true"
++
++        def emit(self, bundle, _sink):
++            class _Result:
++                paths: list[str] = []
++
++            return _Result()
++
++        def launch_env(self, base=None):
++            return dict(base or {})
++
++    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: _Provider())
++    monkeypatch.setattr(mod, "supported_flags", lambda _exe: frozenset(flags))
++    return mod.CliAgentAdapter(mode)
++
++
++@pytest.fixture(autouse=True)
++def _settings():
++    yield
++    settings_mod.get_settings.cache_clear()
++
++
++def _turn(adapter, thread_id: str) -> None:
++    list(adapter.stream({"messages": [{"content": "질문"}]}, {"configurable": {"thread_id": thread_id}}))
++
++
++@pytest.mark.parametrize("mode", ["answer", "answer_nods", "act"])
++def test_an_answering_turn_gets_only_read_low_effort_and_no_tool_search(monkeypatch, tmp_path, mode) -> None:
++    seen = _spawned(monkeypatch)
++    _turn(_adapter(monkeypatch, tmp_path, mode), f"s1:{mode}")
++    argv, env = seen["argv"], seen["env"]
++    assert _flag(argv, "--tools") == "Read"
++    assert _flag(argv, "--effort") == "low"
++    assert "--exclude-dynamic-system-prompt-sections" in argv
++    assert env["ENABLE_TOOL_SEARCH"] == "false"
++    # the options sit with the other flags, before the system prompt; confinement is unchanged
++    assert argv.index("--tools") < argv.index("--append-system-prompt")
++    assert _flag(argv, "--allowedTools") == f"mcp__{mod.MCP_SERVER_NAME}"
++    assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
++
++
++def test_the_build_turn_keeps_every_tool(monkeypatch, tmp_path) -> None:
++    seen = _spawned(monkeypatch)
++    _turn(_adapter(monkeypatch, tmp_path, "build"), "s1:build")
++    for flag in ("--tools", "--effort", "--exclude-dynamic-system-prompt-sections"):
++        assert flag not in seen["argv"], flag
++    assert "ENABLE_TOOL_SEARCH" not in seen["env"]
++
++
++def test_options_an_older_cli_does_not_list_are_not_passed(monkeypatch, tmp_path) -> None:
++    """An unknown option makes Claude Code refuse the whole turn — pass only what `--help` lists."""
++
++    seen = _spawned(monkeypatch)
++    _turn(_adapter(monkeypatch, tmp_path, "act", flags={"--effort"}), "s1:act")
++    assert "--tools" not in seen["argv"] and "--exclude-dynamic-system-prompt-sections" not in seen["argv"]
++    assert _flag(seen["argv"], "--effort") == "low"
++    assert seen["env"]["ENABLE_TOOL_SEARCH"] == "false"          # an environment variable is harmless
++
++
++def test_each_option_can_be_turned_back(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path, "act")
++    monkeypatch.setenv(mod.ANSWER_TOOLS_ENV, "default")
++    monkeypatch.setenv(mod.ANSWER_EFFORT_ENV, "")
++    monkeypatch.setenv(mod.ANSWER_TOOL_SEARCH_ENV, "")
++    seen = _spawned(monkeypatch)
++    _turn(adapter, "s1:act")
++    assert "--tools" not in seen["argv"] and "--effort" not in seen["argv"]
++    assert "ENABLE_TOOL_SEARCH" not in seen["env"]
++    monkeypatch.setenv(mod.ANSWER_EFFORT_ENV, "medium")
++    monkeypatch.setenv(mod.ANSWER_TOOLS_ENV, "Read,Grep")
++    seen = _spawned(monkeypatch)
++    _turn(adapter, "s2:act")
++    assert _flag(seen["argv"], "--effort") == "medium" and _flag(seen["argv"], "--tools") == "Read,Grep"
++
++
++def test_the_answering_system_prompt_is_the_same_for_every_conversation(monkeypatch, tmp_path) -> None:
++    """Paths relative to the working directory (the conversation's folder): one cached prompt for all."""
++
++    adapter = _adapter(monkeypatch, tmp_path, "act")
++    prompts, cwds = [], []
++    for sid in ("s1", "s2"):
++        seen = _spawned(monkeypatch)
++        _turn(adapter, f"{sid}:act")
++        prompts.append(_flag(seen["argv"], "--append-system-prompt"))
++        cwds.append(seen["cwd"])
++    assert prompts[0] == prompts[1] and cwds[0] != cwds[1]
++    assert str(tmp_path) not in prompts[0]
++    bound = dict(line.split(": ", 1) for line in prompts[0].splitlines()
++                 if line.startswith(("스킬 폴더:", "업로드:", "출력:")))
++    assert bound == {"스킬 폴더": "./.claude/skills/ontology-act", "업로드": "./uploads", "출력": "./output"}
++    # the build mode still names its own folder (it writes parsers and reads uploads there)
++    build = _adapter(monkeypatch, tmp_path, "build")
++    seen = _spawned(monkeypatch)
++    _turn(build, "s3:build")
++    assert seen["cwd"] in _flag(seen["argv"], "--append-system-prompt")
++
++
++def test_supported_flags_reads_the_help_text_once(tmp_path, monkeypatch) -> None:
++    counter = tmp_path / "count"
++    exe = tmp_path / "fakecli"
++    exe.write_text(f"#!/bin/sh\necho x >> '{counter}'\n"
++                   "echo '  --tools <tools...>   Specify the list of available tools'\n"
++                   "echo '  --effort <level>     Effort level'\n")
++    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
++    monkeypatch.setattr(mod, "_flag_cache", {})
++    assert mod.supported_flags(str(exe)) == frozenset({"--tools", "--effort"})
++    assert mod.supported_flags(str(exe)) == frozenset({"--tools", "--effort"})
++    assert counter.read_text().count("x") == 1
++    assert mod.supported_flags(str(tmp_path / "missing")) == frozenset()
++    os.remove(exe)
+diff --git a/backend/tests/modules/ontology/test_measures_and_vocabulary.py b/backend/tests/modules/ontology/test_measures_and_vocabulary.py
+new file mode 100644
+index 0000000..1e7b8ea
+--- /dev/null
++++ b/backend/tests/modules/ontology/test_measures_and_vocabulary.py
+@@ -0,0 +1,173 @@
++"""4회차(2026-11-15) — 초안의 측정값 메모와, 사람이 검토한 낱말을 보낸 from-tables 의 자동 낱말.
++
++- 측정값 메모: 사람이 쓴 설명이 없는 초안에서 "금액"을 물으면 맞는 열이 여럿이다(세전·세후, 할인 전·후,
++  수량 × 단가). 초안이 클래스 설명에 그 표의 측정값 열과 이름으로 드러나는 관계를 결정적으로 적는다.
++- 자동 낱말(`auto_vocabulary`): 동의어를 준 항목은 늘 그것만. 주지 않으면 요청에 동의어가 하나도 없을 때만
++  자동 낱말 — 사람이 검토한 낱말을 함께 보낸 요청의 다른 항목에는 붙이지 않는다. 초안은 참으로 부른다.
++
++원천 표 이름·열 이름은 이 시험을 위해 지어낸 것이다.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from backend.src.modules.ontology import from_tables, naming
++from backend.tests.modules.ontology.test_draft_vocabulary import BatchEngine
++from backend.tests.modules.ontology.test_draft_vocabulary import store  # noqa: F401 - 고정물
++from backend.tests.modules.ontology.test_from_tables import GRAPH
++
++SOURCES = {
++    "shop.orderitems": [("orderitemid", "integer"), ("orderid", "integer"), ("quantity", "integer"),
++                        ("unitprice", "numeric(10,2)"), ("discountpct", "numeric(5,2)"), ("taxrate", "numeric(5,2)"),
++                        ("taxamount", "numeric(12,2)"), ("lineamount", "numeric(12,2)"), ("linetotal", "numeric(12,2)")],
++    "shop.orders": [("orderid", "integer"), ("orderedon", "date"), ("isbackorder", "boolean")],
++    "shop.fees": [("feeid", "integer"), ("amount", "numeric(12,2)")],
++}
++RELS = [{"from_table": "shop.orderitems", "from_column": "orderid", "to_table": "shop.orders", "to_column": "orderid"}]
++
++
++@pytest.fixture
++def engine(monkeypatch):
++    from backend.src.modules.kinetic import client
++    from backend.src.modules.ontology import publish, tools
++
++    eng = BatchEngine(SOURCES)
++    for mod in (publish, from_tables, tools):
++        monkeypatch.setattr(mod, "get_driver", lambda: eng)
++    monkeypatch.setattr(publish, "_graph_name", lambda: GRAPH)
++    monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
++    return eng
++
++
++@pytest.fixture
++def schema(store):  # noqa: F811
++    return store.create_schema("거래", "")
++
++
++# ---------------------------------------------------------------------------
++# 1. 측정값 메모 — 이름으로만, 결정적으로
++# ---------------------------------------------------------------------------
++
++VOCAB = naming.vocabulary((), general=True)
++
++
++@pytest.mark.parametrize("columns,expected", [
++    (SOURCES["shop.orderitems"],
++     "측정값(lineamount, linetotal, taxamount, quantity, unitprice, discountpct, taxrate): quantity × unitprice − "
++     "discountpct → lineamount(세전으로 보임); linetotal ≈ lineamount + taxamount(세후로 보임); taxamount ≈ "
++     "lineamount × taxrate · 이름으로 본 관계 — 값으로 확인하지 않음"),
++    ([("id", "int"), ("qty", "int"), ("unit_price", "numeric"), ("net_amount", "numeric"), ("vat_amount", "numeric"),
++      ("gross_amount", "numeric")],
++     "측정값(net_amount, gross_amount, vat_amount, qty, unit_price): qty × unit_price → net_amount(세전으로 보임); "
++     "gross_amount ≈ net_amount + vat_amount(세후로 보임) · 이름으로 본 관계 — 값으로 확인하지 않음"),
++    ([("subtotal", "numeric"), ("total", "numeric"), ("tax", "numeric")],
++     "측정값(subtotal, total, tax): total ≈ subtotal + tax(세후로 보임) · 이름으로 본 관계 — 값으로 확인하지 않음"),
++    ([("qty", "int"), ("price", "numeric"), ("amount", "numeric")],
++     "측정값(amount, qty, price): qty × price → amount · 이름으로 본 관계 — 값으로 확인하지 않음"),
++    ([("budgetamount", "numeric"), ("spentamount", "numeric")],
++     "측정값(budgetamount, spentamount): 금액 열이 여럿 — 어느 것이 그 금액인지 정의되지 않음"),
++])
++def test_measures_note_lists_amounts_and_relations_evident_from_names(columns, expected) -> None:
++    assert naming.measures_note(columns, VOCAB) == expected
++    assert naming.measures_note(list(columns), VOCAB) == expected          # 같은 입력 → 같은 글
++
++
++@pytest.mark.parametrize("columns", [
++    [("amount", "numeric"), ("qty", "int")],                    # 금액 하나 — 모호하지 않다
++    [("weight", "numeric"), ("height", "numeric")],             # 측정값 낱말이 아니다
++    [("taxamount", "text"), ("lineamount", "text")],            # 수치 열이 아니다
++])
++def test_no_note_when_nothing_is_ambiguous(columns) -> None:
++    assert naming.measures_note(columns, VOCAB) == ""
++
++
++def test_measures_note_in_english_and_found_again_in_a_description() -> None:
++    en = naming.measures_note(SOURCES["shop.orderitems"], VOCAB, english=True)
++    assert en.startswith("Measures (lineamount") and "(looks after tax)" in en
++    assert naming.measures_in(f"order item — Automatic draft (…). {en}") == en
++    assert naming.measures_in("order item — 원천 표 shop.orderitems 의 한 행") == ""
++
++
++# ---------------------------------------------------------------------------
++# 2. from-tables — 새 클래스의 자동 설명에 측정값 메모, 사람이 쓴 설명에는 붙이지 않음
++# ---------------------------------------------------------------------------
++
++def _classes(store, schema_id) -> dict:  # noqa: F811
++    return {c["class_name"]: c for c in store.get_schema(schema_id)["classes"]}
++
++
++def test_a_new_class_with_several_amounts_gets_the_note_in_its_description(store, engine, schema) -> None:  # noqa: F811
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": t} for t in SOURCES], RELS)
++    assert out["status"] == "ok", out
++    cls = _classes(store, schema["id"])
++    assert "측정값(lineamount, linetotal, taxamount" in cls["OrderItem"]["description"]
++    assert cls["OrderItem"]["description"].startswith("order item — 원천 표 shop.orderitems")
++    assert "측정값" not in cls["Order"]["description"] and "측정값" not in cls["Fee"]["description"]
++
++
++def test_the_draft_note_is_kept_and_a_human_description_is_left_alone(store, engine, schema) -> None:  # noqa: F811
++    draft = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": "shop.orderitems", "description": "order item — 자동 초안(원천 표 …)"}],
++        [], pending=True)
++    assert draft["status"] == "ok", draft
++    assert "측정값(" in _classes(store, schema["id"])["OrderItem"]["description"]
++    other = store.create_schema("거래 2", "")
++    human = from_tables.classes_from_tables_for_schema(
++        other["id"], [{"datasource_table": "shop.orders", "class_name": "SalesOrder", "description": "판매 주문"}], [])
++    assert human["status"] == "ok"
++    assert _classes(store, other["id"])["SalesOrder"]["description"] == "판매 주문"
++
++
++# ---------------------------------------------------------------------------
++# 3. 자동 낱말 — 사람이 검토한 낱말을 보낸 요청에는 섞지 않는다
++# ---------------------------------------------------------------------------
++
++def _props(store, schema_id, cls):  # noqa: F811
++    return {p["name"]: p.get("synonyms") for p in _classes(store, schema_id)[cls]["properties"]}
++
++
++def test_without_any_synonyms_the_request_gets_automatic_vocabulary(store, engine, schema) -> None:  # noqa: F811
++    out = from_tables.classes_from_tables_for_schema(schema["id"], [{"datasource_table": "shop.orderitems"}], [])
++    assert out["auto_vocabulary"] is True
++    props = _props(store, schema["id"], "OrderItem")
++    assert props["lineamount"] == ["line amount"] and props["unitprice"] == ["unit price"]
++    assert _classes(store, schema["id"])["OrderItem"]["synonyms"] == ["order item", "order items", "orderitems"]
++
++
++def test_a_reviewed_vocabulary_gets_no_automatic_synonyms_on_the_other_items(store, engine, schema) -> None:  # noqa: F811
++    out = from_tables.classes_from_tables_for_schema(schema["id"], [
++        {"datasource_table": "shop.orderitems", "synonyms": ["sales line"],
++         "properties": [{"column": "linetotal", "synonyms": ["sales amount"]}, "quantity", "unitprice"]},
++        {"datasource_table": "shop.fees"},
++    ], [])
++    assert out["status"] == "ok" and out["auto_vocabulary"] is False, out
++    props = _props(store, schema["id"], "OrderItem")
++    assert props["linetotal"] == ["sales amount"]                              # 준 것은 그대로, 섞지 않음
++    assert props["quantity"] is None and props["unitprice"] is None            # 주지 않은 것에 자동 낱말 없음
++    assert _classes(store, schema["id"])["OrderItem"]["synonyms"] == ["sales line"]
++    assert not _classes(store, schema["id"])["Fee"].get("synonyms")
++
++
++def test_auto_vocabulary_can_be_asked_for_explicitly(store, engine, schema) -> None:  # noqa: F811
++    out = from_tables.classes_from_tables_for_schema(schema["id"], [
++        {"datasource_table": "shop.orderitems", "properties": [{"column": "linetotal", "synonyms": ["sales amount"]},
++                                                               "unitprice"]},
++    ], [], auto_vocabulary=True)
++    assert out["auto_vocabulary"] is True
++    props = _props(store, schema["id"], "OrderItem")
++    assert props["linetotal"] == ["sales amount"]                              # 준 항목에는 여전히 그것만
++    assert props["unitprice"] == ["unit price"]
++
++
++def test_the_draft_asks_for_automatic_vocabulary_and_the_rest_body_and_tool_carry_the_option(monkeypatch) -> None:
++    import inspect
++
++    from backend.src.modules.ontology import api, ontology_draft
++
++    assert "auto_vocabulary=True" in inspect.getsource(ontology_draft.draft)
++    assert api.FromTablesBody(tables=[]).auto_vocabulary is None
++    assert api.FromTablesBody(tables=[], auto_vocabulary=False).auto_vocabulary is False
++    assert "auto_vocabulary" in inspect.signature(from_tables.classes_from_tables).parameters
++    assert "auto_vocabulary" in from_tables.classes_from_tables.__doc__
+diff --git a/backend/tests/modules/ontology_runtime/test_answer_choices.py b/backend/tests/modules/ontology_runtime/test_answer_choices.py
+new file mode 100644
+index 0000000..eed1dcb
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_answer_choices.py
+@@ -0,0 +1,271 @@
++"""4회차(2026-11-15) — 답을 고르는 단서와 짧아진 지도. 자동 초안 모양의 합성 주문·송장 온톨로지에서.
++
++평가에서 되풀이된 실패 유형(집계와 유형만 받았다):
++
++    기간을 질문의 말과 다른 날짜 쌍으로 잼(순위는 맞고 값이 틀림)   → durations.suggested_pair
++    같은 측정값의 단계(주문·송장)를 잘못 고름                         → measure_choices (preferred · answer_each)
++    금액 정의가 여럿인데 하나만 결론으로                               → focus.measures (초안의 측정값 메모)
++    질문마다 15~19k 자 지도                                            → answerable 이면 판정이 가리키는 클래스만
++
++표·열 이름은 이 시험을 위해 지어낸 것이다(붙여 쓴 소문자, 속성 = 열, 설명 = 띄어 쓴 열 이름 — 초안이 만드는 모양).
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from backend.src.modules.agent_session import mcp_answer_tools as mat
++from backend.src.modules.ontology import naming
++from backend.src.modules.ontology_runtime import answerability as A
++from backend.src.modules.ontology_runtime import schema_compact
++
++SCHEMA = "trade draft"
++TABLES = {
++    "Account": ("accounts", "accountid", [("accountid", "integer"), ("accountname", "string"),
++                                          ("regionname", "string"), ("openedon", "date")]),
++    "Order": ("orders", "orderid", [("orderid", "integer"), ("accountid", "integer"), ("orderedon", "date"),
++                                    ("requesteddeliverydate", "date"), ("promisedon", "date"), ("packedon", "date"),
++                                    ("lastchangedon", "datetime"), ("isbackorder", "boolean")]),
++    "OrderItem": ("orderitems", "orderitemid", [
++        ("orderitemid", "integer"), ("orderid", "integer"), ("productid", "integer"), ("quantity", "integer"),
++        ("unitprice", "float"), ("discountpct", "float"), ("taxrate", "float"), ("taxamount", "float"),
++        ("lineamount", "float"), ("linetotal", "float")]),
++    "Invoice": ("invoices", "invoiceid", [("invoiceid", "integer"), ("orderid", "integer"), ("accountid", "integer"),
++                                          ("invoicedon", "date"), ("dueon", "date"), ("paidon", "date"),
++                                          ("deliveredon", "datetime")]),
++    "InvoiceItem": ("invoiceitems", "invoiceitemid", [
++        ("invoiceitemid", "integer"), ("invoiceid", "integer"), ("productid", "integer"), ("quantity", "integer"),
++        ("unitprice", "float"), ("taxamount", "float"), ("lineamount", "float"), ("linetotal", "float")]),
++    "Product": ("products", "productid", [("productid", "integer"), ("productname", "string"),
++                                          ("category", "string"), ("listprice", "float")]),
++}
++RELS = [("Order", "accountid", "Account"), ("OrderItem", "orderid", "Order"), ("OrderItem", "productid", "Product"),
++        ("Invoice", "orderid", "Order"), ("Invoice", "accountid", "Account"), ("InvoiceItem", "invoiceid", "Invoice"),
++        ("InvoiceItem", "productid", "Product")]
++
++
++def _snapshot() -> dict:
++    vocab = naming.vocabulary([t for t, *_ in TABLES.values()] + [c for *_, cols in TABLES.values() for c, _ in cols],
++                              general=True)
++    classes = []
++    for cls, (table, key, cols) in TABLES.items():
++        words = naming.name_words(table, None, vocab)
++        props = []
++        for col, typ in cols:
++            prop = {"name": col, "type": typ, "description": naming.column_spaced(col, vocab), "source_column": col}
++            if naming.property_synonyms(col, vocab, typ):
++                prop["synonyms"] = naming.property_synonyms(col, vocab, typ)
++            if col == key:
++                prop["key"] = True
++            props.append(prop)
++        classes.append({"schema_name": SCHEMA, "class_name": cls,
++                        "description": naming.class_description(words, f"shop.{table}", key),
++                        "binding_kind": "virtual", "properties": props,
++                        "column_map": [{"column": c, "property": c, "type": t} for c, t in cols],
++                        "key_columns": [key], "label_property": "", "virtual_node": cls, "behaviors": [],
++                        "synonyms": naming.table_synonyms(table, words, cls)})
++    rels = [{"schema_name": SCHEMA, "name": f"{a.upper()}_{to.upper()}", "from_class": a, "to_class": to,
++             "description": ""} for a, _c, to in RELS]
++    return {"classes": classes, "relationships": rels}
++
++
++class Registry:
++    def models(self):
++        return [{"schema_id": "t1", "name": SCHEMA, "golden_questions": [], "format_version": 1, "published_at": 1.0}]
++
++    def snapshot(self, _schema):
++        return _snapshot()
++
++
++class NoEmbedding:
++    def available(self):
++        return False
++
++
++class NoProbe:
++    def probe(self, *_a, **_k):
++        return []
++
++    def literal(self, *_a, **_k):
++        return []
++
++    def distinct(self, *_a, **_k):
++        return []
++
++
++@pytest.fixture(autouse=True)
++def _fresh_index():
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++def check(question: str, mentions: list[str]) -> dict:
++    return A.check_answerable(question, mentions, registry=Registry(), prober=NoProbe(), embedder=NoEmbedding())
++
++
++# ---------------------------------------------------------------------------
++# 1. 기간 — 질문의 사건 말이 가리키는 두 날짜
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("question,mentions,pair", [
++    # 한정어 없는 실제 날짜가, 이웃 클래스에 있어도 예정 날짜(requested delivery)보다 앞선다
++    ("How many days on average from order to delivery?", ["order", "delivery"],
++     ["Order.orderedon", "Invoice.deliveredon"]),
++    # 질문 낱말과 날짜 이름은 원형으로 맞춘다: payment ↔ paid(paidon), 질문에 나온 순서대로
++    ("How many days between invoice and payment on average?", ["invoice", "payment"],
++     ["Invoice.invoicedon", "Invoice.paidon"]),
++    ("Average days between ordering and packing for orders", ["orders"], ["Order.orderedon", "Order.packedon"]),
++    ("Average number of days from order to invoice per account", ["order", "invoice", "account"],
++     ["Order.orderedon", "Invoice.invoicedon"]),
++    # 늦었는가: 질문의 주어(orders)는 사건 말이 아니고, 약속한 날 → 실제 날
++    ("How many days late were orders packed compared to the promised date?", ["orders", "promised date"],
++     ["Order.promisedon", "Order.packedon"]),
++    # 사건 하나 + 질문의 한정어: 그 한정어 날짜 → 실제 날짜
++    ("Which orders were delivered later than requested, and by how many days?", ["orders"],
++     ["Order.requesteddeliverydate", "Invoice.deliveredon"]),
++    # 한국어 질문 — 앞뒤는 한국어 낱말이 나온 자리로
++    ("주문일부터 송장 발행일까지 평균 며칠이야?", ["주문일", "송장 발행일"], ["Order.orderedon", "Invoice.invoicedon"]),
++])
++def test_the_date_pair_follows_the_questions_event_words(question, mentions, pair) -> None:
++    durations = check(question, mentions)["durations"]
++    assert durations["suggested_pair"] == pair, durations
++
++
++def test_qualified_and_record_dates_are_marked_and_not_picked_unasked() -> None:
++    durations = check("How many days on average from order to delivery?", ["order", "delivery"])["durations"]
++    rows = {(r["class"], r["property"]): r for r in durations["date_properties"]}
++    assert rows[("Order", "requesteddeliverydate")]["qualifier"] == "requested"
++    assert rows[("Invoice", "deliveredon")]["related_class"] is True          # 이웃 클래스(관계 한 번)
++    assert "Order.lastchangedon" not in durations["suggested_pair"]
++    assert "한정어" in durations["rule"]
++
++
++def test_event_roots_join_nouns_verbs_and_participles() -> None:
++    for a, b in [("payment", "paid"), ("shipment", "shipped"), ("delivery", "delivered"), ("arrival", "arrived"),
++                 ("approval", "approved"), ("completion", "completed"), ("receipt", "received"), ("sales", "sold")]:
++        assert A._same_event(a, b), (a, b)
++    assert not A._same_event("order", "orderitem")
++    assert naming.vocabulary((), general=True).split("paidon") == ["paid", "on"]     # 불규칙 과거분사 + on
++    assert naming.vocabulary((), general=True).split("carton") == ["carton"]
++
++
++# ---------------------------------------------------------------------------
++# 2. 같은 측정값, 다른 단계 — 단계 말이 없으면 단계마다
++# ---------------------------------------------------------------------------
++
++def test_a_stage_word_inside_the_mention_still_picks_the_stage() -> None:
++    """"invoiced quantity" 한 덩어리의 invoiced 가 단계 말이다(예전에는 말 안의 낱말을 다 빼서 잃었다)."""
++
++    choice = check("Total invoiced quantity by product", ["invoiced quantity", "product"])["measure_choices"][0]
++    assert choice["preferred"] == "InvoiceItem" and "answer_each" not in choice
++    ordered = check("How many units of each product were ordered?", ["units", "product"])["measure_choices"][0]
++    assert ordered["preferred"] == "OrderItem"
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Total quantity by product", ["quantity", "product"]),
++    ("Which product sold the most units?", ["product", "units"]),
++    ("Total sales amount per account", ["sales amount", "account"]),
++])
++def test_without_a_stage_word_every_stage_is_answered(question, mentions) -> None:
++    out = check(question, mentions)
++    choice = out["measure_choices"][0]
++    assert choice["preferred"] is None and choice["answer_each"] is True
++    assert {c["class"] for c in choice["candidates"]} == {"OrderItem", "InvoiceItem"}
++    assert "단계마다 값을 나란히" in out["reason"]
++
++
++# ---------------------------------------------------------------------------
++# 3. 한 번에 받는 지도 — answerable 이면 판정이 가리키는 클래스만, 측정값 메모는 focus 에
++# ---------------------------------------------------------------------------
++
++def _wide_compact() -> dict:
++    """클래스 32개(주문 표 6개 + 지어낸 표 26개) — 초안 모양의 요약형 지도."""
++
++    snap = _snapshot()
++    classes = []
++    for c in snap["classes"]:
++        classes.append({"class_name": c["class_name"], "description": c["description"], "binding_kind": "virtual",
++                        "source": {"datasource": "shop", "table": TABLES[c["class_name"]][0]},
++                        "key_columns": c["key_columns"],
++                        "property_defs": [{k: p[k] for k in ("name", "type", "description") if k in p}
++                                          for p in c["properties"]]})
++    for i in range(26):
++        props = [{"name": f"unit{i}id", "type": "integer", "description": f"unit {i} id"}]
++        props += [{"name": f"reading{j}", "type": "float", "description": f"reading {j}"} for j in range(8)]
++        props += [{"name": "recordedon", "type": "date", "description": "recorded on"},
++                  {"name": "isvalid", "type": "boolean", "description": "is valid"}]
++        classes.append({"class_name": f"Gauge{i}", "description": f"gauge {i} — 자동 초안(원천 표 lab.gauge{i}s)",
++                        "binding_kind": "virtual", "source": {"datasource": "lab", "table": f"gauge{i}s"},
++                        "key_columns": [f"unit{i}id"], "property_defs": props})
++    rels = [{"name": r["name"], "from_class": r["from_class"], "to_class": r["to_class"],
++             "properties": [{"name": "join", "description": f"{r['from_class']}.x = {r['to_class']}.x"}]}
++            for r in snap["relationships"]]
++    rels += [{"name": f"G{i}", "from_class": f"Gauge{i}", "to_class": f"Gauge{(i + 1) % 26}",
++              "properties": [{"name": "join", "description": f"Gauge{i}.unit{i}id = Gauge{(i + 1) % 26}.unit{(i + 1) % 26}id"}]}
++             for i in range(26)]
++    return schema_compact.compact_schema(classes, rels)
++
++
++class _Client:
++    def __init__(self, compact: dict, verdict: dict, detail: dict | None = None):
++        self.compact, self.verdict, self.detail = compact, verdict, detail or {"classes": []}
++        self.uris: list[str] = []
++
++    async def read_resource(self, uri):
++        self.uris.append(uri)
++        return self.compact if uri == "graph://schema/compact" else self.detail
++
++    async def call(self, tool, **arguments):
++        return self.verdict
++
++
++def test_an_answerable_question_gets_the_classes_it_needs_and_the_rest_by_name(monkeypatch) -> None:
++    compact = _wide_compact()
++    full = len(json.dumps(compact, ensure_ascii=False))
++    verdict = check("Which account has the highest total order amount?", ["account", "order amount"])
++    assert verdict["status"] == "answerable"
++    monkeypatch.setattr(mat, "get_client", lambda: _Client(compact, verdict))
++    raw = mat.ontology_graph_schema(question="Which account has the highest total order amount?",
++                                    mentions=["account", "order amount"])
++    out = json.loads(raw)
++    kept = [line.split("|", 1)[0].strip() for line in out["classes"]]
++    assert set(verdict["path"]) <= set(kept) and len(kept) <= mat._TRIM_KEEP_MAX
++    assert "Gauge3" in out["other_classes"] and "Gauge3" not in kept
++    assert all(not line.startswith("G") for line in out["relationships"])     # 남긴 클래스에 닿는 관계만
++    assert "classes=[" in out["trimmed"]
++    assert len(raw) < full * 0.5, (len(raw), full)
++
++
++def test_a_question_that_is_not_answerable_keeps_the_whole_map(monkeypatch) -> None:
++    compact = _wide_compact()
++    verdict = check("What is the carbon footprint of each gauge reading?", ["carbon footprint"])
++    assert verdict["status"] != "answerable"
++    monkeypatch.setattr(mat, "get_client", lambda: _Client(compact, verdict))
++    out = json.loads(mat.ontology_graph_schema(question="q", mentions=["carbon footprint"]))
++    assert "other_classes" not in out and len(out["classes"]) == len(compact["classes"])
++
++
++def test_a_small_map_is_never_trimmed(monkeypatch) -> None:
++    small = {"format": "compact", "classes": ["Order | virtual · sql shop.orders | key orderid",
++                                              "Product | virtual · sql shop.products | key productid"],
++             "relationships": ["OrderItem -ORDERITEM_PRODUCT-> Product"]}
++    verdict = {"status": "answerable", "path": ["Order"], "mentions": []}
++    monkeypatch.setattr(mat, "get_client", lambda: _Client(small, verdict))
++    out = json.loads(mat.ontology_graph_schema(question="q", mentions=["order"]))
++    assert out["classes"] == small["classes"] and "other_classes" not in out
++
++
++def test_focus_carries_the_drafts_measures_note(monkeypatch) -> None:
++    vocab = naming.vocabulary((), general=True)
++    note = naming.measures_note(TABLES["OrderItem"][2], vocab)
++    detail = {"classes": [{"class_name": "OrderItem", "description": f"order item — 자동 초안(…). {note}",
++                           "properties": [{"name": "quantity", "type": "integer", "description": "quantity"}]}]}
++    verdict = {"status": "answerable", "path": ["OrderItem"], "mentions": []}
++    monkeypatch.setattr(mat, "get_client", lambda: _Client({"format": "compact", "classes": []}, verdict, detail))
++    out = json.loads(mat.ontology_graph_schema(question="q", mentions=["order amount"]))
++    measures = out["focus"]["OrderItem"]["measures"]
++    assert measures.startswith("측정값(") and "linetotal ≈ lineamount + taxamount" in measures

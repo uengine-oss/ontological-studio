@@ -1,5 +1,7 @@
---- a/src/features/ontology/OntologyGraphPanel.vue	2026-11-12 08:00:44.149628474 +0000
-+++ b/src/features/ontology/OntologyGraphPanel.vue	2026-11-12 08:04:48.552013989 +0000
+diff --git a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
+index da48806..bfd583e 100644
+--- a/src/features/ontology/OntologyGraphPanel.vue
++++ b/src/features/ontology/OntologyGraphPanel.vue
 @@ -24,6 +24,11 @@
        가상 클래스 (데이터소스)
        <span class="graph-legend-note">조회 시점에 데이터를 인출하며 노드를 저장하지 않습니다</span>
@@ -21,7 +23,7 @@
            <button
              class="btn-traverse"
              :class="{ 'btn-collapse': expandedNodes.has(selectedNode.id) }"
-@@ -338,6 +343,8 @@
+@@ -338,6 +343,8 @@ const isOntologyClass = computed(() => {
  })
  
  const isEntity = computed(() => {
@@ -30,7 +32,7 @@
    return selectedNode.value?.labels?.includes('_Entity') ||
           (selectedNode.value?.labels && !isOntologyClass.value && selectedNode.value.labels.some(l => l !== 'Relationship'))
  })
-@@ -659,7 +666,7 @@
+@@ -659,7 +666,7 @@ async function onOverlayDelete() {
        hideOverlay()
        selectedNode.value = null
      }
@@ -39,7 +41,7 @@
      // Entity instance
      if (confirm(`엔티티 "${data.label}"을(를) 삭제하시겠습니까?`)) {
        await fetch(`${props.apiBase}/api/graph/entities/${encodeURIComponent(nodeId)}`, { method: 'DELETE' })
-@@ -1022,6 +1029,7 @@
+@@ -1022,6 +1029,7 @@ function formatPropValue(value) {
  const hasVirtualClasses = computed(() =>
    (props.schema.classes || []).some((cls) => cls.binding_kind === 'virtual')
  )
@@ -47,7 +49,7 @@
  
  function isClassNode(data) {
    return data?.type === 'class' || data?.type === 'virtualClass'
-@@ -1128,6 +1136,7 @@
+@@ -1128,6 +1136,7 @@ function buildEntityElements() {
          color: getClassColor(primaryLabel, classes),
          properties: node.properties,
          labels: node.labels,
@@ -55,10 +57,11 @@
        },
      })
    }
-@@ -1243,6 +1252,15 @@
+@@ -1242,6 +1251,15 @@ function getCytoscapeStyle() {
+         'text-wrap': 'ellipsis',
        },
      },
-     {
++    {
 +      selector: 'node[type="entity"][?virtual]',
 +      style: {
 +        'background-opacity': 0.45,
@@ -67,11 +70,10 @@
 +        'border-color': 'data(color)',
 +      },
 +    },
-+    {
+     {
        selector: 'edge',
        style: {
-         'width': 1.5,
-@@ -1438,8 +1456,9 @@
+@@ -1438,8 +1456,9 @@ function initCytoscape() {
        schemaProperties: data.schemaProperties || [],
      }
  

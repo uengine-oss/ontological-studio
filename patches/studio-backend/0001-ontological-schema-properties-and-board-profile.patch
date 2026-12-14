@@ -1,7 +1,8 @@
-diff -ruN a/backend/src/modules/board/profile.py b/backend/src/modules/board/profile.py
---- a/backend/src/modules/board/profile.py	2026-10-24 22:01:47
-+++ b/backend/src/modules/board/profile.py	2026-10-24 22:02:05
-@@ -484,6 +484,10 @@
+diff --git a/backend/src/modules/board/profile.py b/backend/src/modules/board/profile.py
+index baf28a0..08e55f6 100644
+--- a/backend/src/modules/board/profile.py
++++ b/backend/src/modules/board/profile.py
+@@ -484,6 +484,10 @@ async def _profile_materialized(session, profile: ObjectProfile, entry: dict,
              if k not in names:
                  names.append(k)
  
@@ -12,10 +13,11 @@ diff -ruN a/backend/src/modules/board/profile.py b/backend/src/modules/board/pro
      for name in names:
          values = [row.get(name) for row in rows]
          ptype, shape = infer_type(values)
-diff -ruN a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
---- a/backend/src/modules/ontology_runtime/graph_schema.py	2026-10-24 22:01:47
-+++ b/backend/src/modules/ontology_runtime/graph_schema.py	2026-10-24 22:02:05
-@@ -218,7 +218,7 @@
+diff --git a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+index fd2b926..ac59975 100644
+--- a/backend/src/modules/ontology_runtime/graph_schema.py
++++ b/backend/src/modules/ontology_runtime/graph_schema.py
+@@ -218,7 +218,7 @@ def schema_api_properties() -> dict[str, list[str]]:
              "RETURN nodeLabels, propertyName"
          )
      except Exception:  # noqa: BLE001 - 백엔드가 이 프로시저를 막아도 조회는 계속돼야 한다
@@ -24,7 +26,7 @@ diff -ruN a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/m
      for row in rows:
          for label in row.get("nodeLabels") or []:
              name = row.get("propertyName")
-@@ -227,6 +227,54 @@
+@@ -227,6 +227,54 @@ def schema_api_properties() -> dict[str, list[str]]:
      return props
  
  
@@ -79,7 +81,7 @@ diff -ruN a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/m
  def schema_api_relationships() -> list[tuple[str, str, str]]:
      """스키마 API 로 (출발 라벨, 관계 타입, 도착 라벨) 을 얻는다.
  
-@@ -242,7 +290,7 @@
+@@ -242,7 +290,7 @@ def schema_api_relationships() -> list[tuple[str, str, str]]:
              "  [head(labels(startNode(r))), type(r), head(labels(endNode(r)))]] AS edges"
          )
      except Exception:  # noqa: BLE001

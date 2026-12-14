@@ -47,14 +47,33 @@ from .errors import (
     SurfaceNotSupportedError,
     UnknownAgentError,
 )
+from .execution import (
+    ExecEvent,
+    ExecEventKind,
+    ExecParser,
+    ExecRequest,
+    ExecResult,
+    Permission,
+    run_exec,
+    stream_exec,
+)
 from .processes import ManagedProcess, active_processes, shutdown_all, terminate_group
 from .provider import AgentProvider, ArtifactLayout, BridgeInstallResult, ConventionProvider
 from .providers import ClaudeCodeProvider, CodexProvider
 from .registry import AgentRegistry, for_surface, get, register, registry, resolve
 from .registry import _install_builtins as _install
 from .sinks import ArtifactSink, DirectorySink, MemorySink, ZipSink
+from .steering import (
+    LiveSignals,
+    SteerDirective,
+    SteerInbox,
+    Steering,
+    SteerReason,
+    SteerResult,
+)
 from .surfaces import ConfigScope, Surface
 from .terminal import PTY_SUPPORTED, PtySession, Utf8StreamDecoder
+from .turns import AgentTurn, open_turn
 
 __version__ = "0.1.0"
 
@@ -94,6 +113,24 @@ __all__ = [
     # detection
     "AgentAvailability",
     "DetectionCache",
+    # exec
+    "Permission",
+    "ExecRequest",
+    "ExecEvent",
+    "ExecEventKind",
+    "ExecParser",
+    "ExecResult",
+    "stream_exec",
+    "run_exec",
+    # steering
+    "Steering",
+    "SteerReason",
+    "SteerDirective",
+    "SteerResult",
+    "SteerInbox",
+    "LiveSignals",
+    "AgentTurn",
+    "open_turn",
     # terminal
     "PtySession",
     "Utf8StreamDecoder",

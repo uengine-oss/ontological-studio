@@ -34,9 +34,12 @@ const { proxy } = require('./web')
  * workerOptions(id)  what the worker needs to know besides its project (worker.js; null: nothing)
  * forkOptions(id)    child_process.fork options (Electron: its own binary as Node)
  * onExit(w)       a worker's process ended while the pool was not shutting down
+ * secretFor(id, name)  a worker asks for one of its project's kept secrets (worker.js `secrets`): the
+ *                 plain value, or throw. `id` is the project the worker was started for — never one the
+ *                 worker names. Without it the worker is told no.
  */
 function createWorkers({ userData, projects, log, script, idleMs, max = Infinity, keep = () => false, open = () => [],
-  workerOptions = () => null, forkOptions = () => ({}), onExit = () => {} }) {
+  workerOptions = () => null, forkOptions = () => ({}), onExit = () => {}, secretFor = null }) {
   const workers = new Map() // project id → { id, name, child, phase, ports, error, inflight, waiting, lastUsed, calls }
   const stops = new Map() // project id → its worker still stopping (PostgreSQL holds the data folder until it is gone)
   let exiting = false
@@ -78,6 +81,12 @@ function createWorkers({ userData, projects, log, script, idleMs, max = Infinity
       else if (m.type === 'reply') {
         const c = w.calls.get(m.id)
         if (c) { w.calls.delete(m.id); m.error ? c.reject(new Error(m.error)) : c.resolve(m.result) }
+      } else if (m.type === 'secret') {
+        // this worker's own project (w.id), whatever the message says; the value goes back on this channel only
+        const reply = (r) => { try { if (child.connected) child.send({ type: 'secret-reply', id: m.id, ...r }) } catch {} }
+        Promise.resolve()
+          .then(() => { if (!secretFor) throw new Error('이 앱은 보관된 암호를 풀어 주지 않습니다'); return secretFor(id, String(m.name || '')) })
+          .then((value) => reply({ value: String(value) }), (e) => reply({ error: String(e && e.message || e) }))
       }
     })
     const ended = (why) => {

@@ -72,6 +72,16 @@ Studio 는 Ontological 내부(SQL 함수·og_catalog)를 직접 건드리지 않
 
 예외는 설치 단계(initdb, `CREATE DATABASE`, `CREATE EXTENSION`, 그래프·`_Entity` 루트 타입 생성, 예제 DB 적재)뿐이며,
 ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 하던 일과 같다 (`src/main/postgres.js`).
+Studio 의 SQL 도구가 쓰는 **읽기 전용 원천 SQL** 도 Bolt 의 패브릭 문장이다 — `QUERY FABRIC SELECT …`(엔진 패치 `0010`, §5 「원천 SQL」).
+예전에는 셸이 PostgreSQL 에 슈퍼유저로 붙어 로그인 롤을 만들어 실행했다(2026-11-15 까지의 유일한 예외, 이제 없음).
+
+### 배포 구성 `DEPLOY_VARIANT` (5회차, 백엔드 패치 0016)
+이 패키지는 **Ontological DB 구성**이다. 메인 프로세스가 Studio 백엔드와 MCP 에 `DEPLOY_VARIANT=ontological` 을 넘기고
+(`src/main/services.js` `studioEnv`), `studio.env` 나 앱을 띄운 쉘의 환경변수로는 바꿀 수 없다(`test/deploy-variant.test.js`).
+백엔드는 기동할 때 그래프 저장소의 실제 능력을 확인해 설정과 다르면 **기동을 멈추고** 이유를 낸다(`/api/system/capabilities` 에 능력 표).
+Studio 백엔드를 앱 없이 **서버로 따로 배포**할 때는 값이 `ontological`(기본) · `neo4j-mindsdb`(Neo4j + MindsDB 구성 — 에이전트 도구와 MCP 다리가
+`neo4j_graph_cypher`·`mindsdb_query_sql` 로 갈라진다, 패치 0015·0016) · `auto`(저장소를 보고 정함) 중 하나이고, 모르는 값은 시작 오류다.
+데스크톱 앱은 늘 첫째 값만 쓴다.
 
 ### 창과 탭
 - **홈(입구)** — "무엇을 하고 싶으신가요?" 카드 8개(온톨로지 구축 · 질의·액션 · 데이터소스 · Ontological Portal ·
@@ -250,7 +260,8 @@ Studio 는 그것을 받아 온 뒤에 이어서 일한다.
   `SHOW VIRTUAL RELATIONSHIPS` 로 가상 관계의 양 끝·조인 키)와 함께 **CLI 에이전트(cliagents: Claude Code · Codex) 한 턴**
   (`resources/agent_turn.py`, Studio 대시보드와 같은 호출 — 도구·MCP 없음)에 묻는다. 돌아온 Cypher 는 그래프에서 한 번 실행해
   보고(Bolt, 읽기), 실패하면 엔진 메시지를 주고 한 번 고치게 한 뒤 포털이 실행한다. 쓰기 문장은 실행하지 않고 칸에만 둔다.
-  프롬프트에 Ontological 이 받는 Cypher 범위(함수 목록, 노드마다 라벨, WHERE 의 라벨 술어 금지 등)를 적어 둔다.
+  프롬프트에 Ontological 이 받는 Cypher 범위(함수 목록 — `head`·`last`·`tail` 포함, 목록 자르기 `xs[1..3]`, 노드마다 라벨,
+  WHERE 의 라벨 술어 `WHERE n:Label` 도 됨 등)를 적어 둔다. 포털 자동완성(`lite-cypher.js`)과 코드 앱 규칙(`resources/codeapp/AGENTS.md`)도 같은 범위다.
   실측: 「3일 넘게 늦어진 입고 선적은 어느 협력사의 어느 발주 건이야?」 12.8 초,
   「납땜 불량으로 검사에 불합격한 협력사의 미지급 송장은?」(Oracle·PostgreSQL·SQL Server 가상 노드를 잇는 질의) 30 초.
   앱 밖(브라우저)에서는 이 기능만 꺼지고 포털은 원래대로다.
@@ -342,7 +353,9 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 | 가상 그래프 | 데이터소스별 지도, 노드·관계 목록·삭제, 관계 만들기 | `SHOW VIRTUAL NODES`, `SHOW VIRTUAL RELATIONSHIPS`, `CREATE VIRTUAL RELATIONSHIP …`, `DROP VIRTUAL …` |
 
 - 화면은 문장을 조립하지 않는다. 브리지에 `dry: true` 로 물어 **실제로 실행될 문장**을 미리 보여 주고, 실행한 문장과 결과를 아래 「실행한 문장」에 남긴다. 비밀번호는 Bolt 파라미터로만 가고 화면에는 `'••••'` 로 보인다.
-- 브리지는 구조화된 요청 하나에서 문장 하나만 만든다(식별자 검사, 값은 파라미터). 임의 SQL·임의 Cypher 는 받지 않는다(`POST /api/query` 등은 여전히 501).
+- 브리지는 구조화된 요청 하나에서 문장 하나만 만든다(식별자 검사, 값은 파라미터). 임의 Cypher 는 받지 않는다. SQL 은 Studio 의
+  SQL 도구가 보내는 `text2sql/direct-sql` 하나만 **읽기 전용**으로 받아 엔진의 `QUERY FABRIC` 문장으로 보낸다(§5 「원천 SQL」).
+  MindsDB 문장(`POST /api/query`) 등 그 밖의 것은 여전히 501.
 - 안전장치는 엔진 것이다: 가상 노드가 읽고 있는 데이터소스 해제, 관계가 잇고 있는 노드 삭제는 엔진이 거절하고, 화면은 그 메시지를 한국어 안내로 바꿔 원문과 함께 보인다.
 - 원천 엔진: PostgreSQL · MySQL/MariaDB · Oracle · SQL Server(아래 「바깥 데이터베이스」). 연결 폼은 엔진마다 필요한 칸을 바꾼다
   (Oracle 은 서비스 이름·소유자 스키마). 데이터소스 이름은 엔진 규칙대로 영문 소문자·숫자·밑줄.
@@ -406,6 +419,501 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 - Oracle Instant Client 는 Oracle 의 무료 배포 조건으로 함께 싣는다(Basic Light: 영문 메시지, UTF-8·Latin 문자셋). 다른 클라이언트
   라이브러리는 LGPL(MariaDB Connector/C, FreeTDS)·Apache-2.0(OpenSSL) — 동적 라이브러리로 싣는다.
 
+### 원천 암호 보관 · 관계 제안 · 답변 가능 판정 (NVIDIA Auto Ontology 벤치마킹, 2026-11-06)
+NVIDIA Auto Ontology 와 비교해 가져온 세 가지. 계획·결정은 `docs/benchmark/plan.md`, 스펙은 `docs/specs/ontological-studio_*`.
+
+- **원천 암호 보관** (`src/main/credentials.js`, 엔진 패치 `0005`, fdw 패치 `patches/fdw/`)
+  - 데이터소스는 암호 대신 참조를 가진다: `PARAMETERS = {…, credentials: 'keychain:ds/erp'}` 또는 `'vault:<마운트>/<경로>#<필드>'`.
+    엔진은 사용자 매핑에 사용자만 넣고, 커넥터는 `ontological.fabric_credentials_dir`(PostgreSQL 시작 인자) 아래 파일에서 암호를 읽는다 —
+    PostgreSQL 은 `passfile`(서버 옵션, 매핑은 `password_required 'false'`), MySQL 은 `mysql_default_file`, SQL Server·Oracle 은
+    이 패키지가 fdw 에 더한 `password_file`(매핑 옵션). 파일 이름은 `og_ds_<이름>.<pgpass|cnf|pw>`.
+  - 보관자: 원천 암호와 앱의 비밀값(이전의 `secrets.json`)을 Electron safeStorage(macOS 키체인 · Windows DPAPI)로 암호화해
+    `<userData>/credentials.json` 에 둔다. 시작할 때 `SHOW CREDENTIALS` 대로 `<userData>/run/creds/`(0700)에 파일(0600)을 쓰고 끝날 때 지운다.
+    읽지 못한 참조는 파일을 남기지 않는다 — 그 데이터소스만 오류. Vault·OpenBao 는 studio.env 의 `VAULT_ADDR` + `VAULT_ROLE_ID`·`VAULT_SECRET_ID`
+    (또는 `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_AUTH_PATH`)로 KV v2 를 읽는다. Vault 본체는 BUSL 이라 싣지 않는다.
+  - 예전 데이터소스(암호가 사용자 매핑에 있는 것)는 시작할 때 키체인으로 옮기고 `VACUUM FULL pg_user_mapping`. 옮기기 전 값은 WAL·백업에 남을 수
+    있으니 원천 암호를 한 번 바꾸기를 권한다.
+  - 문장: `ALTER DATASOURCE erp SET CREDENTIALS = {user: …, credentials: …}` (서버·외부 테이블 그대로 — 가상 노드 유지), `SHOW CREDENTIALS`
+    (쓸 파일 목록, 비밀 없음), `SHOW DATASOURCES` 의 `credentials` 칸. 생성 문장의 매개변수는 SQL 글자가 아니라 `$1` 로 간다(실패 로그에 안 찍힘).
+  - macOS: 서명이 바뀐 새 판이 처음 키체인 항목을 읽을 때 「허용」 창이 뜬다(애드혹 서명). 시험은 `ONTOLOGY_LITE_KEYCHAIN_NAME` 으로 따로 된 항목을 쓰고 지운다.
+  - **참조만 받기** (6회차, 엔진 패치 `0014` 의 `ontological.fabric_inline_passwords`): 앱이 데이터소스를 만드는 길 — 데이터소스 탭(브리지의
+    `CREATE DATASOURCE`·`ALTER DATASOURCE … SET CREDENTIALS`), 첫 실행 예제 시드(`fabric.cypher` 의 `credentials: $cred`), 예전 평문 데이터소스 옮기기
+    (`credentialsAtStart`) — 는 모두 참조를 보낸다(Studio 백엔드의 데이터소스 API 는 읽기만, `studio.env` 는 데이터소스를 만들지 않음). 그래서 보관자가
+    암호화할 수 있으면 PostgreSQL 을 `-c ontological.fabric_inline_passwords=refuse` 로 띄운다(`src/main/postgres.js` `inlinePasswordsFor`·`serverSettings`,
+    Windows 는 `pg_ctl -o`). 포털의 Cypher 창이나 Bolt 클라이언트가 `password:` 를 직접 넣으면 아무것도 만들지 않고 SQLSTATE 42501(Bolt
+    `Neo.ClientError.Security.Forbidden`)로 거절된다 — 참조를 넘기라는 말과 함께. 슈퍼유저만 바꿀 수 있고(`PGC_SUSET`), 이미 평문으로 있는 데이터소스는 그대로
+    읽히며 시작할 때 옮긴다. 보관자가 암호화할 수 없는 PC(키체인 없음)에서만 `allow` — 예전처럼 평문으로 저장(경고) — 이고, 시작 로그
+    「credentials: 데이터소스 암호 직접 넣기 …」와 `GET /fabric-bridge/fabric/credentials` 의 `inline_passwords` 가 이번 실행의 값을 말한다. 실행 중 키체인을
+    잃어 브리지가 평문으로 보내야 할 때는 엔진에 보내지 않고 403 과 이유를 낸다. 시험: `node --test test/inline-passwords.test.js`(6 — 앱과 같은 argv 로
+    띄운 버리는 PostgreSQL 에서 거절 · 참조로 만들기 · 평문 SET CREDENTIALS 거절 · 로그에 암호 없음), `scripts/e2e-credentials.js`(27, 실제 앱).
+- **관계 제안** (엔진 패치 `0006`, `resources/relinfer/`, 데이터소스 탭 「관계 제안」)
+  - 엔진은 재기만 한다: `SHOW COLUMN STATS FROM ds.t [SAMPLE n]`, `SHOW VALUE OVERLAP FROM ds.t(c) IN ds.u(d) [SAMPLE n]`.
+  - 판단은 `relinfer.py`(표준 라이브러리만): 부모 유일 + 자식 값 80% 이상 + 이름 규칙(약어 포함), 상태·수량·날짜 열 제외, 값만의 근거는 신뢰도 0.6 상한,
+    접합 테이블, 역할이 여럿인 FK. LLM(이 앱의 CLI 에이전트 한 턴)은 선택. 이 모듈의 집은 레거시 모더나이저의 robo-data-catalog
+    (`relinfer/`, `POST /robo/schema/infer-relationships` — Robo Architect 도 이 길로 쓴다)이고, `resources/relinfer` 는 그 고정 커밋의
+    복사본이다(아래 「relinfer 는 robo-data-catalog 에서 온다」).
+  - 예제 erp·wms·crm 에서 9개를 찾는다(2026-11-15 실제 앱, 새 그래프) — 같은 이름 다섯, `wms.shipment.ref_po_no → erp.purchase_order.po_id`
+    처럼 DB 도 이름도 다른 둘, 품목 코드 `code_values` 둘(`crm.sales_order.sku_code`·`wms.stock_daily.sku_code → erp.item.item_id`).
+- **답변 가능 판정** (백엔드 패치 `patches/studio-backend/0005`, 시험 패치 `patches/studio-backend-tests/0005`)
+  - MCP `ontology_check_answerable(question, mentions, schema_name)` — LLM 없이 상태 5가지(answerable · partially_answerable ·
+    not_yet_answerable · needs_clarification · not_published), 골든 퀘스천 일치, 3단계 안의 관계 경로, 상수의 인스턴스 확인.
+    질의 스킬 둘이 스키마를 읽은 뒤 먼저 부른다. 설정은 `ANSWERABILITY_*` 환경변수(선택).
+  - 시험 패치는 빌드에 쓰지 않는다(빌드는 `tests/` 를 복사하지 않음) — 백엔드 단위 시험을 돌릴 사본에 얹는다.
+- **용어집·인증·값 확인·Cypher behavior** (백엔드 패치 `0006`, 시험 패치 `0006` — NVIDIA auto-ontology 를 읽고 메운 것)
+  - 동의어(`glossary_set`)와 인증(`glossary_certify`)은 `ontology_glossary` 표에 두고 발행할 때 레지스트리로 간다 —
+    발행 전에는 판정에 안 쓰인다. REST `GET/PUT /api/schemas/{id}/glossary`, `PUT /api/schemas/{id}/certification`.
+  - 판정의 값 확인: 같은 값 → 대소문자 → 설명에 적어 둔 값(`documented`) → 가까운 값(값 20개 이하) → 없는 값. 데이터에 없는
+    이름은 골든 퀘스천 속 이름과 가까우면 되묻는다. `certified_only` 는 인자 또는 `ANSWERABILITY_CERTIFIED_ONLY`.
+  - `behavior_create(..., cypher_template=…)` 와 MCP `ontology_run_behavior` — 예제 시드가 `Shipment.late_inbound_shipments`
+    와 동의어·인증을 넣는다(`resources/sample/seed_ontology.py` 의 `seed_glossary`).
+  - 패치를 고칠 때: 0001~0005 를 얹은 사본(a)과 0006 까지 얹은 사본(b)을 두고 b 를 고친 뒤 `diff -ruN a b` 로 다시 만든다
+    (`tests` 는 따로). 새로 만든 패치를 a 의 복사본에 얹어 b 와 같은지 확인한다.
+- **그래프 편집: 노드 자리 유지와 클래스의 행위** (프런트 패치 `patches/studio-frontend/0010`, 백엔드 패치·시험 패치 `0007`,
+  스펙 `docs/specs/ontological-studio_graph-editing/`)
+  - 그래프는 노드 자리를 보기·스키마 필터마다 기억한다(창의 localStorage `ontology-graph-positions:v1:<보기>:<필터>`,
+    포트가 고정이라 앱을 다시 켜도 남는다). 데이터가 바뀌면 지우고 다시 그리지 않고 제자리에서 고친다(`syncCytoscape`) —
+    새 노드만 이웃 곁 빈자리(`placeNewNodes`), 이름이 바뀐 노드는 옛 자리. 자동 배치는 기억이 없을 때와 배치 방식 선택·⟲ 「다시 배치」 때만.
+  - 클래스 자세히 보기·편집에 「행위」: 스키마가 싣는 behavior + `GET /api/schema/classes/{c}/actions`. Cypher behavior 는 그 자리에서
+    편집(`GET/PUT /api/schema/classes/{c}/behaviors/{n}` — 0007 이 PUT 에 `cypher_template`·`synonyms`, 템플릿을 주는 GET 을 더했다),
+    SQL behavior·액션은 「정보」 탭 클래스 편집기를 그 탭·그 항목으로 연다(AppShell `openClassEditor`).
+  - 패치를 고칠 때: 프런트는 Studio 원본 + `overlay/` + 0001~0009 를 얹은 사본(a)과 그 복사본(b)을 두고 b 의 `src` 를 고친 뒤
+    `diff -ruN a/src b/src` 로 0010 을 다시 만든다(만든 패치를 a 의 복사본에 얹어 b 와 같은지 확인). 백엔드 0007 은 위 0006 과 같은 방식(사본 b→c).
+- **의미 모델 주고받기** — 파일 메뉴 「의미 모델 내보내기/가져오기 (Ossie YAML)…」(`src/main/interchange.js`), 변환은
+  `resources/interchange/ossie.py`(Studio 인터프리터로 실행, stdin/stdout JSON). 형식: `docs/interchange/ossie-format.md`.
+- 시험: 엔진 15·16번(2026-11-15 7회차 통합 현재 엔진 회귀 31개(백업 왕복 포함) — `vendor/ontological/tests/run.sh`, 17~22번은 시간 제한·날짜·우산 라벨·toInteger·
+  가상 노드 Cypher 빈칸·넓은 라벨, 23번은 `QUERY FABRIC`, 24·25번은 Neo4j 의미·Neo4j 5 문법(0012), 26번은 원천 목록의 종류·기본 키(0013), 27~29번은 그래프 안의 쓰기·
+  `CALL { … }` 하위 질의와 함수·암호 직접 넣기 설정(0014), 30번은 타입 없는 관계 패턴(0015)), Bolt 시험 `tests/bolt-timeout`(15) · `bolt-cypher-gaps`(19) · `bolt-context`(9) ·
+  `bolt-concurrency`(9, 지연·병렬 생성) · `bolt-fabric-query`(21, `QUERY FABRIC` — 원천 계정이 암호로 로그인해야 하므로 시험 서버의 pg_hba 가
+  `og_fabric_pw` 에 scram 을 묻게 둔다, 엔진 회귀 15·23번과 같다) · `bolt-multibyte`(9, 0011 — 질의 첫머리의 여러 바이트 글자) · `bolt-params`(12, 0012 — 맵·날짜 파라미터·경로·`UNWIND … MERGE`) ·
+  `bolt-subqueries`(19, 0014 — `CALL { … }`·쓰기 몸·`IN TRANSACTIONS` 거절·함수) · `bolt-untyped-virtual`(15, 0015 — 타입 없는 관계 패턴; neo4j 드라이버 5 이상이 있어야 해 앱 번들의 파이썬 `runtime/studio/python/bin/python3 -I` 로 돌린다) · `tests/fabric-mysql-catalog`(8, 0014 — MySQL 원천의 `kind`·`primary_key`; `OG_TEST_MYSQL_HOST`
+  ·`_PORT`·`_USER`·`_PASSWORD`·`_DATABASE`, `OG_TEST_MYSQL_CONTAINER` 면 그 컨테이너에 표를 만든다 — 없으면 이유를 대고 0 으로 끝남, PostgreSQL 은
+  `MARIADB_TLS_DISABLE_PEER_VERIFICATION=1` 로 띄운다), 게이트웨이
+  Rust 단위 시험(`cd vendor/ontological/bolt && cargo test --release`, 21 — 툴체인은 `bash -c 'source scripts/env.sh; …'` 로, zsh 에서
+  `source` 하면 `ROOT` 를 못 찾는다),
+  `node --test test/*.test.js`(credentials · fabric-direct-sql · fabric-suggest · relinfer-vendored · bolt-env · deploy-variant · inline-passwords — 45개, Vault 1개는
+  `OG_TEST_VAULT_ADDR` 없으면 건너뜀; fabric-direct-sql 의 DB 부분은 `QUERY FABRIC` 을 아는 엔진이 있어야 돈다 — `runtime/` 이 그 전 판이면
+  이유를 대고 건너뛴다. 엔진 사본으로 돌리려면 `OG_TEST_PG_BIN=<사본>/pg/bin OG_TEST_BOLT=<사본>/bin/bolt-b`),
+  `cd resources/relinfer && ../../runtime/studio/python/bin/python3 -m unittest test_relinfer`(110, relinfer 1.6.0), `node --test test/relinfer-vendored.test.js`(2, 복사본 = 고정한 robo-data-catalog 커밋), `test/relinfer-score.py`(개발용 픽스처 점수 — 2026-11-15 전체 맞은 비율 87.8% · 찾은 비율 85.3%),
+  실행 중인 앱에 붙는 `python3 test/from-tables-sample.py`(19항목), `node scripts/e2e-tab-title.js --dev`(11항목), `bash scripts/test-vault.sh`(OpenBao 개발 서버),
+  `runtime/studio/python/bin/python3 -I resources/interchange/test_ossie.py`(29),
+  `node scripts/e2e-credentials.js --dev`(21항목), `node scripts/e2e-grounding.js --dev`(11항목), `node scripts/e2e-parity.js --dev`(10항목),
+  `node scripts/e2e-graph-editing.js --dev [--en]`(18항목, 영어 모드 3항목 — 앱을 한 번 다시 켠다).
+  4회차 통합(2026-11-15, `runtime/` 07:23 빌드)에서 다시 돌린 것: `e2e.js --dev` 통과 · grounding 11 · parity 10 · graph-editing 18 · 영어 3 ·
+  tab-title 11 · steering claude-code 8 · codex 8 · deepagents 8(각본 모델) · 영어 9 · `i18n-check.js` 8화면 번역 못 한 글 0 · 남은 한글 0 ·
+  `from-tables-sample.py` 19 — 모두 통과. 이번에 돌리지 않은 것: `e2e-credentials.js`, `test-vault.sh`, `test_ossie.py`, `eval-answerability.js`.
+  결과는 `docs/benchmark/e2e/`. 판정 평가 세트: `node scripts/eval-answerability.js --dev --label <이름>`(37문항, `docs/benchmark/eval/`).
+  백엔드 단위 시험은 Studio 원본(`backend/tests` 포함)에 백엔드 패치 0001~0018 과 시험 패치 0005~0018 을 번호 순서(같은 번호는 백엔드 →
+  시험)로 얹은 사본에서 `PYTHONPATH=<cliagents>/src python -m pytest backend/tests` — 0014 부터 `PYTHONPATH` 는 고정 커밋의 cliagents
+  (`$CLIAGENTS_SRC`, `git archive $CLIAGENTS_REV src` 로 꺼낸 것)여야 한다 — 원본 서브모듈의 cliagents 에는 `open_turn` 이 없다.
+  2026-11-15(4회차 통합) **1,514 통과 · 실패 2 · 오류 10**(실패·오류는 원본에서부터 있던 것: `test_no_direct_graph_access`·
+  `test_no_sqlite_dependency`, `test_distribution` 의 마켓플레이스 파일 없음 — 0013 까지 1,485, 0014 가 28, 4회차 통합의 `not_accepted` 시험 1).
+  0015(구성 2 지키기, 2026-11-15) 뒤 **1,539 통과**(+25: `test_variant_guard.py` 11 · `test_time_travel_guard.py` 14), 실패·오류는 위와 같다.
+  0016(배포 구성 설정·기동 때 능력 확인·엔진 글 나누기·MCP 분리, 2026-11-15) 뒤 **1,648 통과**(+109: `test_capabilities.py` 31 ·
+  `test_variant_bridges.py` 21 · `test_variant_agent_session.py` 14 · `test_engine_text_guard.py` 30 · `test_reads_notation.py` 13,
+  고친 시험 2: 지도 줄의 `reads:` 표기), 실패·오류는 위와 같다. 데스크톱 쪽 `node --test test/deploy-variant.test.js`(3).
+  0017(5회차 — 답의 모양·두 클래스에 걸친 기간·값으로 확인한 측정값 메모·CLI 실행 파일 없음·질문의 언어, 2026-11-15) 뒤
+  **1,709 통과**(+61: `test_answer_shape_hints.py` 24 · `test_measures_checked_by_values.py` 14 ·
+  `test_answer_shape_and_cli_missing.py` 22 · `test_answer_choices.py` 1, 고친 시험 7: 측정값 메모가 값 확인 없이 식을 적지 않음),
+  실패·오류는 위와 같다(사슬 0001~0017 을 오프셋·퍼즈 없이 얹은 사본에서).
+  0018(6회차 — 답의 모양 확인을 첫 줄에서, 2026-11-15) 뒤 **1,730 통과**(+21: `test_answer_shape_first_line.py` 21), 실패·오류는 위와 같다
+  (같은 12개, 사슬 0001~0018). 6회차의 픽스처 이름 바꾸기(아래 「시험 픽스처·예시 이름」) 전후로 1,709 · 2 · 10 그대로였다.
+  작업 중 지시 E2E: `node scripts/e2e-steering.js --dev`(위 「작업 중 지시」).
+- **패치는 오프셋·퍼즈 없이 얹힌다.** BSD `patch`(macOS)는 오프셋·퍼즈로 얹힌 파일 곁에 `*.orig` 를 남기는데, 그것이 런타임·`sources/` 로
+  실려 갔다. `fetch-sources.sh`·`build-studio.sh`·`build-frontend.sh` 는 이제 이 패키지의 패치가 남긴 `*.orig`·`*.rej` 를 보면 멈춘다
+  (`fetch-sources.sh` 가 얹는 다른 브랜치의 호환 수정 `9b88b3a` 는 오프셋으로 얹히므로 그 `*.orig` 만 지운다). 앞 번호 패치를 고치면 같은 파일을
+  고치는 뒷 패치의 줄 번호가 밀리므로 그 패치들도 다시 만든다(줄 번호만 바뀐다 — 사본 a/b 를 차례로 쌓아 `diff -uN` 으로, 다시 얹어 같은지 확인).
+- **시험 픽스처·예시 이름**: 시험과 코드 주석의 예시는 지어낸 이름(`tradeitems`·`siteprofiles`·`basecityid` 처럼)을 쓴다. 6회차에 널리 알려진 예제
+  DB 의 표·열을 닮은 이름을 바꿨다 — `OrderLine`/`orderlines`/`orderlineid` → `OrderPart`/`orderparts`/`orderpartid`, `InvoiceLine` → `InvoicePart`,
+  `sitecityid` → `homecityid`, `expecteddeliverydate` → `promiseddeliverydate`(질문도 "promised delivery date"), `workorderlines` → `workorderparts`
+  (백엔드 패치 0010 주석, 시험 패치 0008 · 0010 · 0012 · 0017, 엔진 0014 의 MySQL 시험, 합성 주문·송장 원천). 줄 수를 바꾸지 않는 바꾸기라 사슬은
+  그대로 오프셋·퍼즈 없이 얹히고 시험 결과도 같다. `tozoneid` 는 relinfer 시험(`resources/relinfer/test_relinfer.py`, robo-data-catalog 의 고정 커밋 복사본)에
+  있어 여기서 고치지 않는다(robo-data-catalog 에서 바꾼 뒤 `sync-relinfer.sh`). 평가에 쓰는
+  공개 예제 DB 의 표·열 이름을 픽스처·프롬프트·스킬에 넣지 않는다(`docs/design/nvidia-gap-closure.md` 「평가 분리」). 개발용 점수 픽스처
+  `test/fixtures/relinfer-dev/`(Pagila·Chinook·Northwind·AdventureWorks·예제)는 평가 세트가 아니라 조율용이라 예외다.
+
+### NVIDIA Auto Ontology 비교 뒤 메운 것 (2026-11-14 · 15, `docs/design/nvidia-gap-closure.md`)
+- **관계 제안 정확도** (`resources/relinfer/`, 스펙 `docs/specs/ontological-studio_relationship-suggest/`): 이력·사본·뷰 표
+  (`archive_of`·`view_of`, 다른 데이터소스의 1:1 사본은 `mirror`)와 감사 열(`audit_column`)은 관계의 끝에서 빼고, 붙여 쓴 이름은
+  카탈로그 낱말로 잘라 읽고(`name_parts`), 1:1 확장 표는 부모로 고르지 않는다(`extension_of`). 측정 예산은 열마다 공평하게(기본 600).
+  값이 비어 있는 자식 열이라도 이름이 부모 키를 강하게 가리키면 신뢰도 0.3 안팎의 **`unverified`** 로 따로 내놓는다 — 데이터소스 탭은
+  「확인 못 한 후보」로 접어 두고 사람이 고른 것만 관계·초안에 넣는다. 표마다 `key_candidates` 는 비어 있을 수 있다(그 표는 가상 노드를
+  못 만든다고 표 이름을 대어 알린다). 결과에 `timing`(catalog·stats·graphs·checks·llm·judging ms). 브리지는 `options` 를 그대로 넘기고
+  모르는 키는 400(`SUGGEST_OPTIONS`). 개발용 픽스처 `test/fixtures/relinfer-dev/` 와 점수 스크립트 `test/relinfer-score.py`.
+  relinfer 1.3.0: 이름 근거 없는 정수 측정값 열(이름에 측정 낱말이 있고 값이 퍼진 열)은 1, 2, 3… 으로 매긴 키에 "들어가는" 것만으로
+  잇지 않는다(거절 사유 `value_only_serial` — 화면 「측정값 열 — 1, 2, 3… 으로 매긴 키에 우연히 들어감」). 재 봤지만 근거가 약한 것은
+  `unverified` 에 `evidence.review`(`low_cardinality` — 값 종류가 적은 코드 열이 작은 참조 표에 모두 들어감, `tiny_table` — 행 3개
+  이하 표의 값 하나)와, 다른 표에도 값이 다 들어가면 `evidence.alternatives`(`표.열` 목록)를 달고 신뢰도 0.2~0.25 로 나온다 — 데이터소스 탭은
+  「확인 못 한 후보」 안에서 근거 칸에 「검토: …」와 「다른 후보 …」(앞 세 개 + 나머지 수)를 보이고 설명 한 줄을 더한다.
+  relinfer 1.4.0(4회차): 값 종류가 적은 식별자 이름 열(흔히 역할 접두사 + 어느 표에도 없는 이름, `<역할><무엇>id`)의 값을 1, 2, 3… 으로
+  매긴 작은 참조 표 **여럿**이 모두 담을 수 있으면, 값으로는 가를 수 없어 예전에는 아무 데도 내놓지 않았다 — 이제 재지 않고
+  `unverified` 에 `evidence.review: "ambiguous_lookup"`(신뢰도 0.15)로 싣는다. 부모는 이름 조각이 가장 가까운 표, 나머지는
+  `evidence.alternatives`(가까운 순, 열마다 5개까지 — 넘는 수는 `detail` 에), 한 번 실행에 20개까지(넘는 수는 `notes`). `relationships`
+  에는 절대 들어가지 않는다. 개발용 5종에서 1건(chinook — 첫 부모가 선언 FK), `--mirror hard` 에서도 1건, 점수 그대로(87.8% · 85.3%).
+  화면 문구 「검토: 1, 2, 3… 으로 매긴 작은 참조 표 여럿에 맞음(재지 않음)」.
+  relinfer 1.6.0(5회차, robo-data-catalog `eaed1e8`): 그런 열을 1, 2, 3 … 이 아닌 키(틈 있는 수·코드)의 참조 표에 먼저 재어
+  어느 것도 값을 다 담지 못하면 예전에는 `low_cardinality` 로 버렸다 — 값을 다 담을 수 있는 1, 2, 3 … 키의 참조 표는 재지도
+  않은 채. 이제 그런 표가 하나 남으면 재어 다 담으면 `unverified`(`review: low_cardinality`), 여럿이면 재지 않고
+  `ambiguous_lookup`(잰 표는 `detail` 에). `relationships` 에는 들어가지 않는다. 개발용 점수 그대로(87.8% · 85.3%, `--mirror hard`
+  도), 시험 110개.
+- **relinfer 는 robo-data-catalog 에서 온다** (2026-11-15): 관계 찾기는 Robo Architect 에도 따로 공급되므로 코드의 집은 레거시 모더나이저의
+  robo-data-catalog `relinfer/` 다(브랜치 `feat/relationship-inference`). 코어 하나(`relinfer.py`)와 측정 어댑터 둘 — `fabric.py`(Bolt 위
+  `SHOW COLUMN STATS`·`SHOW VALUE OVERLAP`, 예전 `suggest.py` 의 측정·판단을 그대로 옮긴 것)와 `sql.py`(같은 측정을 robo-data-fabric SQL 로,
+  엔진이 없는 Robo Architect 용) — 이고, 카탈로그는 `POST /robo/schema/infer-relationships` 로 내놓는다. 이 앱의 `resources/relinfer` 는 그
+  고정 커밋의 복사본이다: `__init__.py` · `relinfer.py` · `fabric.py` · `suggest.py`(fabric 어댑터의 명령 입구, 브리지가 실행) ·
+  `test_relinfer.py` · `README.md`, 그리고 `UPSTREAM.json`(저장소·커밋·파일별 sha256). `sql.py` 와 `dev/`(점수 스크립트·픽스처)는 가져오지 않는다.
+  - 바꾸는 법: robo-data-catalog 에서 고치고 그쪽 시험(`cd relinfer && python3 -m unittest`, `python3 relinfer/dev/score.py`)을 돌려 커밋한 뒤,
+    여기서 `bash scripts/sync-relinfer.sh <커밋>`(= `npm run sync:relinfer -- <커밋>`) → 이 앱의 시험. 여기서 직접 고치지 않는다.
+  - 어긋남 막기: `scripts/check-relinfer.js` 가 복사본을 `UPSTREAM.json` 의 해시와, 카탈로그 체크아웃(`RELINFER_SRC`, 기본
+    `/Users/uengine/ontologic/robo-data-catalog`)이 있으면 그 커밋의 파일과 바이트 단위로 대조하고, 목록에 없는 `.py` 가 있어도 실패한다.
+    `node --test test/relinfer-vendored.test.js`, `scripts/build-all.sh`, `scripts/win/build-windows.sh`(체크아웃 없음 — 해시만),
+    `npm run pack`·`npm run dist` 가 이것을 돌린다. `RELINFER_REQUIRE_SOURCE=1` 이면 체크아웃이 없을 때도 실패한다.
+  - `test/relinfer-score.py` · `test/fixtures/relinfer-dev/` 는 이 복사본을 채점하는 사본이다. 기준판은 robo-data-catalog `relinfer/dev/`
+    (같은 수: 143/139/122, 87.8% · 85.3%, `--mirror hard` 도 같음).
+- **표 → 클래스 한 번에·초안** (백엔드 패치 `0008`, `0010`): `POST /api/schemas/{id}/classes/from-tables` 와 구축 MCP `classes_from_tables`
+  (하위 타입 선언 → 가상 노드 → 클래스 정의 → 가상 관계 → 발행, 멱등), 데이터소스 탭 「온톨로지 초안 만들기」(`POST /api/schemas/draft`,
+  계획을 먼저 보이고 확인 뒤 만듦, 검토 대기·미인증). 클래스 이름은 낱말 경계대로(`purchase_order` → `PurchaseOrder`), 띄어 쓴 이름·단복수·
+  원래 표 이름이 동의어로, 「po line — 자동 초안(…)」 같은 설명이 붙는다(`ontology/naming.py`, LLM 없음).
+  계획의 「뺀 관계」에는 사람이 고르지 않은 제안이 `not_accepted`(「고르지 않은 제안」, 세부는 신뢰도)로 실린다 — 예전에는 사유 코드만 있고
+  나오지 않았다(0008, 시험 `test_draft_lists_the_suggestions_nobody_chose`). 「만들기」 뒤에는 화면이 계획을 다시 세우지 않고 확인한 계획을
+  「적용 완료」로 두고 줄마다 결과(만듦·고침·이미 있음·실패)를 보인다 — 예전에는 곧바로 다시 세운 계획이 「클래스 0개 · 관계 0개 / 이미 있음」
+  으로 보였다(`FabricDataSourcePanel.vue`, 응답이 `nothing` 이면 다시 세운다). 거른 후보·뺀 표 같은 이유 표의 첫 칸은 최소 16em
+  (긴 세부에 눌려 글자가 세로로 쌓이던 것 — 1280×720 에서 확인).
+  **자동 낱말 `auto_vocabulary`**(0013 — REST 본문·MCP `classes_from_tables` 인자): 동의어를 준 항목(표·속성)은 늘 준 그대로(자동 낱말을
+  섞지 않는다). 주지 않으면 요청에 동의어가 하나도 없을 때만 참 — 사람이 검토한 낱말을 함께 보낸 요청의 다른 항목에는 자동 동의어를 붙이지
+  않는다. `true`·`false` 로 정할 수 있고, 초안 만들기는 `true` 로 부른다. 결과에 `auto_vocabulary` 가 실린다.
+  **측정값 메모**(0013): 새 클래스의 자동 설명(초안이 준 것, 또는 from-tables 가 쓴 것)에, 그 표에 금액·수량 열이 여럿이면
+  「측정값(lineamount, linetotal, taxamount, quantity, unitprice): quantity × unitprice → lineamount(세전으로 보임); linetotal ≈ lineamount +
+  taxamount(세후로 보임) · 이름으로 본 관계 — 값으로 확인하지 않음」처럼 열과 이름으로 드러나는 관계를 붙인다(`naming.measures_note`,
+  결정적, 영어 모드는 영어). 사람이 쓴 설명에는 붙이지 않는다. 답변 경로의 `focus` 가 이것을 `measures` 로 싣는다.
+- **답변 경로** (백엔드 패치 `0010`): `ontology_graph_schema` 기본은 요약형(클래스 40개에서도 2만 자 이하, 예제 3,282자), 상세는 클래스 지정.
+  답변 관문이 「개념 없음」이어도 이름·열로 찾을 수 있으면 조회한다.
+- **답변 경로 한 번에** (백엔드 패치 `0012`, 프런트 `0012`): `ontology_graph_schema(question, mentions)` 한 번이 판정(`answerability` —
+  `ontology_check_answerable` 과 같은 것, 참/거짓 상태 속성 `state_properties`·기간의 날짜 쌍 `durations`·단계가 다른 같은 측정값
+  `measure_choices`·조회 후보) + 판정이 가리키는 클래스의 열 설명·값·behavior(`focus`) + 요약 지도를 준다. 지도 줄이 SQL 표 이름(`sql`)과
+  열 전부(props·state·dates, `속성=열`)·늘 걸리는 조건(`where:`)을 실어서 단순 집계는 **도구 두 번**(지도+판정 → SQL 또는 Cypher)으로 끝난다
+  (스킬 `ontologic-agentic-rag` 의 「순서」·호출 예산). SQL 도구의 표 허용은 문장을 낱말로 읽어 판단하고(`ontology/sql_refs.py`), 실패하면
+  `fix`(가까운 열·표, 형 변환)와 `columns` 를 돌려준다. 초안 이름 자르기·비슷한 말에 쓰는 일반 업무 낱말 목록 `ontology/common_words.py`
+  (낱말 약 1,300개 — 명사·형용사·동사·약어·불규칙 과거분사·기능어·합성어 — 와 비슷한 말 묶음 47개, 관련 말 21개, 모두 일반 지식).
+  Cypher 도구 설명이 이 엔진의 방언을 알린다(날짜 차이는 `date(b) - date(a)` 일수, `duration.*` 없음, 관계 없는 행은 같은 질의의
+  `OPTIONAL MATCH` 로 함께 세기). 답에 인용하는 데이터 값은 저장된 그대로(번역하지 않음).
+  답하는 모드(`answer`·`answer_nods`·`act`)에서 에이전트가 **도구를 부르기 전에 쓴 글은 작업 메모**다 — SSE `status` 로 가고, 질의 화면은
+  진행 중에만 답 위의 한 줄(`data-testid="agent-status-line"`, 기울임)로 보인다. 답은 에이전트의 마지막 메시지 하나(`done.text`)다.
+  예전에는 "Both are materialized; Cypher aggregation in graph." 같은 메모가 답 앞에 붙었다.
+  실측(2026-11-15, 예제 온톨로지, Claude Code, 질문 12개 · 한국어 8 · 영어 4): 도구 호출 중앙값 2회(1~3), 질문당 중앙값 12.6~12.8 s
+  (한국어) · 11.8 s(영어 모드), `ontology_get_datasource_schema`·`ontology_check_answerable`·파일 읽기 0회, 답 앞에 붙은 메모 0건. 같은 세 질문이
+  이전 판에서 4~5회 · 12.9~17.6 s, 이번 판 2회 · 11.3~13.4 s. 시험 스크립트·결과는 통합 검증 폴더(`/Users/uengine/worktrees/gap-r3-verify/verify/`).
+- **답하는 턴을 가볍게 · 고르는 단서 4회차** (백엔드 패치 `0013`, 시험 패치 `0013`, `docs/design/nvidia-gap-closure.md` 「4회차」)
+  - 답하는 모드(`answer`·`answer_nods`·`act`)의 Claude Code 턴만(`cliagents_backend.answer_turn_options`): `--tools Read`(내장 도구는
+    Read 하나 — 기본 30여 개가 요청마다 약 4.4만 토큰이었다), `ENABLE_TOOL_SEARCH=false`(도구가 많아 Studio MCP 도구가 미뤄져 첫 요청이
+    `ToolSearch` 왕복이었다 — 첫 도구 3.7 s → 2.1 s), `--effort low`, `--exclude-dynamic-system-prompt-sections`. 옵션은 그 CLI 의
+    `--help` 에 있는 것만 넘긴다(옛 판은 모르는 옵션이면 턴 전체를 거절). 환경 블록은 작업 폴더 기준 상대 경로라 시스템 프롬프트가
+    대화마다 같다(프롬프트 캐시를 대화 사이에 그대로 읽음). 되돌리기: studio.env `AGENT_CLI_ANSWER_TOOLS=default`,
+    `AGENT_CLI_ANSWER_EFFORT=`(비움) 또는 `medium`, `AGENT_CLI_ANSWER_TOOL_SEARCH=`(비움). 구축 모드는 그대로.
+  - 스킬 `ontologic-agentic-rag` 1.4.0 「답의 모양」: 첫 줄이 답, 근거 한 줄(읽은 방식 포함), 여러 행이면 짧은 표, 질의문은 달라고 할 때만.
+    답이 600~900자 → 350~400자, 답 쓰기 6.6 s → 4.4 s.
+  - `ontology_graph_schema(question, mentions)`: 판정이 `answerable` 이고 지도가 6천 자를 넘으면 판정이 가리키는 클래스(경로·덮인 말·
+    상태·측정값·기간 쌍, 10개까지)의 줄과 그 클래스에 닿는 관계만 싣고 나머지는 `other_classes` 에 이름만(`trimmed` 에 안내). 클래스 43개
+    (예제 7 + 합성 주문 6 + 합성 설비 30)에서 지도만 19,555자 → 한 번에 받는 응답 2.8~6.2k 자. 판정이 그 밖이면 지도 전체.
+  - 판정의 단서: `durations` 는 사건 말을 원형으로(payment·paid, shipment·shipped, delivery·delivered) 맞추고, 한정어(expected·requested·
+    promised·due …)가 붙은 날짜는 질문이 그 말을 쓸 때만, 기록 시각은 빼고, 질문이 말하는 클래스 → 관계 한 번 건넌 이웃 순, 사건 말이 셋
+    이상이면 주어 낱말(“orders”)을 빼고, 「늦었나」는 예정 → 실제, 순서는 질문에 나온 대로(`suggested_pair`, 행에 `qualifier`·`related_class`).
+    `measure_choices` 는 말 안의 단계 말(“invoiced quantity”)을 남기고, 단계 말이 없으면 `answer_each: true` — 스킬: 단계마다 나란히.
+    금액 정의가 여럿이면(초안의 측정값 메모 → `focus.measures`) 온톨로지가 정의하지 않은 한 각 정의의 값을 같은 무게로 나란히.
+  - 실측(2026-11-15, 내 사본 앱 · 빈 포트, Claude Code 2.1.325 · 모델은 기본값 그대로, 질문마다 새 대화, 3회씩): 예제 15문항 중앙값
+    전 13.4 s → 후 8.5 s(첫 도구 3.9 → 2.2 s, 도구 사이 2.4 → 1.9 s, 답 쓰기 6.6 → 4.4 s, 맞음 45/45 → 45/45). 합성 주문·송장 초안(7문항, 금액 정의·기간·단계) 13.7 → 8.1 s, 맞음 18/21 → 20/21(전: 세금 포함 금액만 결론 1 · 송장 단계만 결론 2, 후: 단계 둘을 표로만 나란히 쓰고 첫 줄은 제목인 1). 합성 설비 30표 초안(6문항) 13.5 → 8.2 s, 18/18 → 18/18. 같은 질문의 Claude Code 요청: 전 4번(첫 요청은 `ToolSearch`)·요청마다 입력 약 4.4만 토큰·대화마다 약 1.95만 토큰을 캐시에 새로 씀, 후 3번·약 2.5만 토큰·새로 쓰는 것 약 0.7천 토큰.
+    도구 호출 평균 1.9~2.05회. 시험 스크립트·결과 `/Users/uengine/worktrees/gap-r4-tune/run/`(turns.js · aggregate.js · turns-*.json).
+  - 4회차 통합 실측(2026-11-15, 이 저장소의 `runtime/` 07:23 빌드 — 엔진 0011 · 백엔드 0014 · SPA 0014, 개발 실행 · 새 데이터 폴더 · 한국어 모드,
+    Claude Code 2.1.325 · 모델 기본값, 질문마다 새 대화, 예제 15문항(한국어 11 · 영어 4) × 3회 = 45턴): **맞음 45/45**, 질문당 중앙값 **8.6 s**
+    (한국어 8.5 · 영어 8.65, 최대 10.7), 첫 도구 호출 2.5 s, 도구 사이 1.9 s, 답 쓰기 3.8 s, 도구 호출 중앙값 2회(평균 1.87 — 지도+판정
+    `ontology_graph_schema` 45 · `ontology_graph_cypher` 39, SQL·데이터소스 스키마·판정 단독·파일 읽기 0, 답할 수 없는 질문 둘은 1회), 답 중앙값
+    364자, 작업 메모 47개가 모두 진행 줄로만 가고 답에 붙은 것 0. 맞음의 기준값은 `resources/sample/sample.sql` 을 따로 띄운 PostgreSQL 에 넣어 SQL 로
+    다시 계산해 대조했다(15문항의 기대값 모두 일치). 3회차 통합(12.8 s · 2회)·4회차 조율 사본(8.5 s)과 견주면 조율 결과가 통합 빌드에서도 그대로다.
+    스크립트·결과 `/Users/uengine/worktrees/gap-r4-verify/run/`(turns.js · summarize.js · turns-r4int.json), 기대값 `expected.sql`·`expected.txt`.
+- **답의 모양 · 두 클래스에 걸친 기간 · 값으로 확인한 측정값 · 질문의 언어 5회차** (백엔드 패치 `0017`, 시험 패치 `0017`,
+  `docs/design/nvidia-gap-closure.md` 「5회차」)
+  - 판정(`check_answerable`)이 `answer_shape`(`lines` · `required`: 단계마다 `each_stage`, 두 순위 기준 `both_bases`, 날짜 쌍
+    `date_pair`)를 싣는다. 답하는 턴이 끝나면 `cliagents_backend` 가 그 턴의 판정 도구 결과에서 요구를 모아 마지막 답을 보고, 빠졌으면
+    같은 대화를 이어 **한 번만** 고쳐 쓰게 한다(`agent_session/answer_shape.py`, 진행 줄 「답 확인: …」, 끄기 `AGENT_ANSWER_SHAPE_CHECK=0`).
+  - **첫 줄에서 확인**(6회차, 백엔드 패치 `0018`, 시험 패치 `0018` 21개): 5회차 확인은 답 전체에서 찾아, 머리말 한 문장 뒤 둘째 줄에 두 기준을 둔 답도 통과시켰다
+    (5회차 통합 실측의 31/33 — 엄격한 판정기가 틀렸다고 본 둘). 이제 단계마다(`each_stage`)·두 순위 기준(`both_bases`)은 답의 첫 줄(`answer_shape.first_line` — 글자나
+    숫자가 있는 첫 줄, `---`·코드 울타리·표의 `|---|` 는 건너뜀)에서 본다. 답에는 있지만 첫 줄에 없으면 빠진 것의 `where: "first_line"` 과 함께 「첫 줄로 옮기기 · 그 앞에
+    제목·머리말·도입 문장을 두지 않는다」로 고쳐 쓰게 한다. 날짜 쌍은 근거 줄이라 어느 줄이든 된다. 판정의 `answer_shape.rule` 과 스킬(`ontologic-agentic-rag` 1.5.1,
+    `ontology-answer` 1.1.1)도 첫 줄 앞에 머리말을 두지 말라고 말한다. 스펙 `docs/specs/ontological-studio_answer-path` 「답의 모양 확인」.
+  - 기간: 같은 클래스이거나 관계로 이어진 날짜 **쌍**을 질문의 사건 말로 매긴다(이웃 클래스 전부, 덮인 클래스가 없으면 그 온톨로지 전부,
+    「늦었나」는 예정 → 실제, 한정어뿐인 `dueon` 도). 다른 클래스면 `pair_join`(지도 관계 줄 그대로 `on x = y`)·`evidence`.
+    순위 말(biggest·top·가장 큰 …)에 기준 말이 없으면 `ranking`. 단서는 질문이 가리키는 온톨로지(스키마) 안에서만 찾는다.
+  - 측정값 메모: `from_tables` 가 새 클래스의 표를 `QUERY FABRIC`(구성 2 는 원천 SQL 도구 경로)으로 200행 · 5 s 까지 읽어 식을 재고
+    맞는 식만 「값으로 확인 n/n행」으로 적는다(`naming.measures_note(sample=…)`). 지도 줄에 `measures:` 칸, 4회차 판 메모는 식을 빼고 보인다.
+  - CLI 실행 파일이 없으면(자동 업데이트) `AGENT_CLI_MISSING_WAIT_SECONDS`(기본 20)까지 기다려 한 번 더, 그래도 없으면 오류
+    `agent_cli_missing` 과 `done.status: failed`(「실패」). 질문의 언어가 화면 언어와 다르면 시스템 프롬프트 끝에 「답 언어」 단락.
+  - 실측(합성 주문·출고·송장 11문항 × 3): 맞음 23/33 → 33/33, 영어 질문에 영어 답 2/24 → 24/24, 중앙값 9.9 → 8.2 s; 예제 15문항 × 3:
+    45/45 → 45/45, 8.2 → 7.8 s(부하가 더 높은 때). 스크립트·결과 `/Users/uengine/worktrees/gap-r5-tune/run/`.
+- **5회차 통합 검증** (2026-11-15, 이 저장소의 `runtime/` 16:2x 빌드 — 엔진 0013 · 백엔드 0017 · SPA 0014 · relinfer 1.6.0, `sources/` 는
+  `snapshot-sources.sh` 로 다시 만듦). 사슬은 오프셋·퍼즈 없이 얹히고(9b88b3a 호환 수정만 알려진 오프셋) `.orig`·`.rej` 없음.
+  - 시험 개수(모두 통과, 실패 0): `node --test test/*.test.js` **39**(38 통과 · 1 건너뜀 = Vault) · relinfer 단위 **110** · `relinfer-score.py` 143/139/122 =
+    **87.8% · 85.3%**(`--mirror hard` 도 같음) · 엔진 회귀 **27**(백업 왕복 포함) · Bolt `bolt-timeout` **15** · `cypher-gaps` **19** · `context` **9** ·
+    `concurrency` **9** · `fabric-query` **21** · `multibyte` **9** · `params` **12** · Rust `cargo test --release` **21** · 백엔드 단위 **1,709 통과 · 실패 2 · 오류 10**
+    (실패·오류는 이전과 같은 원본부터 있던 것 12개, 새 실패 0) · `from-tables-sample.py` **19/19** · e2e: `e2e.js` 통과 · grounding **11** · parity **10** ·
+    graph-editing **18** · 영어 **3** · tab-title **11** · steering claude-code **8** · codex **8** · deepagents **8**(각본 모델) · 영어 **9** ·
+    `i18n-check.js` 8화면 번역 못 한 글 0 · 남은 한글 0. 이번에 돌리지 않은 것: `e2e-credentials.js` · `test-vault.sh` · `test_ossie.py` · `eval-answerability.js`.
+  - 0012 의 `id` 변화는 실제 앱에서 문제 없음(위 e2e 와 from-tables 가 모두 통과, 코드에 `n.id` 를 식별자로 읽는 곳 없음). 그래프 비우기(`POST /api/neo4j/clear-all` →
+    `MATCH (n) DETACH DELETE n`)는 이제 `ontology` 그래프만 비운다: `sample` 그래프에 심은 저장 노드 2개와 가상 노드(Supplier 5 · Shipment 8)는 그대로, `ontology` 그래프에
+    심은 같은 라벨의 노드 2개는 지워졌다.
+  - 측정값 메모의 값 확인(`QUERY FABRIC`)은 백엔드의 Bolt 사용자가 PostgreSQL 슈퍼유저(`og`)라 허용된다 — 합성 주문·송장 원천 초안에서 「값으로 확인 11/11행」·「짐작한 식은
+    값과 맞지 않음(0/11행)」이 나왔다. `og_source_reader` 멤버 부여 같은 추가 조치는 필요 없었다(슈퍼유저가 아닌 사용자로 백엔드를 띄우면 `GRANT og_source_reader TO …` 가 필요 — 엔진 문서).
+  - 답하는 턴 실측(Claude Code 2.1.325 · 모델 기본값, 새 데이터 폴더·`runtime/`, 질문마다 새 대화, 기대값은 원천 SQL): 예제 15문항 × 3 = 45턴 **45/45**, 영어 질문에 영어 답 12/12,
+    중앙값 **10.9 s**(첫 도구 3.4 · 도구 사이 2.7 · 답 쓰기 4.6 s), 도구 호출 평균 1.87회, 답 고쳐 쓰기 0 — **1분 부하 중앙값 21.6(최대 30.2)**. 합성 주문·출고·송장 11문항 × 3 = 33턴 **31/33**
+    (엄격한 판정기가 「첫 줄에 두 기준」을 요구하는데 둘은 첫 줄에 머리말이 하나 붙은 답 — 값·두 기준은 모두 맞음), 영어 답 24/24, 기간 쌍·조인을 답에 밝힘 12/12, 중앙값 **13.2 s**(3.9 · 3.7 · 5.1 s),
+    도구 호출 평균 2.0, 답 고쳐 쓰기 0, 부하 중앙값 29.4(최대 45.2). 부하가 가라앉은 뒤 한 번씩 더(예제 15 · 합성 11): 15/15 · **12.8 s** · 부하 15.5 / 10/11 · **13.2 s** · 부하 10.3(같은 머리말 유형 1).
+    조율 사본의 45/45 · 7.8 s · 33/33 · 8.2 s 만큼 빠르지 않았다 — 도구 실행은 0.1~0.2 s 그대로이고 모델이 생각하는 구간(첫 도구 · 도구 사이 · 답 쓰기)이 1.5~2배라, 같은 기계의 부하 · 모델 서비스 지연이
+    원인으로 보이나 이번에 가려내지는 못했다(조율 사본과 같은 코드). 스크립트·결과 `/Users/uengine/worktrees/gap-r5-verify/run/`(turns.js · aggregate.js · turns-r5int*.json).
+- **6회차 통합 검증** (2026-11-15, 이 저장소의 `runtime/` 18:12 빌드 — 엔진 0014 · 백엔드 0018 · SPA 0014 · relinfer 1.6.0(`eaed1e8`), `sources/` 는
+  `snapshot-sources.sh` 로 다시 만듦). 사슬은 오프셋·퍼즈 없이 얹히고(9b88b3a 호환 수정만 알려진 오프셋) `.orig`·`.rej` 없음. 빌드 64 s(엔진은 증분 컴파일 43 s),
+  번들의 `.pyc`(unchecked-hash) 141개가 모두 패치를 얹은 원본과 같은 해시. 바뀐 것: 엔진 패치 0014(위 「엔진 0014」), 백엔드 패치 0018 + 시험 0018(위 「답의 모양」),
+  데스크톱 — PostgreSQL 을 `ontological.fabric_inline_passwords=refuse` 로(위 「원천 암호 보관」의 「참조만 받기」, `src/main/postgres.js`·`index.js`·`fabric-bridge.js`,
+  `test/inline-passwords.test.js`, `scripts/e2e-credentials.js`), 시험 픽스처 이름(위 「시험 픽스처·예시 이름」).
+  - 시험 개수(모두 통과, 새 실패 0 — 「새」는 이번에 더한 시험): `node --test test/*.test.js` **45**(44 통과 · 1 건너뜀 = Vault; 새 `inline-passwords` 6, DB 부분 포함) ·
+    relinfer 단위 **110** · `relinfer-score.py` 143/139/122 = **87.8% · 85.3%**(`--mirror hard` 도 같음) · 엔진 회귀 **30**(새 27·28·29번, 백업 왕복 포함) · Bolt `bolt-timeout` **15** ·
+    `cypher-gaps` **19** · `context` **9** · `concurrency` **9** · `fabric-query` **21** · `multibyte` **9** · `params` **12** · 새 `bolt-subqueries` **19** · 새 `fabric-mysql-catalog` **8**
+    (버리는 MySQL 8.0 컨테이너, 끝나고 지움) · 백엔드 단위 **1,730 통과 · 실패 2 · 오류 10**(새 21, 실패·오류는 원본부터 있던 같은 12개) · `from-tables-sample.py` **19/19** ·
+    e2e: `e2e.js` 통과 · `e2e-credentials.js` **27**(새 6 — 이번에는 돌림) · grounding **11** · parity **10** · graph-editing **18** · 영어 **3** · tab-title **11** ·
+    steering claude-code **8** · codex **8** · deepagents **8**(각본 모델) · 영어 **9** · `i18n-check.js` 8화면 번역 못 한 글 0 · 남은 한글 0 · Rust `cargo test --release` **21**(게이트웨이는 0014 가
+    바꾸지 않음). 이번에 돌리지 않은 것: `test-vault.sh`, `test_ossie.py`, `eval-answerability.js`. 1분 부하는 시험 내내 12~36.
+  - 실제 앱에서 참조만 받기: 시작 로그 「credentials: 데이터소스 암호 직접 넣기 거절(참조만) (ontological.fabric_inline_passwords=refuse)」, 예제 셋과 데이터소스 탭으로
+    연결한 합성 원천이 모두 `keychain:ds/<이름>`, Bolt 로 보낸 `password:` 의 CREATE·SET CREDENTIALS 는 `Neo.ClientError.Security.Forbidden`(SQL 로는 42501)으로 거절되고
+    아무것도 생기지 않음, PostgreSQL 로그에 암호 없음(e2e-credentials).
+  - 답하는 턴 실측(Claude Code 2.1.325 · 모델 기본값, 내 앱 인스턴스 — 새 데이터 폴더 `gap-r6-verify/ud-turns` · 빈 포트 2971x, 질문마다 새 대화, 기대값은 원천 SQL).
+    합성 원천은 5회차와 같은 행을 이름만 바꿔(`orderparts`·`invoiceparts`·`promiseddeliverydate`) 데이터소스 탭 브리지로 참조(`keychain:ds/trade`) 연결 → 관계 제안 8 →
+    초안(클래스 8 · 관계 8, `OrderPart` 「… 값으로 확인 11/11행」 · `InvoicePart` 「… 8/8행」 — 5회차와 같음), T6 은 "promised delivery date" 로 묻는다.
+
+    | | 예제 15문항 × 3 | 합성 11문항 × 3 |
+    |---|---|---|
+    | 맞음 · 영어 질문에 영어 답 | **45/45** · 12/12 | **33/33** · 24/24 (기간 쌍·조인을 답에 밝힘 12/12) |
+    | 질문당 중앙값(최대) | **10.2 s**(14.7) | **11.1 s**(13.5) |
+    | 첫 도구 · 도구 사이 · 답 쓰기 · 도구 실행 | 3.0 · 2.8 · 4.3 · 0.1 s | 2.9 · 3.2 · 4.6 · 0.1 s |
+    | 도구 호출 평균 · 답 중앙값 | 1.87 · 402자 | 2.0 · 646자 |
+    | 답 고쳐 쓰기(answer_shape 확인, 첫 줄) | 0 | 0 |
+    | 1분 부하 중앙값(최대) | 17.8 (25.7) | 9.9 (18.3) |
+
+    5회차 통합(같은 판정기, 이름을 바꾸기 전의 같은 합성 원천): 예제 45/45 · 10.9 s(부하 21.6), 합성 31/33 · 13.2 s(부하 29.4) — 틀린 둘은 첫 줄 앞 머리말이었다. 이번에는
+    두 기준·두 단계 문항(T1~T5) 15턴 모두 첫 줄에 기준·단계를 실었고(머리말 없이 굵은 첫 줄; T2#1 은 같은 줄 안에 한 문장을 앞세움 — 첫 줄 확인은 통과), 고쳐 쓰기가 한 번도
+    필요 없었다 — 스킬의 「첫 줄 앞에 머리말 없음」 문장과 첫 줄 확인 중 어느 쪽 덕인지는 이 실측으로 가를 수 없다(확인은 단위 시험 21개로만 보였다). 조율 사본(5회차 7.8 · 8.2 s)
+    보다 여전히 느린 것은 모델이 생각하는 구간이다(도구 실행 0.1 s). 스크립트·결과 `/Users/uengine/worktrees/gap-r6-verify/run/`(turns.js · trade-questions.js · trade.sql ·
+    aggregate.js · turns-r6int-*.json · go.load), 로그 `gap-r6-verify/logs/`.
+- **순위 기준의 범위 · 동의어로 덮인 단계 · 하위 질의 LIMIT · 측정값 확인의 표본 7회차** (백엔드 패치 `0019`, 시험 패치 `0019`, 엔진 `0015`,
+  `docs/design/nvidia-gap-closure.md` 「7회차」 — 6회차 평가의 일반 유형만 받아 개발용·합성 데이터에서 조율, 속도 일은 사용자 지시로 이번에 하지 않음)
+  - 판정의 `ranking`: 두 기준(`ambiguous: true` · `answer_shape.both_bases`)은 금액 열과 수량 열을 **한 클래스가 함께** 가질 때만(질문의 클래스 → 관계 한 번 →
+    두 번, 측정값이 처음 나오는 거리). 기간 말 + 순위 말(「highest lead time」, 「지연이 가장 긴」)은 `basis: "duration"`·`aggregate: "average"`(주체마다 평균, 밝힘),
+    「the most customers」·이름 댄 측정값(「largest by floor area」)은 단서 없음, 금액만·수량만이면 `basis: "amount"`·`"quantity"` 하나. `ranking.classes`(측정값까지 건너는
+    클래스)가 focus 와 줄인 지도에 들어간다(관계 두 번 건넌 측정값 클래스가 지도에서 빠져 지도를 한 번 더 묻던 것). 두 기준은 **각각 전체 행에서** — 판정 줄·스킬
+    (`ontologic-agentic-rag` 1.6.0, `ontology-answer` 1.1.2), 답 확인이 「not looked up」·「among the top N」·「조회하지 않음」·「상위 N 안에서」를 보면 `where: "all_rows"` 로 한 번 고쳐 쓰게.
+  - `measure_choices`: 측정값 말의 첫 일치가 클래스여도, 말 전체가 어디에도 안 닿아도(「units invoiced」 — 안의 측정값 낱말로 다시, 역할이 맞는 속성만), 한 단계만
+    동의어로 점수가 높아도(같은 이름 측정값의 다른 단계 클래스를 후보로) 단계 선택을 낸다. 단계 말은 질문 낱말의 굴절형·흔한 비슷한 말(billed → bill ↔ invoice), 다른 말이
+    덮은 클래스(그 단계이거나 관계 한 번으로 닿는 단계가 하나뿐 — 덮은 방식 무관), 한 단계의 동의어로 덮인 측정값 말에서 — `stage_via`.
+  - SQL 도구(`datasource_exec.cap_rows`): 하위 질의·CTE 안의 `LIMIT` 은 그대로, 맨 바깥에 상한. 바깥 끝 `LIMIT n` → `min(n, 상한)`, 그 밖의 바깥 `LIMIT`·`OFFSET`·`FETCH` 는
+    감싸서 상한. behavior 템플릿은 바깥 LIMIT 만 거절. 도구 설명·스킬 참조 글도 그렇게.
+  - 측정값 메모: 표본은 금액 열 중 하나라도 값이 있는 행만(열 이름은 따옴표로), 통화 글(`money` 의 「$20.00」, 「(12.00)」)을 수로, 읽은 행에 쓸 값이 없으면 「값으로 확인하지
+    못함 — N행을 읽었지만 …」(예전 「맞는 것이 없음(0행 읽음)」), 60 % 이상에서 맞는 식은 몫과 나머지 행의 종류(「값으로 확인 73/100행(73 % · 나머지 27행은
+    netamount·taxamount 가 모두 0 — 다른 종류의 행)」), 지도 줄은 「(값 확인 73/100, 73%)」. 0018 판 앱에서 합성 장부 초안의 두 클래스가 「0행 읽음」을 그대로 재현했다.
+  - 엔진 0015: 타입 없는 관계 패턴(`(a:A)-[r]->(b:B)`, `-[r]-`, `[r:R1|R2]`)이 두 가상 노드 라벨 사이에서 0행이던 것 — `Compiler::join_rel` 이 타입이 하나일 때만 가상
+    조인을 쓰고 나머지는 저장 인접 목록(가상 관계가 없음)을 읽었다. 이제 라벨·방향에 맞는 가상 관계를 모두(저장 관계도) 한 조인으로 묶고 `type(r)` 은 행마다의
+    실제 타입, 한쪽 끝만 라벨이면 0행 대신 오류. 시험: 엔진 회귀 30번, Bolt `bolt-untyped-virtual`(15).
+  - 시험(모두 통과, 새 실패 0): 백엔드 단위 **1,782 통과 · 실패 2 · 오류 10**(새 52 — 실패·오류는 원본부터 있던 같은 12개) · 엔진 회귀 **31** · Bolt `bolt-timeout` 15 ·
+    `cypher-gaps` 19 · `context` 9 · `concurrency` 9 · `fabric-query` 21 · `multibyte` 9 · `params` 12 · `subqueries` 19 · 새 `untyped-virtual` 15. 사슬은 오프셋·퍼즈 없이(9b88b3a 만 알려진
+    오프셋). 답하는 턴 1회(사본 앱): 예제 15/15 · 11.6 s, 합성 11/11 · 15.1 s(도구 2.0회), 추가 3/3 — 숫자와 견줌은 설계 문서 「7회차」. 돌리지 않은 것: e2e 전부, 3회 반복,
+    `fabric-mysql-catalog`, Rust `cargo test`(게이트웨이 소스는 그대로), `runtime/` 다시 빌드(사본 앱에 스테이지 설치 — 실제 빌드는 통합 때).
+- **7회차 통합 검증** (2026-11-15, 이 저장소의 `runtime/` 21:06 빌드 — 엔진 0015 · 백엔드 0019 · SPA 0014 · relinfer 1.6.0(`eaed1e8`), `sources/` 는
+  `snapshot-sources.sh` 로 다시 만듦). 사슬 87개가 오프셋·퍼즈 없이 얹히고(9b88b3a 호환 수정만 알려진 오프셋) `.orig`·`.rej` 없음. 빌드 61 s, 번들의
+  `.pyc`(unchecked-hash) 141개가 모두 패치를 얹은 원본과 해시가 같음, 엔진 라이브러리·게이트웨이의 애드혹 서명 유효, 번들의 백엔드·스킬은 사슬 사본과 같다.
+  - 시험 수(모두 통과, 새 실패 0): `node --test test/*.test.js` **45**(44 통과 · 1 건너뜀 = Vault) · relinfer 단위 **110** · 엔진 회귀 **31**(새 30번,
+    백업 왕복 포함) · Bolt `bolt-timeout` **15** · `cypher-gaps` **19** · `context` **9** · `concurrency` **9** · `fabric-query` **21** · `multibyte` **9** ·
+    `params` **12** · `subqueries` **19** · 새 `untyped-virtual` **15** · `fabric-mysql-catalog` **8**(임시 MySQL 8.0 컨테이너, 종료 후 삭제) · 백엔드 단위
+    **1,782 통과 · 실패 2 · 오류 10**(원본부터 있던 동일한 12개 — 6회차와 이름까지 같음) · `from-tables-sample.py` **19/19** · e2e: `e2e.js` 통과 ·
+    `e2e-credentials.js` **27** · grounding **11** · parity **10** · graph-editing **18** · 영어 **3** · tab-title **11** · steering claude-code **8** · codex **8** ·
+    deepagents **8**(각본 모델) · 영어 **9** · `i18n-check.js` 8화면 번역 못 한 글 0 · 남은 한글 0. 실행하지 않은 항목: Rust `cargo test`(0015 는 `bolt/` 를
+    바꾸지 않음), `relinfer-score.py`, `test-vault.sh`, `test_ossie.py`, `eval-answerability.js`, 답하는 턴의 3회 반복.
+  - **`bolt-untyped-virtual` 은 neo4j 파이썬 드라이버 5 이상에서만 실행된다**(`Relationship.element_id`). 다른 Bolt 시험처럼 시스템 `python3`(이 PC 는
+    드라이버 4.4.12)로 실행하면 첫 검사에서 `AttributeError: … has no attribute 'element_id'` 로 멈춘다. 앱 번들의 파이썬(드라이버 6.1)으로 실행한다:
+    `runtime/studio/python/bin/python3 -I vendor/ontological/tests/bolt-untyped-virtual/run.py`.
+  - 실제 앱(내 앱 인스턴스 — 새 데이터 폴더 `gap-r7-verify/ud-turns`, 빈 포트 2995x)에서 확인한 0015·0019: 조율 때와 동일한 합성 원천 `trade`·`books` 를
+    데이터소스 탭 브리지로 참조(`keychain:ds/…`, 브리지의 `inline_passwords: refuse`) 연결 → 초안 `trade`(클래스 8 · 관계 8)·`books`(`LedgerEntry`
+    「… 값으로 확인 73/100행(73% · 나머지 27행은 netamount·taxamount 가 모두 0 — 다른 종류의 행)」 · `FeeEntry` 「… 12/12행」). 답하는 에이전트의 Cypher
+    도구로 `(a:OrderPart)-[r]->(b:Product)` 11행(타입을 지정한 홉과 같음), `(b:Product)<-[r]-(a)` 는 「needs both ends labelled」 오류. SQL 도구로 기준마다
+    `LIMIT 1` 하위 질의 둘 → 한 행(바깥 질의 끝에 `LIMIT 500`), 바깥 `LIMIT 100000` → `LIMIT 500`, `LIMIT 2 OFFSET 1` → `capped_rows` 로 감쌈. 판정:
+    「Who is our biggest client?」 `ambiguous`·`classes [Order, OrderPart]`, 「longest delivery time」 `duration`·`average`, 「the most orders」 단서 없음,
+    「units … billed」 `preferred: InvoicePart`, 개념어 「units invoiced」 `measure_word: units`.
+  - 답하는 턴(Claude Code · 모델 기본값, 질문마다 새 대화, **1회씩** — 사용자 지시에 따라 가볍게 실행, 기대값은 원천 SQL):
+
+    | | 예제 15 | 합성 11 | 추가 3 |
+    |---|---|---|---|
+    | 맞음 · 영어 질문에 영어 답 | **15/15** · 4/4 | **11/11** · 8/8 (기간 쌍·조인을 밝힘 4/4) | **3/3** |
+    | 질문당 중앙값(최대) | 14.3 s (18.1) | 15.8 s (17.1) | 13.7 s |
+    | 첫 도구 · 도구 사이 · 답 쓰기 | 4.5 · 3.9 · 5.9 s | 4.8 · 5.3 · 5.3 s | 4.4 · 4.2 · 4.6 s |
+    | 도구 호출 평균 · 답 중앙값 | 1.87 · 382자 | 2.0 · 622자 | 2.0 · 605자 |
+    | 답 고쳐 쓰기 | 0 | 0 | 0 |
+    | 1분 부하 중앙값(최대) | 13.0 (28.7) | 15.6 (23.6) | 9.0 |
+
+    맞음은 6회차 통합(3회씩)의 45/45 · 33/33 과 같은 비율이다(회귀 0). 기준이 두 개인 문항 넷(T1~T3 · T11)은 모두 SQL 한 문장에서 기준마다 `RANK()` 로 전체 행의 순위를
+    매겼다(0019 의 규칙). 속도는 1회 실측값이며 부하가 달라 비교하지 않는다. 스크립트·결과 `/Users/uengine/worktrees/gap-r7-verify/`(build-runtime.sh ·
+    chain-check.sh · engine-tests.sh · backend-unit.sh · run-e2e.sh · pyc-check.py, `run/` 의 turns.js · go.sh · verdict-check2.js · engine-check.js · sql-check.js ·
+    turns-r7int-*.json, `logs/`).
+- **0019 의 두 행동 되돌리기 · 금액 열끼리의 합 · 장소·빈도 순위 8회차** (백엔드 패치 `0020`, 시험 패치 `0020`, `docs/design/nvidia-gap-closure.md` 「8회차」 —
+  7회차 통합 평가의 일반 유형만 받아 지어낸 고정물·합성 원천에서 조율)
+  - 단계 선택(`measure_choices`)은 **한 흐름의 단계**에만: 후보를 `_flow_groups`(`_same_flow` — 관계 세 번 안, 두 클래스에 모두 바로 붙은 차원은 지나지
+    않음)로 묶고, 거래의 반대편(사는 쪽·파는 쪽 — 품목으로만 이어짐)은 질문의 꾸밈말(거래 상대·방향 말 → `side_words`)이 가리키는 흐름 하나, 없으면 첫 일치의
+    흐름. 흐름 안에서 단계를 고르는 말은 질문 낱말(줄 낱말 line·item·part … 제외)과, 다른 말이 덮은 **그 단계만의** 위쪽 클래스(`_exclusive_owner`) —
+    두 단계가 함께 닿는 거래 상대·차원은 고르지 않는다. 역할 거르기는 역할을 알면서 다를 때만. 아무것도 단계를 정하지 않으면 `answer_each`.
+  - 순위: 빈도 말·장소 말, 또는 덮인 말의 첫 일치가 글 속성·장소 이름이면 `ranking` 없음(두 기준 아님). 판정에 `frequency`(글 속성 값 — 값 전체로 셈),
+    `direct_measures`(질문이 부른 기록에 바로 있는 금액·수량 열 — focus 에도), `geo_level`(질문이 이름 댄 장소 단계의 열과 다른 단계). 스킬
+    `ontologic-agentic-rag` 1.7.0 · `ontology-answer` 1.1.3.
+  - 측정값 메모: 금액 열끼리 두·세 열의 합과 두 열의 차(합 먼저, 같은 관계는 하나만), 장부 금액 낱말(fee·charge·freight·balance·debit·credit …), 드라이버 값의 꼴
+    (Decimal · 고정 소수 글 · 감싼 값). 「값으로 확인하지 못함」의 이유는 실제 것 — 시험할 식 없음 · 수가 있는 행 없음 · 열이 결과에 없음 · 필요한 열이 다 있는 행 없음.
+    실제 앱에서 PostgreSQL·SQL Server(버리는 Azure SQL Edge) 지어낸 장부 원천의 두 클래스가 0019 판 「200행을 읽었지만 … 수가 있는 행이 없음」 → 0020 판 「… 160/200행(80% …)」.
+  - 시험: 백엔드 단위 **1,823 통과 · 실패 2 · 오류 10**(새 41 — `test_stage_flows` 14 · `test_ranking_frequency_geo` 14 · `test_measures_sums_and_reasons` 13, 실패·오류는 원본부터 있던 같은 12개).
+    답하는 턴 1회(사본 앱): 예제 15/15, 합성 11/11, 추가 3/3. 돌리지 않은 것: e2e, 3회 반복, 엔진 시험(엔진 그대로), `runtime/` 다시 빌드.
+- **8회차 통합 검증** (2026-11-15, 이 저장소의 `runtime/` 22:29 빌드 — 엔진 0015 그대로 · 백엔드 0020 · SPA 0014 · relinfer 1.6.0(`eaed1e8`)). 사슬 90개가
+  오프셋·퍼즈 없이 얹히고(9b88b3a 호환 수정만 알려진 오프셋) `.orig`·`.rej` 없음. 빌드 63 s(7회차와 같은 순서 — 엔진은 변경이 없어 증분
+  빌드), 번들의 `.pyc` 141개는 모두 패치를 얹은 원본과 해시가 같고, 엔진 라이브러리·게이트웨이의 애드혹 서명 유효, 번들의 백엔드·스킬(`ontologic-agentic-rag`
+  1.7.0 · `ontology-answer` 1.1.3)은 사슬 사본과 같음. `sources/` 는 다시 만들지 않음 — 엔진 패치·원천 커밋이 그대로여서 스냅숏의 engine·bolt·portal 이
+  패치를 얹은 트리와 같고, 백엔드 패치는 Windows 빌드도 `patches/` 에서 얹는다.
+  - 시험 개수(모두 통과, 새 실패 0): 백엔드 단위 **1,823 통과 · 실패 2 · 오류 10**(원본부터 있던 동일한 12개 — 7회차와 이름까지 같음) · 엔진 회귀 **31** ·
+    Bolt `bolt-timeout` **15** · `cypher-gaps` **19** · `context` **9** · `concurrency` **9** · `fabric-query` **21** · `multibyte` **9** · `params` **12** ·
+    `subqueries` **19** · `untyped-virtual` **15**(앱 번들의 파이썬) · `node --test test/*.test.js` **45**(44 통과 · 1 건너뜀 = Vault) · `from-tables-sample.py` **19/19** · e2e: `e2e.js` 통과 ·
+    `e2e-credentials.js` **27** · grounding **11** · parity **10** · graph-editing **18** · 영어 **3** · tab-title **11** · steering claude-code **8** · codex **8** ·
+    deepagents **8**(각본 모델) · 영어 **9** · `i18n-check.js` 8화면 번역 못 한 글 0 · 남은 한글 0. 돌리지 않은 것: `fabric-mysql-catalog`·Rust `cargo test`(엔진
+    그대로), relinfer 시험, `test-vault.sh`, `test_ossie.py`, `eval-answerability.js`, 답하는 턴의 3회 반복.
+  - 실제 앱(내 앱 인스턴스 — 새 데이터 폴더 `gap-r8-verify/ud-turns`, 빈 포트 2995x)의 측정값 확인: 조율 쪽의 지어낸 장부 원천을 PostgreSQL(`numeric(19,4)`·
+    `money`, 버리는 시험 서버)과 SQL Server(`decimal(19,4)`·`money`, 버리는 Azure SQL Edge 컨테이너 — 종료 후 지움)에 두고 데이터소스 탭 브리지로 참조 연결 →
+    초안. 두 원천 모두 `Posting` 「totalvalue = subtotalvalue + freightcharge — 값으로 확인 160/200행(80% · 나머지 40행은 맞지 않음)」 · `Remittance`
+    「grossvalue = basevalue + feeamount — 값으로 확인 167/200행(84% · 나머지 33행은 맞지 않음)」. 7회차 원천(`books`·`trade`)의 메모는 그대로. 판정: 7회차와
+    같음, 「Which channel is the most popular?」 → `frequency: [Order.channel]`, 「Which are the top client segments?」 → `frequency: [Client.segment]`(둘 다
+    `ranking` 없음). SQL Server 원천에 데이터를 넣을 때는 Microsoft 도구 이미지의 `sqlcmd` 를 쓰고 암호는 환경 변수(`SQLCMDPASSWORD`, 스크립트 변수는
+    `--env-file`)로만 넘긴다.
+  - 답하는 턴(Claude Code · 모델 기본값, 질문마다 새 대화, **1회씩**, 기대값은 원천 SQL):
+
+    | | 예제 15 | 합성 11 | 추가 3 |
+    |---|---|---|---|
+    | 맞음 · 영어 질문에 영어 답 | **15/15** · 4/4 | **11/11** · 8/8 (기간 쌍·조인을 밝힘 4/4) | **3/3** |
+    | 질문당 중앙값(최대) | 14.4 s (24.1) | 16.3 s (18.8) | 14.4 s (17.3) |
+    | 도구 호출 평균 · 답 중앙값 | 1.87 · 344자 | 2.0 · 607자 | 2.0 · 632자 |
+    | 답 고쳐 쓰기 | 0 | 0 | 0 |
+    | 1분 부하 중앙값(최대) | 9.8 (18.4) | 9.0 (12.5) | 7.5 (7.7) |
+
+    맞음은 7회차 통합(1회씩)의 15/15 · 11/11 · 3/3 과 같다(회귀 0). 두 기준 문항 넷(T1~T3 · T11)은 여전히 기준마다 `RANK()` 로 전체 행의 순위를 매겼다. 속도는 1회 실측이므로 견주지 않는다. 스크립트·결과 `/Users/uengine/worktrees/gap-r8-verify/`(build-runtime.sh · chain-check.sh · engine-all.sh · backend-unit.sh · run-e2e.sh · pyc-check.py,
+    `run/` 의 turns.js · go.sh · add-ds.py · redraft.sh · verdict-check3.js · ledger-pg.sql · ledger-mssql.sql · turns-r8int-*.json, `logs/`).
+- **빈도의 꼴 · 질문 글의 측정값 말 · 간접으로 닿은 기록 · 개체 수 순위 9회차** (백엔드 패치 `0021`, 시험 패치 `0021`, `docs/design/nvidia-gap-closure.md` 「9회차」 —
+  8회차 통합 평가의 일반 유형만 받아 지어낸 고정물에서 조율)
+  - `frequency`: 말 목록이 아니라 **꼴**(순위·최상급·top N·「… appear/occur/used most」·「the most <복수>」·「가장 많이 쓰인」·「상위 N」)이 글 속성의 값 위에 있고, 그
+    말을 뺀 나머지에 금액·수량이 없으면. 값 목록 클래스(키 + 이름 글 열 하나)는 이름이 분류 낱말이거나 빈도 말과 함께일 때 그 이름 열. 인용한 값이 걸린 속성은 거르는
+    조건이라 빼고, 「건수」만·「top seller」·「the most <개체 클래스>」는 빈도가 아니다. 빈도면 `ranking` 을 내지 않는다(두 기준 없음).
+  - `measure_choices`: 말에서 단계 선택이 하나도 안 나오면 질문 글의 측정값 말로 한 번 더(주어에서 관계 세 번 안, 흐름 묶기 그대로) — `from_question`·`classes`(focus·지도에).
+  - `direct_measures`: 속성으로 닿은 클래스, 덮지 못한 말의 이름·동의어·설명 후보 클래스, 관계 한 번 건넌 클래스(그 클래스의 줄 클래스는 빼고, `via`)까지.
+  - `ranking.basis: "count_distinct"`(`entity`·`key`) — 「the most <개체>」·「largest number of <개체>」·「가장 많은 <개체>」. `geo_level` 은 낱말 꼴로, 열 하나여도, 가까운
+    열부터, 세는 개체에서 장소 열까지의 `path`, 단계 열이 없으면 없다고. 스킬 `ontologic-agentic-rag` 1.8.0 · `ontology-answer` 1.1.4.
+  - 시험: 백엔드 단위 **1,849 통과 · 실패 2 · 오류 10**(새 `test_round9_hints` 26 — 0020 판에서 18개 실패, 바뀐 기존 시험 2, 실패·오류는 원본부터 있던 같은 12개).
+    답하는 턴 1회: 예제 15/15(새 데이터 폴더 — 첫 폴더는 부하 150 아래 예제 적재가 엔진의 알려진 경쟁으로 노드 셋을 못 실어 11/15), 합성 11/11, 추가 3/3.
+- **9회차 통합 검증** (2026-11-15, 이 저장소의 `runtime/` 23:50 빌드 — 엔진 0015 그대로 · 백엔드 0021 · SPA 0014 · relinfer 1.6.0(`eaed1e8`)). 사슬 93개가
+  오프셋·퍼즈 없이 얹히고(9b88b3a 호환 수정만 알려진 오프셋) `.orig`·`.rej` 없음. 빌드 73 s(8회차와 같은 순서, 1분 부하 110~160), 번들의 `.pyc` 141개가 모두 패치를
+  얹은 원본과 해시가 같고, 엔진 라이브러리·게이트웨이의 애드혹 서명은 유효함, 번들의 백엔드·스킬(`ontologic-agentic-rag` 1.8.0 · `ontology-answer` 1.1.4)은 사슬
+  사본과 같음. `sources/` 는 8회차처럼 그대로임(엔진 패치·원천 커밋이 같음).
+  - 시험 개수(모두 통과, 새 실패 0): 백엔드 단위 **1,849 통과 · 실패 2 · 오류 10**(원본부터 있던 동일한 12개 — 8회차와 이름까지 같음) · 엔진 회귀 **31** ·
+    Bolt `bolt-timeout` **15** · `cypher-gaps` **19** · `context` **9** · `concurrency` **9** · `fabric-query` **21** · `multibyte` **9** · `params` **12** ·
+    `subqueries` **19** · `untyped-virtual` **15**(앱 번들의 파이썬) · `node --test test/*.test.js` **45**(44 통과 · 1 건너뜀 = Vault) · `from-tables-sample.py` **19/19** ·
+    e2e: `e2e.js` 통과 · `e2e-credentials.js` **27** · grounding **11** · parity **10** · graph-editing **18** · 영어 **3** · tab-title **11** · steering claude-code **8** ·
+    codex **8** · deepagents **8**(각본 모델) · 영어 **9** · `i18n-check.js` 8화면 번역 못 한 글 0 · 남은 한글 0. 돌리지 않은 것: `fabric-mysql-catalog`·Rust
+    `cargo test`(엔진 그대로), relinfer 시험, `test-vault.sh`, `test_ossie.py`, `eval-answerability.js`, 답하는 턴의 3회 반복.
+  - **예제 적재 경쟁 확인**: 새 데이터 폴더마다 첫 기동 뒤 `logs/desktop.log` 의 「예제 온톨로지: {…}」 줄(`nodes` · `ingest_errors`)을 확인했다(통합 검증 폴더의
+    `seed-check.py`). 이번 검증의 새 폴더 11개(e2e 10 · 답하는 턴 1)가 모두 노드 36 · 관계 35 · `ingest_errors` 0이었고, 답하는 턴 폴더는 그래프에서도 발주 8 ·
+    선적 8 · 협력사 5 · 발주→협력사 8을 확인했다 — 다시 적재할 필요는 없었다(0/11). 당시 1분 부하는 10~35로, 조율 쪽이 경쟁을 본 150 근처보다 낮았다.
+  - 실제 앱(내 앱 인스턴스 — 새 데이터 폴더 `gap-r9-verify/ud-turns`, 빈 포트 2995x)의 판정, 합성 주문·송장 초안: 말 `product` 하나의 「total quantity for each
+    product」·「product 별 수량 합계」 → `from_question` 단계 선택(`InvoicePart`·`OrderPart`, `answer_each`, `classes [Product, InvoicePart, OrderPart]`) ·
+    「Which channel appears most often on orders?」 → `frequency [Order.channel]` · 「Which carriers are used most?」 → `frequency [OutboundShipment.carrier]` ·
+    「Which product has the most clients?」 → `count_distinct`(`Client.clientid`) · 「Which client placed the most orders?」 → `count_distinct`(`Order.orderid`) ·
+    7·8회차와 같음. 측정값 메모(`books`·`trade`)도 그대로.
+  - 답하는 턴(Claude Code · 모델 기본값, 질문마다 새 대화, **1회씩**, 기대값은 원천 SQL):
+
+    | | 예제 15 | 합성 11 | 추가 3 |
+    |---|---|---|---|
+    | 맞음 · 영어 질문에 영어 답 | **15/15** · 4/4 | **11/11** · 8/8 (기간 쌍·조인을 밝힘 4/4) | **3/3** |
+    | 질문당 중앙값(최대) | 16.2 s (24.7) | 14.8 s (28.6) | 12.0 s (17.6) |
+    | 도구 호출 평균 · 답 중앙값 | 1.87 · 363자 | 2.0 · 614자 | 2.0 · 579자 |
+    | 답 고쳐 쓰기 | 0 | 0 | 0 |
+    | 1분 부하 중앙값(최대) | 8.2 (12.9) | 6.0 (6.3) | 5.6 (6.2) |
+
+    맞음은 8회차 통합(1회씩)의 15/15 · 11/11 · 3/3과 같다(회귀 0). 두 기준을 적용한 문항 넷(T1~T3 · T11)은 여전히 기준마다 `RANK()`. 추가 X1은 첫 줄에서 「delivery time」을 출고 → 배송(평균 7.5일)으로 읽고 주문 → 배송(평균 11.5일)을 두 번째로 들었다 — 7·8회차는 주문 → 배송이 첫 줄이었다(1위 Bramble Tools 는 두 해석에서 같고 판정기는 맞음). X3 「the most orders」는 이제 판정이 `count_distinct`(답은 건수 4 그대로). 속도는 1회만 실측했으므로 견주지 않는다. 스크립트·결과 `/Users/uengine/worktrees/gap-r9-verify/`(build-runtime.sh · chain-check.sh · engine-all.sh · backend-unit.sh · run-e2e.sh · pyc-check.py ·
+    seed-check.py, `run/` 의 turns.js · go.sh · verdict-check9.js · verdict-check3.js · rank-check.js · sample-check.js · turns-r9int-*.json, `logs/`).
+- **작업 중 지시 — 세 에이전트 모두** (백엔드 패치 `0014`, 시험 패치 `0014`, 프런트 `0014`, 스펙 `docs/specs/ontological-studio_steering/`)
+  - 일하는 에이전트에게 보낸 지시는 cliagents 조향 API 로 간다: Claude Code 는 실행 중인 CLI 의 stdin 으로 바로(`live`, 다음 도구 경계에서
+    같은 턴에 접힘), Codex 는 실행이 끝나면 같은 세션을 `exec resume … -- <session> <지시>` 로(`resume`), 내장 에이전트(deepagents)는
+    대화마다의 `SteerInbox` 를 `SteeringMiddleware` 가 다음 모델 호출 앞에 넣는다(끝내려던 답이면 모델로 한 번 더, `next_step`).
+    진행 중인 도구는 끊지 않는다(`interrupt: true` 만 멈춤).
+  - `POST /api/agent/steer` 본문 `{text, client_id, interrupt}` → `state`(`delivered`·`queued`·`unsupported`·`no_active_turn`·`empty`·`failed`) ·
+    `steering` · `directive_id` (+ 예전 `delivered` 참/거짓). 스트림의 `steer` 이벤트(`accepted`·`applied`·`rejected`)로 말풍선이 「전달됨 ·
+    다음 단계에 반영 · 반영됨 · 반영되지 못함 · 이 에이전트는 진행 중 지시를 받지 못함」을 보인다. 받지 못한 지시는 입력란으로 돌아간다.
+  - CLI 턴은 이제 Studio 가 프로세스를 직접 돌리지 않고 cliagents `open_turn` 이 돌린다(`cliagents_backend._run_turn` — argv 는 그대로 여기서
+    만들고, Claude Code 에 `--include-partial-messages` 를 더함). CLI 는 제 프로세스 그룹을 이끌고 턴과 함께 그룹째 끝난다.
+  - cliagents 는 Studio 원본의 서브모듈이 아니라 고정 커밋(`scripts/env.sh` `CLIAGENTS_SRC`·`CLIAGENTS_REV`, uengine-oss/cliagents
+    `feat/steerable-turns` + 프로세스 관리 병합 — 아직 푸시 안 함). `build-studio.sh` 가 그 커밋을 `git archive` 로 넣고,
+    `snapshot-sources.sh` 도 그 커밋을 `sources/` 에 넣는다(2026-11-15 4회차에 `sources/` 를 다시 만들었다 — 아래 「설치 (Windows x64)」).
+  - 0014 는 0012 위에서 만들어져 0013 위에서는 오프셋·퍼즈(`cliagents_backend.py`)로 얹혔다 — 4회차 통합에서 0013 위로 다시 만들었다
+    (3-방향 병합 결과와 같음, 0013 의 답하는 턴 옵션 `answer_turn_options` 는 `_TurnContext.cli_args`·`cli_env` 로 그대로 실린다).
+  - E2E `node scripts/e2e-steering.js --dev [--root <스테이지 사본>] [--agents claude-code,codex,deepagents] [--scripted-llm | --llm-env <studio.env>] [--en]`
+    — 2026-11-15 세 에이전트 각 8/8, 영어 9/9 (내장 에이전트는 이 PC 에 LLM 설정이 없어 각본 모델로 배선만 — 스펙의 e2e/README).
+- **에이전트 가두기·마감** (백엔드 패치 `0009`, 프런트 `0011`): 구축·질의 에이전트는 세션 폴더와 Studio 도구만, Cypher 도구 마감 150초·턴 15분,
+  홈 카드로 연 질의 탭은 새 대화.
+- **엔진** (`patches/ontological/0007`~`0009`): 질의 시간 제한(`og.statement_timeout`, 원천까지 취소), `date()`·`datetime()`, `:_Entity:X`,
+  `sum(toInteger(x))` (0007) · 집계 안 산술식, 목록 자르기·`head`/`last`/`tail`, WHERE 라벨 술어, 끝 라벨 없는 가상 관계, boolean=0/1,
+  SQLSTATE 로 정한 Bolt 오류 코드, 원천에 `id` 열이 있는 가상 타입의 `n.id` 는 그 열(`id(n)`·`n._id` 는 노드 식별자) (0008) ·
+  아래 0009 · 원천 SQL 을 패브릭 문장 `QUERY FABRIC` 으로(0010, §5 「원천 SQL」 — 셸이 PostgreSQL 에 직접 붙던 마지막 경로를 없앰) ·
+  게이트웨이가 질의 첫머리의 `EXPLAIN`/`PROFILE` 을 볼 때 문자열을 바이트 7(·6)에서 잘라, 그 자리에 여러 바이트 글자가 걸치면
+  (`// 소스 …` 같은 한국어 주석, `WITH '🙂' …`) 세션 스레드가 패닉하고 클라이언트는 연결이 끊겼다 — 바이트로 비교하게 고침(0011, Bolt 시험
+  `bolt-multibyte` 9항목 · Rust 단위 2개. 고치기 전 게이트웨이에서는 첫 질의에 연결이 끊김).
+  - 게이트웨이의 문장 시간 제한 `OG_BOLT_STATEMENT_TIMEOUT`(`300s`·`5min`·`120000`·`0`)은 게이트웨이 프로세스의 환경에서만 읽힌다 — 앱은 이제
+    `studio.env` 의 값을 게이트웨이를 띄울 때 넘긴다(`src/main/services.js` `boltEnv`, 비우면 엔진 기본 2분, 앱을 다시 켜야 반영). 에이전트의
+    Cypher 도구 마감 `AGENT_TOOL_TIMEOUT_SECONDS`(기본 150)는 이보다 조금 길게 둔다. 시험 `test/bolt-env.test.js`(3), 실제 앱에서 게이트웨이
+    프로세스 환경 확인(4회차 통합).
+- **엔진 0009** — 셋 다 이 앱에서 실제로 걸리던 것이다.
+  - **넓은 라벨**: `_Entity` 아래 클래스가 30여 개를 넘자 `MATCH (n:_Entity)` 가 「cannot pass more than 100 arguments to a function」으로
+    실패했다(노드 JSON 이 하위 타입 전체의 속성으로 `jsonb_build_object` 한 번). 수백 개면 뷰 자체가 PostgreSQL 의 1664열 한도를 넘는다.
+    이제 JSON 은 50쌍씩 나눠 잇고(목록·맵·RETURN 도), 뷰의 속성 열이 200개를 넘으면 두 타입 이상이 함께 가진 속성만 열로 두고 나머지는
+    `__ext` 에 담는다(`og_data.vp_<id>` — 예전 뷰와 이름이 달라 섞이지 않는다). 그 속성도 선언 타입대로 읽힌다(`n.qty + 1`, `sum()`). 실측:
+    하위 타입 280개·속성 1,681개에서 동작, 300개·901열 `count(*)` 233 ms → 15 ms. `count(n)` 은 노드 JSON 을 만들지 않는다.
+  - **Bolt 문장마다 100 ms**: 문장 감시 스레드(0007)가 100 ms 씩 잠들고 문장 끝이 그 잠을 기다렸다. 이제 깨운다.
+    `RETURN 1` 106 ms → 0.7 ms(파이썬 드라이버, neo4j-driver JS 108 → 0.9 ms), 표 30개 from-tables 11.9 s → 1.4 s(문장 134개).
+  - **여러 세션의 동시 스키마 변경**: 타입 계층 번호 다시 매기기가 `type_label_pkey` 중복으로, 이어서 생성 뷰 지우기가 교착으로 실패했다.
+    스키마 변경을 데이터베이스마다 한 번에 하나로(트랜잭션 advisory lock), 같은 뷰를 동시에 만드는 세션은 하나만 만들고 나머지는 기다려 쓴다.
+    8세션 병렬로 클래스·가상 노드 30 · 가상 관계 60 생성 오류 0. from-tables 는 직렬 그대로 둔다(이제 1.4 s, 엔진이 스키마 변경을 어차피 하나씩 한다).
+  - 엇갈린 끝 타입의 가상 관계(`(a:X)-[:R]->(b:Y)` 인데 R 이 X·Y 를 잇지 않음)는 키 비교 형식 오류 대신 0행.
+  - 남은 것: 다른 세션의 스키마 변경이 커밋되는 순간 막 컴파일된 읽기 질의가 `relation "og_data.v_N" does not exist` 로 한 번 실패할 수 있다
+    (변경이 생성 뷰를 지운다. 다시 보내면 된다 — 이전부터 있던 경쟁).
+- **엔진 0012 · 0013** (5회차, 2026-11-15) — Neo4j 의미를 더 가깝게, 원천 목록에 종류·기본 키.
+  - **0012 Cypher**: `id` 는 평범한 속성이다(Neo4j 와 같다 — 노드 내부 식별자가 아니다. 식별자는 `id(n)`·`elementId(n)`·`n._id`). 라벨 없는
+    `MATCH (n)` 은 그 세션의 그래프로만 좁혀진다 — `MATCH (n) DETACH DELETE n` 은 다른 그래프를 지우지 않는다(Studio `ontology/api.py` 의
+    그래프 비우기가 이 문장을 쓴다). `UNWIND … MERGE` 의 매칭, 쓰기 앞의 `WITH` 별칭, `size()`, 맵 파라미터 속성·`coalesce` 목록·`nodes(p)`,
+    Bolt 날짜·시각 파라미터, `EXISTS {}`·`COUNT {}`·`COLLECT {}` 하위 질의, `FOREACH`, `reduce`, `startNode`, `randomUUID`, `OPTIONAL MATCH` 연쇄.
+    시험: 엔진 회귀 24·25번, Bolt 시험 `bolt-params`(12).
+  - **0013 원천 목록**: `SHOW TABLES FROM ds` 에 `kind`(`table`·`view`·`materialized`·`foreign`)와 `primary_key`(기본 키 열 목록), `SHOW COLUMNS` 과
+    `SHOW COLUMN STATS` 의 열마다 `primary_key`(참/거짓 — `key` 와 따로). 데이터소스를 암호를 직접 넣어 만들면(참조 `credentials:` 없이) 결과에
+    「WARNING: the password is stored inline …」이 붙는다. 시험: 엔진 회귀 26번.
+  - **Studio 쪽 영향 확인**: 백엔드·프런트·셸·코드 앱 규칙에 노드의 `n.id` 를 내부 식별자로 읽는 곳이 없다(그래프 화면은 `elementId`, 품질 모듈은
+    `elementId`, SQL 별칭의 `s.id` 는 Cypher 가 아님). 실제 앱 확인은 아래 「5회차 통합 검증」.
+
+- **엔진 0014** (6회차, 2026-11-15, 엔진 사본 `/Users/uengine/worktrees/gap-r5-engine/b` 에서 만든 것) — 0012 를 검토하며 찾은 것과 Neo4j 에 있던 빈칸.
+  - **다른 그래프로 새는 쓰기**: `_id` 를 가진 맵 파라미터(`WITH $m AS n SET n.x = 1`, `$m = {_id: …}`)가 그 번호의 요소를 어느 그래프에서든 고치고(SET),
+    관계를 달고(CREATE), 지우고(DELETE), 걸어 나갔다(MATCH). 이제 질의의 그래프 요소에만 닿는다 — 다른 그래프 것은 「… is not a node or relationship of this
+    graph」로 거절, 패턴에서는 0행. `id(n)` 은 정수(`WHERE id(n) = $id` 가 되던 `bigint = text` 오류 없음), `keys()`·`properties()` 는 속성만(`_id`·`_type`·
+    `_src`·`_dst` 없이), `UNWIND`·컴프리헨션 목록의 JSON null 은 Cypher 의 null, 쓰기를 건넌 참/거짓은 참/거짓, 운반된 값과 형이 정해진 열은 그 열의 형으로.
+  - **`CALL { … }` 하위 질의**: 들여오기(`WITH a, b`, `CALL (a, b) { … }`, `CALL (*)`), 행마다의 상관 조인(빈 몸은 그 행을 빼고, 몸 안의 집계는 빈 것 위에서도 한 행),
+    몸 안의 `ORDER BY … LIMIT`·`UNION`·중첩, `OPTIONAL CALL`, 쓰는 몸(행마다 차례로, 앞의 실행이 쓴 것을 봄, `RETURN` 없는 단위 하위 질의), `IN TRANSACTIONS` 는 거절.
+    함수 `range`·`left`·`right`·`ltrim`·`rtrim`·`reverse`·`sign`·`nullIf`·`isEmpty`·`toBoolean`, `point()` 는 이름을 대어 거절. 스펙 `docs/specs/ontological-studio_cypher-virtual`.
+  - **MySQL 원천의 `kind`·기본 키**: `SHOW TABLES`·`SHOW COLUMNS`·`SHOW COLUMN STATS` 의 `kind`·`primary_key` 를 MySQL·MariaDB 원천에서도 `information_schema`(`TABLES.TABLE_TYPE`,
+    `KEY_COLUMN_USAGE` 의 `PRIMARY`)로 읽는다(0013 은 PostgreSQL 만).
+  - **`ontological.fabric_inline_passwords = allow | refuse`**(슈퍼유저만, `PGC_SUSET`): `refuse` 면 `password:` 를 직접 넣은 `CREATE DATASOURCE`·`ALTER DATASOURCE … SET
+    CREDENTIALS` 를 아무것도 만들지 않고 42501 로 거절한다(빈 암호·참조는 그대로). 앱이 쓰는 방식은 위 「원천 암호 보관」의 「참조만 받기」.
+  - 시험: 엔진 회귀 27(그래프 안의 쓰기·`id()`·`keys()`)·28(`CALL`·함수)·29(설정)번, Bolt `bolt-subqueries`(19), `tests/fabric-mysql-catalog`(8, MySQL 이 있을 때).
+    Studio 쪽 영향(빌드한 `runtime/` 에서 찾아 봄): 백엔드·스킬·셸·코드 앱 규칙에 `CALL { … }`·`keys(n)` 을 쓰는 질의는 없다. `properties(n)` 은 MCP 의
+    `ontology_mcp/adapters.py` `_fetch_entities_by_labels` 한 곳 — 이제 `_id`·`_type` 없이 오지만 그 결과에서 그 둘을 읽는 곳이 없다(식별자는 `elementId(n)`).
+
 ### 화면 (Ontological 포털과 같은 디자인)
 - `overlay/studio-frontend/src/lite/lite-theme.css` — 포털의 토큰(`#14171c`·`#191d24`·`#20252e`·`#2c333e`, 강조 `#18b6a0`·`#4c8bf5`)을 Studio 토큰에 매핑. 강조색 버튼은 포털처럼 어두운 글자, 그라데이션 제목 제거, 탭·배지·스크롤바 정리. 라이트 테마는 같은 체계의 밝은 판(포털 자체는 다크 전용이라 라이트에서도 포털 영역은 어둡다).
 - `LiteIcon.vue` — 레일의 이모지(🏗 💬 📊 …)를 포털과 같은 선 아이콘(24px 격자, 1.6 획)으로 교체.
@@ -459,6 +967,15 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
   SmartScreen 의 「추가 정보 › 실행」이 필요하다. Claude Code 를 Windows 에서 쓰려면 Git for Windows(bash)가 필요하다(Claude Code 의 요구).
 - 빌드 원천: CI 는 다른 비공개 저장소에 접근하지 않는다 — `sources/` 에 빌드가 쓰는 원천의 정확한 커밋을 담아 둔다
   (`scripts/snapshot-sources.sh`, 출처는 `sources/SOURCES.md`). 원천을 올리면 스냅숏을 다시 만들어 커밋한다.
+  `sources/ontological` 은 `patches/ontological` 까지 얹은 트리라 Windows 빌드는 엔진 패치를 다시 얹지 않는다 — 엔진 패치를 더하거나 고치면
+  스냅숏도 다시 만들어야 Windows 판에 들어간다. 2026-11-15(7회차 통합)에 엔진 패치 0015 까지 반영해 다시 만들었다(엔진 `engine/src/cypher/compile.rs`·`fabric/mod.rs` 와 회귀 30번, `bolt/` 는 그대로, Studio 원본
+`4d6844d`·cliagents `9adb52b`·kinetic-action `935e168` 그대로).
+그 전 2026-11-15(6회차 통합)에 엔진 패치 0014 까지로 다시 만들었다(엔진 `engine/src` 6개 — `cypher/ast.rs`·`compile.rs`·
+`eval.rs`·`mod.rs`·`parser.rs`, `fabric/mod.rs` — 와 회귀 27~29번, `bolt/` 는 그대로, Studio 원본 `4d6844d`·cliagents `9adb52b`·kinetic-action `935e168` 그대로).
+그 전 2026-11-15(4회차 통합) 스냅숏은 엔진 패치 0011 까지와 고정 cliagents `9adb52b` 다
+  (바뀐 것: 엔진 `engine/src` 13개·새 파일 2개(`cypher/timeout.rs`·`fabric/query.rs`)·회귀 17~23번, `bolt/src` 2개, cliagents 9e630a3 →
+  9adb52b(`turns.py`·`steering.py`·`execution.py` 등). Studio 원본 `4d6844d`·kinetic-action `935e168` 은 그대로). Windows CI 에서는 아직
+  빌드해 보지 않았다.
 부팅 화면이 단계(PostgreSQL → 첫 실행 준비 → Ontological → Studio)를 보여 준 뒤 홈(입구)으로 바뀐다.
 첫 실행에는 예제 DB 를 만들고 패브릭에 등록한다(`resources/sample/fabric.cypher`, Bolt 로 전송).
 종료(⌘Q·창 닫기)하면 backend·MCP → portal·bolt → PostgreSQL(SIGINT, fast shutdown + checkpoint) 순으로 내린다.
@@ -489,7 +1006,7 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 ```bash
 npm install
 npm run build:runtime     # = scripts/build-all.sh (약 1분, 툴체인 캐시가 있을 때)
-                          #   fetch-sources → build-toolchain(rust·cargo-pgrx, .cache/ 안에만 설치)
+                          #   fetch-sources → check-relinfer → build-toolchain(rust·cargo-pgrx, .cache/ 안에만 설치)
                           #   → build-postgres → build-ontological → fix-dylibs → build-fdw → build-studio → build-kinetic
 bash scripts/build-frontend.sh   # SPA 만 다시 빌드 (오버레이·패치 포함, 수 초) — 화면 작업할 때
 npm start                 # electron . (runtime/ 를 그대로 사용)
@@ -577,10 +1094,30 @@ Podman VM 기본 6 GB, 문서상 권장 RAM 16 GB / 최소 8 GB 이다.
 
 ## 5. 제한 사항
 
-- **원천 DB 에 임의 SQL 을 보내는 경로는 없다.** Studio 의 text2sql `direct-sql`·MindsDB 문장(`POST /api/query`)은
-  브리지가 501 로 거절한다. 따라서 「데이터소스 기반 가상 클래스」처럼 SQL 을 직접 실행하던 Studio 기능은 동작하지 않는다.
-  Ontological 에서는 원천 조회를 가상 노드(Cypher)로 한다. 이 경로를 Studio 에 붙이려면 Studio 쪽 변경(가상 노드 질의) 또는
-  Ontological 의 공식 SQL 게이트웨이(`sql-gateway/`) 사용 여부를 정해야 한다.
+- **원천 SQL — 읽기 전용 한 문장만** (브리지 `text2sql/direct-sql` → `src/main/source-sql.js` → Bolt → 엔진 패치 `0010` 의 패브릭 문장
+  `QUERY FABRIC`, 백엔드 패치 `0011`). Studio 의 SQL 도구(`ontology_query_datasource_sql`, 개체 찾기, 품질 점검)가 보내는 SELECT 한 문장을,
+  패브릭이 원천 표를 들여온 외부 테이블(`erp.purchase_order` 등, Ontological DB 안)에 실행한다. 셸은 다른 패브릭 문장과 같은 Bolt 드라이버로
+  `QUERY FABRIC WITH {datasource: $datasource, max_rows: $max_rows, max_bytes: $max_bytes} <SELECT>` 를 보낼 뿐 PostgreSQL 에 붙지 않고,
+  롤·암호도 갖지 않는다. 원천에 새 연결을 열지 않는다 — 패브릭 커넥터가 가진 자격으로 읽는다. 엔진이 지키는 것(`engine/src/fabric/query.rs`):
+  ① 문장 검사(한 문장, SELECT/WITH, 쓰기 낱말 없음 — 셸도 같은 검사를 먼저 해 한국어로 400), ② 롤 `og_source_reader`(로그인 불가·암호 없음,
+  슈퍼유저 아님, 어느 롤에도 속하지 않음, 데이터소스 외부 테이블의 SELECT 만 — `CREATE`/`REFRESH DATASOURCE` 때와 문장마다 모자란 것을 엔진이
+  부여)로, 그 안에서 `SET ROLE`·`session_authorization` 이 막히는 보안 제한 전환, ③ 읽을 수 있는 관계는 데이터소스 외부 테이블뿐이고
+  `pg_*`·`og_*` 함수는 부를 수 없음(카탈로그·`og_catalog`·`og_data`·`information_schema`·로컬 표, 중첩 질의 안에서도 — 42501, 403),
+  ④ 읽기 전용 하위 트랜잭션에 늘 되돌림, 하위 질의로 감싸 데이터를 바꾸는 WITH 를 막음, ⑤ 시간 제한은 문장의 것(`og.statement_timeout` —
+  셸이 드라이버의 트랜잭션 시간 제한으로 기본 60초를 준다, 원천까지 취소), 행 상한(기본 1000, `truncated`)·64 MB 상한(엔진이 54000, 413).
+  오류는 메시지 끝에 SQLSTATE 를 싣고(`… [SQLSTATE 42703, position 8]`) 셸이 그것으로 예전과 같은 HTTP 코드를 정한다. 부른 쪽이 떠나면
+  세션을 닫아 RESET 으로 취소한다(동시 4개). 브라우저 페이지(`Origin`·`Sec-Fetch-Site` 를 단 요청 — `/apps/` 의 에이전트 앱 포함)는 403.
+  그리고 앱이 켤 때마다 만드는 무작위 토큰 아래에서만 답한다: Studio 백엔드의 `TEXT2SQL_BASE_URL` 이
+  `http://127.0.0.1:<web>/fabric-bridge/k/<토큰>` 이라 백엔드는 고칠 것 없이 `…/k/<토큰>/text2sql/direct-sql` 로 부르고, 토큰 없는 경로
+  (`/fabric-bridge/text2sql/direct-sql`, SPA 의 `/api/gateway/text2sql/direct-sql`)·틀린 토큰은 404(`src/main/fabric-bridge.js`
+  `directSqlToken`, 상수 시간 비교). 같은 토큰 아래의 다른 경로(카탈로그 읽기)도 답한다. 토큰은 그 실행의 백엔드 환경에만 있다.
+  `studio.env` 의 `SOURCE_SQL_TIMEOUT_SECONDS`·`SOURCE_SQL_MAX_ROWS`. 도구 쪽에서는 발행된 가상 바인딩 클래스의
+  표만 쓸 수 있고(그 밖의 표는 거절), 실패하면 `status: sql_failed`(문장 오류)·`sql_unavailable`(경로 없음)와 함께
+  `next: {tool: "ontology_graph_cypher", classes, hint}` — 같은 클래스를 Cypher 로 이어 가라는 안내 — 를 돌려준다.
+  MindsDB 문장(`POST /api/query`) 등 그 밖의 SQL 은 여전히 501 이다. 엔진의 `og_fabric_query()` SQL 함수가 없는 예전 데이터 폴더에서도
+  (확장 스크립트는 다시 돌지 않는다) 문장은 라이브러리만으로 동작한다. 실측(2026-11-15, 같은 데이터·작은 SELECT 한 행, 브리지 경유 500회 × 2):
+  예전 경로(요청마다 리더 롤로 새로 로그인) 중앙값 11.4~11.6 ms · p95 14.7~19.1 ms → `QUERY FABRIC` 2.6~2.8 ms · 3.2~4.1 ms
+  (문장만 Bolt 로 1.1~1.2 ms, 나머지는 브리지의 `SHOW DATASOURCES` 와 세션).
 - 컬럼 정보는 이 패키지가 Ontological 에 더한 `SHOW COLUMNS FROM <ds>.<table>` 로 모든 테이블에 대해 준다(원천 타입·NOT NULL,
   KEY 는 가상 노드의 키). 원천의 PK·FK 는 postgres_fdw 가 들여오지 않으므로 없다.
 - 「온톨로지 구축」의 「테이블 구조로 바로 생성」(`/api/schema/generate-from-catalog`)은 동작하지 않는다. 이 기능은 패브릭이 아니라
@@ -623,7 +1160,8 @@ src/preload/index.js      window.liteShell (탭 조작·셸 동작 — main 이 
 src/main/postgres.js      initdb·기동·설치 단계(확장·그래프·예제 DB)
 src/main/services.js      Bolt·포털·Studio backend/MCP 기동, 패브릭 시드(Bolt), 에이전트 선택(cliagents/deepagents)
 src/main/kinetic.js       kinetic-action·예제 시스템 기동, 서명 키·토큰·JWKS, 예제 시스템 등록
-src/main/fabric-bridge.js data-fabric/text2sql 호환 카탈로그 + 데이터소스 탭 쓰기(/fabric/*), 모두 Bolt 패브릭 문장
+src/main/fabric-bridge.js data-fabric/text2sql 호환 카탈로그 + 데이터소스 탭 쓰기(/fabric/*), 모두 Bolt 패브릭 문장 · 관계 제안(relinfer)
+src/main/source-sql.js    text2sql direct-sql: 데이터소스 외부 테이블 위 읽기 전용 SELECT 한 문장을 Bolt 의 QUERY FABRIC 으로 (§5 「원천 SQL」)
 src/main/web.js           로컬 origin (SPA·프록시·브리지, JWKS)
 src/main/procs.js         자식 프로세스·준비 대기·고아 회수
 src/main/mcp-gateway.js   프로젝트 워커(시작·유휴 정지·동시 실행 수)와 MCP 프로젝트 게이트웨이 — 데스크톱 앱·서버 모드 공용
@@ -635,6 +1173,11 @@ src/main/tray.js          메뉴 막대 아이콘과 메뉴
 resources/tray/           트레이 아이콘 (npm run icon 으로 생성)
 resources/sample/         sample.sql (예제 업무 DB), services.sql (예제 시스템 테이블·계정), fabric.cypher (첫 실행 패브릭 문장),
                           services/ (예제 시스템 erp·wms·crm, FastAPI), seed_ontology.py (예제 온톨로지·액션·골든 커맨드)
+resources/relinfer/       robo-data-catalog relinfer/ 의 고정 커밋 복사본(UPSTREAM.json · scripts/sync-relinfer.sh — 여기서 고치지 않는다):
+                          relinfer.py (판단, 표준 라이브러리만) · fabric.py (Bolt 패브릭 어댑터) · suggest.py (브리지가 부름) · test_relinfer.py
+test/                     node --test 시험(*.test.js — inline-passwords: 키체인이 있으면 PostgreSQL 을 참조만 받게 띄우기(6회차), bolt-env: studio.env 의 게이트웨이 시간 제한, deploy-variant: 앱이 DEPLOY_VARIANT=ontological 을 넘기고 studio.env 가 못 바꿈), relinfer-score.py · relinfer-dev-extract.py ·
+                          fixtures/relinfer-dev/ (개발용 점수),
+                          from-tables-sample.py (실행 중인 앱에 표 → 클래스)
 overlay/studio-frontend/  Studio SPA 에 얹는 새 파일: src/lite/{FabricDataSourcePanel.vue, LiteIcon.vue, lite-theme.css, tab-bridge.js, nav-history.js},
                           src/lite/board/{AppMaker.vue, PromptComposer.vue, MentionTree.vue, mentions.js, CodeAppView.vue, CodeAppList.vue, codeapps.js, WidgetActions.vue} (온톨로지 앱)
 patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.js: 아이콘·데이터소스 패널·탭 연결, 0002 도구 배지 이름,
@@ -645,17 +1188,33 @@ patches/studio-frontend/  Studio SPA 기존 파일 변경 (0001 AppShell·main.j
                           0015 그래프에서 클래스를 고르면 액션 목록(이름·버전)과 「액션 편집」 — 정보 탭 편집 창을 액션 탭으로 바로 연다,
                           0016 브라우저 뒤로·앞으로가기: 레일 화면·앱 빌더(갤러리/대시보드/코드 앱)·품질 검수 탭을 기록에 남김 — src/lite/nav-history.js,
                           데스크톱 셸은 마우스 뒤로·앞으로 버튼과 Alt+←/→ (맥 ⌘[ ⌘]),
-                          0018 레일 메뉴 「대시보드」 → 「앱 빌더」(화면 이름만 — 그 안에서 만드는 대시보드는 그대로 대시보드))
+                          0018 레일 메뉴 「대시보드」 → 「앱 빌더」(화면 이름만 — 그 안에서 만드는 대시보드는 그대로 대시보드),
+                          0.1.5 에 합친 feat/golden-augment: 0024 그래프 노드 자리 유지·클래스 속성·행위(행위·액션 한 목록, 「액션 편집」 그대로),
+                          0025 홈 카드로 연 질의 탭은 새 대화, 0026 답하는 모드의 작업 메모를 진행 줄로, 0027 작업 중 지시 말풍선의 전달 상태,
+                          0028 골든 퀘스천 보강 제안(질문 3개 미만일 때 「질문 제안 받기」)·질문별 출처;
+                          0003 은 질의·액션 빈 화면 예시를 발행된 온톨로지의 골든 퀘스천·골든 커맨드로)
 patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드 프로파일, 0002 보드 에이전트를 이벤트 루프 밖에서·축 따라 위젯 종류,
                           0009 대화 턴을 SSE 연결과 떼어 서버에서 돌림: 이벤트 버퍼·/api/stream/attach?from=n·/api/agent/runs·/api/agent/stop(CLI 종료),
                           0011 동기 도구를 루프 밖에서 + 진행 알림, 추출 모델 호출 동시 실행,
                           0017 행동 실행 도구 ontology_invoke_behavior · 한 Databricks 서버만 쓰는 SQL 을 원천에서 통째로
-                          실행(ontology/remote_sql.py, sqlglot) · 보조 테이블 범위 검사 · 시간 초과 메시지 · 질의 안내문)
+                          실행(ontology/remote_sql.py, sqlglot) · 보조 테이블 범위 검사 · 시간 초과 메시지 · 질의 안내문,
+                          0.1.5 에 합친 feat/golden-augment(옛 번호 0005~0023 → 0018~0036): 0018 답변 가능 판정, 0019 용어집·인증·값 확인·Cypher behavior,
+                          0020 behavior REST 의 Cypher 템플릿, 0021 표 → 클래스·온톨로지 초안, 0022 에이전트 가두기·턴 마감, 0023 요약 스키마 도구,
+                          0024 원천 SQL 실패의 구조화된 결과, 0025 지도+판정 한 번, 0026 답하는 턴 가볍게, 0027 작업 중 지시를 cliagents 조향 API 로,
+                          0028·0029 배포 구성 글(engine_text) — MCP 서버는 0.1.4 의 프로젝트 범위 도구 그대로(Ontological 만),
+                          0030~0034 답의 모양 확인·순위·단계·측정값 단서, 0035 새 온톨로지의 골든 퀘스천 저장, 0036 골든 퀘스천 보강 제안
+                          — 시험은 patches/studio-backend-tests/ (같은 번호, 빌드에 안 씀))
 fdw/databricks_fdw/       Databricks 커넥터(pgrx). pushdown.rs 조인·단일 테이블 OR 조건 넘김, remote.rs 원격 1문장 실행 함수
                           databricks_fdw_remote_query(0.2.0, sql/ 의 갱신 스크립트), fdw/vendor 는 supabase-wrappers 패치본
-patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
+patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋, …,
+                          0010 접속 정보별 서버 공유, 0011 og_connectors 엔진; 0.1.5 에 합친 feat/golden-augment(옛 0005~0015 → 0012~0022):
+                          0012 원천 암호 참조(자격 증명 파일은 데이터소스 이름으로 — 서버 공유와 함께), 0013 원천 측정 SHOW COLUMN STATS·SHOW VALUE OVERLAP,
+                          0014 질의 시간 제한·날짜·우산 라벨, 0015 산술·목록 자르기·라벨 술어, 0016 넓은 라벨 뷰·Bolt 지연, 0017 QUERY FABRIC,
+                          0018 Bolt 여러 바이트 글자, 0019 Neo4j 의미, 0020 SHOW TABLES kind·primary_key, 0021 CALL {} 하위 질의·fabric_inline_passwords,
+                          0022 타입 없는 가상 관계 패턴)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py
+                          sync-relinfer.sh + check-relinfer.js (resources/relinfer ← robo-data-catalog 고정 커밋, 어긋나면 빌드·시험 실패)
                           test-fabric-engines.sh + fabric-engines.js + fabric-engines/*.sql (바깥 DB 실측)
 demo/doc-build-ask/       시연 영상: 문서 한 장 → 구축 → 발행 → 질의 (record.js · ElevenLabs 나레이션 · build_video.py)
 demo/golden-command-action/ 시연 영상: 골든 커맨드 → 구축 에이전트가 액션 생성·검증 → 질의 → 승인·실행 → 패브릭에서 확인 → 취소

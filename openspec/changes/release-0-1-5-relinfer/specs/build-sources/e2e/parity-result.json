@@ -1,0 +1,171 @@
+{
+  "mode": "dev",
+  "checks": [
+    {
+      "name": "glossary: Supplier has its synonyms and is certified",
+      "ok": true,
+      "detail": {
+        "kind": "class",
+        "key": "Supplier",
+        "synonyms": [
+          "공급사",
+          "공급업체",
+          "벤더",
+          "업체",
+          "vendor"
+        ],
+        "certified": true,
+        "certified_by": "sample seed",
+        "certified_at": 1797246232.865828
+      }
+    },
+    {
+      "name": "synonym: 공급사 → Supplier, answerable",
+      "ok": true,
+      "detail": {
+        "status": "answerable",
+        "match": {
+          "type": "class",
+          "class": "Supplier",
+          "name": "Supplier",
+          "score": 1,
+          "signal": "synonym",
+          "certified": true
+        }
+      }
+    },
+    {
+      "name": "certified_only: an uncertified property is not used",
+      "ok": true,
+      "detail": {
+        "default": "answerable",
+        "certified_only": "partially_answerable",
+        "uncertified": [
+          "안전재고"
+        ]
+      }
+    },
+    {
+      "name": "literal: NORMAL is a stored Shipment.priority value",
+      "ok": true,
+      "detail": {
+        "text": "NORMAL",
+        "class": "Shipment",
+        "property": "priority",
+        "status": "exact",
+        "suggestions": [],
+        "kind": "caps",
+        "certified": false,
+        "checked": [
+          "Shipment.priority"
+        ]
+      }
+    },
+    {
+      "name": "literal: URGENT is documented though no row has it yet",
+      "ok": true,
+      "detail": {
+        "text": "URGENT",
+        "class": "Shipment",
+        "property": "priority",
+        "status": "documented",
+        "suggestions": [],
+        "kind": "caps",
+        "certified": false,
+        "checked": [
+          "Shipment.priority"
+        ]
+      }
+    },
+    {
+      "name": "literal: URGNET → ask back, suggesting URGENT",
+      "ok": true,
+      "detail": {
+        "text": "URGNET",
+        "class": "Shipment",
+        "property": "priority",
+        "status": "near_miss",
+        "suggestions": [
+          "URGENT"
+        ],
+        "kind": "caps",
+        "certified": false,
+        "checked": [
+          "Shipment.priority"
+        ]
+      }
+    },
+    {
+      "name": "golden question routes to the certified behavior",
+      "ok": true,
+      "detail": {
+        "route": "behavior",
+        "behavior": {
+          "class": "Shipment",
+          "name": "late_inbound_shipments",
+          "behavior_type": "cypher",
+          "certified": true,
+          "tool": "ontology_run_behavior"
+        }
+      }
+    },
+    {
+      "name": "behavior runs: late shipments with their orders and suppliers",
+      "ok": true,
+      "detail": [
+        {
+          "shipment": "SHP-03",
+          "delay_days": 9,
+          "po": "PO-002",
+          "supplier": "Shenzhen Goldline PCB"
+        },
+        {
+          "shipment": "SHP-02",
+          "delay_days": 7,
+          "po": "PO-001",
+          "supplier": "Shenzhen Goldline PCB"
+        }
+      ]
+    },
+    {
+      "name": "export: an Ossie file with the sample datasets, relationships and our extension",
+      "ok": true,
+      "detail": {
+        "bytes": 9152
+      }
+    },
+    {
+      "name": "import: NVIDIA's native YAML becomes a new schema with classes",
+      "ok": true,
+      "detail": {
+        "schema": "retail",
+        "classes": [
+          "Customer",
+          "SalesOrder"
+        ]
+      }
+    }
+  ],
+  "behavior_rows": [
+    {
+      "shipment": "SHP-03",
+      "delay_days": 9,
+      "po": "PO-002",
+      "supplier": "Shenzhen Goldline PCB"
+    },
+    {
+      "shipment": "SHP-02",
+      "delay_days": 7,
+      "po": "PO-001",
+      "supplier": "Shenzhen Goldline PCB"
+    }
+  ],
+  "dialogs": [
+    "의미 모델 내보내기",
+    "내보냈습니다",
+    "의미 모델 가져오기",
+    "가져왔습니다"
+  ],
+  "totalMs": 6006,
+  "ok": true
+}

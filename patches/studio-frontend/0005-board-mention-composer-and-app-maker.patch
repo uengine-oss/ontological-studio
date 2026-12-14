@@ -1,6 +1,7 @@
-diff -ruN a/src/features/board/AskPanel.vue b/src/features/board/AskPanel.vue
---- a/src/features/board/AskPanel.vue	2026-10-24 22:23:09
-+++ b/src/features/board/AskPanel.vue	2026-10-24 22:23:09
+diff --git a/src/features/board/AskPanel.vue b/src/features/board/AskPanel.vue
+index 6aad126..a1b62ac 100644
+--- a/src/features/board/AskPanel.vue
++++ b/src/features/board/AskPanel.vue
 @@ -32,7 +32,8 @@
            <div v-if="t.note" class="ap-note">{{ t.note }}</div>
  
@@ -61,7 +62,7 @@ diff -ruN a/src/features/board/AskPanel.vue b/src/features/board/AskPanel.vue
  
  // 대상이 무엇인지 늘 보인다. 위젯을 고른 줄 모르고 전체를 고치려다 엉뚱한 것이 바뀌면
  // 되돌리기 전까지 원인을 알 수 없다.
-@@ -110,10 +121,12 @@
+@@ -110,10 +121,12 @@ const short = (v) => {
  function send() {
    const q = text.value.trim()
    if (!q || props.busy) return
@@ -76,7 +77,7 @@ diff -ruN a/src/features/board/AskPanel.vue b/src/features/board/AskPanel.vue
  // 새 이벤트가 오면 아래로 따라간다.
  watch(() => props.turns.map((t) => (t.events || []).length + (t.result ? 1 : 0)).join(','),
    async () => {
-@@ -158,9 +171,9 @@
+@@ -158,9 +171,9 @@ watch(() => props.turns.map((t) => (t.events || []).length + (t.result ? 1 : 0))
  .ap-actions { display: flex; justify-content: flex-end; gap: 5px; margin-top: 7px; }
  .ap-input { display: flex; gap: 5px; padding: 8px 12px 10px; flex: none;
    border-top: 1px solid var(--bd-line); }
@@ -89,9 +90,10 @@ diff -ruN a/src/features/board/AskPanel.vue b/src/features/board/AskPanel.vue
  .ap-btn { font-size: 10px; padding: 4px 9px; background: var(--bd-raised); color: var(--bd-fg-2);
    border: 1px solid var(--bd-line-2); border-radius: 4px; cursor: pointer;
    white-space: nowrap; height: fit-content; align-self: flex-end; }
-diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGallery.vue
---- a/src/features/board/BoardGallery.vue	2026-10-24 22:23:09
-+++ b/src/features/board/BoardGallery.vue	2026-10-24 22:23:09
+diff --git a/src/features/board/BoardGallery.vue b/src/features/board/BoardGallery.vue
+index 33101c5..48e80a1 100644
+--- a/src/features/board/BoardGallery.vue
++++ b/src/features/board/BoardGallery.vue
 @@ -2,20 +2,24 @@
    <div class="gallery" data-testid="board-gallery">
      <header class="gl-head">
@@ -137,7 +139,7 @@ diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGaller
  
  const props = defineProps({
    items: { type: Array, default: () => [] },
-@@ -78,8 +83,10 @@
+@@ -78,8 +83,10 @@ const props = defineProps({
    loading: { type: Boolean, default: false },
    composing: { type: Boolean, default: false },
    log: { type: Array, default: () => [] },
@@ -149,9 +151,10 @@ diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGaller
  
  const model = ref(props.models.length ? props.models[0].name : '')
  const pending = ref(null)
-diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
---- a/src/features/board/BoardPanel.vue	2026-10-24 22:23:09
-+++ b/src/features/board/BoardPanel.vue	2026-10-24 22:23:09
+diff --git a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+index c5a6d6f..117fb00 100644
+--- a/src/features/board/BoardPanel.vue
++++ b/src/features/board/BoardPanel.vue
 @@ -7,6 +7,9 @@
        :loading="galleryLoading"
        :composing="composing"
@@ -189,7 +192,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
          :turns="askTurns"
          :selected-label="selected ? titleOf(selected) : ''"
          :busy="asking"
-@@ -149,6 +156,7 @@
+@@ -149,6 +156,7 @@ import WidgetInspector from './WidgetInspector.vue'
  import WidgetChart from './WidgetChart.vue'
  import { displayName } from './label.js'
  import { useBoard } from './useBoard.js'
@@ -197,7 +200,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  
  const props = defineProps({
    apiBase: { type: String, default: '' },
-@@ -180,6 +188,8 @@
+@@ -180,6 +188,8 @@ const filterScopes = reactive({})
  const selection = ref(null)
  const asking = ref(false)
  const askTurns = ref([])
@@ -206,7 +209,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  let grid = null
  
  /** 필터로 쓸 만한 속성 — 기간(temporal)과 범주. 고유값이 너무 많으면 뺀다. */
-@@ -456,10 +466,59 @@
+@@ -456,8 +466,57 @@ onBeforeUnmount(teardownGrid)
  function onDrop(event) {
    let payload = null
    try { payload = JSON.parse(event.dataTransfer.getData('application/json')) } catch { /* noop */ }
@@ -218,8 +221,8 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
 +  const got = nodeFromDrop(payload)
 +  const cls = got && classesToAdd([got.node], board.classes.value)[0]
 +  if (cls) addClass(cls)
- }
- 
++}
++
 +// ── 멘션 (lite/board) ────────────────────────────────────────────────
 +const mentionCandidates = computed(() => candidatesFor(board.classes.value, widgets.value, titleOf))
 +
@@ -263,12 +266,10 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
 +  } finally {
 +    making.value = false
 +  }
-+}
-+
+ }
+ 
  async function addClass(cls) {
-   say(`${cls.class_name} 분석 중…`)
-   try {
-@@ -669,16 +728,22 @@
+@@ -669,16 +728,22 @@ function summarizeArgs(args) {
    return first === undefined ? '' : String(first).slice(0, 90)
  }
  
@@ -293,7 +294,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
        if (event.kind === 'result') {
          turn.result = event
          turn.note = event.note || ''
-@@ -802,6 +867,9 @@
+@@ -802,6 +867,9 @@ defineExpose({ addClass, widgets })
    background: var(--bd-line-strong); color: var(--bd-ok); font-weight: 600; }
  .widget-id { font-size: 9px; color: var(--bd-fg-mute); font-family: ui-monospace, monospace; }
  .widget-kind { font-size: 9px; color: var(--bd-fg-mute); }
@@ -303,9 +304,10 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  .widget-badge { margin-left: auto; font-size: 9px; padding: 1px 6px; border-radius: 3px;
    background: rgba(246,189,22,0.18); color: var(--bd-warn); }
  .widget-badge.ctx { margin-left: 4px; background: rgba(90,216,166,0.16); color: var(--bd-ok); }
-diff -ruN a/src/features/board/ObjectPalette.vue b/src/features/board/ObjectPalette.vue
---- a/src/features/board/ObjectPalette.vue	2026-10-24 22:23:09
-+++ b/src/features/board/ObjectPalette.vue	2026-10-24 22:23:09
+diff --git a/src/features/board/ObjectPalette.vue b/src/features/board/ObjectPalette.vue
+index b38a7db..c78aea5 100644
+--- a/src/features/board/ObjectPalette.vue
++++ b/src/features/board/ObjectPalette.vue
 @@ -16,7 +16,8 @@
      </div>
      <div v-if="note" class="notice" data-testid="palette-note">{{ note }}</div>
@@ -348,7 +350,7 @@ diff -ruN a/src/features/board/ObjectPalette.vue b/src/features/board/ObjectPale
  
  const props = defineProps({
    classes: { type: Array, default: () => [] },
-@@ -71,6 +82,15 @@
+@@ -71,6 +82,15 @@ function tooltip(c) {
    return parts.join('\n')
  }
  
@@ -364,7 +366,7 @@ diff -ruN a/src/features/board/ObjectPalette.vue b/src/features/board/ObjectPale
  function onDragStart(event, c) {
    if (isDisabled(c)) { event.preventDefault(); return }
    // 검증된 드롭 페이로드. 받는 쪽이 형태를 확인한다.
-@@ -94,7 +114,7 @@
+@@ -94,7 +114,7 @@ function onDragStart(event, c) {
  .notice.error { background: rgba(232,104,74,0.14); color: var(--bd-danger); }
  .notice code { font-size: 10px; }
  .class-list { list-style: none; margin: 0; padding: 0 8px 12px; overflow: auto; flex: 1; }
@@ -373,7 +375,7 @@ diff -ruN a/src/features/board/ObjectPalette.vue b/src/features/board/ObjectPale
    padding: 7px 10px; margin-bottom: 4px; border-radius: 5px; cursor: grab;
    background: var(--bd-surface); border: 1px solid var(--bd-line-faint); }
  .class-item:hover { background: var(--bd-raised); border-color: rgba(91,143,249,0.4); }
-@@ -106,5 +126,13 @@
+@@ -106,5 +126,13 @@ function onDragStart(event, c) {
  .badge { font-size: 9px; padding: 2px 5px; border-radius: 3px; background: var(--bd-line-strong); color: var(--bd-fg-dim); }
  .badge.virtual { background: rgba(93,112,146,0.35); color: var(--bd-fg-2); }
  .badge.warn { background: rgba(246,189,22,0.2); color: var(--bd-warn); }

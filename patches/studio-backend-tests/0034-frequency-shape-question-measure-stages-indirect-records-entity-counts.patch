@@ -1,0 +1,264 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0021 (tests only, not used by the build).
+diff --git a/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py b/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py
+index 1bcf39c..5ea7014 100644
+--- a/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py
++++ b/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py
+@@ -247,4 +247,7 @@ def test_ranking_bases_name_amount_and_quantity_columns() -> None:
+     ("How many days on average from order to delivery?", ["order", "delivery"]),
+ ])
+ def test_a_ranking_with_its_basis_is_not_ambiguous(question, mentions) -> None:
+-    assert "ranking" not in check(question, mentions)
++    out = check(question, mentions)
++    # 9회차: 개체 수로 매기는 순위("the most orders")는 `basis: count_distinct` 를 싣는다 — 두 기준은 여전히 아니다.
++    assert "ranking" not in out or (out["ranking"]["ambiguous"] is False and out["ranking"]["basis"] == "count_distinct")
++    assert not any(r["kind"] == "both_bases" for r in (out.get("answer_shape") or {}).get("required", []))
+diff --git a/backend/tests/modules/ontology_runtime/test_ranking_and_stage_scope.py b/backend/tests/modules/ontology_runtime/test_ranking_and_stage_scope.py
+index 5180b34..3c5ef2c 100644
+--- a/backend/tests/modules/ontology_runtime/test_ranking_and_stage_scope.py
++++ b/backend/tests/modules/ontology_runtime/test_ranking_and_stage_scope.py
+@@ -88,7 +88,10 @@ def test_a_duration_ranking_ranks_by_the_average_and_needs_no_two_bases(question
+     ("가장 많은 bill 을 받은 account 는?", ["bill", "account"]),
+ ])
+ def test_a_ranking_by_how_many_things_is_a_count_not_two_bases(question, mentions) -> None:
+-    assert "ranking" not in check(question, mentions)
++    out = check(question, mentions)
++    # 9회차: 개체 수의 순위는 `basis: count_distinct`(그 개체의 키) — 두 기준은 아니다.
++    assert "ranking" not in out or (out["ranking"]["ambiguous"] is False and out["ranking"]["basis"] == "count_distinct")
++    assert not any(r["kind"] == "both_bases" for r in (out.get("answer_shape") or {}).get("required", []))
+ 
+ 
+ def test_a_named_non_monetary_measure_is_the_basis() -> None:
+diff --git a/backend/tests/modules/ontology_runtime/test_round9_hints.py b/backend/tests/modules/ontology_runtime/test_round9_hints.py
+new file mode 100644
+index 0000000..a60cd10
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_round9_hints.py
+@@ -0,0 +1,228 @@
++"""9회차(2026-11-15, 8회차 통합 평가 뒤 — 구현 쪽은 일반 유형만 받았다) — 빈도의 꼴, 질문 글의 측정값 말, 간접으로 닿은
++기록의 측정값, 개체 수로 매기는 장소 순위.
++
++평가의 일반 유형:
++
++    `frequency` 가 인용한 값으로 거르는 질문("… for 'X'")에서 나오고, 목록에 없는 말의 빈도 질문에서는 안 나와 두 기준이 붙음
++    말(mentions)이 두 단계가 함께 다루는 주어만 불러 단계 클래스가 판정의 길에 안 들어오고 한 단계로 조용히 답함
++    기록의 클래스가 제 이름이 아니라 설명·관련 클래스로 닿으면 `direct_measures` 가 없어 줄의 합으로 다시 만듦
++    「which <장소> has the most <개체>」 — 장소 단계 단서 없음 · 좁은 단계 · 금액 기준
++
++표·열 이름과 값은 지어낸 것이다(`test_stage_flows` 의 고정물 + 이 파일의 작은 고정물).
++"""
++
++from __future__ import annotations
++
++import copy
++
++import pytest
++
++from backend.src.modules.agent_session import mcp_answer_tools as T
++from backend.src.modules.ontology_runtime import answerability as A
++from backend.tests.modules.ontology_runtime import test_answer_shape_hints as H
++from backend.tests.modules.ontology_runtime import test_stage_flows as F
++
++
++class ValueProbe(H.NoProbe):
++    """`Booking.paymentmethod` 에 'Card'·'Voucher' 가 있다(인용한 값의 확인)."""
++
++    VALUES = {("Booking", "paymentmethod"): ["Card", "Voucher"]}
++
++    def literal(self, label, prop, value, limit):
++        return [v for v in self.VALUES.get((label, prop), []) if v.lower() == str(value).lower()]
++
++    def distinct(self, label, prop, limit):
++        return list(self.VALUES.get((label, prop), []))[:limit]
++
++
++class Edited(F.Registry):
++    def __init__(self, tables, rels, edit=None):
++        super().__init__(tables, rels)
++        self.edit = edit
++
++    def snapshot(self, schema):
++        snap = copy.deepcopy(super().snapshot(schema))
++        if self.edit:
++            self.edit(snap)
++        return snap
++
++
++@pytest.fixture(autouse=True)
++def _fresh_index():
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++def check(question, mentions, tables=None, rels=None, edit=None, prober=None):
++    registry = Edited(tables or F.TWO_SIDES, rels or F.TWO_SIDES_RELS, edit)
++    return A.check_answerable(question, mentions, registry=registry, prober=prober or ValueProbe(),
++                              embedder=H.NoEmbedding())
++
++
++def _kinds(out: dict) -> list[str]:
++    return [r["kind"] for r in (out.get("answer_shape") or {}).get("required", [])]
++
++
++#: 값 목록 클래스(Colour — 키와 이름 글 열 하나)를 품목이 가리킨다.
++WITH_COLOURS = {**{k: v for k, v in F.TWO_SIDES.items() if k != "Article"},
++                "Article": ("articles", "articleid", [("articleid", "integer"), ("articlename", "string"),
++                                                      ("colourid", "integer")]),
++                "Colour": ("colours", "colourid", [("colourid", "integer"), ("colourname", "string")])}
++WITH_COLOURS_RELS = F.TWO_SIDES_RELS + [("Article", "Colour")]
++
++
++# ---------------------------------------------------------------------------
++# 1. 빈도는 꼴로 — 인용한 값으로 거르는 질문은 빈도가 아니다
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Top 3 patrons for payment method 'Card'", ["patrons", "payment method", "Card"]),
++    ("'Card' payment method 의 booking 건수는?", ["Card", "payment method", "booking"]),
++    ("Which patrons booked the most with payment method 'Voucher'?", ["patrons", "payment method", "Voucher"]),
++])
++def test_a_quoted_filter_value_does_not_make_a_frequency_question(question, mentions) -> None:
++    assert "frequency" not in check(question, mentions)
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Which colours appear the most?", ["colours"]),
++    ("Which colours are used most?", ["colours"]),
++    ("Which are the top 5 colours?", ["colours"]),
++    ("가장 많이 쓰인 colour 는?", ["colour"]),
++    ("상위 3개 colour 를 알려 줘", ["colour"]),
++])
++def test_a_ranking_over_the_values_of_a_value_list_is_a_frequency_without_two_bases(question, mentions) -> None:
++    out = check(question, mentions, WITH_COLOURS, WITH_COLOURS_RELS)
++    assert out["frequency"]["properties"] == ["Colour.colourname"], out.get("frequency")
++    assert "ranking" not in out and "both_bases" not in _kinds(out)
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Which payment methods occur most?", ["payment methods"]),
++    ("Top 2 payment methods", ["payment methods"]),
++    ("What are the most common payment methods?", ["payment methods"]),
++])
++def test_a_ranking_over_a_text_attribute_is_a_frequency(question, mentions) -> None:
++    out = check(question, mentions)
++    assert out["frequency"]["properties"] == ["Booking.paymentmethod"]
++    assert "both_bases" not in _kinds(out)
++
++
++def test_a_top_seller_is_not_a_frequency_and_amount_versus_quantity_keeps_two_bases() -> None:
++    from backend.tests.modules.ontology_runtime import test_ranking_and_stage_scope as R
++
++    out = R.check("Which product is our top seller?", ["product"])
++    assert "frequency" not in out and out["ranking"]["ambiguous"] is True
++
++
++# ---------------------------------------------------------------------------
++# 2. 말이 주어만 부르면 질문 글의 측정값 말로 단계 선택
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("question,mentions", [
++    ("What is the total quantity for each product?", ["product"]),
++    ("How many units of each product?", ["product"]),
++    ("product 별 수량 합계는?", ["product"]),
++])
++def test_the_question_text_brings_both_stages_into_the_verdict(question, mentions) -> None:
++    out = check(question, mentions, F.ONE_FLOW, F.ONE_FLOW_RELS)
++    choice = next(c for c in out["measure_choices"] if c.get("from_question"))
++    assert {c["class"] for c in choice["candidates"]} == {"RequestItem", "FulfilmentLine"}
++    assert choice["answer_each"] is True and "each_stage" in _kinds(out)
++    focus = T._focus_classes(T._slim_verdict(out))
++    assert {"RequestItem", "FulfilmentLine"} <= set(focus)
++
++
++def test_the_question_text_does_not_bring_back_opposite_sides() -> None:
++    for question, mentions in [("Total quantity per article?", ["article"]),
++                               ("Total quantity per article for patrons?", ["article", "patrons"])]:
++        out = check(question, mentions)
++        for choice in out.get("measure_choices") or []:
++            names = {c["class"] for c in choice["candidates"]}
++            assert names <= F.BUYING or names <= F.SELLING, choice
++    out = check("Total quantity per article for patrons?", ["article", "patrons"])
++    assert {c["class"] for c in out["measure_choices"][0]["candidates"]} <= F.SELLING
++
++
++def test_a_named_measure_mention_still_comes_first() -> None:
++    out = check("How many units of each product?", ["units", "product"], F.ONE_FLOW, F.ONE_FLOW_RELS)
++    assert not any(c.get("from_question") for c in out["measure_choices"])
++
++
++# ---------------------------------------------------------------------------
++# 3. 기록이 설명·관련 클래스로만 닿아도 바로 있는 측정값
++# ---------------------------------------------------------------------------
++
++def _booking_described_as_reservation(snap):
++    cls = next(c for c in snap["classes"] if c["class_name"] == "Booking")
++    cls["description"] = "reservation made by a patron — 원천 표 depot.bookings 의 한 행"
++
++
++def test_a_record_reached_through_its_description_names_its_stored_amount() -> None:
++    out = check("What is the average reservation amount?", ["reservation", "amount"],
++                edit=_booking_described_as_reservation)
++    assert "Booking.totalamount" in {d["property"] for d in out["direct_measures"]}
++
++
++def test_a_record_one_relationship_away_names_its_stored_amount() -> None:
++    out = check("What is the average amount per patron?", ["amount", "patron"])
++    found = {d["property"]: d for d in out["direct_measures"]}
++    assert "Booking.totalamount" in found and found["Booking.totalamount"]["via"].startswith("관계 한 번")
++
++
++def test_line_items_are_not_a_direct_measure() -> None:
++    def drop_total(snap):
++        cls = next(c for c in snap["classes"] if c["class_name"] == "Booking")
++        cls["properties"] = [p for p in cls["properties"] if p["name"] != "totalamount"]
++        cls["column_map"] = [c for c in cls["column_map"] if c["column"] != "totalamount"]
++
++    out = check("What is the average amount per booking?", ["amount", "booking"], edit=drop_total)
++    assert not any(d["class"] == "BookingPart" for d in out.get("direct_measures") or [])
++
++
++# ---------------------------------------------------------------------------
++# 4. 장소마다 개체 수 — COUNT(DISTINCT), 장소 단계
++# ---------------------------------------------------------------------------
++
++#: 장소 단계 열이 하나뿐인 고정물(회원의 나라).
++ONE_LEVEL = {
++    "Member": ("members", "memberid", [("memberid", "integer"), ("membername", "string"), ("countryname", "string")]),
++    "Visit": ("visits", "visitid", [("visitid", "integer"), ("memberid", "integer"), ("visitedon", "date"),
++                                    ("feeamount", "float")]),
++}
++ONE_LEVEL_RELS = [("Visit", "Member")]
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Which country has the most patrons?", ["country", "patrons"]),
++    ("Which nation has the largest number of patrons?", ["nation", "patrons"]),
++    ("가장 많은 patron 이 있는 나라는?", ["patron", "나라"]),
++])
++def test_a_place_ranked_by_how_many_entities_counts_distinct_entities(question, mentions) -> None:
++    out = check(question, mentions)
++    ranking = out["ranking"]
++    assert ranking["basis"] == "count_distinct" and ranking["entity"] == "Patron" and ranking["key"] == "Patron.patronid"
++    assert ranking["ambiguous"] is False and "both_bases" not in _kinds(out)
++    geo = out["geo_level"]
++    assert geo["asked"] == ["country"] and geo["columns"]["country"][0] == "Town.countryname"
++    assert geo.get("path") == ["Patron", "Town"]
++
++
++def test_the_place_level_is_found_with_only_one_level_column() -> None:
++    out = check("Which country has the most members?", ["country", "members"], ONE_LEVEL, ONE_LEVEL_RELS)
++    assert out["geo_level"]["columns"] == {"country": ["Member.countryname"]}
++    assert out["ranking"]["basis"] == "count_distinct" and out["ranking"]["entity"] == "Member"
++
++
++def test_a_missing_place_level_is_said_rather_than_swapped() -> None:
++    out = check("Which region has the most members?", ["region", "members"], ONE_LEVEL, ONE_LEVEL_RELS)
++    geo = out["geo_level"]
++    assert geo["columns"] == {} and geo["other_levels"] == {"country": ["Member.countryname"]}
++    assert "없다" in geo["rule"]
++
++
++def test_an_amount_named_in_a_place_ranking_is_not_a_count() -> None:
++    out = check("Which country has the most fee amount from members?", ["country", "fee amount", "members"],
++                ONE_LEVEL, ONE_LEVEL_RELS)
++    assert (out.get("ranking") or {}).get("basis") != "count_distinct"

@@ -3,7 +3,7 @@
 // The services (PostgreSQL → Bolt → portal → Studio …) boot in runtime.js, shared with
 // server mode (src/server/index.js); this file adds the window, tabs, menu and tray — and, for
 // MCP, the projects that are not open: they run in the background when asked for (mcp-gateway.js).
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron')
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, safeStorage } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const tabs = require('./tabs')
@@ -13,6 +13,9 @@ const { createProjects } = require('./projects')
 const { readUserEnv } = require('./services')
 const { PREFERRED } = require('./ports')
 const { createWorkers, createGateway } = require('./mcp-gateway')
+const { createInterchange } = require('./interchange')
+const credentials = require('./credentials')
+const services = require('./services')
 const lang = require('./lang')
 const { tr } = lang
 
@@ -53,6 +56,8 @@ function migrateUserData() {
 const customUserData = process.env.ONTOLOGICAL_STUDIO_USER_DATA || process.env.ONTOLOGY_LITE_USER_DATA
 if (customUserData) app.setPath('userData', customUserData)
 else migrateUserData()
+// Tests: a keychain entry of their own ("<name> Safe Storage"), not the installed app's.
+if (process.env.ONTOLOGY_LITE_KEYCHAIN_NAME) app.setName(process.env.ONTOLOGY_LITE_KEYCHAIN_NAME)
 // One instance per data folder (the lock follows userData): a second data folder — a demo,
 // a test run — can run next to the everyday one; it allocates its own free ports.
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0) }
@@ -90,7 +95,7 @@ function makeRuntime() {
   process.env.OG_PROJECT_ID = project.id
   process.env.OG_PROJECTS_ROOT = userData
   return createRuntime({
-    rt, dirs, log, sample: project.sample !== false,
+    rt, dirs, log, sample: project.sample !== false, safeStorage,
     hooks: {
       onProgress(step, detail) {
         tray.update()
@@ -106,6 +111,14 @@ function makeRuntime() {
 }
 let runtime = makeRuntime()
 let st = runtime.state
+
+// 파일 › 의미 모델 내보내기/가져오기: Apache Ossie YAML, resources/interchange/ossie.py — the open project's
+const interchange = createInterchange({
+  runScript: (input) => services.runStudioScript(rt, dirs, runtime.state.ports, runtime.state.sec, runtime.state.kineticEnv,
+    path.join(rt.resources, 'interchange', 'ossie.py'), log, input),
+  isReady: () => runtime.state.phase === 'ready',
+  log,
+})
 
 // ── MCP reaches every project (mcp-gateway.js) ──
 // The app runs one project — the open one, on the app's ports. Studio's MCP forwards a call for
@@ -129,6 +142,18 @@ function openProjects() {
 // whichever that is. In the background the default project keeps those two elsewhere.
 const backgroundDir = (id) => (id === projects.DEFAULT ? path.join(userData, 'mcp-background') : projects.dirOf(id))
 const appPorts = () => { try { return Object.values(JSON.parse(fs.readFileSync(path.join(userData, 'ports.json'), 'utf8'))) } catch { return [] } }
+// A background project's worker has no keychain (it runs as Node): it asks here, over its fork channel, for one
+// secret of its own project's store — the app's own secrets (its PostgreSQL superuser …) or a datasource's
+// keychain reference. The gateway passes the project the worker was started for; only names that store keeps,
+// decrypted with this process's safeStorage. The value goes back on that channel only and is never logged.
+const KEPT_NAME = /^(app\/secrets|ds\/[a-z_][a-z0-9_]*)$/
+async function secretFor(id, name) {
+  if (!KEPT_NAME.test(name)) throw new Error('보관된 암호의 이름이 아닙니다')
+  if (!projects.get(id)) throw new Error('없는 프로젝트입니다')
+  const keeper = credentials.createKeeper({ userData: projects.dirOf(id), safeStorage, log })
+  if (!keeper.encrypted()) throw new Error('이 PC 에서는 키체인을 쓸 수 없습니다')
+  return keeper.resolve(`keychain:${name}`)
+}
 const background = createWorkers({
   userData, projects, log, script: path.join(__dirname, '..', 'server', 'worker.js'),
   idleMs: setting('STUDIO_PROJECT_IDLE_MINUTES', 30) * 60000,
@@ -139,7 +164,9 @@ const background = createWorkers({
     runDir: path.join(backgroundDir(id), 'run'), portsFile: path.join(backgroundDir(id), 'ports.json'),
     // the open project's ports stay the app's, also while nothing listens on them (a project switch)
     avoidPorts: [...new Set([...Object.values(PREFERRED), ...appPorts(), ...Object.values(st.ports || {}), gateway.port()])].filter(Boolean),
+    secrets: true, // its kept secrets come from here (secretFor) — the worker runs as Node, without the keychain
   }),
+  secretFor,
   // Electron's own binary as Node, like the portal (services.js). The worker writes its own
   // <project>/logs/project.log; what it could not (a crash before that) lands there too.
   forkOptions: (id) => {
@@ -305,6 +332,7 @@ function projectMenu() {
 function buildMenu() {
   const tpl = [
     { role: 'appMenu' },
+    { label: tr('파일'), submenu: interchange.menuItems() },
     { role: 'editMenu' },
     { label: tr('프로젝트'), submenu: projectMenu() },
     { label: tr('탭'), submenu: tabs.menuItems() },

@@ -1,0 +1,14 @@
+{
+  "note": "A copy of robo-data-catalog's relinfer/ — do not edit here. Change it in robo-data-catalog, then: bash scripts/sync-relinfer.sh <commit>",
+  "repository": "https://github.com/uengine-oss/robo-data-catalog.git",
+  "path": "relinfer",
+  "commit": "eaed1e899d78a95831d8b49f3cac72d96deef5eb",
+  "files": {
+    "__init__.py": "e2cd81ed65e3682bd36647883c2c46a7eb852495f17612daeb8d29f02d592fbf",
+    "relinfer.py": "d37212a0c627f5ad5a12ab0d3f07e6c6a67e91496d62cc2456fa82f5ad5e185b",
+    "fabric.py": "b7af1fa8b984fee88a987de677aec1949301b8ea2e6e62faf8a6d31d0972af23",
+    "suggest.py": "3b581fb76df962598406a2c270a8cddfad0ba9f553d0ac0c86416906bb0aa5c6",
+    "test_relinfer.py": "1686c594eadcc0ec7eeb1a81f1946e1a8653394190b2b978ccad5ba8a00a2144",
+    "README.md": "b68f4389ab0af343e499c43b9d0acd18e2e079b56e0d7e5206d9ecaa02fc58c7"
+  }
+}

@@ -1,6 +1,76 @@
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index 37a12d8..dfeba48 100644
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -193,6 +193,36 @@ def _user_message(text: str) -> str:
+ 
+ 
+ 
++# -- agent session ids, across restarts ------------------------------------
++def _cli_sessions_file() -> Path:
++    from ...shared.kernel.settings import get_session_db_path
++
++    return Path(get_session_db_path()).with_name("cli-sessions.json")
++
++
++def _load_cli_sessions() -> dict[str, str]:
++    try:
++        data = json.loads(_cli_sessions_file().read_text(encoding="utf-8"))
++        return {str(k): str(v) for k, v in data.items() if v} if isinstance(data, dict) else {}
++    except (OSError, ValueError):
++        return {}
++
++
++def _update_cli_sessions(set_: dict[str, str] | None = None, drop_prefix: str = "") -> None:
++    """Change some entries of the file (one adapter per mode shares it: never write a whole map)."""
++    f = _cli_sessions_file()
++    try:
++        data = _load_cli_sessions()
++        if drop_prefix:
++            data = {k: v for k, v in data.items() if not k.startswith(drop_prefix)}
++        data.update(set_ or {})
++        tmp = f.with_suffix(f".{os.getpid()}.tmp")
++        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++        tmp.replace(f)
++    except OSError as e:
++        SmartLogger.log("WARNING", "CLI agent session ids not saved", category="agent_backend", params={"error": str(e)})
++
++
+ # -- token usage -----------------------------------------------------------
+ #: Claude Code's per-message usage fields, in the order the UI shows them.
+ USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+@@ -690,7 +720,9 @@ class CliAgentAdapter:
+         self._runner = _RUNNERS[self.agent_id]
+         self._prepared: set[str] = set()
+         self._last_text: dict[str, str] = {}
+-        self._cli_sessions: dict[str, str] = {}
++        #: thread → the agent's own session id. Kept on disk too, so a restarted
++        #: backend resumes the conversation (`--resume`) instead of starting over.
++        self._cli_sessions: dict[str, str] = _load_cli_sessions()
+         #: Per-thread inbox for messages typed while a turn is running.
+         self._steering: dict[str, queue.Queue] = {}
+         #: Threads with a turn in flight — a steering message only has somewhere
+@@ -847,6 +879,7 @@ class CliAgentAdapter:
+             for event in self._runner(ctx):
+                 if event.kind == "session":
+                     self._cli_sessions[thread_id] = event.data["session_id"]
++                    _update_cli_sessions({thread_id: event.data["session_id"]})
+                     continue
+                 if event.kind == "final":
+                     collected.append(event.data["text"])
+@@ -941,6 +974,7 @@ class CliAgentAdapter:
+         for store in (self._cli_sessions, self._last_text):
+             for thread_id in [k for k in store if k.startswith(prefix)]:
+                 store.pop(thread_id, None)
++        _update_cli_sessions(drop_prefix=prefix)
+         # `_prepared` 도 함께 비운다. 잊은 세션이 다시 오면 워크스페이스를 다시 준비하는
+         # 것이 맞고(emit 은 멱등이다), 무엇보다 **일회용 세션을 쓰는 호출자**
+         # (`draft_build_brief`)가 매번 새 thread_id 를 만들기 때문에 지우지 않으면
+diff --git a/backend/src/modules/agent_session/session_store.py b/backend/src/modules/agent_session/session_store.py
+index 873e6aa..d30ca2a 100644
 --- a/backend/src/modules/agent_session/session_store.py
 +++ b/backend/src/modules/agent_session/session_store.py
-@@ -24,7 +24,8 @@
+@@ -24,7 +24,8 @@ def _get_conn() -> sqlite3.Connection:
      conn = getattr(_local, "conn", None)
      if conn is None:
          _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -10,7 +80,7 @@
          conn.execute("PRAGMA journal_mode=WAL")
          conn.execute("PRAGMA foreign_keys=ON")
          _local.conn = conn
-@@ -135,12 +136,17 @@
+@@ -135,12 +136,17 @@ def ensure_session(session_id: str, title: str = "", mode: str = "", schema_name
          return existing
      now = time.time()
      conn = _get_conn()
@@ -34,7 +104,7 @@
  
  
  def update_session_title(session_id: str, title: str) -> None:
-@@ -327,20 +333,34 @@
+@@ -327,20 +333,34 @@ def delete_session_messages(session_id: str) -> None:
  def save_frontend_state(session_id: str, mode: str, state_json: str) -> None:
      """Save (upsert) serialised frontend messages for a session+mode."""
  
@@ -81,69 +151,3 @@
  
  
  def load_frontend_state(session_id: str, mode: str) -> str | None:
---- a/backend/src/modules/agent_session/cliagents_backend.py
-+++ b/backend/src/modules/agent_session/cliagents_backend.py
-@@ -193,6 +193,36 @@
- 
- 
- 
-+# -- agent session ids, across restarts ------------------------------------
-+def _cli_sessions_file() -> Path:
-+    from ...shared.kernel.settings import get_session_db_path
-+
-+    return Path(get_session_db_path()).with_name("cli-sessions.json")
-+
-+
-+def _load_cli_sessions() -> dict[str, str]:
-+    try:
-+        data = json.loads(_cli_sessions_file().read_text(encoding="utf-8"))
-+        return {str(k): str(v) for k, v in data.items() if v} if isinstance(data, dict) else {}
-+    except (OSError, ValueError):
-+        return {}
-+
-+
-+def _update_cli_sessions(set_: dict[str, str] | None = None, drop_prefix: str = "") -> None:
-+    """Change some entries of the file (one adapter per mode shares it: never write a whole map)."""
-+    f = _cli_sessions_file()
-+    try:
-+        data = _load_cli_sessions()
-+        if drop_prefix:
-+            data = {k: v for k, v in data.items() if not k.startswith(drop_prefix)}
-+        data.update(set_ or {})
-+        tmp = f.with_suffix(f".{os.getpid()}.tmp")
-+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-+        tmp.replace(f)
-+    except OSError as e:
-+        SmartLogger.log("WARNING", "CLI agent session ids not saved", category="agent_backend", params={"error": str(e)})
-+
-+
- # -- token usage -----------------------------------------------------------
- #: Claude Code's per-message usage fields, in the order the UI shows them.
- USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-@@ -690,7 +720,9 @@
-         self._runner = _RUNNERS[self.agent_id]
-         self._prepared: set[str] = set()
-         self._last_text: dict[str, str] = {}
--        self._cli_sessions: dict[str, str] = {}
-+        #: thread → the agent's own session id. Kept on disk too, so a restarted
-+        #: backend resumes the conversation (`--resume`) instead of starting over.
-+        self._cli_sessions: dict[str, str] = _load_cli_sessions()
-         #: Per-thread inbox for messages typed while a turn is running.
-         self._steering: dict[str, queue.Queue] = {}
-         #: Threads with a turn in flight — a steering message only has somewhere
-@@ -847,6 +879,7 @@
-             for event in self._runner(ctx):
-                 if event.kind == "session":
-                     self._cli_sessions[thread_id] = event.data["session_id"]
-+                    _update_cli_sessions({thread_id: event.data["session_id"]})
-                     continue
-                 if event.kind == "final":
-                     collected.append(event.data["text"])
-@@ -941,6 +974,7 @@
-         for store in (self._cli_sessions, self._last_text):
-             for thread_id in [k for k in store if k.startswith(prefix)]:
-                 store.pop(thread_id, None)
-+        _update_cli_sessions(drop_prefix=prefix)
-         # `_prepared` 도 함께 비운다. 잊은 세션이 다시 오면 워크스페이스를 다시 준비하는
-         # 것이 맞고(emit 은 멱등이다), 무엇보다 **일회용 세션을 쓰는 호출자**
-         # (`draft_build_brief`)가 매번 새 thread_id 를 만들기 때문에 지우지 않으면

@@ -1,0 +1,996 @@
+# 0.1.5: feat/golden-augment's studio-backend 0013, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index 4b65cb7..b96273c 100644
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -129,6 +129,82 @@ class Confinement:
+         return {**base, **CONFINED_ENV}
+ 
+ 
++# ---------------------------------------------------------------------------
++# Answering modes: a lean turn (measured, 2026-11-15)
++# ---------------------------------------------------------------------------
++#
++# A question turn needs the studio's MCP tools and nothing else. Started with Claude Code's defaults it
++# carried ~30 built-in tools (Task, Write, Cron…, Workflow …) and their descriptions — about 44k prompt
++# tokens per request — and, because there were that many, the MCP tools were *deferred*: the model's
++# first request was a `ToolSearch` just to load the schemas of the studio's tools, and only the second
++# one called them (first tool call 3.7 s instead of 2.1 s, one more model round trip per question).
++# Measured on the sample ontology with the same question (see docs/DEVELOPMENT.ko.md):
++#   default                         4 requests · first studio tool 3.7 s · ~44k tokens per request
++#   + tool search off               3 requests · 2.3 s · ~71k tokens (every deferred built-in loaded)
++#   + built-in tools = Read only    3 requests · 2.1 s · ~24k tokens
++#   + no per-machine prompt part    the whole ~24k prefix is read from the prompt cache across conversations
++
++#: Built-in tools of an answering turn, comma-separated. `Read` covers the skill's reference files and a
++#: tool result Claude Code moved to a file. `default` = Claude Code's own set (as before).
++ANSWER_TOOLS_ENV = "AGENT_CLI_ANSWER_TOOLS"
++DEFAULT_ANSWER_TOOLS = "Read"
++#: Effort level of an answering turn (`low`·`medium`·`high`·…; empty = the CLI's default).
++ANSWER_EFFORT_ENV = "AGENT_CLI_ANSWER_EFFORT"
++DEFAULT_ANSWER_EFFORT = "low"
++#: Claude Code's tool search (MCP tools loaded on demand). Off for answering turns: with the built-ins
++#: cut down the studio's ~20 tools are small enough to load up front, and loading them on demand costs
++#: one model round trip per question. `ENABLE_TOOL_SEARCH` is Claude Code's own variable.
++ANSWER_TOOL_SEARCH_ENV = "AGENT_CLI_ANSWER_TOOL_SEARCH"
++DEFAULT_ANSWER_TOOL_SEARCH = "false"
++
++#: Options this module may add, by the help-text flag that shows the installed CLI has them. An older
++#: Claude Code without one would refuse the whole turn ("unknown option"), so each is passed only when
++#: `claude --help` lists it.
++_OPTIONAL_FLAGS = ("--tools", "--effort", "--exclude-dynamic-system-prompt-sections")
++_flag_cache: dict[str, frozenset[str]] = {}
++_flag_lock = threading.Lock()
++
++
++def supported_flags(executable: str) -> frozenset[str]:
++    """Which of `_OPTIONAL_FLAGS` this CLI binary lists in its `--help` (asked once per binary)."""
++
++    with _flag_lock:
++        if executable in _flag_cache:
++            return _flag_cache[executable]
++    found: frozenset[str] = frozenset()
++    try:
++        import subprocess
++
++        done = subprocess.run([executable, "--help"], capture_output=True, text=True, timeout=20)
++        text = f"{done.stdout}\n{done.stderr}"
++        found = frozenset(f for f in _OPTIONAL_FLAGS if f in text)
++    except Exception:  # noqa: BLE001 - not knowing means not passing the options: the turn runs as before
++        found = frozenset()
++    with _flag_lock:
++        _flag_cache[executable] = found
++    return found
++
++
++def answer_turn_options(executable: str) -> tuple[list[str], dict[str, str]]:
++    """Extra argv and environment for an answering-mode Claude Code turn (see the note above)."""
++
++    flags = supported_flags(executable)
++    args: list[str] = []
++    tools = os.environ.get(ANSWER_TOOLS_ENV, DEFAULT_ANSWER_TOOLS).strip()
++    if "--tools" in flags and tools.lower() != "default":
++        args += ["--tools", tools]
++    effort = os.environ.get(ANSWER_EFFORT_ENV, DEFAULT_ANSWER_EFFORT).strip().lower()
++    if "--effort" in flags and effort:
++        args += ["--effort", effort]
++    if "--exclude-dynamic-system-prompt-sections" in flags:
++        args.append("--exclude-dynamic-system-prompt-sections")
++    env: dict[str, str] = {}
++    search = os.environ.get(ANSWER_TOOL_SEARCH_ENV, DEFAULT_ANSWER_TOOL_SEARCH).strip().lower()
++    if search:
++        env["ENABLE_TOOL_SEARCH"] = search
++    return args, env
++
++
+ def confinement_from_env() -> Confinement | None:
+     """The confinement every CLI turn runs under, or None when switched off."""
+ 
+@@ -447,6 +523,10 @@ def _claude_code_turn(ctx: "_TurnContext"):
+     else:
+         argv += ctx.confinement.claude_args()
+         env = ctx.confinement.env(ctx.env)
++    # Answering modes: built-in tools cut to what they use, effort, no tool search (`answer_turn_options`).
++    argv += list(ctx.cli_args)
++    if ctx.cli_env:
++        env = {**env, **ctx.cli_env}
+     argv += ["--append-system-prompt", ctx.system_prompt]
+     if ctx.session_id:
+         argv += ["--resume", ctx.session_id]
+@@ -859,6 +939,9 @@ class _TurnContext:
+     #: Report text written before a tool call as a working note ("note"), not as answer text.
+     #: On for the answering modes; the build mode keeps its running commentary in the transcript.
+     notes_apart: bool = True
++    #: More argv and environment for this turn (Claude Code answering modes — `answer_turn_options`).
++    cli_args: tuple[str, ...] = ()
++    cli_env: dict = field(default_factory=dict)
+ 
+     def drain_steering(self) -> list[str]:
+         """Take everything queued right now, without blocking."""
+@@ -952,9 +1035,22 @@ class CliAgentAdapter:
+ 
+     def _system_prompt(self, workspace: str) -> str:
+         pkg = self._skill()
++        if self.mode in ANSWER_MODES:
++            # Relative to the turn's working directory (the workspace): the same text for every
++            # conversation, so the prompt cache serves the whole system prompt from the second question on.
++            # An absolute per-conversation path here made ~15k tokens a fresh cache write every question.
++            return pkg.body + _host_environment_block(".", f"./{_emitted_skill_dir(self.provider, pkg.name)}")
+         skill_dir = f"{workspace}/{_emitted_skill_dir(self.provider, pkg.name)}"
+         return pkg.body + _host_environment_block(workspace, skill_dir)
+ 
++    def _answer_options(self) -> dict:
++        """`cli_args`·`cli_env` of a turn — Claude Code answering modes only; build keeps every tool."""
++
++        if self.agent_id != "claude-code" or self.mode not in ANSWER_MODES:
++            return {}
++        args, env = answer_turn_options(self.executable)
++        return {"cli_args": tuple(args), "cli_env": env}
++
+     def _mcp_url(self) -> str:
+         settings = get_settings()
+         host = settings.backend_host
+@@ -1053,6 +1149,7 @@ class CliAgentAdapter:
+             confinement=confinement_from_env() if self.agent_id == "claude-code" else None,
+             # 답변 모드에서만 도구 앞의 글을 작업 메모로 뗀다 — 구축은 진행 설명이 곧 기록이다.
+             notes_apart=self.mode in ANSWER_MODES,
++            **self._answer_options(),
+         )
+ 
+         collected = []
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index d50d9f5..300625f 100644
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -18,6 +18,7 @@ password 와 `sql_template`), PII 컬럼 제거, 바인딩 테이블 밖 SQL 금
+ from __future__ import annotations
+ 
+ import json
++import re
+ from typing import Any
+ 
+ from ...shared.kernel.mcp_client import (
+@@ -261,6 +262,14 @@ _VERDICT_KEYS = (
+ _FOCUS_CLASSES = 4
+ _FOCUS_MAX_CHARS = 6_000
+ 
++#: 판정이 `answerable` 이면 지도(요약형)를 판정이 가리키는 클래스의 줄로 줄인다 — 나머지 클래스는 이름만.
++#: 클래스 30개 지도는 질문마다 15~19k 자였고, 에이전트는 그것을 다 읽고 나서야 질의를 썼다(2026-11-15 4회차).
++#: 지도가 이만큼(JSON 글자 수) 작으면 줄이지 않는다 — 줄여 얻는 것이 없다.
++_TRIM_ABOVE_CHARS = 6_000
++#: 줄인 지도에 남기는 클래스 수 상한.
++_TRIM_KEEP_MAX = 10
++_REL_LINE = re.compile(r"^\s*([A-Za-z_가-힣][\w가-힣]*)\s+-[^>]*->\s+([A-Za-z_가-힣][\w가-힣]*)")
++
+ 
+ def _slim_verdict(verdict: Any) -> dict:
+     if not isinstance(verdict, dict):
+@@ -297,6 +306,11 @@ def _slim_verdict(verdict: Any) -> dict:
+ def _focus_classes(verdict: dict) -> list[str]:
+     """판정이 가리키는 클래스 — 경로, 덮인 말의 일치, 인스턴스, 후보, 상태·기간·측정값 단서 순."""
+ 
++    return _focus_classes_all(verdict)[:_FOCUS_CLASSES]
++
++
++def _focus_classes_all(verdict: dict) -> list[str]:
++
+     names: list[str] = []
+ 
+     def add(name: Any) -> None:
+@@ -318,7 +332,7 @@ def _focus_classes(verdict: dict) -> list[str]:
+         add(row.get("class"))
+     for c in verdict.get("query_candidates") or []:
+         add(c.get("class"))
+-    return names[:_FOCUS_CLASSES]
++    return names
+ 
+ 
+ def _focus(detail: Any) -> dict:
+@@ -353,6 +367,12 @@ def _focus(detail: Any) -> dict:
+             entry["columns"] = columns
+         if behaviors:
+             entry["behaviors"] = behaviors
++        # 초안이 클래스 설명에 적은 측정값 메모(금액·수량 열과 이름으로 본 관계 — 세전·세후 …)
++        from ..ontology.naming import measures_in
++
++        measures = measures_in(cls.get("description") or "")
++        if measures:
++            entry["measures"] = measures[:400]
+         if entry and name:
+             out[name] = entry
+     while out and len(json.dumps(out, ensure_ascii=False, default=str)) > _FOCUS_MAX_CHARS:
+@@ -360,6 +380,55 @@ def _focus(detail: Any) -> dict:
+     return out
+ 
+ 
++def _map_classes(verdict: dict) -> list[str]:
++    """줄인 지도에 줄 전체로 남길 클래스 — `_focus_classes` 와 같은 차례, 관계 경로의 양 끝과 기간 쌍까지."""
++
++    names = list(_focus_classes_all(verdict))
++
++    def add(name: Any) -> None:
++        if isinstance(name, str) and name and name not in names:
++            names.append(name)
++
++    for hop in verdict.get("path_relationships") or []:
++        if isinstance(hop, dict):
++            add(hop.get("from") or hop.get("from_class"))
++            add(hop.get("to") or hop.get("to_class"))
++    for ref in ((verdict.get("durations") or {}).get("suggested_pair") or []):
++        add(str(ref).split(".", 1)[0])
++    behavior = verdict.get("behavior")
++    if isinstance(behavior, dict):
++        add(behavior.get("class"))
++    return names[:_TRIM_KEEP_MAX]
++
++
++def _trim_map(schema: dict, keep: list[str]) -> dict:
++    """요약형 지도 → `keep` 클래스의 줄과 그 클래스에 닿는 관계 줄만. 나머지 클래스는 `other_classes` 에 이름만."""
++
++    lines = schema.get("classes")
++    if not isinstance(lines, list) or not keep:
++        return schema
++    keep_set = set(keep)
++    kept, others = [], []
++    for line in lines:
++        name = str(line).split("|", 1)[0].strip()
++        (kept if name in keep_set else others).append(line if name in keep_set else name)
++    if not others or not kept:
++        return schema
++    rels = []
++    for line in schema.get("relationships") or []:
++        m = _REL_LINE.match(str(line))
++        if m is None or m.group(1) in keep_set or m.group(2) in keep_set:
++            rels.append(line)
++    out = {k: v for k, v in schema.items() if k not in ("classes", "relationships", "legend", "state_hint")}
++    out["legend"] = schema.get("legend")
++    out["classes"] = kept
++    out["relationships"] = rels
++    out["other_classes"] = others
++    out["trimmed"] = (f"판정이 가리키는 클래스 {len(kept)}개만 줄 전체로 실었습니다 — 다른 클래스 {len(others)}개는 이름만"
++                      "(other_classes). 그 클래스가 필요하면 ontology_graph_schema(classes=[이름]) 로 받으세요.")
++    return out
++
++
+ def _with_answerability(schema: Any, question: str, mentions: Any) -> dict:
+     """지도 + 판정 + 판정이 가리키는 클래스의 열 설명. 판정이 실패해도 지도는 그대로 준다."""
+ 
+@@ -384,6 +453,9 @@ def _with_answerability(schema: Any, question: str, mentions: Any) -> dict:
+             except Exception:  # noqa: BLE001 - 열 설명은 덧붙이는 것이다. 없으면 지도로 충분하다
+                 pass
+     if isinstance(schema, dict):
++        if (isinstance(verdict, dict) and verdict.get("status") == "answerable"
++                and len(json.dumps(schema, ensure_ascii=False, default=str)) > _TRIM_ABOVE_CHARS):
++            schema = _trim_map(schema, _map_classes(verdict))
+         out.update(schema)
+     else:
+         out["schema"] = schema
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index f90a82d..748f638 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -870,6 +870,9 @@ class FromTablesBody(BaseModel):
+     relationships: list[dict] = []
+     publish: bool = True
+     dry_run: bool = False
++    # 이름 낱말로 만든 동의어(자동 낱말)를 새 클래스·속성에 붙이는가. 동의어를 준 항목은 늘 그것만.
++    # 없으면 요청에 동의어가 하나도 없을 때만 참(사람이 검토한 낱말을 보낸 요청에는 자동 낱말을 섞지 않는다).
++    auto_vocabulary: bool | None = None
+ 
+ 
+ @router.post("/api/schemas/{schema_id}/classes/from-tables")
+@@ -885,7 +888,7 @@ async def classes_from_tables_endpoint(schema_id: str, body: FromTablesBody):
+     try:
+         return await asyncio.to_thread(
+             classes_from_tables_for_schema, schema_id, body.tables, body.relationships,
+-            publish=body.publish, dry_run=body.dry_run,
++            publish=body.publish, dry_run=body.dry_run, auto_vocabulary=body.auto_vocabulary,
+         )
+     except FromTablesError as exc:
+         status = 404 if "찾을 수 없습니다" in str(exc) else 400
+diff --git a/backend/src/modules/ontology/common_words.py b/backend/src/modules/ontology/common_words.py
+index cee43a2..fcc540a 100644
+--- a/backend/src/modules/ontology/common_words.py
++++ b/backend/src/modules/ontology/common_words.py
+@@ -126,6 +126,12 @@ downtime uptime storeroom stockroom showroom workload workshop timeline headcoun
+ lifecycle feedback handover takeover rollout setup signup login logout layout payout
+ """
+ 
++#: 불규칙 과거분사 — 붙여 쓴 날짜 이름의 끝 `on`·`at`·`by`(`paidon`, `soldat`)를 -ed 낱말처럼 받는다.
++IRREGULAR_PARTICIPLES: frozenset[str] = frozenset("""
++paid sold bought made built sent lost held won spent taken given written done seen known shown drawn
++grown chosen frozen begun broken forgotten hidden ridden stolen sworn torn worn kept left met set put cut
++""".split())
++
+ #: 일반 낱말(소문자). 2글자 낱말은 따로 — 자를 때 아무 데나 쓰면 잘게 부서진다.
+ WORDS: frozenset[str] = frozenset(w for w in _WORD_TEXT.split() if w.isalpha() and len(w) >= 3)
+ 
+diff --git a/backend/src/modules/ontology/from_tables.py b/backend/src/modules/ontology/from_tables.py
+index 5bdd2de..9ca2fd3 100644
+--- a/backend/src/modules/ontology/from_tables.py
++++ b/backend/src/modules/ontology/from_tables.py
+@@ -435,6 +435,18 @@ def _normalize_tables(tables: Any) -> list[dict]:
+     return out
+ 
+ 
++def caller_vocabulary(reqs: list[dict]) -> bool:
++    """요청이 사람이 검토한 낱말(표나 속성의 `synonyms`)을 하나라도 실었는가."""
++
++    for req in reqs:
++        if req.get("synonyms") is not None:
++            return True
++        for prop in req.get("properties") or []:
++            if isinstance(prop, dict) and prop.get("synonyms") is not None:
++                return True
++    return False
++
++
+ def _normalize_relationships(relationships: Any) -> list[dict]:
+     if isinstance(relationships, str):
+         relationships = json.loads(relationships or "[]")
+@@ -466,6 +478,7 @@ def classes_from_tables_for_schema(
+     publish: bool = True,
+     dry_run: bool = False,
+     pending: bool | str = False,
++    auto_vocabulary: bool | None = None,
+ ) -> dict:
+     """원천 표 → 클래스(가상 노드 위) + 가상 관계, 그리고 발행.
+ 
+@@ -474,6 +487,9 @@ def classes_from_tables_for_schema(
+     표는 이 요청의 표이거나, 이 스키마에서 이미 그 표를 읽는 클래스여야 한다.
+     `pending`: 참이면 만든 클래스·관계를 **검토 대기**(미인증 + 사유)로 둔다 — 초안 만들기가 쓴다.
+     `dry_run`: 읽기와 검사만 하고, 실행할 문장을 `steps` 에 `planned` 로 싣는다.
++    `auto_vocabulary`: 새 클래스·속성에 이름 낱말로 만든 동의어(자동 낱말)를 붙이는가. 요청이 동의어를 준 항목에는
++    언제나 그 동의어만 쓴다(자동 낱말을 섞지 않는다). 주지 않으면(None) 요청에 동의어가 하나도 없을 때만 참 —
++    사람이 검토한 낱말을 함께 보낸 요청에서는 나머지 항목에도 자동 낱말을 붙이지 않는다. 초안 만들기는 참으로 부른다.
+     """
+ 
+     from ..agent_session import session_store as store
+@@ -489,6 +505,10 @@ def classes_from_tables_for_schema(
+     if not reqs and not rels:
+         raise FromTablesError("tables 또는 relationships 가 필요합니다.")
+ 
++    if auto_vocabulary is None:
++        auto_vocabulary = not caller_vocabulary(reqs)
++    auto_vocabulary = bool(auto_vocabulary)
++
+     graph = _publish._graph_name()
+     if pending and not (isinstance(pending, str) and pending.strip()):
+         from ..agent_session.skill_registry import english_mode
+@@ -501,6 +521,7 @@ def classes_from_tables_for_schema(
+         "schema_name": schema.get("name"),
+         "graph": graph or "",
+         "dry_run": bool(dry_run),
++        "auto_vocabulary": auto_vocabulary,
+         "classes": [],
+         "relationships": [],
+         "steps": [],
+@@ -792,9 +813,9 @@ def classes_from_tables_for_schema(
+                         prop["key"] = True
+                     if p.get("synonyms") is not None:
+                         prop["synonyms"] = p["synonyms"]  # 용어집으로 간다(add_class_to_schema)
+-                    elif not plan["existing"]:
++                    elif auto_vocabulary and not plan["existing"]:
+                         # 새 클래스의 속성 — 이름 낱말에서 동의어("list price", 참/거짓 열의 상태 말
+-                        # "overdue"). 질문의 말이 붙여 쓴 열 이름에 닿게.
++                        # "overdue"). 질문의 말이 붙여 쓴 열 이름에 닿게. 사람이 낱말을 준 요청에서는 붙이지 않는다.
+                         generated = _naming.property_synonyms(p["column"], vocab, prop["type"])
+                         if generated:
+                             prop["synonyms"] = generated
+@@ -803,9 +824,18 @@ def classes_from_tables_for_schema(
+                 description = plan["description"] or (
+                     "" if (plan["existing"] or {}).get("description") else _naming.class_description(
+                         plan["words"], plan["source"], plan["key_prop"], related.get(name, ()), english=english))
++                # 새 클래스의 자동 설명(이 함수가 쓴 것, 또는 초안이 준 것)에는 측정값 메모 — 금액·수량 열이 여럿이면
++                # 그 열들과 이름으로 드러나는 관계(세전·세후 …). 사람이 쓴 설명에는 붙이지 않는다.
++                if not plan["existing"] and description and (pending or not plan["description"]) \
++                        and not _naming.measures_in(description):
++                    note_text = _naming.measures_note(
++                        [(p["column"], plan["columns"][p["column"]]["type"]) for p in plan["picks"]], vocab,
++                        english=english)
++                    if note_text:
++                        description = f"{description.rstrip('. ')}. {note_text}"
+                 # 동의어: 요청이 주면 그것으로 바꾸고, 새 클래스면 이름 낱말에서(단수·복수·원래 표 이름)
+                 synonyms = plan["synonyms"]
+-                if synonyms is None and not plan["existing"]:
++                if synonyms is None and not plan["existing"] and auto_vocabulary:
+                     synonyms = _naming.table_synonyms(plan["table"], plan["words"], name)
+                 entry["synonyms"] = synonyms if synonyms is not None else (plan["existing"] or {}).get("synonyms", [])
+                 if dry_run:
+@@ -1015,6 +1045,7 @@ def classes_from_tables(
+     relationships: str = "[]",
+     publish: bool = True,
+     dry_run: bool = False,
++    auto_vocabulary: bool | None = None,
+ ) -> str:
+     """Raise data-fabric source tables to ontology classes in ONE call — class definitions, virtual
+     nodes, virtual relationships and publishing, in the right order. Use this instead of hand-ordering
+@@ -1041,6 +1072,9 @@ def classes_from_tables(
+               parent key. Both tables must be in `tables` or already raised in this schema.
+       publish: publish the schema afterwards (default true).
+       dry_run: check and list the statements without changing anything.
++      auto_vocabulary: give NEW classes/properties synonyms made from their name words. Items you pass
++              `synonyms` for always get exactly those. Default: on only when this request carries no synonyms at
++              all — a request with a human-reviewed vocabulary gets no automatic synonyms on the other items.
+ 
+     Returns JSON: status ok|partial|error, classes[] (class_name, key, synonyms, status, error?), relationships[]
+     (name, from_class, to_class, status, renamed_from?), steps[] (each statement run and its outcome),
+@@ -1057,6 +1091,7 @@ def classes_from_tables(
+                               ensure_ascii=False)
+         out = classes_from_tables_for_schema(
+             schema["id"], tables, relationships, publish=bool(publish), dry_run=bool(dry_run),
++            auto_vocabulary=None if auto_vocabulary is None else bool(auto_vocabulary),
+         )
+         return json.dumps(out, ensure_ascii=False, default=str)
+     except FromTablesError as exc:
+diff --git a/backend/src/modules/ontology/naming.py b/backend/src/modules/ontology/naming.py
+index eb53954..898e324 100644
+--- a/backend/src/modules/ontology/naming.py
++++ b/backend/src/modules/ontology/naming.py
+@@ -204,7 +204,7 @@ class Vocabulary:
+     def _general(self, tok: str) -> list[str]:
+         """일반 낱말까지 써서 남김없이 자르기 — 덩어리 자신이 일반 낱말이면 자르지 않는다. 못 자르면 []."""
+ 
+-        from .common_words import SHORT_LINKS, SHORT_PREFIXES, is_word
++        from .common_words import IRREGULAR_PARTICIPLES, SHORT_LINKS, SHORT_PREFIXES, is_word
+ 
+         if is_word(tok) or is_word(singular(tok)):
+             return []
+@@ -256,7 +256,8 @@ class Vocabulary:
+             if len(pieces[idx - 1]) < 4 or (idx < last and len(pieces[idx + 1]) < 3):
+                 return []
+             # 끝의 `on`·`at`·`by`·`in` 은 과거분사 뒤에서만(`createdon`, `updatedby` — `carton` 은 아니다)
+-            if idx == last and piece != "to" and not pieces[idx - 1].endswith("ed"):
++            if idx == last and piece != "to" and not pieces[idx - 1].endswith("ed") \
++                    and pieces[idx - 1] not in IRREGULAR_PARTICIPLES:
+                 return []
+         return pieces
+ 
+@@ -412,3 +413,131 @@ def class_description(words: list[str], source: str, key: str, related: Iterable
+         body = draft_note or f"원천 표 {source} 의 한 행(키 {key})"
+         tail = f". 관련: {', '.join(rel[:6])}" if rel else ""
+     return f"{head} — {body}{tail}"
++
++
++# ---------------------------------------------------------------------------
++# 측정값 메모 — 한 표의 금액·수량 열이 서로 어떻게 이어지는지(이름으로 본 것만)
++# ---------------------------------------------------------------------------
++#
++# 사람이 쓴 설명이 없는 자동 초안에서 "금액"을 물으면 맞는 열이 여럿이다(세전·세후, 할인 전·후, 수량×단가).
++# 에이전트가 그중 하나를 결론으로 내고 다른 것은 곁가지로만 적던 것(평가에서 되풀이된 실패 유형)을 막으려고,
++# 초안이 클래스 설명에 그 표의 측정값 열과 이름으로 드러나는 관계를 짧게 적는다. 값으로 확인하지 않는다 —
++# 메모가 그렇다고 말한다. LLM 없음, 같은 입력 → 같은 글.
++
++MEASURES_MARK = "측정값"
++MEASURES_MARK_EN = "Measures"
++
++_NUMERIC_SQL = re.compile(r"^(int|integer|bigint|smallint|tinyint|numeric|decimal|float|double|real|money|number|"
++                          r"smallmoney|long|num)", re.IGNORECASE)
++_M_QTY = {"quantity", "qty", "units"}
++_M_PRICE = {"price", "cost"}
++_M_UNIT = {"unit", "list", "base", "each", "per"}
++_M_TAX = {"tax", "vat", "gst", "duty"}
++_M_PCT = {"rate", "pct", "percent", "percentage", "ratio"}
++_M_DISCOUNT = {"discount", "rebate", "markdown"}
++_M_AMOUNT = {"amount", "amt", "value", "total", "subtotal", "sum", "extended", "revenue", "sales", "net", "gross"}
++_M_GROSS = {"gross", "total", "grand", "incl", "inclusive", "after", "with"}
++_M_NET = {"net", "subtotal", "sub", "extended", "pretax", "excl", "exclusive", "before", "line"}
++
++
++def _measure_role(words: list[str]) -> str:
++    """열 이름 낱말 → 역할: qty · unit_price · discount · tax_rate · tax_amount · amount · '' (측정값 아님)."""
++
++    w = set(words)
++    if not w or w & {"id", "no", "code", "key"} and len(words) <= 2 and not w & (_M_AMOUNT | _M_QTY):
++        return ""
++    if w & _M_TAX:
++        if w & _M_PCT:
++            return "tax_rate"
++        return "tax_amount"
++    if w & _M_DISCOUNT:
++        return "discount"
++    if w & _M_QTY and not w & (_M_PRICE | _M_AMOUNT):
++        return "qty"
++    if w & _M_PRICE:
++        if w & (_M_GROSS | _M_NET | {"extended", "sales"}) - {"line"} or (w & {"line"} and not w & _M_UNIT):
++            return "amount"
++        return "unit_price"
++    if w & _M_AMOUNT:
++        return "amount"
++    return ""
++
++
++def measures_note(columns: Iterable[tuple[str, str]], vocab: Vocabulary | None = None, *,
++                  english: bool = False) -> str:
++    """한 표의 측정값 열(수량·단가·할인·세율·세액·금액)과, 이름으로 드러나는 관계를 한 문장으로. 없으면 ''.
++
++    `columns`: [(열 이름, SQL 또는 속성 타입)]. 수치 열만 본다. 금액이 하나뿐이고 더 볼 것이 없으면 쓰지 않는다
++    (모호하지 않다). 관계는 이름이 말해 줄 때만 적는다:
++
++    - 수량 × 단가 → 세전 금액(이름에 net·line·extended·subtotal, 또는 금액이 하나)
++    - 세후 금액(gross·total·incl) ≈ 세전 금액 + 세액
++    """
++
++    roles: dict[str, list[str]] = {}
++    words_of: dict[str, list[str]] = {}
++    for name, typ in columns:
++        if not _NUMERIC_SQL.match(str(typ or "").strip()):
++            continue
++        words = [x.lower() for x in name_words(name, None, vocab)]
++        role = _measure_role(words)
++        if role:
++            roles.setdefault(role, []).append(name)
++            words_of[name] = words
++    amounts = roles.get("amount", [])
++    taxes = roles.get("tax_amount", [])
++    qty, price = roles.get("qty", []), roles.get("unit_price", [])
++    if len(amounts) + len(taxes) < 2 and not (qty and price and amounts):
++        return ""
++
++    def score(name: str, vocab_set: set[str]) -> int:
++        return len(set(words_of[name]) & vocab_set)
++
++    after = before = None
++    if len(amounts) >= 2:
++        after = max(amounts, key=lambda a: (score(a, _M_GROSS) - score(a, _M_NET), score(a, _M_GROSS),
++                                            -amounts.index(a)))
++        if score(after, _M_GROSS) == 0:
++            after = None
++        rest = [a for a in amounts if a != after]
++        before = max(rest, key=lambda a: (score(a, _M_NET), -rest.index(a))) if rest else None
++        if after is not None and score(before, _M_NET) == 0 and len(rest) > 1:
++            before = None
++    elif len(amounts) == 1:
++        before = amounts[0] if (taxes or score(amounts[0], _M_NET)) else None
++
++    parts: list[str] = []
++    pre, post = ("(looks pre-tax)", "(looks after tax)") if english else ("(세전으로 보임)", "(세후로 보임)")
++    if qty and price and (before or len(amounts) == 1):
++        target = before or amounts[0]
++        disc = f" − {roles['discount'][0]}" if roles.get("discount") else ""
++        label = (" " + pre if english else pre) if taxes else ""
++        parts.append(f"{qty[0]} × {price[0]}{disc} → {target}{label}")
++    if after and before and taxes:
++        parts.append(f"{after} ≈ {before} + {taxes[0]}" + (" " + post if english else post))
++    if roles.get("tax_rate") and taxes and before:
++        parts.append(f"{taxes[0]} ≈ {before} × {roles['tax_rate'][0]}")
++    listed = []
++    for role in ("amount", "tax_amount", "qty", "unit_price", "discount", "tax_rate"):
++        for name in roles.get(role, []):
++            if name not in listed:
++                listed.append(name)
++    if english:
++        head = f"{MEASURES_MARK_EN} ({', '.join(listed)})"
++        tail = "relations read from the names, not checked against values" if parts else \
++            "several amounts — none is defined here"
++    else:
++        head = f"{MEASURES_MARK}({', '.join(listed)})"
++        tail = "이름으로 본 관계 — 값으로 확인하지 않음" if parts else "금액 열이 여럿 — 어느 것이 그 금액인지 정의되지 않음"
++    return f"{head}: " + ("; ".join(parts) + f" · {tail}" if parts else tail)
++
++
++def measures_in(description: str) -> str:
++    """클래스 설명에 붙은 측정값 메모(`measures_note`)만 — 없으면 ''."""
++
++    text = str(description or "")
++    for mark in (MEASURES_MARK + "(", MEASURES_MARK_EN + " ("):
++        i = text.find(mark)
++        if i >= 0:
++            return text[i:].strip()
++    return ""
+diff --git a/backend/src/modules/ontology/ontology_draft.py b/backend/src/modules/ontology/ontology_draft.py
+index a393a84..76184ea 100644
+--- a/backend/src/modules/ontology/ontology_draft.py
++++ b/backend/src/modules/ontology/ontology_draft.py
+@@ -505,7 +505,9 @@ def draft(
+                                      if _english() else "관계 제안에서 만든 온톨로지 초안 — 검토 대기")
+         out["target"].update({"schema_id": target["id"], "exists": True})
+     tables, rels = draft_request(plan)
+-    result = classes_from_tables_for_schema(target["id"], tables, rels, publish=True, pending=pending_note())
++    # 초안은 자동 낱말을 붙인다(표 동의어를 함께 보내도) — 사람이 고치기 전의 첫 지도다.
++    result = classes_from_tables_for_schema(target["id"], tables, rels, publish=True, pending=pending_note(),
++                                            auto_vocabulary=True)
+     out["status"] = result["status"]
+     out["result"] = result
+     return out
+diff --git a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+index 2680879..d820603 100644
+--- a/backend/src/modules/ontology_runtime/answerability.py
++++ b/backend/src/modules/ontology_runtime/answerability.py
+@@ -1741,6 +1741,9 @@ _REFERENCE_SUFFIX = re.compile(r"(id|no|code|key|uuid|ref|number)$", re.IGNORECA
+ #: 기간을 담은 수치 열의 이름 조각(어근).
+ _DURATION_ROOTS = {"day", "duration", "hour", "minut", "time", "delay", "lead", "leadtim", "period", "age", "week",
+                    "month", "elapsed", "elaps", "turnaround", "cycl"}
++#: 예정과 실제를 견주는 기간("얼마나 늦었나") — 그런 질문에서 한정어 날짜는 기준(앞), 실제 날짜는 뒤.
++_LATENESS = re.compile(r"\b(late|later|lateness|delay(?:ed|s)?|behind|overdue|early|earlier|ahead|than|versus|vs|"
++                       r"compared|slip(?:ped)?|on[- ]time)\b|늦|지연|초과|보다|대비|일찍|앞당|제때", re.IGNORECASE)
+ _DURATION_KO = re.compile(r"기간|걸린|걸리|걸렸|소요|리드\s*타임|며칠|몇\s*일|일수|경과|동안|사이|늦|지연|평균\s*일|빨리")
+ _DURATION_EN = re.compile(
+     r"\b(duration|how long|lead ?times?|days? (?:between|from|to|until|taken|it took)|took|takes?|taking|turnaround|"
+@@ -1908,47 +1911,210 @@ def _state_hints(index: Index, q: str, classes: list[str]) -> list[dict]:
+     return found[:4]
+ 
+ 
++#: 날짜 열 이름의 한정어 — 이 말이 붙은 날짜는 "실제로 일어난 날"이 아니라 계획·약속·요청한 날이다. 질문이 그
++#: 말을 쓸 때만 그 날짜를 고른다("주문에서 배송까지"는 예정 배송일이 아니라 배송된 날).
++_DATE_QUALIFIERS = {"expected", "expect", "estimated", "estimate", "est", "planned", "plan", "scheduled", "schedule",
++                    "requested", "request", "promised", "promise", "due", "target", "targeted", "forecast",
++                    "projected", "anticipated", "wanted", "desired", "committed", "proposed", "tentative", "quoted",
++                    "agreed", "original", "requested", "required", "needed", "latest", "earliest"}
++#: 기록 시각(누가 언제 고쳤나) — 업무 사건이 아니다. 질문이 그 말을 쓸 때만.
++_DATE_AUDIT = {"created", "updated", "modified", "changed", "edited", "inserted", "entered", "loaded", "synced",
++               "last", "record", "row"}
++#: 불규칙 동사·명사 → 사건 말의 원형(paid → pay, receipt → receive).
++_EVENT_IRREGULAR = {"paid": "pay", "payment": "pay", "payments": "pay", "sold": "sell", "sale": "sell",
++                    "sales": "sell", "bought": "buy", "sent": "send", "made": "make", "built": "build",
++                    "held": "hold", "receipt": "receive", "receipts": "receive", "received": "receive",
++                    "given": "give", "taken": "take", "shown": "show", "begun": "begin", "chosen": "choose",
++                    "won": "win", "spent": "spend", "lost": "lose", "kept": "keep", "left": "leave",
++                    "met": "meet", "done": "do", "issued": "issue", "issuance": "issue"}
++_EVENT_SUFFIXES = ("ations", "ation", "ments", "ment", "ions", "ion", "als", "al", "ures", "ure")
++
++
++def _event_root(word: str) -> str:
++    """사건 말의 원형 — 동사·명사·과거분사를 한데 모은다(payment·paid·pay → pay, shipment·shipped → ship,
++    delivery·delivered → deliver, approval·approved → approv, arrival·arrived → arriv)."""
++
++    w = str(word or "").lower().strip("'")
++    if w in _EVENT_IRREGULAR:
++        w = _EVENT_IRREGULAR[w]
++    else:
++        for suf in _EVENT_SUFFIXES:
++            if w.endswith(suf) and len(w) - len(suf) >= 3:
++                w = w[: -len(suf)]
++                if len(w) >= 5 and w[-1] == w[-2]:
++                    w = w[:-1]          # cancellation → cancel
++                break
++    return _root(w)
++
++
++def _same_event(a: str, b: str) -> bool:
++    ra, rb = _event_root(a), _event_root(b)
++    if ra == rb:
++        return len(ra) >= 3
++    return _same_word(a, b)
++
++
++def _word_positions(q: str) -> dict[str, int]:
++    """질문 낱말(영어, 그리고 한국어 낱말에서 얻은 영어 비슷한 말)이 질문에 처음 나오는 자리 — 기간의 앞뒤를 정한다."""
++
++    text = unicodedata.normalize("NFKC", q or "")
++    low = text.lower()
++    pos: dict[str, int] = {}
++    for m in re.finditer(r"[A-Za-z][A-Za-z'\-]*", text):
++        for piece in [p for p in m.group(0).lower().strip("-'").split("-") if p]:
++            pos.setdefault(piece, m.start())
++    from ..ontology import common_words
++
++    for m in re.finditer(r"[가-힣]{2,}", text):
++        token = m.group(0)
++        for stem in dict.fromkeys([token, _strip_particle(token), token[:2]]):
++            for w in common_words.near_synonyms(stem):
++                if w.isascii() and " " not in w:
++                    pos.setdefault(w, m.start())
++    for w in list(pos):
++        pos.setdefault(w, low.find(w))
++    return pos
++
++
+ def _date_hints(index: Index, q: str, classes: list[str]) -> dict | None:
+-    """기간을 묻는 질문 — 그 클래스들의 날짜 속성(설명과 함께)과, 질문의 사건 말과 이름이 맞는 쌍."""
++    """기간을 묻는 질문 — 날짜 속성(설명과 함께)과, 질문의 사건 말이 가리키는 **두 날짜**.
++
++    고르는 법(2026-11-15 4회차 — 평가에서 순위는 맞고 값이 틀린 기간 질문이 되풀이됐다):
++
++    - 사건 말: 날짜 열 이름 조각 중 일반 조각(date·on·at …)과 한정어를 뺀 것. 질문 낱말과는 원형으로 맞춘다
++      (payment·paid, shipment·shipped, delivery·delivered).
++    - 한정어(expected·planned·requested·promised·due …)가 붙은 날짜는 질문이 그 한정어를 쓸 때만 고른다 — 아니면
++      같은 사건의 한정어 없는 날짜(실제로 일어난 날)가, 이웃 클래스에 있어도 앞선다.
++    - 기록 시각(created·updated·lastchanged …)은 질문이 그 말을 쓸 때만.
++    - 질문이 말하는 클래스(덮인 말·경로)의 날짜가 이웃 클래스(관계 한 번)의 날짜보다 앞선다.
++    - 사건 말이 셋 이상이면 질문의 주어(덮인 클래스 이름과 같은 말, "orders")를 먼저 뺀다.
++    - 사건 말이 하나뿐이고 질문에 한정어가 있으면("requested 보다 늦게 delivered") 그 한정어 날짜 → 실제 날짜.
++    - 쌍의 순서는 질문에 나온 순서(from A to B).
++    """
+ 
+     if not (_DURATION_KO.search(q or "") or _DURATION_EN.search(q or "")):
+         return None
+     qwords = _question_words(q)
++    positions = _word_positions(q)
+     props = _class_props(index)
+-    rows: list[dict] = []
+-    for cls in _scope(index, classes)[:6]:
+-        for term in props.get(cls) or []:
+-            kind = str(term.extra.get("type") or "").lower()
+-            if not kind.startswith(_DATE_TYPES):
+-                continue
+-            parts = [p for p in _name_parts(term.name) if p not in _DATE_GENERIC and len(p) >= 3]
+-            matched = [w for w in qwords if any(_same_word(w, p) for p in parts)]
+-            lead = str(term.extra.get("lead") or "")
+-            matched += [w for w in _korean_words(term.extra.get("description") or "",
+-                                                 *(term.extra.get("synonym_texts") or [])) if w in q]
+-            row = {"class": cls, "property": term.name}
+-            if lead and lead.replace(" ", "").lower() != term.name.replace("_", "").lower():
+-                row["description"] = lead[:40]
+-            if matched:
+-                row["matched"] = list(dict.fromkeys(matched))[:3]
+-            rows.append(row)
+-    if len(rows) < 2:
++    primary = _scope(index, classes)[:6]
++    primary_set = set(primary)
++    neighbors: list[str] = []
++    for a, _rel, b in index.edges:
++        for x, y in ((a, b), (b, a)):
++            if x in primary_set and y not in primary_set and y in index.classes and y not in neighbors:
++                neighbors.append(y)
++    q_qualifiers = {w for w in qwords if _event_root(w) in {_event_root(x) for x in _DATE_QUALIFIERS}}
++    q_audit = {w for w in qwords if w in _DATE_AUDIT}
++
++    terms: list[dict] = []
++    for hop, scope in ((0, primary), (1, neighbors[:8])):
++        for cls in scope:
++            for term in props.get(cls) or []:
++                kind = str(term.extra.get("type") or "").lower()
++                if not kind.startswith(_DATE_TYPES):
++                    continue
++                parts = [p for p in _name_parts(term.name) if p not in _DATE_GENERIC and len(p) >= 2]
++                quals = [p for p in parts if p in _DATE_QUALIFIERS]
++                audit = [p for p in parts if p in _DATE_AUDIT]
++                events = [p for p in parts if p not in _DATE_QUALIFIERS and p not in _DATE_AUDIT and len(p) >= 3]
++                if not events:
++                    events = [p for p in quals + audit if len(p) >= 3]   # promisedon, dueon: 날짜 자체가 그 말이다
++                lead = str(term.extra.get("lead") or "")
++                desc_words = [w for w in _korean_words(term.extra.get("description") or "",
++                                                       *(term.extra.get("synonym_texts") or [])) if w in q]
++                matched = [w for w in qwords if any(_same_event(w, p) for p in events)]
++                terms.append({"class": cls, "property": term.name, "hop": hop, "events": events,
++                              "quals": quals, "audit": audit and not quals and set(events) <= set(audit),
++                              "matched": list(dict.fromkeys(matched)), "desc": desc_words,
++                              "lead": lead if lead and lead.replace(" ", "").lower() != term.name.replace("_", "").lower() else ""})
++    if len(terms) < 2:
+         return None
+-    rows.sort(key=lambda r: -len(r.get("matched") or []))
+-    hits = [r for r in rows if r.get("matched")]
++
++    def qualifier_named(t: dict) -> bool:
++        return any(_same_event(w, p) for w in q_qualifiers for p in t["quals"])
++
++    def score(t: dict) -> float:
++        s = 3.0 - t["hop"] * 0.75
++        if t["quals"]:
++            s += 1.0 if qualifier_named(t) else -2.0
++        if t["audit"] and not any(_same_event(w, p) for w in q_audit for p in t["events"]):
++            s -= 2.5
++        return s
++
++    # 질문의 사건 말 → 그 말과 맞는 날짜들. 자리(질문에 나온 곳)마다 한 칸 — 한국어 낱말 하나가 영어 비슷한 말
++    # 여럿(배송 → shipment·dispatch·delivery)이 돼도 한 사건이다.
++    by_pos: dict[int, dict] = {}
++    for t in terms:
++        for w in t["matched"]:
++            pos = positions.get(w, 10_000 + len(by_pos))
++            slot = by_pos.setdefault(pos, {"words": [], "pos": pos, "terms": []})
++            slot["words"].append(w)
++            if t not in slot["terms"]:
++                slot["terms"].append(t)
++        for w in t["desc"]:   # 설명·동의어의 한국어 말로만 맞은 날짜
++            pos = (q or "").find(w)
++            slot = by_pos.setdefault(pos, {"words": [], "pos": pos, "terms": []})
++            slot["words"].append(w)
++            if t not in slot["terms"]:
++                slot["terms"].append(t)
++    slots = sorted(by_pos.values(), key=lambda v: v["pos"])
++    subject_roots = {_event_root(p) for c in primary for p in _name_parts(c) if len(p) >= 3}
++    events = [sl for sl in slots if not all(_event_root(w) in subject_roots for w in sl["words"])]
++    lateness = bool(_LATENESS.search(q or ""))
++
++    def best_of(slot: dict, want=None):
++        ranked = sorted((t for t in slot["terms"] if want is None or want(t)),
++                        key=lambda t: (-score(t), t["hop"], len(t["events"])))
++        return ranked[0] if ranked and score(ranked[0]) > 0 else None
++
++    def planned_actual() -> list | None:
++        # 한 사건의 한정어 날짜(질문이 그 한정어를 씀)와 실제 날짜 — "requested 보다 늦게 delivered"
++        for slot in events or slots:
++            planned = best_of(slot, lambda t: bool(t["quals"]) and qualifier_named(t))
++            actual = best_of(slot, lambda t: not t["quals"])
++            if planned is not None and actual is not None:
++                return [planned, actual]
++        return None
++
++    pair = planned_actual() if q_qualifiers and lateness else None
++    if pair is None:
++        use = events if len(events) >= 2 else slots
++        chosen = []
++        for slot in use:
++            t = best_of(slot)
++            if t is not None and t not in chosen:
++                chosen.append(t)
++        if len(chosen) >= 2:
++            a, b = chosen[0], chosen[1]
++            if lateness and b["quals"] and not a["quals"]:
++                a, b = b, a      # 늦었는가: 약속·예정한 날 → 실제 날
++            pair = [a, b]
++        elif q_qualifiers:
++            pair = planned_actual()
++
++    def named(t: dict) -> list[str]:
++        # 질문 낱말 중 이 날짜에 닿는 것 — 사건 말, 설명의 한국어 말, 그리고 질문이 쓴 한정어("planned")
++        quals = [w for w in q_qualifiers if any(_same_event(w, p) for p in t["quals"])]
++        return list(dict.fromkeys(t["matched"] + t["desc"] + quals))
++
++    rows = []
++    for t in sorted(terms, key=lambda t: (-bool(named(t)), -score(t), t["hop"])):
++        row = {"class": t["class"], "property": t["property"]}
++        if t["lead"]:
++            row["description"] = t["lead"][:40]
++        if named(t):
++            row["matched"] = named(t)[:3]
++        if t["quals"]:
++            row["qualifier"] = t["quals"][0]
++        if t["hop"]:
++            row["related_class"] = True
++        rows.append(row)
+     out: dict = {"date_properties": rows[:12]}
+-    pair = None
+-    for i, a in enumerate(hits):
+-        for b in hits[i + 1:]:
+-            if set(a["matched"]) != set(b["matched"]):
+-                pair = [f"{a['class']}.{a['property']}", f"{b['class']}.{b['property']}"]
+-                break
+-        if pair:
+-            break
+     if pair:
+-        out["suggested_pair"] = pair
+-    out["rule"] = ("기간은 질문의 사건 말과 이름이 맞는 두 날짜로 잰다 — 다른 쌍(예: 주문일 대신 작성일)을 쓰지 말고, "
+-                   "쓴 쌍을 답에 밝힌다.")
++        out["suggested_pair"] = [f"{t['class']}.{t['property']}" for t in pair]
++    out["rule"] = ("기간은 질문의 사건 말과 이름이 맞는 두 날짜로, 질문에 나온 순서대로 잰다 — 예정·요청·약속 같은 한정어가 붙은 "
++                   "날짜(qualifier)는 질문이 그 말을 쓸 때만, 기록 시각(created·updated)은 쓰지 않는다. 쓴 쌍을 답에 밝힌다.")
+     return out
+ 
+ 
+@@ -1978,7 +2144,16 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg) -> list[dic
+                 by_class[m["class"]] = m
+         if len(by_class) < 2:
+             continue
+-        own = {_root(w) for w in _question_words(mention.text)}
++        # 측정값 자신의 말("quantity", "units")은 단계 말이 아니다. 말 안의 단계 말("invoiced quantity" 의
++        # invoiced)은 남긴다 — 예전에는 말의 낱말을 모두 빼서 그 단계 말을 잃었다.
++        class_parts = [p for cls in by_class for p in _name_parts(cls) if len(p) >= 4]
++        own = {_root(w) for w in _question_words(mention.text)
++               if not any(_same_event(w, p) for p in class_parts)}
++        measure_roots = None
++        for m in by_class.values():
++            roots = {_root(p) for p in _name_parts(m["name"])}
++            measure_roots = roots if measure_roots is None else measure_roots & roots
++        own |= measure_roots or set()
+         # 모든 후보 클래스 이름에 다 있는 말("part")은 단계를 가르지 못한다.
+         shared = None
+         for cls in by_class:
+@@ -1992,14 +2167,18 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg) -> list[dic
+             synonyms = (class_term.extra.get("synonym_texts") if class_term else None) or []
+             # 단계 말은 클래스 이름·동의어와 속성 이름(측정값 낱말 빼고 — "issued quantity" 의 issued)에서 찾는다.
+             words = _name_parts(cls) + [w for syn in synonyms for w in _norm_tokens(syn)] + _name_parts(m["name"])
+-            stage = [w for w in qwords if _root(w) not in own and any(_same_word(w, p) for p in words if len(p) >= 4)]
++            stage = [w for w in qwords if _root(w) not in own and any(_same_event(w, p) for p in words if len(p) >= 4)]
+             stage += [w for w in _korean_words(info.get("description") or "", *synonyms) if w in q]
+             candidates.append({"class": cls, "property": m["name"],
+                                "class_description": " ".join(str(info.get("description") or "").split())[:80],
+                                "stage_words": list(dict.fromkeys(stage))[:3]})
+         with_stage = [c for c in candidates if c["stage_words"]]
+-        out.append({"mention": mention.text, "candidates": candidates,
+-                    "preferred": with_stage[0]["class"] if len(with_stage) == 1 else None})
++        preferred = with_stage[0]["class"] if len(with_stage) == 1 else None
++        item = {"mention": mention.text, "candidates": candidates, "preferred": preferred}
++        if preferred is None:
++            # 질문이 단계를 말하지 않았다(또는 두 단계를 다 말했다) — 한쪽을 조용히 고르지 않고 단계마다 답한다.
++            item["answer_each"] = True
++        out.append(item)
+     return out
+ 
+ 
+@@ -2420,9 +2599,12 @@ def check_answerable(
+     measure_choices = _measure_choices(covered, index, q, cfg)
+     for choice in measure_choices:
+         names = " / ".join(f"{c['class']}.{c['property']}" for c in choice["candidates"])
+-        reason += (f" '{choice['mention']}' 은(는) 업무 단계가 다른 클래스에 함께 있습니다({names}) — 질문의 단계 "
+-                   "말로 고르고 어느 클래스를 썼는지 밝히세요"
+-                   + (f"(질문의 말로는 {choice['preferred']})." if choice.get("preferred") else "."))
++        if choice.get("preferred"):
++            reason += (f" '{choice['mention']}' 은(는) 업무 단계가 다른 클래스에 함께 있습니다({names}) — 질문의 단계 "
++                       f"말로는 {choice['preferred']} 입니다. 어느 클래스를 썼는지 밝히세요.")
++        else:
++            reason += (f" '{choice['mention']}' 은(는) 업무 단계가 다른 클래스에 함께 있고({names}) 질문이 단계를 "
++                       "정하지 않습니다 — 한쪽을 고르지 말고 단계마다 값을 나란히, 단계 이름을 붙여 답하세요.")
+ 
+     uncovered_out = [
+         {"text": e["mention"].text,
+diff --git a/skills/ontologic-agentic-rag/.claude-plugin/plugin.json b/skills/ontologic-agentic-rag/.claude-plugin/plugin.json
+index 104fa5c..a1efa74 100644
+--- a/skills/ontologic-agentic-rag/.claude-plugin/plugin.json
++++ b/skills/ontologic-agentic-rag/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "ontologic-agentic-rag",
+-  "version": "1.3.0",
++  "version": "1.4.0",
+   "description": "그래프 탐색과 데이터소스 JIT 스키마를 결합해 답한다 (읽기 전용)",
+   "author": {
+     "name": "uEngine"
+diff --git a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+index f99dc26..6558633 100644
+--- a/skills/ontologic-agentic-rag/SKILL.md
++++ b/skills/ontologic-agentic-rag/SKILL.md
+@@ -3,7 +3,7 @@ name: ontologic-agentic-rag
+ description: 지식그래프의 관계·토폴로지 탐색과 데이터소스의 시계열·집계 조회를 결합해 답한다.
+   그래프를 먼저 훑어 대상을 좁힌 뒤, 그 대상에 연결된 데이터소스의 스키마만 그 시점에 받아
+   SQL 로 집계한다. 조회 전용이며 ontology-studio 없이 동작한다.
+-version: 1.3.0
++version: 1.4.0
+ compatibility: 온톨로지가 그래프에 발행돼 있어야 한다(POST /api/schema/{id}/publish).
+   MCP 서버 ontology-studio-search 에 연결되고 MCP_ALLOW_DATASOURCE_EXPANSION=true 여야 한다.
+   Ontology Studio 의 답변 모드도 이 지시문을 쓴다 — 그 경로 역시 같은 MCP 표면을 경유한다
+@@ -144,11 +144,19 @@ SQL 만 쓰지 않습니다. 다음은 `ontology_graph_cypher` 가 더 짧고 
+ - **참/거짓 상태**(…인가, …했는가, "overdue", "취소된") — `state_properties` 의 `filter`
+   (`is_x = true`, `status = 'CANCELLED'`)로 거릅니다. 지도의 `state:` 칸이 그 클래스의 참/거짓·상태 속성입니다.
+   이름이 비슷한 참조 열이 채워졌는지(`… IS NOT NULL`)로 상태를 짐작하지 마세요(`not` 에 그런 열이 있습니다).
+-- **기간**(걸린 날, 리드타임, 지연) — 날짜 쌍은 `durations.suggested_pair`(질문의 사건 말과 이름이 맞는 쌍)를
+-  씁니다. 지도의 `dates:` 칸에 날짜 속성과 설명이 있습니다. 쓴 쌍을 답에 밝힙니다("주문일→배송 완료일").
++- **기간**(걸린 날, 리드타임, 지연) — 날짜 쌍은 `durations.suggested_pair` 를 그대로 씁니다. 질문의 사건 말과
++  이름(또는 설명)이 맞는 두 날짜이고, 질문이 말하는 클래스의 날짜가 먼저이며, 질문에 없는 한정어(예정·요청·약속
++  처럼 `expected`·`requested`·`promised`·`due`)가 붙은 날짜는 질문이 그 말을 쓸 때만 고릅니다. 다른 쌍을 쓰려면
++  `durations.date_properties` 에서 그 이유가 보일 때만이고, 쓴 쌍은 근거 줄에 밝힙니다("주문일 → 배송 완료일").
++  `suggested_pair` 가 없으면 `date_properties` 의 `matched` 로 고르고 고른 쌍을 밝힙니다.
+ - **같은 측정값이 업무 단계가 다른 클래스에 있으면**(주문 수량과 송장 수량, 계획과 실적) `measure_choices`
+-  의 후보 중 질문의 단계 말(`stage_words`, `preferred`)에 맞는 클래스를 고르고, 어느 클래스의 값을 썼는지
+-  답에 밝힙니다. 단계 말이 없으면 질문이 가리키는 단계를 한 문장으로 밝히고 고릅니다.
++  를 봅니다. 질문에 단계 말이 있으면(`preferred`) 그 클래스 하나로 답하고 어느 단계를 썼는지 밝힙니다.
++  **단계 말이 없으면(`answer_each: true`) 한쪽을 조용히 고르지 말고 단계마다 값을 나란히, 단계 이름을 붙여
++  답합니다**("주문 기준 120 · 송장 기준 112").
++- **금액의 정의가 여럿이면** — 온톨로지(클래스·속성 설명, behavior, 인증된 용어)가 그 금액을 정의하면 그
++  정의 하나를 씁니다. 정의가 없고 같은 클래스에 맞는 금액이 여럿이면(`focus` 의 `measures` 메모 — 세전·세후,
++  할인 전·후, 수량×단가) **하나를 결론으로 내세우지 말고 각각의 값을 같은 무게로 나란히** 쓰고, 각 값이 어느
++  정의(열 또는 계산식)인지 붙입니다("세전(line_amount) 1,200 · 세후(line_total) 1,320").
+ - **모집단은 질문이 말한 그대로** — 맨 앞의 수치는 질문이 이름 댄 모집단 전체여야 합니다. 질문에 없는
+   조건(특정 연도·상태·상위 N)을 덧붙여 좁힌 값을 결론으로 내지 않습니다. 좁혀야 했다면 가정으로 밝히고,
+   전체 값을 구할 수 있으면 그것을 결론으로 씁니다.
+@@ -156,6 +164,19 @@ SQL 만 쓰지 않습니다. 다음은 `ontology_graph_cypher` 가 더 짧고 
+   "몇 개·수량·units·how many units" 는 **수량**, "몇 건·건수·how many orders" 는 **행 수**. 질문이 모호하면 이
+   규칙대로 고르고 무엇으로 순위를 매겼는지 답에 적습니다. 같은 질문에는 같은 기준을 씁니다.
+ 
++## 답의 모양 — 짧게
++
++답이 길면 쓰는 데만 몇 초가 더 걸립니다. 묻는 값을 먼저, 근거는 한 줄로.
++
++1. **첫 줄이 답**입니다 — 질문이 묻는 수치·이름만(굵게). 맞는 정의·단계가 여럿이면 그 값들을 이 줄에 나란히.
++2. **근거 한 줄** — 어느 클래스·속성(열)·조건(`where:`, 필터)으로 몇 행을 셌는지, 그리고 읽은 방식(비슷한 말,
++   고른 단계, 날짜 쌍, 금액 정의, 순위 기준)이 있으면 같은 줄에.
++3. 답이 여러 행이면 질문이 요구하는 열만 담은 짧은 표(상위 10행까지 — 더 있으면 "상위 10행"이라고).
++4. **질의문(SQL·Cypher)은 사용자가 달라고 할 때만** 보여 줍니다.
++
++쓰지 않는 것: "어떻게 읽었나"·"근거와 범위" 같은 제목 단락, 같은 내용을 표와 문장으로 두 번, 다음에 해 볼
++조회 제안. 답할 수 없을 때는 왜 그런지(`uncovered` 의 말과 `nearest`)를 한두 줄로.
++
+ ## 작업 경로
+ 
+ 파일을 만들지 않습니다. 조회 결과만 다룹니다. 빌드 단계가 남긴 검색 힌트 파일(`_search_hints.json`)이
+@@ -169,7 +190,7 @@ SQL 만 쓰지 않습니다. 다음은 `ontology_graph_cypher` 가 더 짧고 
+ - **열 이름은 지도대로** — 속성 이름과 원천 열이 다르면 SQL 에는 열을 씁니다(`속성=열`).
+ - **데이터 값은 저장된 그대로** — 조회 결과의 이름·코드·상태·내용은 답변 언어가 달라도 번역하거나 고쳐 쓰지
+   않고 그대로 인용합니다. 뜻을 풀어 주려면 괄호에 덧붙입니다(`서울전자 (Seoul Electronics)`).
+-- **근거를 밝히세요** — 그래프 근거는 노드 이름/번호로, 데이터 근거는 `datasource.table` 과 **행 수**로.
++- **근거를 밝히세요** — 근거 줄 하나에: 그래프 근거는 노드 이름/번호로, 데이터 근거는 `datasource.table` 과 **행 수**로.
+ - `where:`(`base_conditions`)가 있으면 그 클래스는 **항상 그 조건이 걸린 모집단**입니다. 답에 반영하세요.
+ - `truncated_for_agent` 가 true 이면 "상위 N건만 표시"임을 밝히세요.
+ - 조회가 오류를 반환하면 "데이터가 없다"고 하지 말고 **조회에 실패했다**고 말하세요.
+@@ -196,7 +217,7 @@ SQL 만 쓰지 않습니다. 다음은 `ontology_graph_cypher` 가 더 짧고 
+ 
+ ## 완료 기준
+ 
+-- 답이 **실제 조회 결과에 근거**하고, 그래프 근거와 데이터 근거가 함께 제시된다.
+-- 읽은 방식(비슷한 말, 고른 단계, 날짜 쌍, 순위 기준)이 답에 한 줄씩 밝혀져 있다.
++- 답이 **실제 조회 결과에 근거**하고, 첫 줄이 답, 다음 한 줄이 근거다(「답의 모양」).
++- 읽은 방식(비슷한 말, 고른 단계, 날짜 쌍, 금액 정의, 순위 기준)이 근거 줄에 들어 있다.
+ - 답할 수 없으면 "없다"가 아니라 **왜 답할 수 없는지**를 말한다 — 판정이 돌려준 없는 말(`uncovered`)과
+   가장 가까운 용어(`nearest`)로. 온톨로지가 모자란 탓이면 구축 요청 표식을 붙인다.

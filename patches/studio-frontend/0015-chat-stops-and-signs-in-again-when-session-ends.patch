@@ -1,6 +1,8 @@
---- a/src/main.js	2026-11-13 07:14:31.884499270 +0000
-+++ b/src/main.js	2026-11-13 07:14:31.918474622 +0000
-@@ -4,6 +4,7 @@
+diff --git a/src/main.js b/src/main.js
+index cb30b60..eacef31 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -4,6 +4,7 @@ import App from './App.vue'
  import './styles.css'
  import './lite/lite-theme.css'
  import { connectLiteShell } from './lite/tab-bridge.js'
@@ -8,20 +10,22 @@
  import { applyTheme, readStoredTheme } from './shared/hooks/useTheme.js'
  
  // Apply the stored (or default light) theme before mount to avoid a flash of
-@@ -12,3 +13,4 @@
+@@ -12,3 +13,4 @@ applyTheme(readStoredTheme())
  
  createApp(App).mount('#app')
  connectLiteShell()
 +watchSession()
---- a/src/shared/hooks/useOntologyStudio.js	2026-11-13 07:14:31.902954223 +0000
-+++ b/src/shared/hooks/useOntologyStudio.js	2026-11-13 07:14:31.920623352 +0000
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index 76f7867..2328eb7 100644
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
 @@ -1,4 +1,5 @@
  import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 +import { ensureSignedIn, takeUnsentDraft } from '../../lite/auth-session.js'
  
  // `??` 이지 `||` 가 아니다: 데스크톱 셸(Electron)은 앱 origin 포트를 런타임에 정하므로
  // 빌드 시점에 절대 URL 을 구울 수 없다. `VITE_API_BASE=` (빈 문자열)로 빌드하면 여기가
-@@ -1829,6 +1830,9 @@
+@@ -1856,6 +1857,9 @@ export function useOntologyStudio() {
      const state = getModeState(currentMode)
      const rawText = (textOverride ?? state.draft).trim()
  
@@ -31,7 +35,7 @@
      if (isStreaming.value) {
        // A turn is in flight. Try to steer it instead of refusing the input.
        if (!rawText) return
-@@ -2078,6 +2082,11 @@
+@@ -2105,6 +2109,11 @@ export function useOntologyStudio() {
    }
  
    onMounted(async () => {

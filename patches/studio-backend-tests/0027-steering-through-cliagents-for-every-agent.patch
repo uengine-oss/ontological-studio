@@ -1,0 +1,1619 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0014 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_session/test_cli_confinement.py b/backend/tests/modules/agent_session/test_cli_confinement.py
+index 11d495d..57f769e 100644
+--- a/backend/tests/modules/agent_session/test_cli_confinement.py
++++ b/backend/tests/modules/agent_session/test_cli_confinement.py
+@@ -63,52 +63,46 @@ def adapter(monkeypatch: pytest.MonkeyPatch, tmp_path):
+ 
+ 
+ class _Proc:
+-    """Duck-types `cliagents.ManagedProcess`. `block=True` keeps stdout open until closed."""
++    """Stands in for the cliagents turn. `block=True` keeps it open until closed."""
+ 
+-    def __init__(self, lines=(), block: bool = False) -> None:
+-        self._lines = [f"{line}\n" for line in lines]
++    def __init__(self, events=(), block: bool = False) -> None:
++        self._events = list(events)
+         self._block = block
+         self._gone = threading.Event()
+-        self.writes: list[str] = []
+         self.closed = False
+ 
+-    def lines(self):
+-        yield from self._lines
++    def events(self):
++        yield from self._events
+         if self._block:
+             self._gone.wait(10)
+ 
+-    def write(self, text: str) -> None:
+-        self.writes.append(text)
++    def result(self, timeout=None):
++        from cliagents import ExecResult
+ 
+-    def close_stdin(self) -> None:
+-        pass
+-
+-    def stderr_text(self) -> str:
+-        return ""
+-
+-    def wait(self, timeout=None):
+-        return -15 if self.closed else 0
++        return ExecResult(agent_id="fake", returncode=-15 if self.closed else 0)
+ 
+     def close(self, timeout=None):
+         self.closed = True
+         self._gone.set()
+-        return -15
+ 
+ 
+-_DONE = json.dumps({"type": "result", "subtype": "success", "result": "끝"})
++def _done():
++    from cliagents import ExecEvent, ExecEventKind
++
++    return ExecEvent(kind=ExecEventKind.RESULT, text="끝")
+ 
+ 
+ def _spawned(monkeypatch, proc=None) -> dict:
+-    """Capture what `_run` is asked to start."""
++    """Capture what the turn is asked to start (argv, working directory, environment)."""
+ 
+     seen: dict = {}
+ 
+-    def run(argv, cwd, env):
+-        seen.update(argv=list(argv), cwd=cwd, env=dict(env))
+-        seen["proc"] = proc or _Proc([_DONE])
++    def open_turn(provider, request, *, env=None, **_kwargs):
++        seen.update(argv=list(provider.live_argv(request)), cwd=request.workdir, env=dict(env or {}))
++        seen["proc"] = proc or _Proc([_done()])
+         return seen["proc"]
+ 
+-    monkeypatch.setattr(mod, "_run", run)
++    monkeypatch.setattr(mod, "_open_turn", open_turn)
+     return seen
+ 
+ 
+@@ -272,8 +266,9 @@ def test_codex_turns_are_not_given_claude_flags(monkeypatch, tmp_path) -> None:
+ 
+ def test_a_turn_past_its_deadline_is_stopped_and_says_so(adapter, monkeypatch) -> None:
+     monkeypatch.setenv("AGENT_TURN_TIMEOUT_SECONDS", "0.3")
+-    proc = _Proc([json.dumps({"type": "assistant", "message": {"content": [
+-        {"type": "text", "text": "조회 중"}]}})], block=True)
++    from cliagents import ExecEvent, ExecEventKind
++
++    proc = _Proc([ExecEvent(kind=ExecEventKind.ASSISTANT_TEXT, text="조회 중")], block=True)
+     _spawned(monkeypatch, proc)
+ 
+     started = time.monotonic()
+diff --git a/backend/tests/modules/agent_session/test_cliagents_backend.py b/backend/tests/modules/agent_session/test_cliagents_backend.py
+index 07558fc..ac3fbe5 100644
+--- a/backend/tests/modules/agent_session/test_cliagents_backend.py
++++ b/backend/tests/modules/agent_session/test_cliagents_backend.py
+@@ -14,6 +14,8 @@ import json
+ import os
+ import subprocess
+ import sys
++import threading
++import time
+ from pathlib import Path
+ 
+ import pytest
+@@ -21,6 +23,8 @@ import pytest
+ from backend.src.modules.agent_session import cliagents_backend as mod
+ from backend.src.shared.kernel import settings as settings_mod
+ 
++needs_posix = pytest.mark.skipif(os.name != "posix", reason="the fake CLIs need a POSIX host")
++
+ 
+ @pytest.fixture
+ def adapter(monkeypatch: pytest.MonkeyPatch, tmp_path):
+@@ -180,95 +184,150 @@ def test_mcp_url_targets_the_modes_own_endpoint(adapter) -> None:
+     assert adapter._mcp_url().endswith("/mcp/agent-bridge/build/")
+ 
+ 
+-# -- human in the loop -------------------------------------------------------
++# -- human in the loop: steering through cliagents ---------------------------
+ 
+-def test_codex_refuses_steering_rather_than_swallowing_it(monkeypatch, tmp_path) -> None:
+-    """`codex exec` cannot take input mid-run; queueing would lose the message."""
++def test_no_running_turn_is_refused_so_the_caller_sends_it_after(adapter) -> None:
++    """Better to say no than to take a message nothing will ever read."""
+ 
+-    monkeypatch.setenv("EXTERNAL_AGENT_ID", "codex")
+-    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
+-    settings_mod.get_settings.cache_clear()
++    answer = adapter.steer("s1", "build", "잠깐, 조항만 하자")
+ 
+-    class _Provider:
+-        id = "codex"
++    assert answer["delivered"] is False
++    assert answer["state"] == "no_active_turn"
++    assert answer["reason"] == "no_active_turn"
+ 
+-        def resolve_executable(self, **_kw):
+-            return "/usr/bin/true"
+ 
+-        def emit(self, _bundle, _sink):
+-            class _R:
+-                paths: list[str] = []
+-            return _R()
++def test_an_empty_steer_is_refused_as_empty(adapter) -> None:
++    answer = adapter.steer("s1", "build", "   ")
+ 
+-        def launch_env(self, base=None):
+-            return dict(base or {})
++    assert (answer["delivered"], answer["state"]) == (False, "empty")
+ 
+-    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: _Provider())
+-    try:
+-        codex = mod.CliAgentAdapter("build")
+-        codex._running.add("s1:build")  # pretend a turn is in flight
+-        assert codex.steer("s1", "build", "바꿔줘") is False
+-    finally:
+-        settings_mod.get_settings.cache_clear()
+ 
++def test_a_steer_reaches_the_running_cliagents_turn(adapter, monkeypatch) -> None:
++    """The adapter hands the message to the turn's own `steer` — cliagents delivers it."""
++
++    turn = _FakeTurn([_ev("assistant_text", text="작업 중")], block=True)
++    _scripted(monkeypatch, turn)
++    out: list = []
++    worker = threading.Thread(target=lambda: out.extend(adapter.stream({"messages": []}, _config())))
++    worker.start()
++    _wait(lambda: adapter.is_running("s1", "build"))
+ 
+-def test_steering_is_refused_when_no_turn_is_running(adapter) -> None:
+-    """Better to say no than to queue a message nothing will ever read."""
++    answer = adapter.steer("s1", "build", "조항만 하자", client_id="c-1")
++    turn.close()
++    worker.join(5)
+ 
+-    assert adapter.steer("s1", "build", "잠깐, 조항만 하자") is False
++    assert [(d.text, d.client_id, d.interrupt) for d in turn.steers] == [("조항만 하자", "c-1", False)]
++    assert answer["delivered"] is True and answer["state"] == "delivered"
++    assert answer["steering"] == "live" and answer["agent"] == "claude-code"
++    assert answer["directive_id"] == turn.steers[0].directive_id
+ 
+ 
+-def test_steering_reaches_a_running_turn(adapter, monkeypatch) -> None:
+-    delivered = []
++def test_a_resume_steered_agent_says_queued_not_delivered(adapter, monkeypatch) -> None:
++    """Codex takes a steer only when its run ends — the screen must not say "delivered"."""
+ 
+-    def runner(ctx):
+-        yield mod.TurnEvent("token", {"text": "작업 중"})
+-        # The adapter marks the thread running before the runner is driven,
+-        # so a message sent at this point has somewhere to land.
+-        assert adapter.steer("s1", "build", "조항만 하자") is True
+-        delivered.extend(ctx.drain_steering())
+-        yield mod.TurnEvent("final", {"text": "반영함"})
++    from cliagents import Steering
+ 
+-    monkeypatch.setattr(adapter, "_runner", runner)
+-    list(adapter.stream({"messages": []}, _config("s1:build")))
++    turn = _FakeTurn(block=True, steering=Steering.RESUME)
++    _scripted(monkeypatch, turn)
++    worker = threading.Thread(target=lambda: list(adapter.stream({"messages": []}, _config())))
++    worker.start()
++    _wait(lambda: adapter.is_running("s1", "build"))
+ 
+-    assert delivered == ["조항만 하자"]
++    answer = adapter.steer("s1", "build", "보관 표로 바꿔", interrupt=True)
++    turn.close()
++    worker.join(5)
+ 
++    assert (answer["state"], answer["steering"]) == ("queued", "resume")
++    assert turn.steers[0].interrupt is True
+ 
+-def test_running_flag_clears_after_the_turn(adapter, monkeypatch) -> None:
+-    monkeypatch.setattr(adapter, "_runner", _stub_turn([
+-        mod.TurnEvent("final", {"text": "끝"}),
+-    ]))
++
++def test_an_unsteerable_agent_is_reported_as_unsupported(adapter, monkeypatch) -> None:
++    from cliagents import SteerReason, SteerResult, Steering
++
++    turn = _FakeTurn(block=True, steering=Steering.NONE,
++                     refuse=SteerResult.reject(SteerReason.UNSUPPORTED, "cannot take a message"))
++    _scripted(monkeypatch, turn)
++    worker = threading.Thread(target=lambda: list(adapter.stream({"messages": []}, _config())))
++    worker.start()
++    _wait(lambda: adapter.is_running("s1", "build"))
++
++    answer = adapter.steer("s1", "build", "바꿔줘")
++    turn.close()
++    worker.join(5)
++
++    assert (answer["delivered"], answer["state"], answer["reason"]) == (False, "unsupported", "unsupported")
++
++
++def test_after_the_turn_a_steer_is_refused(adapter, monkeypatch) -> None:
++    _scripted(monkeypatch, _FakeTurn([_ev("result", text="끝")]))
+     list(adapter.stream({"messages": []}, _config("s1:build")))
+ 
+     assert adapter.is_running("s1", "build") is False
+-    assert adapter.steer("s1", "build", "늦었다") is False
++    assert adapter.steer("s1", "build", "늦었다")["state"] == "no_active_turn"
+ 
+ 
+-def test_undelivered_steering_does_not_leak_into_a_later_turn(adapter, monkeypatch) -> None:
+-    """A message queued as the turn ended must not surface in the next one."""
++def test_one_inbox_per_conversation_is_handed_to_each_of_its_turns(adapter, monkeypatch) -> None:
++    """cliagents opens it with a new token per turn: a late close cannot shut the next turn,
++    and a steer left from the previous turn is not applied to the next one."""
+ 
+-    def runner(ctx):
+-        adapter._steering_for("s1:build").put("너무 늦은 메시지")
+-        yield mod.TurnEvent("final", {"text": "끝"})
+-
+-    monkeypatch.setattr(adapter, "_runner", runner)
++    seen = _scripted(monkeypatch, _FakeTurn([_ev("result", text="끝")]))
++    list(adapter.stream({"messages": []}, _config("s1:build")))
++    first = seen["kwargs"]["inbox"]
++    seen = _scripted(monkeypatch, _FakeTurn([_ev("result", text="끝")]))
+     list(adapter.stream({"messages": []}, _config("s1:build")))
++    assert seen["kwargs"]["inbox"] is first
++
++    other = _scripted(monkeypatch, _FakeTurn([_ev("result", text="끝")]))
++    list(adapter.stream({"messages": []}, _config("s2:build")))
++    assert other["kwargs"]["inbox"] is not first
++
++
++def test_steer_events_reach_the_stream_with_their_state(adapter, monkeypatch) -> None:
++    turn = _FakeTurn([
++        _ev("assistant_text", text="작업 중"),
++        _ev("steer_accepted", text="조항만", directive_id="d1", raw={"client_id": "c-1"}),
++        _ev("steer_applied", text="조항만", directive_id="d1", raw={"client_id": "c-1"}),
++        _ev("steer_rejected", text="둘째", directive_id="d2",
++            raw={"client_id": "c-2", "reason": "steer_failed", "detail": "the turn ended"}),
++        _ev("result", text="조항만 정리"),
++    ])
++    _scripted(monkeypatch, turn)
+ 
+-    assert adapter._steering_for("s1:build").empty()
++    steers = [p for _, p in adapter.stream({"messages": []}, _config()) if p["kind"] == "steer"]
++
++    assert [(s["state"], s["client_id"], s["directive_id"]) for s in steers] == [
++        ("accepted", "c-1", "d1"), ("applied", "c-1", "d1"), ("rejected", "c-2", "d2"),
++    ]
++    assert steers[2]["reason"] == "steer_failed" and steers[2]["detail"] == "the turn ended"
++
++
++def test_the_answer_before_a_steer_becomes_a_working_note(adapter, monkeypatch) -> None:
++    """`partial_result` is the work as it stood before the user changed it — not the answer."""
++
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("assistant_text", text="모든 표를 봤습니다"),
++        _ev("partial_result", text="모든 표를 봤습니다"),
++        _ev("steer_applied", text="보관 표만", directive_id="d1"),
++        _ev("assistant_text", text="보관 표만 봤습니다"),
++        _ev("result", text="보관 표만 봤습니다"),
++    ]))
++    adapter.mode = "answer"
++
++    out = [p for _, p in adapter.stream({"messages": []}, _config("s1:answer"))]
++
++    assert [p["kind"] for p in out] == ["note", "steer", "token", "token"]
++    assert out[0]["text"] == "모든 표를 봤습니다"
++    assert out[-1] == {"kind": "token", "text": "보관 표만 봤습니다", "final": True}
++    assert adapter.get_state(_config("s1:answer")).values["messages"][0].content == "보관 표만 봤습니다"
+ 
+ 
+ def test_ask_user_question_becomes_its_own_event(monkeypatch, adapter) -> None:
+     """It needs an answer, so it must not be rendered as a tool chip."""
+ 
+     questions = [{"question": "어느 범위로 할까요?", "options": [{"label": "조문만"}]}]
+-    lines = [
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "tool_use", "id": "a1", "name": "AskUserQuestion",
+-             "input": {"questions": questions}},
+-        ]}}),
+-    ]
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc(lines))
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("tool_start", tool="AskUserQuestion", tool_use_id="a1", tool_input={"questions": questions}),
++    ]))
+ 
+     events = [e for e in mod._claude_code_turn(_ctx()) if e.kind != "session"]
+ 
+@@ -277,51 +336,27 @@ def test_ask_user_question_becomes_its_own_event(monkeypatch, adapter) -> None:
+     assert events[0].data["tool_call_id"] == "a1"
+ 
+ 
+-def test_steering_is_written_into_the_running_process(monkeypatch, adapter) -> None:
+-    """A queued message is handed to the CLI over stdin, not held to the end."""
+-
+-    proc = _FakeProc([
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "text", "text": "작업 중"},
+-        ]}}),
+-        json.dumps({"type": "result", "subtype": "success", "result": "끝"}),
+-    ])
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
+-
+-    ctx = _ctx()
+-    ctx.steering.put("조항만 하자")
+-    events = [e for e in mod._claude_code_turn(ctx) if e.kind != "session"]
+-
+-    assert any(e.kind == "steered" for e in events)
+-    written = "".join(proc.writes)
+-    assert "조항만 하자" in written
+-    # The first line is the prompt itself, now streamed rather than argv-passed.
+-    assert proc.writes[0].startswith('{"type": "user"')
+-
++def test_the_prompt_goes_to_cliagents_and_the_cli_reads_stdin(monkeypatch, adapter) -> None:
++    """The prompt is the turn's request; cliagents writes it (and each steer) to stdin."""
+ 
+-def test_prompt_is_streamed_as_a_user_message() -> None:
+-    line = mod._user_message("안녕")
+-    parsed = json.loads(line)
++    seen = _scripted(monkeypatch)
++    list(mod._claude_code_turn(_ctx()))
+ 
+-    assert parsed["type"] == "user"
+-    assert parsed["message"]["content"][0]["text"] == "안녕"
+-    assert line.endswith("\n")
++    assert seen["request"].prompt == "p"
++    assert seen["request"].workdir == "/tmp"
++    argv = seen["argv"]
++    assert argv[argv.index("--input-format") + 1] == "stream-json"
++    assert "--include-partial-messages" in argv
+ 
+ 
+ # -- output parsing ----------------------------------------------------------
+ 
+ def test_mcp_namespaced_tool_names_are_reported_bare() -> None:
+     assert mod._tool_display_name("mcp__ontology-studio__schema_get") == "schema_get"
++    assert mod._tool_display_name("ontology_studio/schema_get") == "schema_get"
+     assert mod._tool_display_name("schema_get") == "schema_get"
+ 
+ 
+-def test_non_json_cli_chatter_is_ignored() -> None:
+-    assert mod._parse_json_line("Loading...\n") is None
+-    assert mod._parse_json_line("") is None
+-    assert mod._parse_json_line("{bad json") is None
+-    assert mod._parse_json_line('{"type": "x"}') == {"type": "x"}
+-
+-
+ def test_tool_result_content_blocks_are_flattened() -> None:
+     assert mod._as_text([{"type": "text", "text": "가"}, {"type": "text", "text": "나"}]) == "가나"
+     assert mod._as_text("plain") == "plain"
+@@ -333,24 +368,19 @@ def test_claude_reports_the_session_id_it_created(monkeypatch, adapter) -> None:
+ 
+     import uuid as _uuid
+ 
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc([]))
++    seen = _scripted(monkeypatch)
+ 
+     events = list(mod._claude_code_turn(_ctx()))
+ 
+     session = next(e for e in events if e.kind == "session")
+     _uuid.UUID(session.data["session_id"])  # Claude Code requires a UUID.
++    assert seen["argv"][seen["argv"].index("--session-id") + 1] == session.data["session_id"]
+ 
+ 
+ def test_claude_resumes_instead_of_reusing_a_session_id(monkeypatch, adapter) -> None:
+     """Reusing --session-id after a restart is rejected by the CLI."""
+ 
+-    seen = {}
+-
+-    def capture(argv, cwd, env):
+-        seen["argv"] = argv
+-        return _FakeProc([])
+-
+-    monkeypatch.setattr(mod, "_run", capture)
++    seen = _scripted(monkeypatch)
+     list(mod._claude_code_turn(_ctx(session_id="existing-id")))
+ 
+     assert "--resume" in seen["argv"]
+@@ -367,47 +397,56 @@ def test_prompt_text_is_read_from_langgraph_style_input() -> None:
+ 
+ 
+ def test_claude_stream_json_is_mapped_to_turn_events(monkeypatch, adapter) -> None:
+-    lines = [
+-        json.dumps({"type": "system", "subtype": "init"}),
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "text", "text": "안녕"},
+-            {"type": "tool_use", "id": "t1", "name": "mcp__ontology-studio__schema_get", "input": {"a": 1}},
+-        ]}}),
+-        json.dumps({"type": "user", "message": {"content": [
+-            {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}]},
+-        ]}}),
+-        json.dumps({"type": "result", "subtype": "success", "result": "끝"}),
+-    ]
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc(lines))
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("run_start", session_id="s"),
++        _ev("assistant_text", text="안"),
++        _ev("assistant_text", text="녕"),
++        _ev("tool_start", tool="mcp__ontology-studio__schema_get", tool_use_id="t1", tool_input={"a": 1}),
++        _ev("usage", usage={"output_tokens": 3}),
++        _ev("tool_end", tool="mcp__ontology-studio__schema_get", tool_use_id="t1", text="ok"),
++        _ev("result", text="끝"),
++    ]))
+ 
+     events = [e for e in mod._claude_code_turn(_ctx()) if e.kind != "session"]
+ 
+     # 도구를 부르기 전의 글은 작업 메모(note) — 답(token)이 아니다
+     assert [e.kind for e in events] == ["note", "tool_start", "tool_result", "final"]
+     assert events[0].data["text"] == "안녕"
+-    assert events[1].data["name"] == "schema_get"
++    assert events[1].data["name"] == "schema_get" and events[1].data["args"] == {"a": 1}
+     assert events[2].data["content"] == "ok"
+     assert events[3].data["text"] == "끝"
+ 
+ 
++def test_build_mode_keeps_its_commentary_as_answer_text_one_block_at_a_time(monkeypatch, adapter) -> None:
++    """Deltas are joined per block: the stream's merge drops a piece that repeats its own tail
++    ("the" after "... the"), which is harmless for blocks and loses text for deltas."""
++
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("assistant_text", text="스키마를 "),
++        _ev("assistant_text", text="스키마를 "),
++        _ev("tool_start", tool="mcp__ontology-studio__schema_get", tool_use_id="t1", tool_input={}),
++        _ev("tool_end", tool="mcp__ontology-studio__schema_get", tool_use_id="t1", text="ok"),
++        _ev("assistant_text", text="만듭니다"),
++        _ev("result", text="만듭니다"),
++    ]))
++
++    events = [e for e in mod._claude_code_turn(_ctx(notes_apart=False)) if e.kind != "session"]
++
++    assert [(e.kind, e.data.get("text")) for e in events] == [
++        ("token", "스키마를 스키마를 "), ("tool_start", None), ("tool_result", None),
++        ("token", "만듭니다"), ("final", "만듭니다"),
++    ]
++
++
+ def test_internal_cli_bookkeeping_is_not_reported(monkeypatch, adapter) -> None:
+     """`ToolSearch` is how Claude Code finds MCP tools — not project work."""
+ 
+-    lines = [
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "tool_use", "id": "x1", "name": "ToolSearch", "input": {}},
+-        ]}}),
+-        json.dumps({"type": "user", "message": {"content": [
+-            {"type": "tool_result", "tool_use_id": "x1", "content": "found"},
+-        ]}}),
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "tool_use", "id": "s1", "name": "mcp__ontology-studio__graph_stats", "input": {}},
+-        ]}}),
+-        json.dumps({"type": "user", "message": {"content": [
+-            {"type": "tool_result", "tool_use_id": "s1", "content": "stats"},
+-        ]}}),
+-    ]
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc(lines))
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("tool_start", tool="ToolSearch", tool_use_id="x1", tool_input={}),
++        _ev("tool_end", tool="ToolSearch", tool_use_id="x1", text="found"),
++        _ev("tool_start", tool="mcp__ontology-studio__graph_stats", tool_use_id="s1", tool_input={}),
++        _ev("tool_end", tool="mcp__ontology-studio__graph_stats", tool_use_id="s1", text="stats"),
++    ]))
+ 
+     events = [e for e in mod._claude_code_turn(_ctx()) if e.kind != "session"]
+ 
+@@ -419,22 +458,30 @@ def test_internal_cli_bookkeeping_is_not_reported(monkeypatch, adapter) -> None:
+ def test_the_agents_own_file_tools_are_reported(monkeypatch, adapter) -> None:
+     """On the host the agent writes the parser itself; that is real work."""
+ 
+-    lines = [
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "tool_use", "id": "w1", "name": "Write",
+-             "input": {"file_path": "output/_parser.py"}},
+-        ]}}),
+-        json.dumps({"type": "user", "message": {"content": [
+-            {"type": "tool_result", "tool_use_id": "w1", "content": "written"},
+-        ]}}),
+-    ]
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc(lines))
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("tool_start", tool="Write", tool_use_id="w1", tool_input={"file_path": "output/_parser.py"}),
++        _ev("tool_end", tool="Write", tool_use_id="w1", text="written"),
++    ]))
+ 
+     events = [e for e in mod._claude_code_turn(_ctx()) if e.kind != "session"]
+ 
+     assert [e.data.get("name") for e in events if e.kind == "tool_start"] == ["Write"]
+ 
+ 
++def test_a_refused_tool_still_gets_its_result(monkeypatch, adapter) -> None:
++    """A permission refusal ends the call — the chip must not spin for ever."""
++
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("tool_start", tool="Edit", tool_use_id="e1", tool_input={}),
++        _ev("permission_request", tool="Edit", tool_use_id="e1", text="permission denied", is_error=True),
++    ]))
++
++    events = [e for e in mod._claude_code_turn(_ctx()) if e.kind != "session"]
++
++    assert [e.kind for e in events] == ["tool_start", "tool_result"]
++    assert "permission denied" in events[1].data["content"]
++
++
+ def test_the_agent_is_told_where_workspace_really_is(adapter, tmp_path) -> None:
+     """The skill body is environment-agnostic, so the binding must be explicit."""
+ 
+@@ -482,86 +529,74 @@ def test_workspace_is_the_studios_own_upload_and_output_root(adapter) -> None:
+ 
+ 
+ def test_claude_reported_failure_becomes_an_error_event(monkeypatch, adapter) -> None:
+-    lines = [json.dumps({"type": "result", "is_error": True, "result": "rate limited"})]
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc(lines))
++    _scripted(monkeypatch, _FakeTurn([_ev("result", text="rate limited", is_error=True)], returncode=1))
+ 
+     events = [e for e in mod._claude_code_turn(_ctx()) if e.kind != "session"]
+ 
+-    assert events[0].kind == "error"
++    assert [e.kind for e in events] == ["error"]  # one error, not one per symptom
+     assert "rate limited" in events[0].data["message"]
+ 
+ 
+ def test_nonzero_exit_is_surfaced_not_swallowed(monkeypatch, adapter) -> None:
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: _FakeProc([], returncode=2, stderr="boom"))
++    _scripted(monkeypatch, _FakeTurn([], returncode=2, stderr="boom"))
+ 
+     events = list(mod._claude_code_turn(_ctx()))
+ 
+     assert events[-1].kind == "error"
+     assert "exited with 2" in events[-1].data["message"]
++    assert "boom" in events[-1].data["message"]
+ 
+ 
+-def test_unknown_codex_events_are_skipped_rather_than_guessed() -> None:
+-    assert list(mod._codex_events({"msg": {"type": "token_count", "n": 5}})) == []
+-
+-
+-def test_codex_agent_message_is_mapped() -> None:
+-    events = list(mod._codex_events({"msg": {"type": "agent_message", "message": "답"}}))
+-    assert (events[0].kind, events[0].data["text"]) == ("token", "답")
+-
++def test_codex_events_are_mapped(monkeypatch, adapter, tmp_path) -> None:
++    _scripted(monkeypatch, _FakeTurn([
++        _ev("run_start", session_id="thread-1"),
++        _ev("tool_start", tool="ontology_studio/behavior_list", tool_use_id="i1", tool_input={}),
++        _ev("tool_end", tool="ontology_studio/behavior_list", tool_use_id="i1", tool_output="ok"),
++        _ev("assistant_text", text="답"),
++        _ev("result", text="답"),
++    ], steering="resume"))
+ 
+-def test_codex_item_schema_is_mapped() -> None:
+-    """The current Codex wraps everything in item.started / item.completed."""
++    events = list(mod._codex_turn(_ctx(workspace=str(tmp_path))))
+ 
+-    started = list(mod._codex_events({
+-        "type": "item.started",
+-        "item": {"id": "item_1", "type": "mcp_tool_call",
+-                 "server": "ontology_studio", "tool": "behavior_list", "arguments": {}},
+-    }))
+-    assert (started[0].kind, started[0].data["name"]) == ("tool_start", "behavior_list")
++    assert events[0].kind == "session" and events[0].data["session_id"] == "thread-1"
++    assert [e.kind for e in events[1:]] == ["tool_start", "tool_result", "token", "final"]
++    assert events[1].data["name"] == "behavior_list"
++    assert events[2].data["content"] == "ok"
+ 
+-    done = list(mod._codex_events({
+-        "type": "item.completed",
+-        "item": {"id": "item_1", "type": "mcp_tool_call", "tool": "behavior_list",
+-                 "result": "ok", "status": "completed"},
+-    }))
+-    assert (done[0].kind, done[0].data["content"]) == ("tool_result", "ok")
+ 
++def test_codex_reported_errors_are_surfaced(monkeypatch, adapter, tmp_path) -> None:
++    _scripted(monkeypatch, _FakeTurn([_ev("error", text="stream disconnected", is_error=True)]))
+ 
+-def test_codex_message_is_reported_once_not_twice() -> None:
+-    """item.started for a message has no text; reporting it would duplicate."""
++    events = list(mod._codex_turn(_ctx(workspace=str(tmp_path))))
+ 
+-    started = list(mod._codex_events({
+-        "type": "item.started",
+-        "item": {"id": "item_0", "type": "agent_message", "text": "답"},
+-    }))
+-    assert started == []
++    assert events[0].kind == "error" and "disconnected" in events[0].data["message"]
+ 
+ 
+-def test_codex_failed_tool_call_surfaces_its_reason() -> None:
+-    events = list(mod._codex_events({
+-        "type": "item.completed",
+-        "item": {"id": "item_1", "type": "mcp_tool_call", "tool": "behavior_list",
+-                 "error": {"message": "user cancelled MCP tool call"}, "status": "failed"},
+-    }))
+-    assert "cancelled" in events[0].data["content"]
++def test_codex_answer_comes_from_its_last_message_file(monkeypatch, adapter, tmp_path) -> None:
++    seen = _scripted(monkeypatch, _FakeTurn([_ev("result", text="스트림의 답")]))
++    (tmp_path / ".ontology-studio-last-message.txt").write_text("파일의 답\n", encoding="utf-8")
+ 
++    events = list(mod._codex_turn(_ctx(workspace=str(tmp_path))))
+ 
+-def test_codex_stdin_is_closed_immediately(monkeypatch, adapter) -> None:
+-    """An open pipe makes Codex wait for input that is never coming."""
++    assert events[-1].kind == "final" and events[-1].data["text"] == "파일의 답"
++    argv = seen["argv"]
++    assert argv[1] == "exec" and argv[-2] == "--"
++    assert argv[-1].endswith("\n\n---\n\np")  # skill body, then the user's prompt
+ 
+-    proc = _FakeProc([json.dumps({"msg": {"type": "agent_message", "message": "답"}})])
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
+ 
+-    list(mod._codex_turn(_ctx()))
++def test_codex_resumes_its_own_session_and_keeps_positionals_behind_dashes(monkeypatch, adapter, tmp_path) -> None:
++    """A steer that starts with a dash must not be read as a flag."""
+ 
+-    assert proc.stdin_closed is True
++    from cliagents import ExecRequest
+ 
++    seen = _scripted(monkeypatch)
++    list(mod._codex_turn(_ctx(session_id="thread-7", workspace=str(tmp_path))))
++    assert seen["request"].resume_session == "thread-7"
+ 
+-def test_codex_session_id_is_found_wherever_it_is_announced() -> None:
+-    assert mod._codex_session_id({"session_id": "a"}) == "a"
+-    assert mod._codex_session_id({"msg": {"conversation_id": "b"}}) == "b"
+-    assert mod._codex_session_id({"thread": {"thread_id": "c"}}) == "c"
+-    assert mod._codex_session_id({"msg": {"type": "agent_message"}}) == ""
++    argv = seen["provider"].exec_argv(ExecRequest(prompt="- 보관 표만", resume_session="thread-7"))
++    assert argv[1:3] == ["exec", "resume"]
++    assert argv[-3:] == ["--", "thread-7", "- 보관 표만"]
++    assert "--sandbox" not in argv and "--cd" not in argv
+ 
+ 
+ def test_codex_session_id_is_remembered_for_the_next_turn(adapter, monkeypatch) -> None:
+@@ -579,37 +614,23 @@ def test_codex_session_id_is_remembered_for_the_next_turn(adapter, monkeypatch)
+     assert adapter._cli_sessions["t:build"] == "codex-abc"
+ 
+ 
+-# -- process lifecycle -------------------------------------------------------
++# -- turn lifecycle ----------------------------------------------------------
+ 
+-#: A turn that reports some work and then finishes, in each agent's own format.
+-_TURN_LINES = {
+-    "_claude_code_turn": [
+-        json.dumps({"type": "assistant", "message": {"content": [
+-            {"type": "text", "text": "작업 중"},
+-        ]}}),
+-        json.dumps({"type": "result", "subtype": "success", "result": "끝"}),
+-    ],
+-    "_codex_turn": [
+-        json.dumps({"type": "item.completed",
+-                    "item": {"id": "i1", "type": "agent_message", "text": "작업 중"}}),
+-    ],
+-}
+-
+-RUNNERS = list(_TURN_LINES)
++RUNNERS = ["_claude_code_turn", "_codex_turn"]
+ 
+ 
+ @pytest.mark.parametrize("runner", RUNNERS)
+-def test_a_finished_turn_closes_its_process(monkeypatch, adapter, runner) -> None:
+-    proc = _FakeProc(_TURN_LINES[runner])
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
++def test_a_finished_turn_is_closed(monkeypatch, adapter, runner) -> None:
++    turn = _FakeTurn([_ev("assistant_text", text="작업 중"), _ev("result", text="끝")])
++    _scripted(monkeypatch, turn)
+ 
+     list(getattr(mod, runner)(_ctx()))
+ 
+-    assert proc.closed is True
++    assert turn.closed is True
+ 
+ 
+ @pytest.mark.parametrize("runner", RUNNERS)
+-def test_an_abandoned_turn_closes_its_process(monkeypatch, adapter, runner) -> None:
++def test_an_abandoned_turn_is_closed(monkeypatch, adapter, runner) -> None:
+     """The disconnect case: the host stops reading half way through a turn.
+ 
+     Nothing in the loop notices — the generator is simply closed. Without the
+@@ -618,72 +639,59 @@ def test_an_abandoned_turn_closes_its_process(monkeypatch, adapter, runner) -> N
+     backend.
+     """
+ 
+-    proc = _FakeProc(_TURN_LINES[runner])
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
++    turn = _FakeTurn([_ev("tool_start", tool="graph_stats", tool_use_id="t1", tool_input={})], block=True)
++    _scripted(monkeypatch, turn)
+ 
+-    turn = getattr(mod, runner)(_ctx())
+-    # Get far enough in that the process is actually running, then walk away.
+-    for event in turn:
+-        if event.kind == "token":
++    gen = getattr(mod, runner)(_ctx())
++    for event in gen:
++        if event.kind == "tool_start":
+             break
+-    turn.close()
++    gen.close()
+ 
+-    assert proc.closed is True
++    assert turn.closed is True
+ 
+ 
+-@pytest.mark.parametrize("runner", ["_claude_code_turn", "_codex_turn"])
+-def test_a_turn_that_raises_still_closes_its_process(monkeypatch, adapter, runner) -> None:
+-    class _Exploding(_FakeProc):
+-        def lines(self):
+-            raise OSError("pipe died")
+-
+-    proc = _Exploding([])
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
++@pytest.mark.parametrize("runner", RUNNERS)
++def test_a_turn_that_raises_is_still_closed(monkeypatch, adapter, runner) -> None:
++    turn = _FakeTurn(raises=OSError("pipe died"))
++    _scripted(monkeypatch, turn)
+ 
+     with pytest.raises(OSError):
+         list(getattr(mod, runner)(_ctx()))
+ 
+-    assert proc.closed is True
++    assert turn.closed is True
+ 
+ 
+-def test_a_timed_out_turn_is_reported_and_not_left_running(monkeypatch, adapter) -> None:
+-    class _Hanging(_FakeProc):
+-        def wait(self, timeout=None):
+-            return None  # ManagedProcess reports a timeout as None
+-
+-    proc = _Hanging([])
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
++def test_a_turn_that_does_not_finish_is_reported(monkeypatch, adapter) -> None:
++    _scripted(monkeypatch, _FakeTurn([], result_timeout=True))
+ 
+     events = list(mod._claude_code_turn(_ctx()))
+ 
+     assert events[-1].kind == "error"
+     assert "exceeded" in events[-1].data["message"]
+-    assert proc.closed is True
+ 
+ 
+-def test_stderr_comes_from_the_drained_buffer_not_a_late_read(monkeypatch, adapter) -> None:
+-    """Reading the pipe only at the end is what deadlocks a chatty CLI."""
++def test_turns_are_run_by_cliagents_with_the_conversations_inbox(monkeypatch, adapter) -> None:
++    """`open_turn` owns the process (its own group) and the steer delivery."""
+ 
+-    proc = _FakeProc([], returncode=2, stderr="boom")
+-    monkeypatch.setattr(mod, "_run", lambda *_a, **_k: proc)
++    import cliagents
+ 
+-    events = list(mod._claude_code_turn(_ctx()))
++    assert mod.open_turn is cliagents.open_turn
++    seen = _scripted(monkeypatch)
++    list(adapter.stream({"messages": []}, _config("s3:build")))
+ 
+-    assert "boom" in events[-1].data["message"]
++    assert seen["kwargs"]["inbox"] is adapter._inboxes["s3:build"]
++    assert seen["kwargs"]["interrupt_grace"] > 0
+ 
+ 
+-def test_spawned_turns_are_owned_by_cliagents(monkeypatch, adapter, tmp_path) -> None:
+-    """`_run` must hand back a ManagedProcess — the lifecycle lives there."""
++def test_forgetting_a_session_drops_its_idle_inboxes(adapter, monkeypatch) -> None:
++    _scripted(monkeypatch)
++    list(adapter.stream({"messages": []}, _config("s4:build")))
++    assert "s4:build" in adapter._inboxes
+ 
+-    from cliagents import ManagedProcess, active_processes
++    adapter.forget_session("s4")
+ 
+-    proc = mod._run([sys.executable, "-c", "print('x')"], str(tmp_path), dict(os.environ))
+-    try:
+-        assert isinstance(proc, ManagedProcess)
+-        assert proc in active_processes()
+-    finally:
+-        proc.close()
+-    assert proc not in active_processes()
++    assert "s4:build" not in adapter._inboxes
+ 
+ 
+ # -- the independence guarantee ---------------------------------------------
+@@ -706,51 +714,300 @@ def test_backend_does_not_import_langchain() -> None:
+     assert result.stdout.strip() == "[]"
+ 
+ 
++# -- with real processes: fake CLIs through the real cliagents turn ----------
++#
++# The guarantees are about pipes and timing — a steer must reach a CLI that is
++# busy and silent, and change what it answers — so these run real processes:
++# small stand-ins for `claude` (stream-json both ways) and `codex` (exec JSONL,
++# `exec resume`). The real binaries are never started.
++
++_FAKE_CLAUDE = r'''
++import json, os, sys, threading, time, uuid
++args = sys.argv[1:]
++session = args[args.index("--session-id") + 1] if "--session-id" in args else str(uuid.uuid4())
++step = float(os.environ.get("FAKE_STEP", "1.5"))
++queue, cond, eof = [], threading.Condition(), [False]
++
++def reader():
++    for line in sys.stdin:
++        msg = json.loads(line)
++        if msg.get("type") == "user":
++            with cond:
++                queue.append(msg)
++                cond.notify_all()
++    with cond:
++        eof[0] = True
++        cond.notify_all()
++
++def emit(obj):
++    obj.setdefault("session_id", session)
++    print(json.dumps(obj, ensure_ascii=False), flush=True)
++
++def text(msg):
++    return msg["message"]["content"][0]["text"]
++
++threading.Thread(target=reader, daemon=True).start()
++emit({"type": "system", "subtype": "init", "model": "fake"})
++while True:
++    with cond:
++        while not queue and not eof[0]:
++            cond.wait()
++        if not queue:
++            break
++        took = [queue.pop(0)]
++    # one silent tool step; what arrives meanwhile is folded in at its end
++    emit({"type": "assistant", "message": {"content": [
++        {"type": "tool_use", "id": "t1", "name": "mcp__ontology-studio__graph_stats", "input": {}}]}})
++    time.sleep(step)
++    with cond:
++        folded, queue[:] = list(queue), []
++    for msg in folded:
++        emit({"type": "command_lifecycle", "command_uuid": msg.get("uuid"), "state": "started"})
++    took += folded
++    emit({"type": "user", "message": {"content": [
++        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}})
++    answer = "answer to: " + " / ".join(text(m) for m in took)
++    emit({"type": "stream_event", "event": {"type": "content_block_delta",
++          "delta": {"type": "text_delta", "text": answer}}})
++    emit({"type": "result", "subtype": "success", "is_error": False, "result": answer,
++          "user_message_uuids": [m.get("uuid") for m in took], "queued_turn_count": 0})
++'''
++
++_FAKE_CODEX = r'''
++import json, os, sys, time, uuid
++args = sys.argv[1:]
++cut = args.index("--")
++positional = args[cut + 1:]
++resume = "resume" in args[:cut]
++session = positional[0] if resume else "thread-" + uuid.uuid4().hex[:8]
++prompt = positional[-1].split("\n\n---\n\n")[-1]
++with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
++    log.write(json.dumps(args, ensure_ascii=False) + "\n")
++out = args[args.index("--output-last-message") + 1]
++def emit(obj):
++    print(json.dumps(obj, ensure_ascii=False), flush=True)
++emit({"type": "thread.started", "thread_id": session})
++emit({"type": "item.started", "item": {"id": "i1", "type": "mcp_tool_call", "server": "ontology_studio",
++      "tool": "graph_stats", "arguments": {}, "status": "in_progress"}})
++time.sleep(float(os.environ.get("FAKE_STEP", "1.5")))
++emit({"type": "item.completed", "item": {"id": "i1", "type": "mcp_tool_call", "server": "ontology_studio",
++      "tool": "graph_stats", "arguments": {}, "result": "ok", "status": "completed"}})
++answer = "answer to: " + prompt
++emit({"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": answer}})
++with open(out, "w", encoding="utf-8") as fh:
++    fh.write(answer)
++emit({"type": "turn.completed", "usage": {}})
++'''
++
++
++def _shim(tmp_path: Path, name: str, body: str) -> str:
++    script = tmp_path / f"{name}.py"
++    script.write_text(body, encoding="utf-8")
++    shim = tmp_path / name
++    shim.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(script)!r}, run_name='__main__')\n",
++                    encoding="utf-8")
++    shim.chmod(0o755)
++    return str(shim)
++
++
++@pytest.fixture
++def real_cli(monkeypatch: pytest.MonkeyPatch, tmp_path):
++    """An adapter whose provider is the real cliagents one, launching a fake CLI."""
++
++    def make(agent_id: str, mode: str = "answer"):
++        from cliagents import ClaudeCodeProvider, CodexProvider, DetectionCache
++
++        monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++        monkeypatch.setenv("EXTERNAL_AGENT_ID", agent_id)
++        monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path / "sandbox"))
++        monkeypatch.setenv("FAKE_LOG", str(tmp_path / "argv.log"))
++        monkeypatch.setenv("AGENT_TURN_TIMEOUT_SECONDS", "60")
++        settings_mod.get_settings.cache_clear()
++        cls = ClaudeCodeProvider if agent_id == "claude-code" else CodexProvider
++        provider = cls(detection_cache=DetectionCache(ttl_seconds=0))
++        provider.executable = _shim(tmp_path, "claude" if agent_id == "claude-code" else "codex",
++                                    _FAKE_CLAUDE if agent_id == "claude-code" else _FAKE_CODEX)
++        monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: provider)
++        return mod.CliAgentAdapter(mode)
++
++    yield make
++    settings_mod.get_settings.cache_clear()
++
++
++def _run_and_steer(adapter, thread: str, text: str):
++    """Start a turn, steer it once its tool is running, collect everything."""
++
++    session, mode = thread.split(":")
++    out: list = []
++    tool_running = threading.Event()
++
++    def consume():
++        for _, payload in adapter.stream({"messages": [{"content": "모든 표를 세어 줘"}]}, _config(thread)):
++            out.append(payload)
++            if payload["kind"] == "tool_start":
++                tool_running.set()
++
++    worker = threading.Thread(target=consume)
++    worker.start()
++    assert tool_running.wait(20), out
++    answer = adapter.steer(session, mode, text, client_id="c-1")
++    worker.join(40)
++    assert not worker.is_alive()
++    return answer, out
++
++
++@needs_posix
++def test_claude_code_takes_a_steer_mid_turn_and_answers_with_it(real_cli) -> None:
++    adapter = real_cli("claude-code")
++
++    answer, out = _run_and_steer(adapter, "r1:answer", "보관 표만 세어 줘")
++
++    assert (answer["delivered"], answer["state"], answer["steering"]) == (True, "delivered", "live")
++    steers = [(p["state"], p["client_id"]) for p in out if p["kind"] == "steer"]
++    assert steers == [("accepted", "c-1"), ("applied", "c-1")]
++    final = next(p for p in out if p.get("final"))
++    # Folded into the same turn at the tool boundary: one answer, carrying the steer.
++    assert final["text"] == "answer to: 모든 표를 세어 줘 / 보관 표만 세어 줘"
++    assert not [p for p in out if p["kind"] == "error"]
++    assert adapter.steer("r1", "answer", "늦은 지시")["state"] == "no_active_turn"
++
++
++@needs_posix
++def test_codex_takes_a_steer_by_resuming_its_session(real_cli, tmp_path) -> None:
++    adapter = real_cli("codex")
++
++    answer, out = _run_and_steer(adapter, "r2:answer", "- 보관 표만 세어 줘")
++
++    assert (answer["delivered"], answer["state"], answer["steering"]) == (True, "queued", "resume")
++    steers = [(p["state"], p["client_id"]) for p in out if p["kind"] == "steer"]
++    assert steers == [("accepted", "c-1"), ("applied", "c-1")]
++    runs = [json.loads(line) for line in (tmp_path / "argv.log").read_text(encoding="utf-8").splitlines()]
++    assert len(runs) == 2 and runs[1][:2] == ["exec", "resume"]
++    session = adapter._cli_sessions["r2:answer"]
++    assert runs[1][-3:] == ["--", session, "- 보관 표만 세어 줘"]
++    final = next(p for p in out if p.get("final"))
++    assert final["text"] == "answer to: - 보관 표만 세어 줘"
++    # The first run's answer stayed a working note, not the answer.
++    assert any(p["kind"] == "note" and "모든 표를 세어 줘" in p["text"] for p in out)
++
++
++@needs_posix
++def test_a_steer_left_when_the_turn_is_cut_short_is_reported_not_dropped(real_cli, monkeypatch) -> None:
++    monkeypatch.setenv("FAKE_STEP", "8")
++    adapter = real_cli("codex")
++    out: list = []
++
++    def consume():
++        out.extend(p for _, p in adapter.stream({"messages": [{"content": "세어 줘"}]}, _config("r3:answer")))
++
++    worker = threading.Thread(target=consume)
++    worker.start()
++    _wait(lambda: adapter.is_running("r3", "answer"), 10)
++    _wait(lambda: adapter._turns["r3:answer"].live.turn() is not None, 10)
++    assert adapter.steer("r3", "answer", "그만하고 요약만", client_id="c-9")["state"] == "queued"
++    assert adapter.cancel("r3", "answer", "cancelled") is True
++    worker.join(20)
++
++    rejected = [p for p in out if p["kind"] == "steer" and p["state"] == "rejected"]
++    assert [(p["client_id"], p["reason"]) for p in rejected] == [("c-9", "steer_failed")]
++    assert out[-1]["kind"] == "error" and out[-1]["code"] == "cancelled"
++
++
+ # -- fakes -------------------------------------------------------------------
+ 
+-class _FakeProc:
+-    """Duck-types `cliagents.ManagedProcess` — what `_run` now returns."""
++def _ev(kind: str, **fields):
++    from cliagents import ExecEvent, ExecEventKind
++
++    return ExecEvent(kind=ExecEventKind(kind), **fields)
++
++
++class _FakeTurn:
++    """Stands in for a cliagents `AgentTurn`: replays events, records steers.
++
++    `block=True` keeps the turn open after its events until it is closed, the
++    way a CLI working on a long step does.
++    """
++
++    def __init__(self, events=(), *, returncode: int = 0, stderr: str = "", steering="live",
++                 block: bool = False, raises: Exception | None = None, refuse=None,
++                 result_timeout: bool = False) -> None:
++        from cliagents import Steering
+ 
+-    def __init__(self, lines, returncode: int = 0, stderr: str = "") -> None:
+-        self._lines = iter(f"{line}\n" for line in lines)
+-        self._stderr = stderr
++        self._events = list(events)
+         self.returncode = returncode
+-        #: What the adapter pushed into the running turn.
+-        self.writes: list[str] = []
+-        self.stdin_closed = False
++        self.stderr = stderr
++        self.steering = Steering(steering) if isinstance(steering, str) else steering
++        self._block = block
++        self._raises = raises
++        self._refuse = refuse
++        self._result_timeout = result_timeout
++        self._gone = threading.Event()
++        self.steers: list = []
+         self.closed = False
+ 
+-    def lines(self):
+-        return self._lines
++    def events(self):
++        if self._raises is not None:
++            raise self._raises
++        yield from self._events
++        if self._block:
++            self._gone.wait(10)
+ 
+-    def write(self, text: str) -> None:
+-        self.writes.append(text)
++    def steer(self, text, *, client_id=None, interrupt=False):
++        from cliagents import SteerDirective, SteerResult
+ 
+-    def close_stdin(self) -> None:
+-        self.stdin_closed = True
++        if self._refuse is not None:
++            return self._refuse
++        directive = SteerDirective(text=text, client_id=client_id, interrupt=interrupt)
++        self.steers.append(directive)
++        return SteerResult.ok(directive)
+ 
+-    def stderr_text(self) -> str:
+-        return self._stderr
++    def result(self, timeout=None):
++        from cliagents import ExecResult
+ 
+-    def wait(self, timeout=None):
+-        return self.returncode
++        if self._result_timeout:
++            raise TimeoutError("still running")
++        code = -15 if (self._block and self.closed) else self.returncode
++        return ExecResult(agent_id="fake", returncode=code, stderr=self.stderr)
+ 
+-    def close(self, timeout=None):
++    def close(self):
+         self.closed = True
+-        self.stdin_closed = True
+-        return self.returncode
++        self._gone.set()
++
++
++def _scripted(monkeypatch, turn: _FakeTurn | None = None) -> dict:
++    """Stand `turn` in for `cliagents.open_turn`; capture what the turn was asked to run."""
++
++    seen: dict = {}
++
++    def open_turn(provider, request, **kwargs):
++        seen.update(provider=provider, request=request, kwargs=kwargs)
++        seen["argv"] = provider.live_argv(request)
++        seen["turn"] = turn or _FakeTurn()
++        return seen["turn"]
++
++    monkeypatch.setattr(mod, "_open_turn", open_turn)
++    return seen
++
++
++def _wait(condition, timeout: float = 5.0) -> None:
++    deadline = time.monotonic() + timeout
++    while not condition():
++        if time.monotonic() > deadline:
++            raise AssertionError("condition not reached")
++        time.sleep(0.01)
+ 
+ 
+-def _ctx(session_id: str = "") -> mod._TurnContext:
++def _ctx(session_id: str = "", *, workspace: str = "/tmp", notes_apart: bool = True) -> mod._TurnContext:
+     return mod._TurnContext(
+         agent_id="claude-code",
+         executable="/usr/bin/true",
+-        workspace="/tmp",
++        workspace=workspace,
+         prompt="p",
+         system_prompt="s",
+         mcp_url="http://127.0.0.1:8000/mcp/agent-bridge/build/",
+         session_id=session_id,
+         env={},
++        notes_apart=notes_apart,
+     )
+ 
+ 
+diff --git a/backend/tests/modules/agent_session/test_steering.py b/backend/tests/modules/agent_session/test_steering.py
+new file mode 100644
+index 0000000..96b8d6c
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_steering.py
+@@ -0,0 +1,391 @@
++"""Steering for every agent kind: delivery states, and the in-process agent.
++
++The CLI agents are steered through their cliagents turn (test_cliagents_backend).
++The in-process agent (AGENT_BACKEND=deepagents) has no input channel of its own:
++a cliagents `SteerInbox` per conversation (`steering`) and `SteeringMiddleware`
++put a steer in front of the model at its next call. These tests run a real
++LangChain agent with a scripted chat model, so the hooks, the jump back to the
++model and the graph's thread id are the real ones.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++from typing import Any
++
++import pytest
++from cliagents import SteerDirective, SteerReason, SteerResult
++from langchain_core.language_models.chat_models import BaseChatModel
++from langchain_core.messages import AIMessage, HumanMessage
++from langchain_core.outputs import ChatGeneration, ChatResult
++from pydantic import Field
++
++from backend.src.modules.agent_session import steering
++from backend.src.modules.agent_session.steering_middleware import SteeringMiddleware
++
++
++# -- delivery states -----------------------------------------------------------
++
++def test_a_live_agent_that_took_the_steer_says_delivered() -> None:
++    answer = steering.delivery(SteerResult.ok(SteerDirective(text="x")), how="live", agent="claude-code")
++
++    assert (answer["delivered"], answer["state"], answer["reason"]) == (True, "delivered", "")
++    assert answer["directive_id"]
++
++
++@pytest.mark.parametrize("how", ["resume", steering.IN_PROCESS])
++def test_an_agent_that_takes_it_at_its_next_step_says_queued(how) -> None:
++    answer = steering.delivery(SteerResult.ok(SteerDirective(text="x")), how=how, agent="a")
++
++    assert (answer["delivered"], answer["state"]) == (True, "queued")
++
++
++@pytest.mark.parametrize(("reason", "state"), [
++    (SteerReason.UNSUPPORTED, "unsupported"),
++    (SteerReason.NO_ACTIVE_TURN, "no_active_turn"),
++    (SteerReason.EMPTY_MESSAGE, "empty"),
++    (SteerReason.STEER_FAILED, "failed"),
++    (SteerReason.AWAITING_HUMAN_INPUT, "awaiting_human_input"),
++])
++def test_a_refusal_says_why_rather_than_a_bare_false(reason, state) -> None:
++    answer = steering.delivery(SteerResult.reject(reason, "detail"), how="live", agent="a")
++
++    assert answer["delivered"] is False
++    assert (answer["state"], answer["reason"], answer["detail"]) == (state, reason.value, "detail")
++
++
++def test_a_retried_client_id_is_reported_as_the_same_steer() -> None:
++    inbox_key = "dup:act"
++    events: list = []
++    token = steering.begin(inbox_key, "dup:act", events.append)
++    try:
++        first = steering.steer(inbox_key, "보관 표만", client_id="c-1")
++        again = steering.steer(inbox_key, "보관 표만", client_id="c-1")
++    finally:
++        steering.end(inbox_key, token)
++
++    assert again.duplicate and again.directive_id == first.directive_id
++    assert [e["state"] for e in events].count("accepted") == 1
++
++
++# -- the in-process registry ---------------------------------------------------
++
++def test_without_a_running_turn_a_steer_is_refused() -> None:
++    result = steering.steer("idle:act", "보관 표만")
++
++    assert not result.accepted and result.reason is SteerReason.NO_ACTIVE_TURN
++
++
++def test_a_steer_never_applied_is_reported_when_the_turn_ends() -> None:
++    events: list = []
++    token = steering.begin("left:act", "left:act", events.append)
++    steering.steer("left:act", "보관 표만", client_id="c-1")
++    steering.end("left:act", token)
++
++    assert [(e["state"], e["client_id"]) for e in events] == [("accepted", "c-1"), ("rejected", "c-1")]
++    assert events[-1]["reason"] == "steer_failed"
++    assert steering.steer("left:act", "늦음").reason is SteerReason.NO_ACTIVE_TURN
++
++
++def test_a_late_end_from_a_finished_turn_does_not_close_the_next_one() -> None:
++    old = steering.begin("next:act", "next:act", lambda _p: None)
++    new = steering.begin("next:act", "next:act:2", lambda _p: None)
++    steering.end("next:act", old)
++
++    assert steering.steer("next:act", "여전히 받는다").accepted
++    steering.end("next:act", new)
++
++
++def test_closing_at_the_end_of_a_turn_hands_back_a_steer_that_slipped_in() -> None:
++    token = steering.begin("race:act", "race:act", lambda _p: None)
++    steering.steer("race:act", "막 보냄")
++
++    taken = steering.take("race:act", closing=True)
++
++    assert [d.text for d in taken] == ["막 보냄"]
++    assert steering.steer("race:act", "그다음").accepted  # reopened: the model goes on
++    assert steering.take("race:act", closing=True)
++    assert steering.take("race:act", closing=True) == []
++    assert steering.steer("race:act", "끝난 뒤").reason is SteerReason.NO_ACTIVE_TURN
++    steering.end("race:act", token)
++
++
++def test_the_steering_message_asks_for_the_work_not_an_acknowledgement(monkeypatch) -> None:
++    monkeypatch.setenv("STUDIO_LANG", "en")
++    text = steering.steering_message([SteerDirective(text="only the archived table")])
++
++    assert "only the archived table" in text
++    assert "Do not just acknowledge" in text
++
++
++# -- the middleware inside a real LangChain agent -----------------------------
++
++class _ScriptedModel(BaseChatModel):
++    """Answers from a script; each step sees the messages the model was given."""
++
++    script: list = Field(default_factory=list)
++    seen: list = Field(default_factory=list)
++
++    @property
++    def _llm_type(self) -> str:
++        return "scripted"
++
++    def bind_tools(self, tools: Any, **kwargs: Any) -> "_ScriptedModel":
++        return self
++
++    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
++        self.seen.append(list(messages))
++        step = self.script[len(self.seen) - 1]
++        return ChatResult(generations=[ChatGeneration(message=step(messages))])
++
++
++def _last_human(messages) -> str:
++    return next(m.content for m in reversed(messages) if isinstance(m, HumanMessage))
++
++
++def _agent(model, tools):
++    from langchain.agents import create_agent
++    from langgraph.checkpoint.memory import InMemorySaver
++
++    return create_agent(model=model, tools=tools, middleware=[SteeringMiddleware()],
++                        checkpointer=InMemorySaver())
++
++
++def test_a_steer_sent_during_a_tool_reaches_the_next_model_call() -> None:
++    key = thread = "mw1:act"
++    events: list = []
++
++    def count_rows(table: str) -> str:
++        """Count the rows of a table."""
++        # The user types while this tool runs; it must not be cut.
++        assert steering.steer(key, "보관 표만 세어", client_id="c-1").accepted
++        return f"{table}: 10"
++
++    model = _ScriptedModel(script=[
++        lambda _m: AIMessage(content="", tool_calls=[
++            {"name": "count_rows", "args": {"table": "orders"}, "id": "t1", "type": "tool_call"}]),
++        lambda m: AIMessage(content=f"answer to: {_last_human(m)}"),
++    ])
++    token = steering.begin(key, thread, events.append)
++    try:
++        result = _agent(model, [count_rows]).invoke(
++            {"messages": [HumanMessage(content="표를 세어 줘")]},
++            {"configurable": {"thread_id": thread}},
++        )
++    finally:
++        steering.end(key, token)
++
++    second_call = model.seen[1]
++    assert isinstance(second_call[-1], HumanMessage) and "보관 표만 세어" in second_call[-1].content
++    assert [(e["state"], e["client_id"]) for e in events] == [("accepted", "c-1"), ("applied", "c-1")]
++    assert "보관 표만 세어" in result["messages"][-1].content
++
++
++def test_a_steer_queued_as_the_model_answers_sends_it_back_once_more() -> None:
++    """The turn was about to end; the steer would otherwise never be read."""
++
++    key = thread = "mw2:act"
++    events: list = []
++
++    def answer_while_the_user_types(messages):
++        steering.steer(key, "합계도 보여 줘", client_id="c-2")
++        return AIMessage(content="표는 3개입니다")
++
++    model = _ScriptedModel(script=[
++        answer_while_the_user_types,
++        lambda m: AIMessage(content=f"answer to: {_last_human(m)}"),
++    ])
++    token = steering.begin(key, thread, events.append)
++    try:
++        result = _agent(model, []).invoke(
++            {"messages": [HumanMessage(content="표가 몇 개야?")]},
++            {"configurable": {"thread_id": thread}},
++        )
++    finally:
++        steering.end(key, token)
++
++    assert len(model.seen) == 2
++    assert "합계도 보여 줘" in result["messages"][-1].content
++    assert [e["state"] for e in events] == ["accepted", "applied"]
++
++
++def test_with_nothing_queued_the_turn_ends_and_later_steers_are_refused() -> None:
++    key = thread = "mw3:act"
++    model = _ScriptedModel(script=[lambda _m: AIMessage(content="끝")])
++    token = steering.begin(key, thread, lambda _p: None)
++    try:
++        _agent(model, []).invoke({"messages": [HumanMessage(content="q")]},
++                                 {"configurable": {"thread_id": thread}})
++        late = steering.steer(key, "늦은 지시")
++    finally:
++        steering.end(key, token)
++
++    assert len(model.seen) == 1
++    assert late.reason is SteerReason.NO_ACTIVE_TURN
++
++
++def test_other_graph_threads_are_not_touched() -> None:
++    """MCP `ontology_query`, the brief draft: runs no one can steer."""
++
++    model = _ScriptedModel(script=[lambda _m: AIMessage(content="끝")])
++    result = _agent(model, []).invoke({"messages": [HumanMessage(content="q")]},
++                                      {"configurable": {"thread_id": "mcp:one-off"}})
++
++    assert result["messages"][-1].content == "끝"
++
++
++# -- the studio's stream and endpoint --------------------------------------------
++
++def _events(chunks: list[str]) -> list[tuple[str, dict]]:
++    out = []
++    for chunk in chunks:
++        head, _, body = chunk.partition("\n")
++        out.append((head.removeprefix("event: "), json.loads(body.removeprefix("data: "))))
++    return out
++
++
++@pytest.fixture
++def studio(monkeypatch):
++    from backend.src.modules.agent_session import service
++
++    monkeypatch.setattr(service, "_has_existing_checkpoint", lambda *_a: False)
++    monkeypatch.setattr(service, "_db_ensure_session", lambda *_a, **_k: None)
++    monkeypatch.setattr(service, "_db_touch_session", lambda *_a, **_k: None)
++    monkeypatch.setattr(service, "list_output_filenames", lambda: [])
++    return service
++
++
++def test_in_process_steers_reach_the_stream_and_the_answer_is_the_one_after(studio, monkeypatch) -> None:
++    """The endpoint's answer and the stream's events, end to end in the studio."""
++
++    answers: list = []
++
++    class _InProcess:
++        def stream(self, _input, config, stream_mode=None):
++            yield "updates", {"model": {"messages": [AIMessage(content="모든 표를 셌습니다")]}}
++            answers.append(studio.steer_running_agent("s1", "act", "보관 표만", client_id="c-1"))
++            thread_id = config["configurable"]["thread_id"]
++            taken = steering.take(thread_id)  # what SteeringMiddleware does before the model
++            steering.applied(thread_id, taken)
++            yield "updates", {"model": {"messages": [AIMessage(content=" 보관 표는 2개입니다")]}}
++
++        def get_state(self, _config):
++            class _S:
++                values = {"messages": []}
++
++            return _S()
++
++    agent = _InProcess()
++    monkeypatch.setattr(studio, "get_agent", lambda mode="build": agent)
++    monkeypatch.setitem(studio._agents, "act", agent)
++
++    async def collect():
++        return [chunk async for chunk in studio.generate_sse("표를 세어 줘", "s1", "act")]
++
++    events = _events(asyncio.run(collect()))
++
++    assert answers[0]["state"] == "queued" and answers[0]["steering"] == steering.IN_PROCESS
++    steers = [(d["state"], d["client_id"]) for name, d in events if name == "steer"]
++    assert steers == [("accepted", "c-1"), ("applied", "c-1")]
++    done = events[-1][1]
++    assert done["text"] == "보관 표는 2개입니다"
++    assert studio.steer_running_agent("s1", "act", "끝난 뒤")["state"] == "no_active_turn"
++
++
++def test_cli_steer_events_keep_their_fields_on_the_stream(studio, monkeypatch) -> None:
++    class _Cli:
++        def stream(self, *_a, **_k):
++            yield "cli", {"kind": "steer", "state": "rejected", "directive_id": "d1", "client_id": "c-1",
++                          "text": "x", "reason": "steer_failed", "detail": "the turn was closed"}
++            yield "cli", {"kind": "token", "text": "끝", "final": True}
++
++        def steer(self, *_a, **_k):  # a CLI adapter answers steers itself
++            raise AssertionError("not called")
++
++        def get_state(self, _config):
++            class _S:
++                values = {"messages": []}
++
++            return _S()
++
++    monkeypatch.setattr(studio, "get_agent", lambda mode="build": _Cli())
++
++    async def collect():
++        return [chunk async for chunk in studio.generate_sse("질문", "s2", "act")]
++
++    events = _events(asyncio.run(collect()))
++    steer = next(d for name, d in events if name == "steer")
++    assert steer == {"state": "rejected", "directive_id": "d1", "client_id": "c-1", "text": "x",
++                     "reason": "steer_failed", "detail": "the turn was closed"}
++
++
++def test_the_endpoint_passes_client_id_and_interrupt_through(monkeypatch) -> None:
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++
++    from backend.src.modules.agent_session import api
++
++    calls: list = []
++
++    def fake(session_id, mode, text, *, client_id=None, interrupt=False):
++        calls.append((session_id, mode, text, client_id, interrupt))
++        return {"delivered": True, "state": "delivered"}
++
++    monkeypatch.setattr(api, "steer_running_agent", fake)
++    app = FastAPI()
++    app.include_router(api.router)
++
++    response = TestClient(app).post(
++        "/api/agent/steer?session_id=s9&mode=act",
++        json={"text": "  보관 표만 ", "client_id": "c-7", "interrupt": True},
++    )
++
++    assert response.json() == {"delivered": True, "state": "delivered"}
++    assert calls == [("s9", "act", "보관 표만", "c-7", True)]
++
++
++def test_the_endpoint_answers_an_idle_conversation_with_a_state(monkeypatch) -> None:
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++
++    from backend.src.modules.agent_session import api, service
++
++    monkeypatch.setitem(service._agents, "act", object())  # in-process, nothing running
++    app = FastAPI()
++    app.include_router(api.router)
++
++    body = TestClient(app).post("/api/agent/steer?session_id=idle&mode=act", json={"text": "x"}).json()
++
++    assert (body["delivered"], body["state"]) == (False, "no_active_turn")
++
++
++def test_the_cli_path_still_imports_no_langchain_through_steering() -> None:
++    import subprocess
++    import sys
++
++    probe = (
++        "import sys;"
++        "import backend.src.modules.agent_session.steering;"
++        "fam={'langchain','langchain_core','langgraph','deepagents'};"
++        "print(sorted(m.split('.')[0] for m in sys.modules if m.split('.')[0] in fam))"
++    )
++    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
++    assert result.stdout.strip() == "[]"
++
++
++def test_a_thread_safe_inbox_takes_concurrent_steers_in_order() -> None:
++    key = "conc:act"
++    token = steering.begin(key, key, lambda _p: None)
++    try:
++        threads = [threading.Thread(target=steering.steer, args=(key, f"m{i}")) for i in range(20)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join()
++        taken = steering.take(key)
++    finally:
++        steering.end(key, token)
++
++    assert sorted(d.text for d in taken) == sorted(f"m{i}" for i in range(20))
+diff --git a/backend/tests/modules/ontology_runtime/test_answer_path_surface.py b/backend/tests/modules/ontology_runtime/test_answer_path_surface.py
+index ca944a0..44bdfd1 100644
+--- a/backend/tests/modules/ontology_runtime/test_answer_path_surface.py
++++ b/backend/tests/modules/ontology_runtime/test_answer_path_surface.py
+@@ -221,50 +221,53 @@ def test_a_refused_statement_says_how_to_fix_it(sql_env) -> None:
+ # 4. 답은 마지막 메시지 하나 — 도구 앞의 글은 작업 메모
+ # ---------------------------------------------------------------------------
+ 
+-class _Proc:
+-    def __init__(self, lines):
+-        self._lines = lines
+-        self.written: list[str] = []
++class _Turn:
++    """Stands in for the cliagents turn the runner reads (`cli._open_turn`)."""
+ 
+-    def lines(self):
+-        yield from self._lines
++    def __init__(self, events):
++        self._events = events
+ 
+-    def write(self, text):
+-        self.written.append(text)
++    def events(self):
++        yield from self._events
+ 
+-    def close_stdin(self):
+-        pass
+-
+-    def wait(self, timeout=None):
+-        return 0
++    def result(self, timeout=None):
++        from cliagents import ExecResult
+ 
+-    def stderr_text(self):
+-        return ""
++        return ExecResult(agent_id="fake", returncode=0)
+ 
+     def close(self):
+         pass
+ 
+ 
++def _open(events):
++    return lambda *_a, **_k: _Turn(events)
++
++
+ def _ctx(notes_apart=True) -> cli._TurnContext:
+     return cli._TurnContext(agent_id="claude-code", executable="/usr/bin/true", workspace="/tmp", prompt="p",
+                             system_prompt="s", mcp_url="http://127.0.0.1:8000/mcp/agent-bridge/answer/",
+                             session_id="", env={}, notes_apart=notes_apart)
+ 
+ 
+-LINES = [
+-    json.dumps({"type": "assistant", "message": {"content": [
+-        {"type": "text", "text": "Now let me run the aggregate."},
+-        {"type": "tool_use", "id": "t1", "name": "mcp__ontology-studio__ontology_query_datasource_sql",
+-         "input": {"sql": "SELECT 1"}}]}}),
+-    json.dumps({"type": "user", "message": {"content": [
+-        {"type": "tool_result", "tool_use_id": "t1", "content": "{}"}]}}),
+-    json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "출고 수량은 42개입니다."}]}}),
+-    json.dumps({"type": "result", "subtype": "success", "result": "출고 수량은 42개입니다."}),
++def _ev(kind, **fields):
++    from cliagents import ExecEvent, ExecEventKind
++
++    return ExecEvent(kind=ExecEventKind(kind), **fields)
++
++
++#: A Claude Code turn as cliagents reports it: text deltas, a tool call, the answer.
++EVENTS = [
++    _ev("assistant_text", text="Now let me run the aggregate."),
++    _ev("tool_start", tool="mcp__ontology-studio__ontology_query_datasource_sql", tool_use_id="t1",
++        tool_input={"sql": "SELECT 1"}),
++    _ev("tool_end", tool="mcp__ontology-studio__ontology_query_datasource_sql", tool_use_id="t1", text="{}"),
++    _ev("assistant_text", text="출고 수량은 42개입니다."),
++    _ev("result", text="출고 수량은 42개입니다."),
+ ]
+ 
+ 
+ def test_text_before_a_tool_call_is_a_note_and_the_last_message_is_the_answer(monkeypatch) -> None:
+-    monkeypatch.setattr(cli, "_run", lambda *_a, **_k: _Proc(LINES))
++    monkeypatch.setattr(cli, "_open_turn", _open(EVENTS))
+     events = [(e.kind, e.data.get("text")) for e in cli._claude_code_turn(_ctx()) if e.kind != "session"]
+     assert events[0] == ("note", "Now let me run the aggregate.")
+     assert ("token", "출고 수량은 42개입니다.") in events and events[-1] == ("final", "출고 수량은 42개입니다.")
+@@ -272,7 +275,7 @@ def test_text_before_a_tool_call_is_a_note_and_the_last_message_is_the_answer(mo
+ 
+ 
+ def test_the_build_mode_keeps_its_running_commentary(monkeypatch) -> None:
+-    monkeypatch.setattr(cli, "_run", lambda *_a, **_k: _Proc(LINES))
++    monkeypatch.setattr(cli, "_open_turn", _open(EVENTS))
+     kinds = [e.kind for e in cli._claude_code_turn(_ctx(notes_apart=False)) if e.kind != "session"]
+     assert kinds[0] == "token" and "note" not in kinds
+ 

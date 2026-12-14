@@ -1,0 +1,1163 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0016 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py b/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py
+new file mode 100644
+index 0000000..4a67cec
+--- /dev/null
++++ b/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py
+@@ -0,0 +1,220 @@
++"""두 배포 구성의 MCP — 구성 1 의 다리는 그대로, 구성 2 의 다리(`answer_n4m`)는 데이터 도구 둘만 다른 이름.
++
++reports/dual-variation/DESIGN.md §5. 공통 도구는 두 다리에서 **같은 함수 객체**다(이름·인자·설명이 같다).
++데이터에 닿는 두 도구만 구성마다 다르다 — 구성 1 `ontology_graph_cypher` · `ontology_query_datasource_sql`,
++구성 2 `neo4j_graph_cypher` · `mindsdb_query_sql`. 답하는 에이전트 세션은 능력 표를 보고 다리 하나를 고른다.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++
++import pytest
++
++from backend.src.modules.agent_bridge_mcp import router
++from backend.src.modules.agent_bridge_mcp.server import build_server, tools_for
++from backend.src.modules.agent_session import mcp_answer_tools as mat
++from backend.src.modules.kinetic import mcp_tools as kinetic_tools
++from backend.src.shared.kernel import capabilities, engine_text
++
++COMMON = [
++    "sandbox_read",
++    "ontology_graph_schema",
++    "ontology_check_answerable",
++    "ontology_run_behavior",
++    "ontology_list_schemas",
++    "ontology_get_schema",
++    "ontology_list_entities",
++    "ontology_resolve_entity",
++]
++
++
++def _names(tools) -> list[str]:
++    return [t.__name__ for t in tools]
++
++
++@pytest.fixture(autouse=True)
++def _offline(monkeypatch):
++    """8100 서버에 닿지 않는다 — 다리마다 그 구성의 도구 전체."""
++
++    monkeypatch.setattr(mat, "server_tool_names", lambda: None)
++    capabilities.reset()
++    yield
++    capabilities.reset()
++
++
++# ---------------------------------------------------------------------------
++# 도구 목록
++# ---------------------------------------------------------------------------
++
++def test_variation_1_answer_bridge_keeps_todays_tools_and_order() -> None:
++    assert _names(tools_for("answer")) == [
++        "sandbox_read", "ontology_graph_schema", "ontology_check_answerable", "ontology_run_behavior",
++        "ontology_list_schemas", "ontology_get_schema", "ontology_list_entities", "ontology_resolve_entity",
++        "ontology_graph_cypher", "ontology_get_datasource_schema", "ontology_query_datasource_sql",
++    ]
++
++
++def test_variation_2_answer_bridge_has_the_common_tools_and_its_own_data_tools() -> None:
++    assert _names(tools_for("answer_n4m")) == [
++        "sandbox_read", "ontology_graph_schema", "ontology_check_answerable", "ontology_run_behavior",
++        "ontology_list_schemas", "ontology_get_schema", "ontology_list_entities", "ontology_resolve_entity",
++        "neo4j_graph_cypher", "ontology_get_datasource_schema", "mindsdb_query_sql",
++    ]
++
++
++def test_the_common_tools_are_the_same_objects_on_both_bridges() -> None:
++    v1 = {t.__name__: t for t in tools_for("answer")}
++    v2 = {t.__name__: t for t in tools_for("answer_n4m")}
++    common = set(v1) & set(v2)
++    assert common == set(COMMON) | {"ontology_get_datasource_schema"}
++    for name in common:
++        assert v1[name] is v2[name], name
++
++
++def test_neither_bridge_carries_the_other_variations_data_tools() -> None:
++    assert not {"neo4j_graph_cypher", "mindsdb_query_sql"} & set(_names(tools_for("answer")))
++    assert not {"ontology_graph_cypher", "ontology_query_datasource_sql"} & set(_names(tools_for("answer_n4m")))
++
++
++def test_act_bridges_are_the_answer_tools_plus_kinetic() -> None:
++    kinetic = _names(kinetic_tools.ALL_TOOLS)
++    assert _names(tools_for("act")) == _names(tools_for("answer")) + kinetic
++    assert _names(tools_for("act_n4m")) == _names(tools_for("answer_n4m")) + kinetic
++
++
++def test_answer_nods_is_common_to_both_variations() -> None:
++    names = _names(tools_for("answer_nods"))
++    assert not set(names) & (set(mat.DATASOURCE_TOOL_NAMES) | set(mat.DATASOURCE_TOOL_NAMES_N4M))
++
++
++def test_the_router_mounts_both_variations() -> None:
++    assert {"answer", "act", "answer_n4m", "act_n4m"} <= set(router._MODES)
++    assert router.endpoint_path("answer_n4m") == "/mcp/agent-bridge/answer_n4m"
++
++
++@pytest.mark.parametrize("mode", ["answer", "answer_n4m", "act_n4m"])
++def test_every_tool_is_registered_on_the_server(mode: str) -> None:
++    server = build_server(mode)
++    registered = [tool.name for tool in asyncio.run(server.list_tools())]
++    assert registered == _names(tools_for(mode))
++
++
++def test_the_answer_bridge_does_not_follow_the_process_variant() -> None:
++    """`answer` 는 언제나 구성 1 이다 — 그 이름의 다리에 다른 도구가 실리면 평가 기록과 회귀 사례가 깨진다."""
++
++    capabilities.set_current(capabilities.nominal("neo4j-mindsdb"))
++    assert "ontology_graph_cypher" in _names(tools_for("answer"))
++    assert "neo4j_graph_cypher" in _names(tools_for("answer_n4m"))
++
++
++def test_a_server_of_the_other_variation_leaves_only_the_common_tools(monkeypatch) -> None:
++    """8100 은 자기 구성의 데이터 도구만 등록한다 — 다른 구성의 다리에는 공통 도구만 남는다(조용히 0행이 아니라 도구가 없다)."""
++
++    from backend.src.modules.ontology_mcp import server as search
++
++    monkeypatch.setattr(mat, "server_tool_names",
++                        lambda: list(search.tool_names(True, engine_text.ONTOLOGICAL)))
++    names = _names(tools_for("answer_n4m"))
++    assert "neo4j_graph_cypher" not in names and "mindsdb_query_sql" not in names
++    assert "ontology_graph_schema" in names and "ontology_resolve_entity" in names
++
++
++def test_in_process_answer_tools_follow_the_process_capabilities() -> None:
++    from backend.src.modules.agent_session.service import answer_mode_tools
++
++    assert "ontology_graph_cypher" in _names(answer_mode_tools())
++    capabilities.set_current(capabilities.nominal("neo4j-mindsdb"))
++    assert "neo4j_graph_cypher" in _names(answer_mode_tools())
++
++
++# ---------------------------------------------------------------------------
++# 도구 설명
++# ---------------------------------------------------------------------------
++
++def _descriptions(mode: str) -> dict[str, str]:
++    return {t.name: t.description for t in asyncio.run(build_server(mode).list_tools())}
++
++
++def test_variation_1_data_tool_descriptions_are_the_old_docstrings() -> None:
++    v1 = _descriptions("answer")
++    assert v1["ontology_graph_cypher"] == engine_text.docstring(engine_text.ONTOLOGICAL.cypher_doc)
++    assert v1["ontology_query_datasource_sql"] == engine_text.docstring(engine_text.ONTOLOGICAL.sql_doc)
++    assert "date(b) - date(a)" in v1["ontology_graph_cypher"]
++    assert v1["ontology_query_datasource_sql"].startswith("집계·순위·그룹핑을 위한 읽기 전용 SELECT(PostgreSQL 문법).")
++
++
++def test_variation_2_cypher_says_only_loaded_classes_answer_and_uses_duration() -> None:
++    doc = _descriptions("answer_n4m")["neo4j_graph_cypher"]
++    assert "`reads: cypher`" in doc and "`reads: sql`" in doc and "0행" in doc and "mindsdb_query_sql" in doc
++    assert "duration.inDays" in doc
++    assert "과거 시점 조회" in doc and "없다" in doc
++    assert "date(b) - date(a)" not in doc and "가상 노드" not in doc
++
++
++def test_variation_2_sql_is_in_each_datasources_dialect_and_never_points_to_cypher() -> None:
++    doc = _descriptions("answer_n4m")["mindsdb_query_sql"]
++    assert "그 데이터소스(원천 DB)의 방언" in doc and "MindsDB" in doc
++    assert "서로 다른 데이터소스의 표를 섞지 않는다" in doc
++    assert "PostgreSQL 문법" not in doc
++    assert "cypher" not in doc.lower()
++
++
++def test_variation_2_takes_no_point_in_time_arguments() -> None:
++    schema = {t.name: t.inputSchema for t in asyncio.run(build_server("answer_n4m").list_tools())}
++    assert set(schema["neo4j_graph_cypher"]["properties"]) == {"query", "params"}
++
++
++# ---------------------------------------------------------------------------
++# ontology-studio-search (8100) — 같은 규칙
++# ---------------------------------------------------------------------------
++
++def _search_tools(monkeypatch, variant: str) -> dict:
++    from backend.src.modules.ontology_mcp import server as search
++    from backend.src.shared.kernel import settings as settings_mod
++
++    monkeypatch.setenv("MCP_ALLOW_DATASOURCE_EXPANSION", "true")
++    settings_mod.get_settings.cache_clear()
++    capabilities.set_current(capabilities.nominal(variant))
++    try:
++        return {t.name: t for t in asyncio.run(search.build_server().list_tools())}
++    finally:
++        settings_mod.get_settings.cache_clear()
++
++
++def test_search_server_keeps_variation_1_names_and_point_in_time(monkeypatch) -> None:
++    from backend.src.modules.ontology_mcp import server as search
++
++    tools = _search_tools(monkeypatch, "ontological")
++    assert tuple(tools) == search.TOOL_NAMES + search.DATASOURCE_TOOL_NAMES
++    assert {"as_of", "known_at"} <= set(tools["ontology_graph_cypher"].inputSchema["properties"])
++    assert "`ontology_graph_cypher` hands you" in tools["ontology_get_datasource_schema"].description
++
++
++def test_search_server_registers_variation_2_names(monkeypatch) -> None:
++    from backend.src.modules.ontology_mcp import server as search
++
++    tools = _search_tools(monkeypatch, "neo4j-mindsdb")
++    assert tuple(tools) == search.TOOL_NAMES + search.DATASOURCE_TOOL_NAMES_N4M
++    assert set(tools["neo4j_graph_cypher"].inputSchema["properties"]) == {"query", "params"}
++    assert "Point in time" not in tools["neo4j_graph_cypher"].description
++    assert "`neo4j_graph_cypher` hands you" in tools["ontology_get_datasource_schema"].description
++    assert "dialect" in tools["mindsdb_query_sql"].description
++
++
++def test_both_sides_agree_on_variation_2_data_tool_names() -> None:
++    from backend.src.modules.ontology_mcp import server as search
++
++    assert mat.DATASOURCE_TOOL_NAMES_N4M == search.DATASOURCE_TOOL_NAMES_N4M
++    assert search.datasource_tool_names(engine_text.NEO4J_MINDSDB) == search.DATASOURCE_TOOL_NAMES_N4M
++    assert search.datasource_tool_names(engine_text.ONTOLOGICAL) == search.DATASOURCE_TOOL_NAMES
++
++
++def test_v2_bridge_tools_call_the_v2_server_tools(monkeypatch) -> None:
++    called: list = []
++    monkeypatch.setattr(mat, "_call", lambda tool, **kw: called.append((tool, kw)) or json.dumps({"ok": 1}))
++    mat.neo4j_graph_cypher("MATCH (n) RETURN n")
++    mat.mindsdb_query_sql("SELECT 1", 5)
++    assert called == [("neo4j_graph_cypher", {"query": "MATCH (n) RETURN n", "params": "{}"}),
++                      ("mindsdb_query_sql", {"sql": "SELECT 1", "limit": 5})]
+diff --git a/backend/tests/modules/agent_session/test_engine_text_guard.py b/backend/tests/modules/agent_session/test_engine_text_guard.py
+new file mode 100644
+index 0000000..2db376e
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_engine_text_guard.py
+@@ -0,0 +1,227 @@
++"""엔진마다 다른 글은 엔진 절에만 — 공통 본문에는 없다 (reports/dual-variation/DESIGN.md §5.3).
++
++스킬의 엔진 문장은 각 스킬의 `references/engine-<key>.md`, 코드 쪽 글은 `shared/kernel/engine_text.py` 에만
++둔다. 공통 본문(스킬 SKILL.md · 공통 참조 파일 · 공통 도구 설명 · 지도 범례의 공통 부분)에 엔진 문장이 다시 들어오면
++한 구성의 글이 다른 구성의 에이전트에게 실린다 — 그것을 여기서 막는다.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import re
++
++import pytest
++
++from backend.src.modules.agent_session import mcp_answer_tools as mat
++from backend.src.modules.agent_session import skill_registry as reg
++from backend.src.modules.ontology_mcp import runtime_adapters as ra
++from backend.src.modules.ontology_runtime import schema_compact
++from backend.src.shared.kernel import capabilities, engine_text
++
++#: 한 엔진에서만 맞는 말 — 설계 §5.3 의 다섯 + 두 구성의 데이터 도구 이름 + 엔진 이름.
++ENGINE_PHRASES = (
++    "가상 노드", "QUERY FABRIC", "date(b) - date(a)", "PostgreSQL 문법", "duration.",
++    "ontology_graph_cypher", "ontology_query_datasource_sql", "neo4j_graph_cypher", "mindsdb_query_sql",
++    "MindsDB", "Neo4j 5", "virtual node",
++)
++
++#: 엔진 자리가 있는 공통 본문(엔진 절을 나눈 스킬).
++COMMON_FILES = (
++    "ontologic-agentic-rag/SKILL.md",
++    "ontologic-agentic-rag/references/two-step-retrieval.md",
++    "ontology-answer/SKILL.md",
++    "ontology-act/SKILL.md",
++)
++SPLIT_SKILLS = ("ontologic-agentic-rag", "ontology-answer")
++ENGINES = (engine_text.ONTOLOGICAL, engine_text.NEO4J_MINDSDB)
++
++_NOTE = re.compile(r"<!-- engine-note:.*?-->", re.DOTALL)
++
++
++@pytest.fixture(autouse=True)
++def _fresh(monkeypatch):
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    capabilities.reset()
++    yield
++    capabilities.reset()
++
++
++def _raw(rel: str) -> str:
++    return (reg.SKILLS_ROOT / rel).read_text(encoding="utf-8")
++
++
++def _found(text: str) -> list[str]:
++    return [p for p in ENGINE_PHRASES if p in text]
++
++
++# ---------------------------------------------------------------------------
++# 공통 본문에는 엔진 문장이 없다
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("rel", COMMON_FILES)
++def test_common_skill_bodies_have_no_engine_phrases(rel) -> None:
++    # 본문 첫머리의 안내(engine-note)는 원본 파일을 그대로 읽는 사람을 위한 것이고 렌더할 때 빠진다 — 아래 시험.
++    assert _found(_NOTE.sub("", _raw(rel))) == [], rel
++
++
++@pytest.mark.parametrize("rel", COMMON_FILES)
++def test_the_raw_reader_note_names_both_variations_and_no_tool(rel) -> None:
++    notes = _NOTE.findall(_raw(rel))
++    assert len(notes) == 1, rel
++    note = notes[0]
++    assert "Ontological DB" in note and "Neo4j + MindsDB" in note      # 두 구성을 나란히 — 한쪽 글이 아니다
++    tools = ("ontology_graph_cypher", "ontology_query_datasource_sql", "neo4j_graph_cypher", "mindsdb_query_sql")
++    assert not [t for t in tools if t in note], (rel, note)
++
++
++def test_common_tool_descriptions_have_no_engine_phrases() -> None:
++    data = set(mat.DATASOURCE_TOOL_NAMES) | set(mat.DATASOURCE_TOOL_NAMES_N4M)
++    common = [t for t in mat.ALL_TOOLS if t.__name__ not in data or t.__name__ in
++              ("ontology_resolve_entity", "ontology_get_datasource_schema")]
++    assert {t.__name__ for t in common} >= {"ontology_graph_schema", "ontology_check_answerable",
++                                            "ontology_resolve_entity", "ontology_get_datasource_schema"}
++    for tool in common:
++        assert _found(tool.__doc__ or "") == [], tool.__name__
++
++
++def test_search_server_common_tool_descriptions_have_no_engine_phrases(monkeypatch) -> None:
++    from backend.src.modules.ontology_mcp import server as search
++    from backend.src.shared.kernel import settings as settings_mod
++
++    monkeypatch.setenv("MCP_ALLOW_DATASOURCE_EXPANSION", "true")
++    settings_mod.get_settings.cache_clear()
++    try:
++        for text in ENGINES:
++            capabilities.set_current(capabilities.nominal(
++                "neo4j-mindsdb" if text is engine_text.NEO4J_MINDSDB else "ontological"))
++            tools = asyncio.run(search.build_server().list_tools())
++            for tool in tools:
++                if tool.name in (text.cypher_tool, text.sql_tool):
++                    continue
++                described = tool.description.replace(f"`{text.cypher_tool}`", "`<cypher tool>`")
++                assert _found(described) == [], (text.key, tool.name)
++    finally:
++        settings_mod.get_settings.cache_clear()
++
++
++def test_map_legend_and_hints_common_parts_have_no_engine_phrases() -> None:
++    for text in (schema_compact.LEGEND_TEMPLATE, schema_compact.STATE_HINT, schema_compact.DETAIL_HINT):
++        assert _found(text) == [], text
++
++
++def test_engine_texts_live_where_they_belong() -> None:
++    """엔진 문장이 정말 엔진 절 쪽에 있다 — 공통 본문에서 사라진 게 아니라 옮겨졌다."""
++
++    assert "date(b) - date(a)" in engine_text.ONTOLOGICAL.cypher_doc
++    assert "PostgreSQL 문법" in engine_text.ONTOLOGICAL.sql_doc
++    assert "duration.inDays" in engine_text.NEO4J_MINDSDB.cypher_doc
++    sections = reg.engine_sections(_raw("ontologic-agentic-rag/references/engine-ontological.md"))
++    assert "가상 노드" in sections["multi-hop"] and "PostgreSQL 문법" in sections["sql-dialect"]
++
++
++# ---------------------------------------------------------------------------
++# 엔진 절은 빠짐없이 — 두 구성이 같은 자리를 채운다
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("skill", SPLIT_SKILLS)
++def test_both_engine_files_fill_the_same_slots(skill) -> None:
++    slots = set()
++    folder = reg.SKILLS_ROOT / skill
++    for path in folder.rglob("*.md"):
++        if not path.name.startswith("engine-"):
++            slots |= set(re.findall(r"\{\{engine:([a-z0-9-]+)\}\}", _NOTE.sub("", path.read_text(encoding="utf-8"))))
++    assert slots, skill
++    for text in ENGINES:
++        sections = reg.engine_sections((folder / "references" / f"engine-{text.key}.md").read_text(encoding="utf-8"))
++        assert set(sections) == slots, (skill, text.key)
++        assert all(v.strip() for v in sections.values())
++
++
++@pytest.mark.parametrize("name", ["ontologic-agentic-rag", "ontology-answer", "ontology-act"])
++@pytest.mark.parametrize("text", ENGINES, ids=lambda t: t.key)
++def test_every_slot_is_filled_and_engine_files_are_not_shipped(name, text) -> None:
++    pkg = reg.load_skill(name, engine=text)
++    for content in [pkg.body, *(c for r, c in pkg.files.items() if r.endswith(".md"))]:
++        assert "{{" not in content and "engine-note" not in content
++    assert not [r for r in pkg.files if re.match(r"references/engine-", r)]
++
++
++def test_variation_1_render_keeps_the_old_sentences_word_for_word() -> None:
++    body = reg.load_skill("ontologic-agentic-rag", engine=engine_text.ONTOLOGICAL).body
++    for sentence in (
++        "읽을 수 있고(데이터소스는 자동으로 정해집니다), PostgreSQL 문법입니다(`EXTRACT(YEAR FROM d)`,\n"
++        "   `date_trunc`, `d2 - d1`(날짜는 일수), `::numeric`). **DB 가 집계하게**",
++        "**한 번** 고쳐 다시 부릅니다. 그래도 안 되면 `next` 대로 같은 클래스를 `ontology_graph_cypher` 로 MATCH\n"
++        "   합니다 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다.\n5.",
++        "  가상 노드 위 클래스도 MATCH 하면 원천을 읽으므로, 조인 열을 손으로 맞추는 SQL 보다 틀릴 곳이 적습니다.\n",
++        "- 이 엔진의 Cypher: 날짜 차이는 `date(b) - date(a)`(일수, 정수)입니다 — `duration.between`·`duration.inDays`\n"
++        "  는 없습니다. 집계 안 산술",
++        "- `ontology_query_datasource_sql`, `ontology_graph_cypher`, `ontology_resolve_entity`,",
++    ):
++        assert sentence in body, sentence
++    assert body.startswith("한국어로 응답하세요.")
++
++
++def test_variation_2_render_has_no_variation_1_sentence() -> None:
++    for name in ("ontologic-agentic-rag", "ontology-answer"):
++        pkg = reg.load_skill(name, engine=engine_text.NEO4J_MINDSDB)
++        text = "\n".join([pkg.body, *pkg.references.values()])
++        for phrase in ("ontology_graph_cypher", "ontology_query_datasource_sql", "date(b) - date(a)",
++                       "PostgreSQL 문법", "가상 노드", "QUERY FABRIC"):
++            assert phrase not in text, (name, phrase)
++    body = reg.load_skill("ontologic-agentic-rag", engine=engine_text.NEO4J_MINDSDB).body
++    assert "`mindsdb_query_sql`" in body and "`neo4j_graph_cypher`" in body and "duration.inDays" in body
++    assert "reads: sql · sql erp.purchase_order" in body
++
++
++def test_english_mode_renders_too(monkeypatch) -> None:
++    monkeypatch.setenv("STUDIO_LANG", "en")
++    pkg = reg.load_skill("ontologic-agentic-rag", engine=engine_text.NEO4J_MINDSDB)
++    assert pkg.body.startswith(reg.ENGLISH_NOTE) and "{{" not in pkg.body
++
++
++def test_the_mcp_prompt_is_the_rendered_skill() -> None:
++    prompt = ra.agentic_rag_prompt()
++    assert "{{" not in prompt and "engine-note" not in prompt and "engine-ontological" not in prompt
++    capabilities.set_current(capabilities.nominal("neo4j-mindsdb"))
++    assert "mindsdb_query_sql" in ra.agentic_rag_prompt()
++
++
++# ---------------------------------------------------------------------------
++# 코드 쪽 엔진 글 — SQL 실패 안내
++# ---------------------------------------------------------------------------
++
++BINDINGS = [{"class_name": "Supplier", "table_name": "supplier", "datasource": "erp", "source_schema": "erp",
++             "columns": [{"column": "supplier_id", "type": "int"}]}]
++
++
++@pytest.mark.parametrize("lang", ["ko", "en"])
++@pytest.mark.parametrize("outcome", [{"status": "error", "error": "You have an error in your SQL syntax"},
++                                     {"status": "error", "error": "down", "unavailable": True}])
++def test_variation_2_sql_failure_never_points_to_cypher(monkeypatch, lang, outcome) -> None:
++    if lang == "en":
++        monkeypatch.setenv("STUDIO_LANG", "en")
++    capabilities.set_current(capabilities.nominal("neo4j-mindsdb"))
++    out = ra._sql_failed(outcome, "SELECT supplier_id FROM erp.supplier", BINDINGS)
++    assert out["next"]["tool"] in (None, "mindsdb_query_sql")
++    assert "cypher" not in json.dumps(out["next"], ensure_ascii=False).lower()
++    assert "MATCH" not in out["next"]["hint"]
++    assert out["classes"] == ["Supplier"] and out["status"] in ("sql_failed", "sql_unavailable")
++
++
++def test_variation_1_sql_failure_still_continues_with_cypher() -> None:
++    out = ra._sql_failed({"status": "error", "error": "boom"}, "SELECT supplier_id FROM erp.supplier", BINDINGS)
++    assert out["next"] == {
++        "tool": "ontology_graph_cypher", "classes": ["Supplier"],
++        "hint": "이 SQL 문장이 원천에서 실패했습니다. 같은 클래스(Supplier)를 ontology_graph_cypher 로 MATCH 해서 "
++                "이어 가세요 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다. 위 오류를 보고 SQL 을 고쳐도 됩니다.",
++    }
++
++
++def test_the_syntax_hint_names_the_dialect_of_the_variation() -> None:
++    error = 'syntax error at or near "FROM"'
++    assert "PostgreSQL 문법으로" in ra._sql_fix(error, set(), [])["fix"]
++    capabilities.set_current(capabilities.nominal("neo4j-mindsdb"))
++    fix = ra._sql_fix(error, set(), [])["fix"]
++    assert "그 데이터소스의 SQL 방언" in fix and "PostgreSQL" not in fix and "'FROM'" in fix
+diff --git a/backend/tests/modules/agent_session/test_variant_agent_session.py b/backend/tests/modules/agent_session/test_variant_agent_session.py
+new file mode 100644
+index 0000000..b9c68c4
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_variant_agent_session.py
+@@ -0,0 +1,140 @@
++"""답하는 에이전트 세션이 능력 표를 보고 MCP 다리 하나를 고른다 (reports/dual-variation/DESIGN.md §5.4).
++
++구성 1: `/mcp/agent-bridge/answer/` · 서버 이름 `ontology-studio` (예전 그대로).
++구성 2: `/mcp/agent-bridge/answer_n4m/` · 서버 이름 `ontology-studio-n4m`. `--strict-mcp-config` 라 그 하나만
++보인다. 데이터 도구가 없는 모드(build · brief_draft · answer_nods)는 두 구성에서 같다.
++CLI 는 돌리지 않는다 — 턴이 시작될 argv 만 읽는다(`test_cli_confinement` 와 같은 방식).
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from backend.src.modules.agent_session import cliagents_backend as mod
++from backend.src.shared.kernel import capabilities
++from backend.src.shared.kernel import settings as settings_mod
++
++from .test_cli_confinement import CONFINE_VARS, _done, _flag, _Proc
++
++
++def _adapter(monkeypatch, tmp_path, mode: str, agent_id: str = "claude-code"):
++    monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++    monkeypatch.setenv("EXTERNAL_AGENT_ID", agent_id)
++    monkeypatch.setenv("SANDBOX_BACKEND", "local")
++    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
++    for name in CONFINE_VARS:
++        monkeypatch.delenv(name, raising=False)
++    settings_mod.get_settings.cache_clear()
++
++    class _Layout:
++        skill_path = ".claude/skills/{name}/SKILL.md"
++
++    class _Provider:
++        id = agent_id
++        layout = _Layout()
++
++        def resolve_executable(self, **_kw):
++            return "/usr/bin/true"
++
++        def emit(self, bundle, _sink):
++            class _Result:
++                paths: list[str] = []
++
++            return _Result()
++
++        def launch_env(self, base=None):
++            return dict(base or {})
++
++    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: _Provider())
++    monkeypatch.setattr(mod, "supported_flags", lambda _exe: frozenset())
++    return mod.CliAgentAdapter(mode)
++
++
++@pytest.fixture(autouse=True)
++def _fresh():
++    capabilities.reset()
++    yield
++    capabilities.reset()
++    settings_mod.get_settings.cache_clear()
++
++
++def _v2() -> None:
++    capabilities.set_current(capabilities.nominal("neo4j-mindsdb"))
++
++
++def _argv(monkeypatch, adapter, mode: str) -> list[str]:
++    seen: dict = {}
++
++    def open_turn(provider, request, *, env=None, **_kwargs):
++        seen["argv"] = list(provider.live_argv(request))
++        return _Proc([_done()])
++
++    monkeypatch.setattr(mod, "_open_turn", open_turn)
++    list(adapter.stream({"messages": [{"content": "질문"}]}, {"configurable": {"thread_id": f"s1:{mode}"}}))
++    return seen["argv"]
++
++
++@pytest.mark.parametrize("mode", ["answer", "act"])
++def test_variation_1_answering_turns_are_unchanged(monkeypatch, tmp_path, mode) -> None:
++    adapter = _adapter(monkeypatch, tmp_path, mode)
++    assert adapter._mcp_url().endswith(f"/mcp/agent-bridge/{mode}/")
++    argv = _argv(monkeypatch, adapter, mode)
++    servers = json.loads(_flag(argv, "--mcp-config"))["mcpServers"]
++    assert list(servers) == ["ontology-studio"] == [mod.MCP_SERVER_NAME]
++    assert servers["ontology-studio"]["url"].endswith(f"/mcp/agent-bridge/{mode}/")
++    assert "--strict-mcp-config" in argv
++    assert _flag(argv, "--allowedTools") == "mcp__ontology-studio"
++
++
++@pytest.mark.parametrize("mode", ["answer", "act"])
++def test_variation_2_answering_turns_get_the_n4m_bridge_only(monkeypatch, tmp_path, mode) -> None:
++    _v2()
++    adapter = _adapter(monkeypatch, tmp_path, mode)
++    assert adapter._mcp_url().endswith(f"/mcp/agent-bridge/{mode}_n4m/")
++    argv = _argv(monkeypatch, adapter, mode)
++    servers = json.loads(_flag(argv, "--mcp-config"))["mcpServers"]
++    assert list(servers) == ["ontology-studio-n4m"]
++    assert servers["ontology-studio-n4m"]["url"].endswith(f"/mcp/agent-bridge/{mode}_n4m/")
++    assert "--strict-mcp-config" in argv
++    assert _flag(argv, "--allowedTools") == "mcp__ontology-studio-n4m"
++
++
++@pytest.mark.parametrize("mode", ["build", "answer_nods", "brief_draft"])
++def test_modes_without_data_tools_are_the_same_in_both_variations(monkeypatch, tmp_path, mode) -> None:
++    _v2()
++    adapter = _adapter(monkeypatch, tmp_path, mode)
++    assert adapter._mcp_url().endswith(f"/mcp/agent-bridge/{mode}/")
++    assert adapter._bridge() == (mode, "ontology-studio")
++
++
++def test_variation_2_codex_turn_names_its_server_key(monkeypatch, tmp_path) -> None:
++    _v2()
++    adapter = _adapter(monkeypatch, tmp_path, "answer", agent_id="codex")
++    argv = _argv(monkeypatch, adapter, "answer")
++    configs = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
++    assert any(c.startswith("mcp_servers.ontology_studio_n4m.url=") and "/answer_n4m/" in c for c in configs)
++    assert not any(c.startswith("mcp_servers.ontology_studio.") for c in configs)
++
++
++@pytest.mark.parametrize("raw, bare", [
++    ("mcp__ontology-studio-n4m__neo4j_graph_cypher", "neo4j_graph_cypher"),
++    ("mcp__ontology-studio__ontology_graph_cypher", "ontology_graph_cypher"),
++    ("ontology_studio_n4m/mindsdb_query_sql", "mindsdb_query_sql"),
++    ("ontology_studio/ontology_query_datasource_sql", "ontology_query_datasource_sql"),
++    ("other_server/x", "other_server/x"),
++])
++def test_tool_names_are_reported_bare_for_both_servers(raw, bare) -> None:
++    assert mod._tool_display_name(raw) == bare
++
++
++def test_the_system_prompt_carries_the_variations_engine_section(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path, "answer")
++    v1 = adapter._system_prompt(str(tmp_path))
++    assert "`ontology_query_datasource_sql`" in v1 and "PostgreSQL 문법입니다" in v1
++    _v2()
++    v2 = adapter._system_prompt(str(tmp_path))
++    assert "`mindsdb_query_sql`" in v2 and "`neo4j_graph_cypher`" in v2
++    assert "ontology_graph_cypher" not in v2 and "ontology_query_datasource_sql" not in v2
++    assert "PostgreSQL 문법" not in v2 and "date(b) - date(a)" not in v2
+diff --git a/backend/tests/modules/ontology_runtime/test_answer_path_surface.py b/backend/tests/modules/ontology_runtime/test_answer_path_surface.py
+index 44bdfd1..f7ac650 100644
+--- a/backend/tests/modules/ontology_runtime/test_answer_path_surface.py
++++ b/backend/tests/modules/ontology_runtime/test_answer_path_surface.py
+@@ -42,7 +42,8 @@ def test_a_class_line_names_the_sql_table_columns_state_dates_and_base_condition
+                column_map=[{"property": "cost", "column": "total_cost"}, {"property": "work_order_id", "column": "work_order_id"}],
+                base_conditions=[{"column": "deleted", "op": "=", "value": False, "value_type": "boolean"}])
+     line = schema_compact.compact_schema([cls], [])["classes"][0]
+-    assert line.startswith("WorkOrder | virtual · sql plant.work_orders | key work_order_id")
++    # SQL 로 묶은 클래스(가상 노드 없음) — 예전 표기 `virtual`, 지금은 읽는 길 `reads: sql`
++    assert line.startswith("WorkOrder | reads: sql · sql plant.work_orders | key work_order_id")
+     assert "props: work_order_id:int, cost=total_cost:num" in line
+     assert "state: is_closed, status(OPEN/DONE/HOLD)" in line
+     assert "dates: opened_on, closed_on (작업을 끝낸 날(검수 완료일))" in line   # 이름 이상을 말하는 설명만
+diff --git a/backend/tests/modules/ontology_runtime/test_reads_notation.py b/backend/tests/modules/ontology_runtime/test_reads_notation.py
+new file mode 100644
+index 0000000..59c2fe8
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_reads_notation.py
+@@ -0,0 +1,120 @@
++"""요약형 지도의 「읽는 길」 — `reads: cypher+sql | sql | cypher` (reports/dual-variation/DESIGN.md §4.5).
++
++예전 줄의 `virtual` 은 두 가지를 함께 가리켰다 — 데이터 패브릭 가상 노드 위 클래스(MATCH 하면 원천을 읽는다)와
++원천 표에 SQL 로만 묶인 클래스(그래프에 노드 0개). 저장 형식은 그대로 두고 줄에 쓰는 말만 읽는 길로 바꾼다.
++그 표기가 늘린 글자는 크기 상한에 세지 않아, 줄이는 결정은 예전과 같다(구성 1 의 지도가 평가 중이다).
++"""
++
++from __future__ import annotations
++
++import json
++import re
++
++import pytest
++
++from backend.src.modules.ontology_runtime import schema_compact
++from backend.src.shared.kernel import capabilities, engine_text
++
++V1 = capabilities.nominal("ontological")
++V2 = capabilities.nominal("neo4j-mindsdb")
++
++
++def _cls(name: str, kind: str, *, table: str = "", virtual_node: str = "") -> dict:
++    cls = {"class_name": name, "binding_kind": kind, "description": name.lower(),
++           "property_defs": [{"name": "id", "type": "integer", "key": True}, {"name": "label", "type": "string"}],
++           "key_columns": ["id"]}
++    if table:
++        cls["source"] = {"datasource": "erp", "schema": "erp", "table": table}
++        if virtual_node:
++            cls["source"]["virtual_node"] = virtual_node
++    return cls
++
++
++CLASSES = [
++    _cls("Supplier", "virtual", table="supplier", virtual_node="Supplier"),   # 가상 노드 위
++    _cls("Invoice", "virtual", table="invoice"),                              # SQL 로만
++    _cls("Region", "materialized"),                                           # 적재
++    _cls("Product", "materialized", table="product"),                         # 적재 + 원천 표
++]
++
++
++@pytest.fixture(autouse=True)
++def _fresh():
++    capabilities.reset()
++    yield
++    capabilities.reset()
++
++
++@pytest.mark.parametrize("cls, reads", [
++    (CLASSES[0], "cypher+sql"), (CLASSES[1], "sql"), (CLASSES[2], "cypher"), (CLASSES[3], "cypher"),
++])
++def test_reads_of_each_binding(cls, reads) -> None:
++    assert schema_compact.reads_of(cls) == reads
++
++
++def test_a_recorded_virtual_node_without_virtual_nodes_in_the_store_reads_by_sql() -> None:
++    assert schema_compact.reads_of(CLASSES[0], virtual_nodes=False) == "sql"
++
++
++def test_variation_1_lines() -> None:
++    lines = schema_compact.compact_schema(CLASSES, [], caps=V1)["classes"]
++    assert [line.split(" | ")[1] for line in lines] == [
++        "reads: cypher+sql · sql erp.supplier", "reads: sql · sql erp.invoice", "reads: cypher",
++        "reads: cypher · sql erp.product",
++    ]
++    assert not any(re.search(r"\| (virtual|materialized)\b", line) for line in lines)
++
++
++def test_variation_2_has_no_cypher_plus_sql() -> None:
++    out = schema_compact.compact_schema(CLASSES, [], caps=V2)
++    assert [line.split(" | ")[1] for line in out["classes"]][:2] == [
++        "reads: sql · sql erp.supplier", "reads: sql · sql erp.invoice"]
++    assert "mindsdb_query_sql" in out["legend"] and "0행" in out["legend"]
++    assert "가상 노드" not in out["legend"]
++
++
++def test_the_legend_explains_every_reads_value_of_its_variation() -> None:
++    v1 = schema_compact.compact_schema(CLASSES, [], caps=V1)["legend"]
++    assert all(f"{value} 은" in v1 or f"{value} 는" in v1 for value in ("cypher+sql", "sql", "cypher"))
++    assert v1 == schema_compact.LEGEND == schema_compact.legend(engine_text.ONTOLOGICAL)
++
++
++def test_without_caps_the_process_capabilities_decide() -> None:
++    assert "reads: cypher+sql" in schema_compact.compact_schema(CLASSES, [])["classes"][0]
++    capabilities.set_current(V2)
++    assert "reads: sql" in schema_compact.compact_schema(CLASSES, [])["classes"][0]
++
++
++def test_the_stored_format_is_unchanged() -> None:
++    out = schema_compact.compact_schema(CLASSES, [], caps=V1)
++    assert out["counts"]["virtual_classes"] == 2
++    assert [schema_compact.class_detail(c, [])["binding_kind"] for c in CLASSES] == [
++        "virtual", "virtual", "materialized", "materialized"]
++
++
++def _legacy(payload: dict) -> dict:
++    """같은 지도를 예전 표기로(줄은 virtual/materialized, 범례는 예전 길이 326자)."""
++
++    old = {"cypher+sql": "virtual", "sql": "virtual", "cypher": "materialized"}
++    p = json.loads(json.dumps(payload, ensure_ascii=False))
++    p["classes"] = [re.sub(r"^([^|]*\| )reads: (cypher\+sql|sql|cypher)(?= |$)", lambda m: m.group(1) + old[m.group(2)], ln)
++                    for ln in p["classes"]]
++    p["legend"] = "x" * 326
++    return p
++
++
++@pytest.mark.parametrize("caps", [V1, V2], ids=["v1", "v2"])
++def test_the_size_budget_counts_the_map_as_in_the_old_notation(caps) -> None:
++    out = schema_compact.compact_schema(CLASSES * 5, [], caps=caps)
++    legacy = len(json.dumps(_legacy(out), ensure_ascii=False))
++    assert schema_compact._size(out) == legacy
++    assert len(json.dumps(out, ensure_ascii=False)) > legacy
++
++
++def test_the_allowance_is_bounded() -> None:
++    """빼 주는 글자는 상한의 10% 를 넘지 않는다 — 실제 글자 수는 상한의 1.1배 안이다."""
++
++    lines = [f"C{i:04d} | reads: cypher+sql · sql erp.t{i} | key id" for i in range(1_000)]
++    payload = {"legend": schema_compact.LEGEND, "classes": lines}
++    assert schema_compact._notation_allowance(payload, 3_000) == 300
++    assert schema_compact._notation_allowance(payload, 200_000) == 10 * 1_000 + len(schema_compact.LEGEND) - 326
+diff --git a/backend/tests/modules/ontology_runtime/test_schema_compact.py b/backend/tests/modules/ontology_runtime/test_schema_compact.py
+index ead5782..19fe192 100644
+--- a/backend/tests/modules/ontology_runtime/test_schema_compact.py
++++ b/backend/tests/modules/ontology_runtime/test_schema_compact.py
+@@ -112,6 +112,13 @@ def _chars(value) -> int:
+     return len(json.dumps(value, ensure_ascii=False, default=str))
+ 
+ 
++def _fits(value, limit: int) -> bool:
++    """크기 상한 — 「읽는 길」 표기(`reads: …`)가 예전 표기보다 늘린 글자는 세지 않는다(줄이는 결정이 예전과
++    같도록, `schema_compact._notation_allowance`). 실제 글자 수도 상한의 1.1배 안이다."""
++
++    return schema_compact._size(value, limit) <= limit and _chars(value) <= limit * 1.1
++
++
+ # ---------------------------------------------------------------------------
+ # 1. 크기 — 클래스 40개·관계 80개에서 2만 자 이하
+ # ---------------------------------------------------------------------------
+@@ -124,7 +131,7 @@ def test_compact_map_of_40_classes_and_80_relationships_fits_in_20000_chars(regi
+     assert compact["counts"] == {"classes": 40, "virtual_classes": 40, "relationships": 80}
+     print(f"\nfull={_chars(full)} compact={_chars(compact)} truncated={compact.get('truncated', '')!r}")
+     assert _chars(full) > 20_000                      # 예전 지도는 한도를 넘는다
+-    assert _chars(compact) <= schema_compact.DEFAULT_MAX_CHARS
++    assert _fits(compact, schema_compact.DEFAULT_MAX_CHARS)
+     # 클래스마다 한 줄, 관계마다 한 줄
+     assert [line.split(" | ")[0] for line in compact["classes"]] == sorted(NOUNS)
+     assert len(compact["relationships"]) == 80
+@@ -134,7 +141,8 @@ def test_compact_map_of_40_classes_and_80_relationships_fits_in_20000_chars(regi
+ def test_compact_lines_carry_sql_name_state_and_dates_and_keep_key_and_joins(registry) -> None:
+     compact = runtime_adapters.graph_schema_compact_resource()
+     line = next(line for line in compact["classes"] if line.startswith("Campus |"))
+-    assert "virtual · sql src.campuss" in line and "key campus_id" in line
++    # 가상 노드 위 클래스(바인딩에 virtual_node) — 예전 표기 `virtual`, 지금은 읽는 길 `reads: cypher+sql`
++    assert "| reads: cypher+sql · sql src.campuss" in line and "key campus_id" in line
+     assert "syn: campus" in line
+     props = line.split("props: ", 1)[1].split(" | ", 1)[0]
+     # 키·조인 열은 줄여도 남는다
+@@ -151,7 +159,7 @@ def test_compact_lines_carry_sql_name_state_and_dates_and_keep_key_and_joins(reg
+ 
+ def test_property_lists_are_cut_with_an_explicit_note_when_over_the_limit(registry) -> None:
+     out = runtime_adapters.graph_schema_compact_resource(max_chars=9_000)
+-    assert _chars(out) <= 9_000
++    assert _fits(out, 9_000)
+     assert "classes=[" in out["truncated"]
+     assert any(re.search(r"\(\+\d+ more — ask with classes=\[\w+\]\)", line) for line in out["classes"])
+     assert len(out["classes"]) == 40              # 클래스는 빠지지 않는다
+@@ -160,7 +168,7 @@ def test_property_lists_are_cut_with_an_explicit_note_when_over_the_limit(regist
+ def test_a_very_large_schema_still_fits_and_names_what_it_left_out(registry) -> None:
+     registry(160, 2)
+     out = runtime_adapters.graph_schema_compact_resource()
+-    assert _chars(out) <= schema_compact.DEFAULT_MAX_CHARS
++    assert _fits(out, schema_compact.DEFAULT_MAX_CHARS)
+     assert out["counts"]["classes"] == 160
+     if len(out["classes"]) < 160:                 # 줄로 못 쓴 클래스는 이름이라도 남긴다
+         assert "줄로 못 쓴 클래스" in out["truncated"]
+diff --git a/backend/tests/shared/test_capabilities.py b/backend/tests/shared/test_capabilities.py
+new file mode 100644
+index 0000000..5a4741b
+--- /dev/null
++++ b/backend/tests/shared/test_capabilities.py
+@@ -0,0 +1,356 @@
++"""배포 구성 설정(`DEPLOY_VARIANT`)과 기동 때 능력 확인 — reports/dual-variation/DESIGN.md §4.4 (1단계).
++
++그래프 저장소는 가짜다. Bolt 서버 에이전트 문자열(`get_server_info().agent`)과, 문장마다 받아들이는지·무엇을
++돌려주는지만 흉내 낸다 — Ontological 은 패브릭 문장을 받고, Neo4j 는 그 문장을 문법 오류로 거절한다.
++실제 Neo4j · MindsDB 는 쓰지 않는다(CI 스택은 2단계).
++"""
++
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++
++import pytest
++
++from backend.src.shared.kernel import capabilities as caps_mod
++from backend.src.shared.kernel import engine_text, graph_engine
++from backend.src.shared.kernel import settings as settings_mod
++
++ONTOLOGICAL_AGENT = "Neo4j/4.4.0 (ontological-bolt)"
++NEO4J_AGENT = "Neo4j/5.26.0"
++
++FABRIC = ("SHOW DATASOURCES", "SHOW VIRTUAL", "SHOW COLUMNS", "CREATE DATASOURCE", "QUERY FABRIC")
++
++
++class FakeGraph:
++    """`agent` 로 엔진을 알리고, `fabric` 이 참이면 패브릭 문장을 받는다. 보낸 문장을 남긴다."""
++
++    def __init__(self, agent: str = ONTOLOGICAL_AGENT, *, fabric: bool = True, fail: int = 0,
++                 components: tuple = ("5.26.0", "community")) -> None:
++        self.agent = agent
++        self.fabric = fabric
++        self.fail = fail                 # 처음 몇 번은 닿지 않는다(그래프가 아직 안 뜸)
++        self.components = components
++        self.ran: list[str] = []
++        self.sessions: list[dict] = []
++
++    def get_server_info(self):
++        if self.fail > 0:
++            self.fail -= 1
++            raise RuntimeError("Couldn't connect to 127.0.0.1:7687")
++        return SimpleNamespace(agent=self.agent)
++
++    def session(self, **kwargs):
++        graph = self
++        graph.sessions.append(kwargs)
++
++        class _Session:
++            def run(self, statement, params=None, **_kw):
++                graph.ran.append(statement)
++                if statement.startswith(FABRIC) and not graph.fabric:
++                    raise RuntimeError(f"Neo.ClientError.Statement.SyntaxError: Invalid input '{statement.split()[1]}'")
++                if statement.startswith("SHOW DATASOURCES"):
++                    return [{"name": "erp", "engine": "postgres"}]
++                if statement.startswith("SHOW VIRTUAL NODES"):
++                    return [{"node": "Supplier", "source": "erp.supplier", "key": "supplier_id"}]
++                if statement.startswith("CALL dbms.components"):
++                    if graph.agent.startswith("Neo4j/5") or graph.agent.startswith("Neo4j/2"):
++                        return [{"name": "Neo4j Kernel", "versions": [graph.components[0]],
++                                 "edition": graph.components[1]}]
++                    raise RuntimeError("There is no procedure with the name `dbms.components`")
++                return []
++
++            def __enter__(self):
++                return self
++
++            def __exit__(self, *_):
++                return False
++
++        return _Session()
++
++
++@pytest.fixture(autouse=True)
++def _fresh(monkeypatch):
++    graph_engine.reset()
++    caps_mod.reset()
++    monkeypatch.delenv("DEPLOY_VARIANT", raising=False)
++    monkeypatch.delenv("NEO4J_DATABASE", raising=False)
++    settings_mod.get_settings.cache_clear()
++    yield
++    graph_engine.reset()
++    caps_mod.reset()
++    settings_mod.get_settings.cache_clear()
++
++
++def _variant(monkeypatch, value: str | None) -> None:
++    if value is None:
++        monkeypatch.delenv("DEPLOY_VARIANT", raising=False)
++    else:
++        monkeypatch.setenv("DEPLOY_VARIANT", value)
++    settings_mod.get_settings.cache_clear()
++
++
++# ---------------------------------------------------------------------------
++# 설정
++# ---------------------------------------------------------------------------
++
++def test_the_default_variant_is_the_ontological_db(monkeypatch) -> None:
++    _variant(monkeypatch, None)
++    assert settings_mod.get_settings().deploy_variant == "ontological"
++    assert caps_mod.configured_variant() == "ontological"
++
++
++@pytest.mark.parametrize("raw, value", [("neo4j-mindsdb", "neo4j-mindsdb"), (" AUTO ", "auto"),
++                                         ("Ontological", "ontological"), ("", "ontological")])
++def test_the_setting_is_read_case_insensitively(raw, value) -> None:
++    assert caps_mod.configured_variant(raw) == value
++
++
++def test_an_unknown_variant_is_refused_with_the_choices() -> None:
++    with pytest.raises(caps_mod.VariantMismatch, match="ontological · neo4j-mindsdb · auto"):
++        caps_mod.configured_variant("neo4j")
++
++
++# ---------------------------------------------------------------------------
++# 확인 — 읽기만 한다
++# ---------------------------------------------------------------------------
++
++def test_probe_of_the_ontological_db() -> None:
++    graph = FakeGraph(ONTOLOGICAL_AGENT)
++    out = caps_mod.probe_graph(graph, "ontology", {"database": "ontology"})
++
++    assert out["engine"] == "ontological" and out["agent"] == ONTOLOGICAL_AGENT
++    assert out["fabric_statements"] is True and out["virtual_nodes"] is True
++    assert out["time_travel"] is True
++    assert out["cypher_dialect"] == "ontological" and out["date_arithmetic"] == "minus"
++    assert graph.ran == ["SHOW DATASOURCES", "SHOW VIRTUAL NODES IN ontology"]
++    assert all(s == {"database": "ontology"} for s in graph.sessions)
++
++
++def test_probe_of_neo4j() -> None:
++    graph = FakeGraph(NEO4J_AGENT, fabric=False)
++    out = caps_mod.probe_graph(graph)
++
++    assert out["engine"] == "neo4j"
++    assert out["fabric_statements"] is False and out["virtual_nodes"] is False
++    assert out["time_travel"] is False
++    assert out["cypher_dialect"] == "neo4j" and out["date_arithmetic"] == "duration"
++    assert out["version"] == "5.26.0" and out["edition"] == "community"
++
++
++def test_the_probe_sends_nothing_that_writes() -> None:
++    for graph in (FakeGraph(ONTOLOGICAL_AGENT), FakeGraph(NEO4J_AGENT, fabric=False)):
++        caps_mod.probe_graph(graph, "g")
++        assert graph.ran, graph.agent
++        for statement in graph.ran:
++            head = statement.split()[0].upper()
++            assert head in ("SHOW", "CALL"), statement
++            assert not any(w in statement.upper() for w in ("CREATE", "DROP", "MERGE", "SET ", "DELETE"))
++
++
++def test_an_unreachable_graph_is_unknown_not_neo4j() -> None:
++    out = caps_mod.probe_graph(FakeGraph(fail=5))
++    assert out["engine"] == "unknown" and out["time_travel"] is None
++    assert out["fabric_statements"] is None and out["virtual_nodes"] is None
++    assert "connect" in out["probe_error"]
++
++
++# ---------------------------------------------------------------------------
++# 대조 — 설정과 다르면 멈춘다
++# ---------------------------------------------------------------------------
++
++def _graph(agent: str, *, fabric: bool = True) -> dict:
++    return caps_mod.probe_graph(FakeGraph(agent, fabric=fabric))
++
++
++def test_matching_settings_pass() -> None:
++    assert caps_mod.mismatch("ontological", _graph(ONTOLOGICAL_AGENT)) is None
++    assert caps_mod.mismatch("neo4j-mindsdb", _graph(NEO4J_AGENT, fabric=False)) is None
++    assert caps_mod.mismatch("auto", _graph(ONTOLOGICAL_AGENT)) is None
++    assert caps_mod.mismatch("auto", _graph(NEO4J_AGENT, fabric=False)) is None
++
++
++def test_ontological_setting_on_neo4j_is_refused_with_one_clear_line() -> None:
++    message = caps_mod.mismatch("ontological", _graph(NEO4J_AGENT, fabric=False))
++    assert message and "\n" not in message
++    assert "DEPLOY_VARIANT=ontological" in message and NEO4J_AGENT in message
++    assert "DEPLOY_VARIANT=neo4j-mindsdb" in message          # 어떻게 고치는지
++
++
++def test_neo4j_setting_on_the_ontological_db_is_refused() -> None:
++    message = caps_mod.mismatch("neo4j-mindsdb", _graph(ONTOLOGICAL_AGENT))
++    assert message and "Ontological DB" in message and "DEPLOY_VARIANT=ontological" in message
++
++
++def test_an_ontological_engine_without_the_fabric_is_refused() -> None:
++    message = caps_mod.mismatch("ontological", _graph(ONTOLOGICAL_AGENT, fabric=False))
++    assert message and "SHOW DATASOURCES" in message and "SHOW VIRTUAL NODES" in message
++    assert caps_mod.mismatch("auto", _graph(ONTOLOGICAL_AGENT, fabric=False))   # auto 도 정할 수 없다
++
++
++def test_another_engine_is_refused_even_on_auto() -> None:
++    assert "Neo4j 가 아닌" in caps_mod.mismatch("neo4j-mindsdb", _graph("Memgraph/2.19"))
++    assert caps_mod.mismatch("auto", _graph("Memgraph/2.19"))
++
++
++def test_a_graph_that_cannot_be_probed_is_refused_not_guessed() -> None:
++    graph = caps_mod.probe_graph(FakeGraph(fail=9))
++    for configured in ("ontological", "neo4j-mindsdb", "auto"):
++        message = caps_mod.mismatch(configured, graph)
++        assert message and "확인하지 못했습니다" in message and f"DEPLOY_VARIANT={configured}" in message
++
++
++# ---------------------------------------------------------------------------
++# 능력 표
++# ---------------------------------------------------------------------------
++
++def test_the_capability_table_of_the_ontological_db() -> None:
++    caps = caps_mod.build("ontological", _graph(ONTOLOGICAL_AGENT))
++    assert caps["variant"] == "ontological" and caps["configured"] == "ontological" and caps["probed"] is True
++    assert caps["graph"]["virtual_nodes"] is True and caps["graph"]["fabric_statements"] is True
++    assert caps["graph"]["time_travel"] is True and caps["graph"]["cypher_dialect"] == "ontological"
++    assert caps["source"]["kind"] == "fabric" and caps["source"]["dialect"] == "postgres"
++    assert caps["source"]["per_datasource_dialect"] is False
++    assert caps["binding"] == {"kinds": ["virtual_node", "sql", "materialized"], "default": "virtual_node"}
++    assert caps["agent_tools"] == {"bridge": "answer", "mcp_server": "ontology-studio",
++                                   "cypher": "ontology_graph_cypher", "sql": "ontology_query_datasource_sql"}
++    assert caps["warnings"] == []
++
++
++def test_the_capability_table_of_neo4j_mindsdb() -> None:
++    caps = caps_mod.build("auto", _graph(NEO4J_AGENT, fabric=False))
++    assert caps["variant"] == "neo4j-mindsdb" and caps["configured"] == "auto"
++    assert caps["graph"]["virtual_nodes"] is False and caps["graph"]["time_travel"] is False
++    assert caps["graph"]["cypher_dialect"] == "neo4j" and caps["graph"]["date_arithmetic"] == "duration"
++    assert caps["source"]["kind"] == "mindsdb" and caps["source"]["dialect"] == "per_datasource"
++    assert caps["source"]["per_datasource_dialect"] is True
++    assert caps["binding"]["default"] == "sql" and "virtual_node" not in caps["binding"]["kinds"]
++    assert caps["agent_tools"] == {"bridge": "answer_n4m", "mcp_server": "ontology-studio-n4m",
++                                   "cypher": "neo4j_graph_cypher", "sql": "mindsdb_query_sql"}
++
++
++def test_a_neo4j_other_than_the_tested_lts_is_flagged_not_refused() -> None:
++    graph = caps_mod.probe_graph(FakeGraph("Neo4j/5.15.0", fabric=False, components=("5.15.0", "community")))
++    assert caps_mod.mismatch("neo4j-mindsdb", graph) is None
++    assert any("5.26" in w for w in caps_mod.build("neo4j-mindsdb", graph)["warnings"])
++
++
++def test_text_follows_the_cypher_dialect_capability() -> None:
++    assert engine_text.for_caps(caps_mod.build("ontological", _graph(ONTOLOGICAL_AGENT))) is engine_text.ONTOLOGICAL
++    assert engine_text.for_caps(caps_mod.build("auto", _graph(NEO4J_AGENT, fabric=False))) is engine_text.NEO4J_MINDSDB
++    assert engine_text.for_caps(None) is engine_text.ONTOLOGICAL
++
++
++def test_without_a_probe_the_setting_decides_and_says_so(monkeypatch) -> None:
++    assert caps_mod.current() is None
++    assert caps_mod.effective()["probed"] is False and caps_mod.effective()["variant"] == "ontological"
++    _variant(monkeypatch, "neo4j-mindsdb")
++    assert caps_mod.effective()["variant"] == "neo4j-mindsdb"
++    assert engine_text.current() is engine_text.NEO4J_MINDSDB
++    _variant(monkeypatch, "nonsense")                 # 틀린 값은 기동 때 거절한다 — 여기서는 기본값
++    assert engine_text.current() is engine_text.ONTOLOGICAL
++
++
++# ---------------------------------------------------------------------------
++# 기동
++# ---------------------------------------------------------------------------
++
++def test_startup_fixes_the_table_for_the_process(monkeypatch) -> None:
++    _variant(monkeypatch, "ontological")
++    graph = FakeGraph(ONTOLOGICAL_AGENT)
++    caps = caps_mod.startup(graph, wait_seconds=0)
++    assert caps["variant"] == "ontological" and caps_mod.current() == caps
++    ran = len(graph.ran)
++    caps_mod.current(), caps_mod.effective(), engine_text.current()   # 다시 묻지 않는다
++    assert len(graph.ran) == ran
++
++
++def test_startup_on_a_mismatch_raises_and_fixes_nothing(monkeypatch) -> None:
++    _variant(monkeypatch, "ontological")
++    with pytest.raises(caps_mod.VariantMismatch, match="DEPLOY_VARIANT=ontological"):
++        caps_mod.startup(FakeGraph(NEO4J_AGENT, fabric=False), wait_seconds=0)
++    assert caps_mod.current() is None
++
++
++def test_startup_waits_for_a_graph_that_is_still_starting(monkeypatch) -> None:
++    _variant(monkeypatch, "auto")
++    slept: list[float] = []
++    caps = caps_mod.startup(FakeGraph(ONTOLOGICAL_AGENT, fail=2), wait_seconds=30, sleep=slept.append)
++    assert caps["variant"] == "ontological" and slept == [1.0, 1.0]
++
++
++def test_startup_gives_up_on_a_graph_that_never_answers(monkeypatch) -> None:
++    _variant(monkeypatch, "neo4j-mindsdb")
++    with pytest.raises(caps_mod.VariantMismatch, match="확인하지 못했습니다"):
++        caps_mod.startup(FakeGraph(fail=99), wait_seconds=0)
++
++
++def test_startup_uses_the_configured_graph_name(monkeypatch) -> None:
++    _variant(monkeypatch, "ontological")
++    monkeypatch.setenv("NEO4J_DATABASE", "ontology")
++    settings_mod.get_settings.cache_clear()
++    graph = FakeGraph(ONTOLOGICAL_AGENT)
++    caps_mod.startup(graph, wait_seconds=0)
++    assert "SHOW VIRTUAL NODES IN ontology" in graph.ran
++    assert all(s.get("database") == "ontology" for s in graph.sessions)
++
++
++def test_the_backend_refuses_to_start_on_a_mismatch(monkeypatch) -> None:
++    from backend.src.host import app as app_mod
++
++    def refuse():
++        raise caps_mod.VariantMismatch("DEPLOY_VARIANT=ontological 인데 …")
++
++    monkeypatch.setattr(caps_mod, "startup", refuse)
++    with pytest.raises(caps_mod.VariantMismatch):
++        asyncio.run(app_mod._check_deploy_variant())
++
++
++def test_the_search_server_refuses_to_start_on_a_mismatch(monkeypatch) -> None:
++    from backend.src.modules.ontology_mcp import __main__ as entry
++
++    built: list = []
++
++    def refuse():
++        raise caps_mod.VariantMismatch("DEPLOY_VARIANT=neo4j-mindsdb 인데 …")
++
++    monkeypatch.setattr(caps_mod, "startup", refuse)
++    monkeypatch.setattr(entry, "build_server", lambda: built.append(1))
++    with pytest.raises(SystemExit) as exc:
++        entry.serve()
++    assert exc.value.code == 2 and built == []
++
++
++# ---------------------------------------------------------------------------
++# GET /api/system/capabilities
++# ---------------------------------------------------------------------------
++
++def _client():
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++
++    from backend.src.host.system_api import router
++
++    app = FastAPI()
++    app.include_router(router)
++    return TestClient(app)
++
++
++def test_capabilities_endpoint_before_the_probe_says_it_has_not_checked() -> None:
++    response = _client().get("/api/system/capabilities")
++    assert response.status_code == 503
++    assert response.json()["probed"] is False and response.json()["configured"] == "ontological"
++
++
++def test_capabilities_endpoint_serves_the_fixed_table(monkeypatch) -> None:
++    _variant(monkeypatch, "auto")
++    caps = caps_mod.startup(FakeGraph(NEO4J_AGENT, fabric=False), wait_seconds=0)
++    response = _client().get("/api/system/capabilities")
++    assert response.status_code == 200 and response.json() == caps
++    assert response.json()["graph"]["virtual_nodes"] is False
++
++
++def test_the_app_mounts_the_capabilities_route() -> None:
++    from backend.src.host.app import app
++
++    assert "/api/system/capabilities" in {getattr(r, "path", "") for r in app.routes}

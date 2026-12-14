@@ -1744,7 +1744,177 @@
   "발급 안내 ↗": "How to get one ↗",
   "이 앱이 더 이상 선언하지 않는 키입니다.": "This app no longer declares this key.",
   "이 앱에만 적용되고, 발행하면 앱과 함께 Platform 으로 갑니다. 앱을 여는 브라우저가 읽을 수 있는 값이므로 브라우저용 키(발급 도메인에 묶는 키)만 넣으세요 — 서버 비밀번호·관리자 키는 넣지 마세요.": "Applies to this app only, and goes to Platform with the app when published. The browser that opens the app can read these values — enter only browser keys (bound to a domain when issued), never server passwords or admin keys.",
-  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen."
+  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen.",
+  "키체인을 쓸 수 없어 암호를 보관하지 못했습니다. 이 실행은 데이터소스 암호를 참조로만 받습니다 — Vault 참조를 쓰거나 앱을 다시 시작하세요.": "The keychain is unavailable, so the password could not be kept. This run takes datasource passwords by reference only — use a Vault reference or restart the app.",
+  "키체인 보관": "In keychain",
+  "DB 평문": "In DB, plain",
+  "암호 보관": "Password storage",
+  "암호화 저장소 없음": "No encrypted store",
+  "macOS 키체인": "macOS Keychain",
+  "Windows DPAPI": "Windows DPAPI",
+  "DB 에는 암호가 없습니다 — 참조만": "No password in the database — references only",
+  "암호 바꾸기": "Change password",
+  "Vault 경로": "Vault path",
+  "<마운트>/<경로>#<필드>": "<mount>/<path>#<field>",
+  "키체인 없음": "No keychain",
+  "DB 에는 참조만 남고, 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.": "The database keeps only a reference; the source connector reads the password from a file that exists only while the app runs.",
+  "원천에서 바뀐 암호를 넣습니다. 서버와 외부 테이블은 그대로라 가상 노드·관계를 지우지 않습니다.": "Enter the password changed at the source. The server and its foreign tables stay, so virtual nodes and relationships are kept.",
+  "새 비밀번호": "New password",
+  "관계 제안": "Relationship suggestions",
+  "값으로 이어지는 열을 찾아 가상 관계로": "Find columns joined by their values, as virtual relationships",
+  "키가 선언되지 않은 원천에서 값이 실제로 이어지는 열을 찾습니다. 부모 열이 유일하고, 자식 값의 80% 이상이 부모에 있어야 제안합니다. 데이터소스가 달라도 됩니다.": "Finds columns whose values really join, in sources with no declared keys. A pair is suggested only when the parent column is unique and at least 80% of the child values are in it — across datasources too.",
+  "이름이 다른 열은 AI 에게도 묻기": "Ask AI too for columns with other names",
+  "제안 받기": "Suggest",
+  "자식 열": "Child column",
+  "부모 키": "Parent key",
+  "신뢰도": "Confidence",
+  "이 그래프에 이미 가상 관계로 있음": "Already a virtual relationship in this graph",
+  "제안할 관계가 없습니다.": "No relationship to suggest.",
+  "부모 열이 유일하지 않음": "Parent column not unique",
+  "값이 충분히 겹치지 않음": "Values do not overlap enough",
+  "값 종류가 너무 적음": "Too few distinct values",
+  "타입이 다름": "Different types",
+  "키가 될 수 없는 타입": "Type cannot be a key",
+  "상태·수량·날짜 같은 열": "A status, quantity or date column",
+  "흔한 이름뿐(id 등)": "Only a generic name (id …)",
+  "더 나은 부모가 있음": "A better parent exists",
+  "값을 재지 못함": "Could not measure values",
+  "확인 횟수 한도": "Check budget spent",
+  "AI 가 고르지 않음": "AI did not choose it",
+  "부모 유일": "unique parent",
+  "AI 선택": "chosen by AI",
+  "ALTER DATASOURCE … SET CREDENTIALS — 가상 노드는 그대로 둡니다": "ALTER DATASOURCE … SET CREDENTIALS — virtual nodes are kept",
+  "이 데이터소스의 암호는 DB 사용자 매핑에 평문으로 있습니다. 「암호 바꾸기」로 키체인에 옮기세요.": "This datasource's password is in the database user mapping, in clear. Move it to the keychain with Change password.",
+  "자식 열에 값이 없음": "The child column has no values",
+  "일치한 값이 너무 적음": "Too few matching values",
+  "이름 근거 없이 값 종류가 적음": "Few distinct values and no name evidence",
+  "부모 후보가 여럿": "Several candidate parents",
+  "반대 방향이 맞음": "The reverse direction fits",
+  "접합 테이블": "Junction table",
+  "studio.env 에 VAULT_ADDR 를 넣으면 쓸 수 있습니다": "Available once VAULT_ADDR is set in studio.env",
+  "이름이 달라 규칙으로 고르지 못한 열은 CLI 에이전트에 한 번 묻습니다": "Columns the name rules cannot place are asked of the CLI agent once",
+  "파일": "File",
+  "의미 모델 내보내기 (Ossie YAML)…": "Export Semantic Model (Ossie YAML)…",
+  "의미 모델 가져오기 (Ossie YAML)…": "Import Semantic Model (Ossie YAML)…",
+  "의미 모델 내보내기": "Export semantic model",
+  "의미 모델 가져오기": "Import semantic model",
+  "보고서 복사": "Copy report",
+  "내보낼 온톨로지 스키마가 없습니다.": "There is no ontology schema to export.",
+  "내보낼 스키마를 고르세요": "Choose the schema to export",
+  "내보내지 못했습니다": "Export failed",
+  "내보냈습니다": "Exported",
+  "가져오지 못했습니다": "Import failed",
+  "가져왔습니다": "Imported",
+  "파일이 너무 큽니다 (8MB 초과).": "The file is too large (over 8 MB).",
+  "새 스키마": "New schema",
+  "기존 스키마에 합치기": "Merge into existing schema",
+  "가져올 곳을 고르세요": "Choose where to import it",
+  "행위": "Behaviors",
+  "속성이 없습니다": "No properties",
+  "등록된 행위가 없습니다": "No behaviors yet",
+  "등록된 행위가 없습니다 — ✎ 편집에서 추가할 수 있습니다": "No behaviors yet — add them under ✎ Edit",
+  "액션 불러오는 중…": "Loading actions…",
+  "인증된 지표": "Certified metric",
+  "저장 전 시험 실행을 통과했습니다": "Passed a test run before it was saved",
+  "여기서 편집": "Edit here",
+  "편집기에서 열기": "Open in the editor",
+  "Cypher 행위 편집": "Edit Cypher behavior",
+  "새 Cypher 행위": "New Cypher behavior",
+  "late_shipments (소문자·숫자·밑줄)": "late_shipments (lowercase, digits, underscores)",
+  "에이전트에게 보이는 설명": "Description the agent sees",
+  "이 행위가 답하는 질문": "The question this behavior answers",
+  "+ 매개변수": "+ Parameter",
+  "Cypher — 읽기 전용, 매개변수는 $이름": "Cypher — read-only, parameters as $name",
+  "인증된 행위입니다 — Cypher·매개변수를 바꾸면 인증이 풀립니다.": "This behavior is certified — changing its Cypher or parameters revokes the certification.",
+  "시험 실행 중…": "Test-running…",
+  "행위 저장": "Save behavior",
+  "+ Cypher 행위": "+ Cypher behavior",
+  "+ SQL 행위": "+ SQL behavior",
+  "+ 액션": "+ Action",
+  "이름과 Cypher 를 채우세요.": "Fill in the name and the Cypher.",
+  "저장했습니다 — 시험 실행을 통과했습니다. 다음 발행부터 질의에 쓰입니다.": "Saved — it passed a test run. Queries use it from the next publish.",
+  "저장했습니다 — 기본값 없는 매개변수가 있어 시험 실행은 건너뛰었습니다. 다음 발행부터 질의에 쓰입니다.": "Saved — a parameter has no default, so the test run was skipped. Queries use it from the next publish.",
+  "저장했습니다 — 시험 실행을 통과했습니다. 정의가 바뀌어 인증이 풀렸습니다. 다음 발행부터 질의에 쓰입니다.": "Saved — it passed a test run. The definition changed, so the certification was revoked. Queries use it from the next publish.",
+  "저장했습니다 — 기본값 없는 매개변수가 있어 시험 실행은 건너뛰었습니다. 정의가 바뀌어 인증이 풀렸습니다. 다음 발행부터 질의에 쓰입니다.": "Saved — a parameter has no default, so the test run was skipped. The definition changed, so the certification was revoked. Queries use it from the next publish.",
+  "배치 방식 — 고르면 지금 방식으로 다시 놓습니다": "Layout — choosing one lays the graph out again",
+  "다시 배치 — 끌어 놓은 자리를 버리고 지금 방식으로 새로 놓습니다": "Lay out again — drops the places you dragged nodes to",
+  "매개변수": "Parameters",
+  "온톨로지 초안 만들기": "Make an ontology draft",
+  "이력·뷰가 아닌 표마다 클래스 하나, 고른 관계마다 관계 하나 — 검토 대기로 만듭니다": "One class per table that is not a history copy or a view, one relationship per chosen suggestion — made pending review",
+  "온톨로지 초안": "Ontology draft",
+  "이력·뷰가 아닌 표마다 클래스 하나, 고른 관계마다 관계 하나를 만듭니다. 모두 검토 대기(미인증)로 두고 발행합니다.": "Makes one class per table that is not a history copy or a view, and one relationship per chosen suggestion. Everything is left pending review (uncertified) and published.",
+  "클래스는 원천을 가상 노드로 읽습니다 — Studio 그래프": "Classes read their source through virtual nodes — Studio graph",
+  "만들 것의 목록을 정리하는 중…": "Listing what will be made…",
+  "표": "Table",
+  "잇는 열": "Joined columns",
+  "접합 표 — 클래스로 둠": "Junction table — kept as a class",
+  "이미 있음": "Already there",
+  "새로 만들 것이 없습니다 — 이미 모두 있습니다.": "Nothing new to make — everything is already there.",
+  "발행함": "published",
+  "발행 안 됨": "not published",
+  "만든 클래스·관계는 검토 대기(미인증)입니다. 「온톨로지 구축」의 정보·그래프에서 확인하고 인증하세요.": "The classes and relationships made here are pending review (uncertified). Check and certify them in Build Ontology (Info · Graph).",
+  "이력·사본 표": "History or copy table",
+  "뷰(다른 표의 일부)": "View (part of another table)",
+  "키로 쓸 열이 없음": "No column to use as the key",
+  "같은 이름의 클래스가 이미 있음": "A class of the same name already exists",
+  "양 끝 표 중 하나를 만들지 않음": "One of its two tables is not made",
+  "신뢰도가 기준보다 낮음": "Confidence below the threshold",
+  "고르지 않은 제안": "Not chosen",
+  "감사 열(만든·고친 사람)": "Audit column (who created or changed the row)",
+  "1:1 확장 표 — 본 표를 고름": "1:1 extension table — the main table was chosen",
+  "선언된 키도, 표본에서 유일한 열도 없습니다": "Neither a declared key nor a column unique in the sample",
+  "같은 이름의 저장 노드가 그래프에 있음": "Stored nodes of the same name are in the graph",
+  "표가 아님": "Not a table",
+  "자식 열이 비어 있어(또는 표에 행이 없어) 값을 맞춰 보지 못했습니다. 이름이 부모 키를 가리킬 뿐이니 맞는 것만 고르세요 — 고른 것은 위의 관계와 함께 만들어집니다.": "The child column is empty (or its table has no rows), so its values could not be checked. Only the name points at the parent key — tick just the ones that are right; ticked ones are created along with the relationships above.",
+  "확인 못 함": "unverified",
+  "· 확인 못 함": "· unverified",
+  "— 원본을 모릅니다.": "— source unknown.",
+  "뷰": "View",
+  "사본": "Mirror",
+  "이력 표": "History table",
+  "값 없음(이름만 근거)": "no values (name only)",
+  "· AI 사용": "· AI used",
+  "· 접합 표": "· junction table",
+  "「검토」라고 적힌 것은 값을 재 봤지만 근거가 약한 후보입니다 — 값 종류가 적은 코드 열이 작은 참조 표에 모두 들어 있거나, 행이 서너 개뿐인 표의 값 하나가 맞았습니다. 「다른 후보」가 있으면 그 표들에도 값이 모두 들어 있습니다.": "Rows marked “review” were measured, but the evidence is weak — a code column with few distinct values that all sit in a small lookup table, or a single value matched in a table of three or four rows. Where “other candidates” are listed, those tables hold every value too.",
+  "측정값 열 — 1, 2, 3… 으로 매긴 키에 우연히 들어감": "Measure column — falls inside a key numbered 1, 2, 3… by chance",
+  "검토: 값 종류가 적은 코드 열": "review: a code column with few distinct values",
+  "검토: 행이 3개 이하인 표": "review: a table of three rows or fewer",
+  "검토: 1, 2, 3… 으로 매긴 작은 참조 표 여럿에 맞음(재지 않음)": "review: fits several small lookup tables numbered 1, 2, 3… (not measured)",
+  "작업 메모": "Working note",
+  "값 종류가 적은 코드 열": "a code column with few distinct values",
+  "행이 3개 이하인 표": "a table of three rows or fewer",
+  "보내는 중": "Sending",
+  "받음": "Received",
+  "전달됨": "Delivered",
+  "다음 단계에 반영": "Applies at the next step",
+  "반영됨": "Applied",
+  "반영되지 못함": "Not applied",
+  "이 에이전트는 진행 중 지시를 받지 못함": "This agent can't take instructions while it works",
+  "받을 단계가 없음 — 끝난 뒤 다시 보내세요": "No step is running to take it — send it again when this ends",
+  "질문에 먼저 답하세요": "Answer the question first",
+  "전달 실패": "Couldn't send",
+  "적용 완료 — 아래 계획대로 만들었습니다": "Applied — made as planned below",
+  "만듦": "Made",
+  "질문하거나 지시하세요.": "Ask a question or give an instruction.",
+  "이런 질문도 함께 답할 수 있게 할까요?": "Should the ontology also answer questions like these?",
+  "적은 질문을 넓힌 질문과, 같은 일에서 이어서 묻게 될 질문을 제안받을 수 있습니다.": "Get suggestions: broader forms of the questions you wrote, and questions that usually come next in the same work.",
+  "질문 제안 받기": "Suggest questions",
+  "에이전트가 의도와 질문을 보고 함께 다룰 질문을 고르는 중입니다. 그동안 직접 입력해도 됩니다.": "The agent is reading the intent and your questions to pick more questions to cover. You can keep typing meanwhile.",
+  "질문을 제안하지 못했습니다 — 직접 입력해서 그대로 진행할 수 있습니다.": "Could not suggest questions — you can type them yourself and carry on.",
+  "고른 질문만 Golden Question 에 더해집니다.": "Only the questions you tick are added to the Golden Questions.",
+  "일반화": "Generalised",
+  "이웃 질문": "Neighbour",
+  "제안에서 더함 · 일반화": "Added from suggestions · generalised",
+  "제안에서 더함 · 이웃 질문": "Added from suggestions · neighbour",
+  "제안에서 더함 · 일반화 · 고침": "Added from suggestions · generalised · edited",
+  "제안에서 더함 · 이웃 질문 · 고침": "Added from suggestions · neighbour · edited",
+  "제안할 질문을 찾지 못했습니다.": "No questions to suggest were found.",
+  "구축 의도를 먼저 적으면 함께 다룰 질문을 제안할 수 있습니다.": "Write the build intent first to get suggested questions.",
+  "데이터소스나 문서를 먼저 고르면 함께 다룰 질문을 제안할 수 있습니다.": "Choose a data source or document first to get suggested questions.",
+  "에이전트가 제안 형식(ontology_brief_suggestions)을 반환하지 않았습니다.": "The agent did not return suggestions in the expected format (ontology_brief_suggestions).",
+  "기존 스키마의 소스 불러오기": "Load the sources of an existing schema",
+  "스키마 선택…": "Choose a schema…",
+  "og.agent(id, 입력)": "og.agent(id, input)"
  },
  "patterns": [
   [
@@ -4850,6 +5020,186 @@
   [
    "입력할 키: {0}",
    "Keys to enter: {0}"
+  ],
+  [
+   "DB 에는 참조({0})만 있습니다. 원천 커넥터는 앱이 실행 중에만 쓰는 파일에서 암호를 읽습니다.",
+   "The database has only a reference ({0}). The source connector reads the password from a file that exists only while the app runs."
+  ],
+  [
+   "뷰·이력 표 {0}개 — 관계의 끝으로 쓰지 않고, 초안에서도 클래스로 만들지 않습니다",
+   "Views and history tables: {0} — never an end of a relationship, and the draft makes no class for them"
+  ],
+  [
+   "행위 '{0}' 을(를) 지울까요? 다음 발행에서 그래프에서도 사라집니다.",
+   "Delete behavior '{0}'? It also leaves the graph at the next publish."
+  ],
+  [
+   "액션 '{0}' 을(를) 지울까요? 다음 발행에서 그래프에서도 사라집니다.",
+   "Delete action '{0}'? It also leaves the graph at the next publish."
+  ],
+  [
+   "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초 · AI 사용",
+   "Measured {0} tables and checked value overlap {1} times · {2}s · AI used"
+  ],
+  [
+   "{0} 에 키로 쓸 열이 없어 가상 노드를 만들 수 없습니다",
+   "{0} has no column to use as a key, so no virtual node can be made for it"
+  ],
+  [
+   "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초{3}",
+   "Measured {0} tables and checked value overlap {1} times · {2}s{3}"
+  ],
+  [
+   "테이블 {0}개를 재고 값 겹침을 {1}번 확인했습니다 · {2}초",
+   "Measured {0} tables and checked value overlap {1} times · {2}s"
+  ],
+  [
+   "일부만 만들었습니다 — 클래스 {0}개 · 관계 {1}개 · {2}",
+   "Made only part of it — {0} classes · {1} relationships · {2}"
+  ],
+  [
+   "뺀 표 {0}개 — 왜 클래스로 만들지 않는지",
+   "Tables left out: {0} — why they are not classes"
+  ],
+  [
+   "DB 에 평문으로 남은 데이터소스 {0}개",
+   "Datasources with a password in the database: {0}"
+  ],
+  [
+   "클래스 {0}개 · 관계 {1}개 · 뺀 표 {2}개",
+   "{0} classes · {1} relationships · {2} tables left out"
+  ],
+  [
+   "거른 후보 {0}개 — 왜 관계가 아닌지",
+   "Rejected candidates: {0} — why they are not relationships"
+  ],
+  [
+   "선택한 관계 {0}개를 {1} 그래프에 만들기",
+   "Create the {0} selected relationships in graph {1}"
+  ],
+  [
+   "클래스 {0}개 · 관계 {1}개를 만들고 {2}",
+   "Made {0} classes · {1} relationships, {2}"
+  ],
+  [
+   "행위 '{0}' 을(를) 지웠습니다.",
+   "Deleted behavior '{0}'."
+  ],
+  [
+   "액션 '{0}' 을(를) 지웠습니다.",
+   "Deleted action '{0}'."
+  ],
+  [
+   "가상 노드 {0} 이(가) {1} 를 읽음",
+   "virtual node {0} reads {1}"
+  ],
+  [
+   "스키마 {0} 에 있음 · {1} 를 읽음",
+   "in schema {0} · reads {1}"
+  ],
+  [
+   "클래스 {0}개 · 관계 {1}개 만들기",
+   "Make {0} classes · {1} relationships"
+  ],
+  [
+   "— {0} 와 같은 행을 담습니다.",
+   "— holds the same rows as {0}."
+  ],
+  [
+   "— {0} 의 이력·사본입니다.",
+   "— a history or copy of {0}."
+  ],
+  [
+   "제안에서 {0}개를 더했습니다.",
+   "Added {0} from the suggestions."
+  ],
+  [
+   "불러오지 못했습니다 — {0}",
+   "Could not load — {0}"
+  ],
+  [
+   "저장하지 못했습니다 — {0}",
+   "Could not save — {0}"
+  ],
+  [
+   "선택한 질문 더하기 ({0})",
+   "Add selected questions ({0})"
+  ],
+  [
+   "지우지 못했습니다 — {0}",
+   "Could not delete — {0}"
+  ],
+  [
+   "확인 못 한 후보 {0}개",
+   "Unverified candidates: {0}"
+  ],
+  [
+   "— {0} 를 잇습니다.",
+   "— links {0}."
+  ],
+  [
+   "— {0} 를 비춥니다.",
+   "— a view over {0}."
+  ],
+  [
+   "다른 후보 {0} 외 {1}개",
+   "other candidates: {0} and {1} more"
+  ],
+  [
+   "{0}번 질문을 넓힌 것",
+   "broadens question {0}"
+  ],
+  [
+   "스키마 {0} 에 있음",
+   "in schema {0}"
+  ],
+  [
+   "— 고른 것 {0}개",
+   "— {0} chosen"
+  ],
+  [
+   "{0} 암호 바꾸기",
+   "Change password of {0}"
+  ],
+  [
+   "재는 중… {0}초",
+   "Measuring… {0}s"
+  ],
+  [
+   "표본 {0}/{1} 일치",
+   "{0}/{1} sampled values match"
+  ],
+  [
+   "{0} · 접합 표",
+   "{0} · junction table"
+  ],
+  [
+   "뺀 관계 {0}개",
+   "Relationships left out: {0}"
+  ],
+  [
+   "다른 후보 {0}",
+   "other candidates: {0}"
+  ],
+  [
+   "매개변수 {0}",
+   "Parameters {0}"
+  ],
+  [
+   "검토: {0}",
+   "review: {0}"
+  ],
+  [
+   "이름 {0}",
+   "name {0}"
+  ],
+  [
+   "단계 {0}",
+   "Steps {0}"
+  ],
+  [
+   "{0} — 시스템 {1}",
+   "{0} — {1} systems"
   ]
  ],
  "context": [
@@ -4897,6 +5247,36 @@
    ".build-brief-optional",
    "선택",
    "Optional"
+  ],
+  [
+   ".behavior-flag",
+   "인증",
+   "Certified"
+  ],
+  [
+   ".behavior-flag",
+   "검증",
+   "Verified"
+  ],
+  [
+   ".behavior-meta span",
+   "쓰기",
+   "write"
+  ],
+  [
+   ".behavior-meta span",
+   "읽기",
+   "read"
+  ],
+  [
+   ".node-section-title",
+   "속성",
+   "Properties"
+  ],
+  [
+   ".behavior-editor",
+   "골든 퀘스천",
+   "Golden question"
   ]
  ]
 }

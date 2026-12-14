@@ -1,0 +1,235 @@
+# 0.1.5: feat/golden-augment's studio-backend 0011, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/ontology/datasource_exec.py b/backend/src/modules/ontology/datasource_exec.py
+index a88a6d6..bbdc3aa 100644
+--- a/backend/src/modules/ontology/datasource_exec.py
++++ b/backend/src/modules/ontology/datasource_exec.py
+@@ -694,7 +694,11 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
+         # waits longer, so the database's own "timed out" answer arrives instead of the
+         # transport giving up at the same moment ("cannot connect … timed out").
+         with httpx.Client(
+-            timeout=httpx.Timeout(float(timeout_seconds) + 15.0, connect=5.0),
++            # 문장 상한 + 15초 — 서버가 시간 초과로 답할 시간을 남긴다(같은 값이면 클라이언트 시간 초과가
++            # 먼저 와서 원인이 사라진다). text2sql_timeout_seconds 보다 짧게는 기다리지 않는다.
++            timeout=httpx.Timeout(
++                max(float(settings.text2sql_timeout_seconds), float(timeout_seconds) + 15.0), connect=5.0
++            ),
+             limits=httpx.Limits(max_keepalive_connections=0),
+         ) as client:
+             response = client.post(url, json=payload)
+@@ -714,6 +718,7 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
+         return {
+             "status": "error",
+             "error": f"데이터소스 실행 서비스에 연결할 수 없습니다: {exc}",
++            "unavailable": True,
+             "columns": [],
+             "rows": [],
+             "row_count": 0,
+@@ -721,9 +726,21 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
+         }
+ 
+     if response.status_code >= 400:
++        # 거절·DB 오류는 4xx 에 메시지를 싣고 온다(본문의 error_message). 상태 코드만 넘기면 무엇이
++        # 틀렸는지 알 수 없다. 5xx·404·405·501 은 SQL 경로 자체를 쓸 수 없다는 뜻이다(`unavailable`).
++        try:
++            detail = response.json()
++        except ValueError:
++            detail = None
++        message = ""
++        if isinstance(detail, dict):
++            message = str(detail.get("error_message") or detail.get("error") or detail.get("detail") or "")
++        code = response.status_code
+         return {
+             "status": "error",
+-            "error": f"실행 실패 (HTTP {response.status_code})",
++            "error": f"실행 실패 (HTTP {code})" + (f": {message}" if message else ""),
++            "http_status": code,
++            "unavailable": code >= 500 or code in (404, 405),
+             "columns": [],
+             "rows": [],
+             "row_count": 0,
+@@ -777,7 +794,8 @@ def run_direct_sql(sql: str, datasource: str, max_seconds: int = 0) -> dict:
+         "rows": rows,
+         "row_count": row_count,
+         "elapsed_ms": elapsed_ms,
+-        "truncated": row_count >= settings.datasource_max_rows,
++        # 서버가 행을 잘랐다고 알려 주면 그것을 믿는다(상한이 이쪽 설정보다 작을 수 있다).
++        "truncated": bool(body.get("truncated")) or row_count >= settings.datasource_max_rows,
+         "sql": sql,
+     }
+ 
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index 023e874..b33591e 100644
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
+@@ -556,11 +556,7 @@ def query_datasource_sql(sql: str, limit: int = 0) -> dict:
+ 
+     outcome = datasource_exec.run_direct_sql(prepared, datasource)
+     if outcome.get("status") != "ok":
+-        return {
+-            "error": outcome.get("error", "조회에 실패했습니다."),
+-            "sql": prepared,
+-            **({"disabled": True} if outcome.get("disabled") else {}),
+-        }
++        return _sql_failed(outcome, prepared, bindings)
+ 
+     cap = get_settings().datasource_agent_row_preview
+     rows = outcome["rows"]
+@@ -668,6 +664,47 @@ def invoke_behavior(
+     }
+ 
+ 
++def _sql_failed(outcome: dict, prepared: str, bindings: list[dict]) -> dict:
++    """원천 SQL 이 실패했을 때의 도구 결과 — 멈추지 말고 그래프 질의로 이어 가라고 알린다.
++
++    가상 노드 위 클래스는 Cypher 로 MATCH 해도 같은 원천을 그 자리에서 읽는다. SQL 경로가 없거나
++    (`unavailable`) 이 문장이 실패해도 답할 길은 남아 있는데, 오류 한 줄만 받은 에이전트는 그 자리에서
++    멈추곤 했다. `error` 는 그대로 둔다 — 보드처럼 이 키로 실패를 아는 호출자가 있다.
++    """
++
++    from ..agent_session.skill_registry import english_mode
++
++    referenced = datasource_exec._extract_sql_tables(prepared) - datasource_exec._cte_names(prepared)
++    classes = sorted({
++        str(b.get("class_name"))
++        for b in bindings
++        if b.get("class_name") and str(b.get("table_name") or "").strip().lower() in referenced
++    })
++    unavailable = bool(outcome.get("unavailable") or outcome.get("disabled"))
++    named = ", ".join(classes) if classes else ""
++    if english_mode():
++        head = "The source SQL path is unavailable." if unavailable else "This SQL statement failed at the source."
++        hint = (f"{head} Continue with ontology_graph_cypher: MATCH the same "
++                f"class{'es' if len(classes) != 1 else ''}{' (' + named + ')' if named else ''} — "
++                "a class over a virtual node reads the source in place.")
++        if not unavailable:
++            hint += " Or fix the SQL using the error above."
++    else:
++        head = "원천 SQL 경로를 쓸 수 없습니다." if unavailable else "이 SQL 문장이 원천에서 실패했습니다."
++        hint = (f"{head} 같은 클래스{'(' + named + ')' if named else ''}를 ontology_graph_cypher 로 "
++                "MATCH 해서 이어 가세요 — 가상 노드 위 클래스는 원천을 그 자리에서 읽습니다.")
++        if not unavailable:
++            hint += " 위 오류를 보고 SQL 을 고쳐도 됩니다."
++    return {
++        "status": "sql_unavailable" if unavailable else "sql_failed",
++        "error": outcome.get("error", "조회에 실패했습니다."),
++        "sql": prepared,
++        "classes": classes,
++        "next": {"tool": "ontology_graph_cypher", "classes": classes, "hint": hint},
++        **({"disabled": True} if outcome.get("disabled") else {}),
++    }
++
++
+ # ---------------------------------------------------------------------------
+ # ontology_check_answerable  (답하기 전에 — 발행된 온톨로지가 이 질문을 덮는가)
+ # ---------------------------------------------------------------------------
+diff --git a/backend/src/modules/ontology_runtime/entity_resolution.py b/backend/src/modules/ontology_runtime/entity_resolution.py
+index ef00a92..0cb5ad4 100644
+--- a/backend/src/modules/ontology_runtime/entity_resolution.py
++++ b/backend/src/modules/ontology_runtime/entity_resolution.py
+@@ -19,7 +19,8 @@
+ 2. **후보 생성 (재현율)** — 서로 다른 신호를 합친다.
+    - 어휘: 문장 전체 + **토큰** 단위(`ELS-2417`, `2417`, `한빛`, `12조` …) — 그래프 노드
+    - 벡터: 언급을 임베딩해 `entity_embedding_vector` 에서 근접 노드 (문서 유래 엔티티)
+-   - SQL: 가상 클래스의 바인딩 테이블에서 레이블·키 컬럼 LIKE — 원천 DB 를 그 자리에서 읽는다
++   - SQL: 가상 클래스의 바인딩 테이블에서 레이블·키 컬럼 LIKE — 원천 DB 를 그 자리에서 읽는다.
++     SQL 이 안 되면(경로가 없거나 실패) 같은 원천을 그 클래스의 가상 노드(Cypher)로 읽는다 — `graph`
+ 3. **재순위 (정밀도)** — 크로스 인코더(`services/reranker`, 기본 bge-reranker-v2-m3)가 (언급 + 맥락,
+    후보 설명)을 **한 번에 함께** 읽어 0~1 관련도를 낸다. 벡터 검색은 둘을 따로 임베딩해 거리만 보므로
+    "제2417회"와 "제2388회", "2026-07 제12조 ②"와 "2025-01 제12조 ②" 를 가르지 못한다.
+@@ -281,8 +282,19 @@ def resolve(text: str, class_name: str | None = None, limit: int = 5, context: s
+                 prepared, ds = datasource_exec.prepare_scoped_adhoc_sql(
+                     f"SELECT * FROM {table} WHERE {where}", all_b, PER_SOURCE)
+             except Exception as exc:  # noqa: BLE001
+-                return cls, b, table, {"status": "error", "error": str(exc)}
+-            return cls, b, table, datasource_exec.run_direct_sql(prepared, ds, SQL_TIMEOUT)
++                out = {"status": "error", "error": str(exc)}
++            else:
++                out = datasource_exec.run_direct_sql(prepared, ds, SQL_TIMEOUT)
++            if out.get("status") != "ok":
++                # 원천 SQL 이 안 되면 그래프로 — 실패를 후보 0건으로 삼키지 않는다
++                try:
++                    found = _graph_lookup(b, cls, terms)
++                except Exception as exc:  # noqa: BLE001
++                    found = None
++                    out = {**out, "graph_error": str(exc)[:120]}
++                if found is not None:
++                    return cls, b, table, {**found, "sql_error": str(out.get("error"))[:120]}
++            return cls, b, table, out
+ 
+         # 테이블마다 원천을 한 번씩 읽는다 — 서로 독립이므로 동시에, 전체에 시간 상한
+         futs = [_POOL.submit(_one, slot) for slot in virtual_targets]
+@@ -296,19 +308,22 @@ def resolve(text: str, class_name: str | None = None, limit: int = 5, context: s
+             if out is None:
+                 continue
+             if out.get("status") != "ok":
+-                sql_log.append({"class": cls, "error": str(out.get("error"))[:120]})
++                sql_log.append({"class": cls, "error": str(out.get("error"))[:120],
++                                **({"graph_error": out["graph_error"]} if out.get("graph_error") else {})})
+                 continue
+             columns = out.get("columns") or []
+             keys = b.get("key_columns") or []
++            via = out.get("via") or "sql"
+             for r in out.get("rows") or []:
+                 row = dict(zip(columns, r)) if isinstance(r, (list, tuple)) else dict(r)
+                 key = {k: row.get(k) for k in keys} if keys else None
+                 lab = b.get("label_property")
+                 add({"class_name": cls, "properties": row, "key": key, "binding_kind": "virtual",
+                      "label": str(row.get(lab)) if lab and row.get(lab) is not None else None,
+-                     "source": {"datasource": b.get("datasource"), "table": table}}, "sql")
++                     "source": {"datasource": b.get("datasource"), "table": table}}, via)
+                 sql_n += 1
+-            sql_log.append({"class": cls, "rows": out.get("row_count")})
++            sql_log.append({"class": cls, "rows": out.get("row_count"),
++                            **({"via": via, "sql_error": out.get("sql_error")} if via != "sql" else {})})
+     trace["stages"].append({"stage": "sql", "at_ms": round((time.time() - t0) * 1000), "candidates": sql_n, "tables": sql_log})
+ 
+     # 3) 재순위 — 후보가 많으면 검색 신호로 먼저 줄인다(크로스 인코더는 쌍마다 계산하므로).
+@@ -405,6 +420,48 @@ def _text_columns(b: dict) -> list[str]:
+     return [c for c in cols if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c)][:4]
+ 
+ 
++_VNODE_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
++
++
++def _virtual_nodes(gs) -> dict[str, str]:
++    """클래스 → 그 클래스가 읽는 데이터 패브릭 가상 노드(라벨). 발행이 바뀌지 않는 한 같으므로 1분 캐시."""
++
++    if _VNODE_CACHE["data"] is None or time.time() - _VNODE_CACHE["at"] > 60:
++        rows = gs._read(f"MATCH (c:{gs.CLASS_LABEL})-[:HAS_BINDING]->(b:{gs.BINDING_LABEL}) "
++                        "RETURN c.class_name AS n, b.virtual_node AS v")
++        _VNODE_CACHE.update(at=time.time(),
++                            data={r["n"]: r["v"] for r in rows if r.get("n") and r.get("v")})
++    return _VNODE_CACHE["data"]
++
++
++def _graph_lookup(b: dict, cls: str, terms: list[str]) -> dict | None:
++    """원천 SQL 을 쓸 수 없을 때 같은 원천을 그래프로 읽는다 — 그 클래스의 가상 노드에서 이름·키 속성의
++    부분 일치(SQL 단계와 같은 컬럼, 같은 낱말). 가상 노드가 없는 바인딩이면 None(그래프로 갈 곳이 없다).
++
++    돌려주는 행은 SQL 단계와 같은 모양 — 원천 컬럼 이름이 키다. 가상 노드의 속성 이름은 바인딩의
++    column_map 으로 컬럼 이름에 되돌린다(키 컬럼으로 `key` 를 만들기 때문).
++    """
++
++    from . import graph_schema as gs
++
++    label = _virtual_nodes(gs).get(cls)
++    if not label or "`" in label:
++        return None
++    prop_of = {m["column"]: m.get("property") or m["column"]
++               for m in b.get("column_map") or [] if isinstance(m, dict) and m.get("column")}
++    props = [p for p in dict.fromkeys(prop_of.get(c, c) for c in _text_columns(b)) if p and "`" not in p]
++    words = [str(t).lower() for t in terms if str(t).strip()]
++    if not props or not words:
++        return None
++    params = {f"t{i}": w for i, w in enumerate(words)}
++    clause = " OR ".join(f"toLower(toString(n.`{p}`)) CONTAINS $t{i}" for p in props for i in range(len(words)))
++    rows = gs._read(f"MATCH (n:`{label}`) WHERE {clause} RETURN n LIMIT {PER_SOURCE}", params)
++    column_of = {p: c for c, p in prop_of.items()}
++    found = [{column_of.get(k, k): v for k, v in dict(r.get("n") or {}).items() if not str(k).startswith("_")}
++             for r in rows]
++    return {"status": "ok", "via": "graph", "rows": found, "row_count": len(found), "columns": []}
++
++
+ _BINDING_CACHE: dict[str, Any] = {"at": 0.0, "data": {}}
+ 
+ 

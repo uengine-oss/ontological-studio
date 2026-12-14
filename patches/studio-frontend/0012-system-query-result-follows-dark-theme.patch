@@ -1,6 +1,8 @@
---- a/src/features/kinetic/SystemRegistryPanel.vue	2026-11-13 05:24:05.706732674 +0000
-+++ b/src/features/kinetic/SystemRegistryPanel.vue	2026-11-13 05:24:05.711467248 +0000
-@@ -1379,7 +1379,8 @@
+diff --git a/src/features/kinetic/SystemRegistryPanel.vue b/src/features/kinetic/SystemRegistryPanel.vue
+index f481b42..135bcc3 100644
+--- a/src/features/kinetic/SystemRegistryPanel.vue
++++ b/src/features/kinetic/SystemRegistryPanel.vue
+@@ -1384,7 +1384,8 @@ onMounted(async () => {
  .sr-pane h3 { margin: 0 0 4px; font-size: 0.98rem; }
  .sr-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
  .sr-query { margin-top: 10px; }

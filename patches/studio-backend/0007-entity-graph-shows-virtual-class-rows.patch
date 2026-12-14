@@ -1,6 +1,31 @@
---- a/backend/src/modules/ontology/tools.py	2026-11-12 07:59:18.009267081 +0000
-+++ b/backend/src/modules/ontology/tools.py	2026-11-12 08:01:01.963353597 +0000
-@@ -2374,7 +2374,7 @@
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index a07628c..daae0d9 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -476,6 +476,18 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+                         }
+                     )
+ 
++        # virtual classes store no nodes: their newest rows, read from the sources
++        if limit > 0:
++            import anyio
++            from .virtual_graph import virtual_graph
++
++            extra = await anyio.to_thread.run_sync(
++                lambda: virtual_graph(class_name, schema_name, limit)
++            )
++            for node in extra["nodes"]:
++                nodes.setdefault(node["id"], node)
++            edges += extra["edges"]
++
+         return {"nodes": list(nodes.values()), "edges": edges}
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return {"nodes": [], "edges": [], "error": str(exc)}
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 98ebd1b..5ff6d30 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -2374,7 +2374,7 @@ def entity_fetch(
      `filters` is a JSON object keyed by ONTOLOGY PROPERTY NAME. The column map
      is the allowlist: an unmapped property is rejected, and columns marked
      `pii` are never returned. A filter value may also be a range object
@@ -9,7 +34,7 @@
  
      Virtual classes only: `order_by` (a property, or `_count` when grouping) +
      `descending` sort before the row cap; `group_by` (properties, comma
-@@ -2476,18 +2476,36 @@
+@@ -2476,18 +2476,36 @@ def entity_fetch(
                          ensure_ascii=False,
                      )
                  compares += [(key, range_ops[op], v) for op, v in value.items()]
@@ -55,29 +80,11 @@
          if binding.get("base_conditions"):
              conditions.append("{{__base_filter__}}")
  
---- a/backend/src/modules/ontology/api.py	2026-11-12 07:59:18.009402171 +0000
-+++ b/backend/src/modules/ontology/api.py	2026-11-12 08:01:01.963493637 +0000
-@@ -476,6 +476,18 @@
-                         }
-                     )
- 
-+        # virtual classes store no nodes: their newest rows, read from the sources
-+        if limit > 0:
-+            import anyio
-+            from .virtual_graph import virtual_graph
-+
-+            extra = await anyio.to_thread.run_sync(
-+                lambda: virtual_graph(class_name, schema_name, limit)
-+            )
-+            for node in extra["nodes"]:
-+                nodes.setdefault(node["id"], node)
-+            edges += extra["edges"]
-+
-         return {"nodes": list(nodes.values()), "edges": edges}
-     except Exception as exc:  # pragma: no cover - passthrough error handling
-         return {"nodes": [], "edges": [], "error": str(exc)}
---- a/backend/src/modules/ontology/virtual_graph.py	1970-01-01 00:00:00.000000000 +0000
-+++ b/backend/src/modules/ontology/virtual_graph.py	1970-01-01 00:00:00.000000000 +0000
+diff --git a/backend/src/modules/ontology/virtual_graph.py b/backend/src/modules/ontology/virtual_graph.py
+new file mode 100644
+index 0000000..0c0b10c
+--- /dev/null
++++ b/backend/src/modules/ontology/virtual_graph.py
 @@ -0,0 +1,207 @@
 +"""Virtual classes in the entity graph view (`GET /api/graph`).
 +

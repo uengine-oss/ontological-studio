@@ -58,7 +58,26 @@ pub fn user_mapping(server_oid: pg_sys::Oid) -> HashMap<String, String> {
         }
         defelems_into((*um).options, &mut out);
     }
+    password_from_file(&mut out);
     out
+}
+
+/// A mapping's `password_file` stands for its `password`: the file's content without its final
+/// line break. The data fabric writes the mapping that way for a datasource whose secret is a
+/// reference (`credentials: 'keychain:…'` / `'vault:…'`) — the application keeping the secret writes
+/// the file while it runs, so the catalog holds only the path. A file that cannot be read is an
+/// error, not an empty password.
+pub fn password_from_file(o: &mut HashMap<String, String>) {
+    if o.contains_key("password") {
+        return;
+    }
+    let Some(path) = o.get("password_file").cloned() else { return };
+    match std::fs::read_to_string(&path) {
+        Ok(s) => {
+            o.insert("password".into(), s.trim_end_matches(['\r', '\n']).to_string());
+        }
+        Err(e) => pgrx::error!("could not read password file \"{path}\": {e}"),
+    }
 }
 
 unsafe fn defelems_into(list: *mut pg_sys::List, out: &mut HashMap<String, String>) {

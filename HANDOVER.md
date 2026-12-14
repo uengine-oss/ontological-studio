@@ -427,6 +427,27 @@
   - 두 워크플로 모두 E2E 뒤 `scripts/check-connectors-load.sh` 가 패키지의 PostgreSQL 로 커넥터마다 `CREATE EXTENSION`(Windows: postgres_fdw·og_connectors·databricks_fdw·oracle_fdw, macOS: + mysql_fdw·tds_fdw).
   - 릴리스: main 929a96c 의 run 47778282351(Windows)·47778282408(macOS) 아티팩트 → `uengine-oss/ontological-studio-releases` v0.1.4(Latest), 웹사이트 Intel 버튼도 `releases/latest`.
   - 넣지 않은 것: `patches/studio-backend/0018`(10억 건 5·8홉 SQL 변환 수정)·`0019`·`studio-frontend/0024` 는 그때 커밋되지 않은 다른 작업이라 0.1.4 에 없다.
+- **0.1.5 준비 — feat/golden-augment 를 0.1.4 위로 (2026-12-14, 가지 `feat/release-0-1-5-relinfer`, 초안 PR)**: 사용자 선택 「가지를 합쳐 0.1.5 로」.
+  사이트 튜토리얼 22~24장 · 제품 페이지가 소개하던 관계 제안 · 답 가능성 · 원천 암호 참조가 처음 출시본에 들어간다. 상세 · 결정 · 증빙은
+  `openspec/changes/release-0-1-5-relinfer/`(design.md D1–D17, verify.md).
+  - 넣은 것: 관계 제안(`resources/relinfer` = robo-data-catalog `eaed1e8` 1.6.0, 브리지 `POST /fabric/relationships/suggest`, 데이터소스 탭 「관계 제안」),
+    답 가능성 판정(MCP `ontology_check_answerable`), 원천 암호를 키체인/Vault 참조로(`src/main/credentials.js`, 엔진 `fabric_inline_passwords`),
+    용어집 · 인증 · 값 확인 · 그래프 Cypher behavior(`ontology_run_behavior`), Ossie YAML(파일 메뉴), 그래프 노드 자리 기억 · 클래스의 행위 목록,
+    질의 탭은 새 대화, 작업 중 지시를 cliagents 조향 API 로(cliagents 9adb52b), 골든 퀘스천 저장 · 제안, `QUERY FABRIC` 원천 SQL 경로, NVIDIA 대비 보완(엔진 Neo4j 의미 · 하위 질의 등, 백엔드 답의 모양 확인 등).
+  - 패치 번호: 엔진 가지 0005–0015 → **0012–0022**(42bb77b + main 0001–0011 위로 다시 얹음) + 새 **0023**(Oracle · og_mysql 원천 표 종류 · 기본 키), 백엔드 0005–0023 → **0018–0036**
+    (시험 패치 같은 번호) + 새 **0037**(behavior 실행기 하나), 화면 0010–0015 → **0024–0028**. main 의 열도 스냅숏에 정확히 들어가게 다시 만들었다(빌드가 어긋남을 멈춤).
+  - main 을 지킨 곳: MCP 서버(프로젝트 범위) · `run_off_the_loop` · 접속 정보별 서버 공유(자격 증명 파일은 데이터소스 이름으로) · 모든 OS 의 Rust 커넥터(og_connectors · databricks_fdw 가
+    `password_file` 을 읽게 함) · `FABRIC_BRIDGE_SQL` 경로 · 코드 앱 `og-api` 규칙 · 그래프 「액션 편집」. Windows 의 Oracle 은 0.1.4 와 같은 연결 방식(공식 oracle_fdw).
+  - 빌드: Studio 는 늘 `sources/ontology-studio`(env.sh — 개발 체크아웃과 품질 파일이 다름, `ONTOLOGY_STUDIO_SRC` 로 바꿈), `uv export --frozen`.
+    `sources/ontological` 은 `snapshot-sources.sh` 로(ontological-db 를 42bb77b 로 둔 클론을 `ONTOLOGICAL_DB_SRC` 로).
+  - 시험: relinfer 110 · `npm test` 70(건너뜀 1) · Studio 백엔드 1906(새 실패 0) · 개발 E2E 6종 · 이 PC 의 arm64 패키지 E2E 3종 · 영어 모드 남은 한글 0.
+    열리지 않은 프로젝트 MCP E2E 12/12(개발 · 패키지). 실습 원천(조직 · 정원 관리 9개 데이터소스)에서 관계 제안 5개 모두 정답(공통코드 조회 · 조인 키 · 같은 이름 `c002` 함정은 relinfer 규칙 몫 — verify.md).
+  - 열리지 않은 프로젝트(MCP 가 부르면 게이트웨이가 띄우는 백그라운드 워커 — Node 라 키체인이 없음)는 보관된 것을 앱 메인 프로세스에 물어 받는다
+    (`src/main/index.js secretFor` · `mcp-gateway.js` `secret` 메시지 · `src/server/worker.js` `secrets` · `credentials.js` `remote`). 워커의 프로젝트 것만,
+    값은 메모리 · 그 채널에만. 합친 직후에는 그런 프로젝트가 시작조차 못 했다(앱 비밀값을 풀지 못함). 시험 `scripts/e2e-background-project.js`(실습
+    PostgreSQL 읽기 전용 계정 또는 `BG_PG_*`) · `test/background-secrets.test.js`.
+  - **남은 것**: CI 가 계정 결제 · 지출 한도로 시작되지 않았다(run 49274198516 · 49274204111) — 풀리면 `gh workflow run macos.yml/windows.yml --ref feat/release-0-1-5-relinfer`,
+    세 설치 파일과 패키지 E2E 를 확인한 뒤 main 병합 · 릴리스. 조향 · 골든 제안 화면은 실제 CLI 턴으로 아직 안 돌림.
 - **데이터 패브릭 커넥터 13종 (2026-12-04, 런타임 반영함)**: 사용자 요청 — 많이 쓰는 DB 커넥터를 기존 포함 10개 이상, Linux·macOS·Windows 모두.
   기존 5(PostgreSQL·MySQL/MariaDB·Oracle·SQL Server·Databricks) + 새 8(TimescaleDB·SQLite·MongoDB·InfluxDB·ClickHouse·Snowflake·BigQuery·Elasticsearch/OpenSearch). 전체 정리: `docs/fabric-connectors.ko.md`.
   - 새 확장 `og_connectors`(`fdw/og_connectors`, pgrx + 패치한 supabase-wrappers, **C 라이브러리 없이 Rust 만** → 세 OS 같은 코드): FDW 10개

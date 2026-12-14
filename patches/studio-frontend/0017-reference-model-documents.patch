@@ -1,6 +1,7 @@
-diff -ruN a/src/features/files/FilePanel.vue b/src/features/files/FilePanel.vue
---- a/src/features/files/FilePanel.vue	2026-10-27 01:33:13.772741212 +0000
-+++ b/src/features/files/FilePanel.vue	2026-11-25 06:33:32.654612050 +0000
+diff --git a/src/features/files/FilePanel.vue b/src/features/files/FilePanel.vue
+index 4cbccf8..8613088 100644
+--- a/src/features/files/FilePanel.vue
++++ b/src/features/files/FilePanel.vue
 @@ -15,8 +15,16 @@
          <span class="fi-icon fi-upload">U</span>
          <span class="file-name">{{ file.name }}</span>
@@ -29,7 +30,7 @@ diff -ruN a/src/features/files/FilePanel.vue b/src/features/files/FilePanel.vue
    outputFiles: {
      type: Array,
      required: true,
-@@ -44,6 +53,11 @@
+@@ -44,6 +53,11 @@ defineProps({
      type: Array,
      required: true,
    },
@@ -41,7 +42,7 @@ diff -ruN a/src/features/files/FilePanel.vue b/src/features/files/FilePanel.vue
  })
  
  defineEmits(['delete-file', 'download', 'open-file'])
-@@ -52,4 +66,26 @@
+@@ -52,4 +66,26 @@ defineEmits(['delete-file', 'download', 'open-file'])
  const isViewable = (name) => /\.(md|markdown|txt|csv|json|sql|ya?ml)$/i.test(name || '')
  
  const open = ref(true)
@@ -68,10 +69,11 @@ diff -ruN a/src/features/files/FilePanel.vue b/src/features/files/FilePanel.vue
 +  color: var(--og-err, #e74c3c);
 +}
 +</style>
-diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
---- a/src/features/ontology/OntologyBuildBriefPanel.vue	2026-11-25 06:31:26.307485405 +0000
-+++ b/src/features/ontology/OntologyBuildBriefPanel.vue	2026-11-25 06:34:08.903191000 +0000
-@@ -47,29 +47,77 @@
+diff --git a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+index 8f5f851..c9454f1 100644
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue
+@@ -47,27 +47,75 @@
                적재하고, 데이터소스는 복제하지 않고 조회 시점에 데이터를 가져옵니다.
              </p>
  
@@ -105,7 +107,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
                  <div v-else class="build-upload-file-list">
 -                  <span v-for="f in uploadedFiles" :key="f.name" class="build-upload-chip">
 +                  <span v-for="f in sourceFiles" :key="f.name" class="build-upload-chip">
-                     {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
++                    {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
 +                    <FileRoleToggle
 +                      v-if="setFileRole"
 +                      class="build-upload-role"
@@ -114,12 +116,12 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
 +                      :disabled="isStreaming"
 +                      @change="changeRole(f.name, $event)"
 +                    />
-                   </span>
-                   <span class="build-upload-add">+ 추가</span>
-                 </div>
-               </div>
-             </div>
- 
++                  </span>
++                  <span class="build-upload-add">+ 추가</span>
++                </div>
++              </div>
++            </div>
++
 +            <div class="build-brief-field" data-testid="brief-references">
 +              <span>참고 자료 <em class="build-brief-optional">선택</em></span>
 +              <p class="build-brief-subhint build-brief-subhint-tight">
@@ -139,7 +141,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
 +                </div>
 +                <div v-else class="build-upload-file-list">
 +                  <span v-for="f in referenceFiles" :key="f.name" class="build-upload-chip reference">
-+                    {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
+                     {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
 +                    <FileRoleToggle
 +                      v-if="setFileRole"
 +                      class="build-upload-role"
@@ -148,16 +150,14 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
 +                      :disabled="isStreaming"
 +                      @change="changeRole(f.name, $event)"
 +                    />
-+                  </span>
-+                  <span class="build-upload-add">+ 추가</span>
-+                </div>
-+              </div>
+                   </span>
+                   <span class="build-upload-add">+ 추가</span>
+                 </div>
+               </div>
 +              <p v-if="roleError" class="ds-message error" role="alert">{{ roleError }}</p>
-+            </div>
-+
+             </div>
+ 
              <div v-if="datasourceAvailable && datasources.length" class="build-brief-field">
-               <span>데이터소스</span>
-               <div class="datasource-picker">
 @@ -457,6 +505,8 @@
  <script setup>
  import { computed, onMounted, reactive, ref, watch } from 'vue'
@@ -167,7 +167,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
  
  const STEPS = [
    { no: 1, label: '소스' },
-@@ -485,6 +535,11 @@
+@@ -485,6 +535,11 @@ const props = defineProps({
      type: Array,
      default: () => [],
    },
@@ -179,7 +179,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
    schemas: {
      type: Array,
      default: () => [],
-@@ -572,7 +627,27 @@
+@@ -572,7 +627,27 @@ const shortcutMessage = ref('')
  const shortcutError = ref(false)
  const fileInputRef = ref(null)
  const docFileInput = ref(null)
@@ -208,7 +208,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
  // datasource name -> its DB schemas, fetched lazily on first selection.
  const schemaOptions = reactive({})
  
-@@ -632,12 +707,12 @@
+@@ -632,12 +707,12 @@ async function refreshStrategy() {
    if (!props.recommendBuildStrategy) return
    const target = selectedSchemaTargets.value[0] || null
    // With no inputs at all there is nothing to advise on yet.
@@ -223,7 +223,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
      datasource: target?.datasource || '',
      schema: target?.schema || '',
      intent: props.intent || '',
-@@ -646,7 +721,7 @@
+@@ -646,7 +721,7 @@ async function refreshStrategy() {
  }
  
  watch(
@@ -232,7 +232,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
    refreshStrategy,
    { immediate: true, deep: true },
  )
-@@ -712,7 +787,8 @@
+@@ -712,7 +787,8 @@ async function onGenerateCatalog() {
  function isStepValid(no) {
    if (no === 1) {
      // 등록 시스템만으로도 구축할 수 있다 — 인스턴스를 시스템 조회 API 에서 적재한다 (spec 014 §9.2)
@@ -242,7 +242,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
    }
    if (no === 2) return true
    return Boolean(props.intent.trim()) && answeredQuestions.value > 0
-@@ -722,7 +798,8 @@
+@@ -722,7 +798,8 @@ function isStepValid(no) {
  function stepSummary(no) {
    if (no === 1) {
      const parts = []
@@ -252,7 +252,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
      if (props.selectedDatasources.length) {
        parts.push(props.selectedDatasources.map((item) => item.name).join(', '))
      }
-@@ -740,7 +817,11 @@
+@@ -740,7 +817,11 @@ function stepSummary(no) {
  }
  
  const stepHint = computed(() => {
@@ -265,7 +265,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
      return '문서·데이터소스·시스템 중 1개 이상 선택하세요.'
    }
    if (step.value === 3 && !props.canStart) {
-@@ -778,23 +859,28 @@
+@@ -778,23 +859,28 @@ async function onToggleDatasource(name) {
    }
  }
  
@@ -299,7 +299,7 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
    }
  }
  
-@@ -821,3 +907,36 @@
+@@ -821,3 +907,36 @@ function onFileSelected(event) {
    event.target.value = ''
  }
  </script>
@@ -336,9 +336,10 @@ diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ont
 +  background: color-mix(in srgb, var(--purple) 8%, transparent);
 +}
 +</style>
-diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
---- a/src/host/AppShell.vue	2026-11-25 06:31:26.354786835 +0000
-+++ b/src/host/AppShell.vue	2026-11-25 06:33:32.655449170 +0000
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 80bfade..34d08d3 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
 @@ -211,6 +211,7 @@
        <FilePanel
          :uploaded-files="uploadedFiles"
@@ -355,7 +356,7 @@ diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
          :schemas="schemas"
          :target-schema="targetSchema"
          :new-schema-name="newSchemaName"
-@@ -529,6 +531,7 @@
+@@ -529,6 +531,7 @@ const {
    deleteSession,
    deleteUploadFile,
    doUploadAndNotify,
@@ -363,9 +364,10 @@ diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
    downloadFile,
    fileUrl,
    effectiveInputPlaceholder,
-diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
---- a/src/shared/hooks/useOntologyStudio.js	2026-11-25 06:31:26.348055235 +0000
-+++ b/src/shared/hooks/useOntologyStudio.js	2026-11-25 06:33:06.688175342 +0000
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index 2328eb7..383058a 100644
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
 @@ -1,5 +1,6 @@
  import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
  import { ensureSignedIn, takeUnsentDraft } from '../../lite/auth-session.js'
@@ -373,7 +375,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
  
  // `??` 이지 `||` 가 아니다: 데스크톱 셸(Electron)은 앱 origin 포트를 런타임에 정하므로
  // 빌드 시점에 절대 URL 을 구울 수 없다. `VITE_API_BASE=` (빈 문자열)로 빌드하면 여기가
-@@ -172,6 +173,8 @@
+@@ -169,6 +170,8 @@ export function useOntologyStudio() {
    // 서버가 진행 중이라고 알려 준 턴들 (`<session>:<mode>`) — 목록·레일의 「진행 중」 표시용.
    const serverRuns = ref([])
    const uploadedFiles = ref([])
@@ -382,7 +384,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
    const outputFiles = ref([])
    const sessionId = ref('default')
    const sessions = ref([])
-@@ -239,11 +242,12 @@
+@@ -238,11 +241,12 @@ export function useOntologyStudio() {
    )
    const buildSystems = computed(() => buildBrief.value.systems)
    // A datasource-only ontology needs no documents: the tables are the source.
@@ -396,7 +398,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
    )
    const canSend = computed(() => {
      if (isStreaming.value) {
-@@ -876,7 +880,8 @@
+@@ -876,7 +880,8 @@ export function useOntologyStudio() {
        return
      }
  
@@ -406,7 +408,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
      const datasources = buildDatasources.value.map((item) => ({
        name: item.name,
        schemas: [...(item.schemas || [])],
-@@ -1020,10 +1025,14 @@
+@@ -1020,10 +1025,14 @@ export function useOntologyStudio() {
        ctx.systems = [...buildSystems.value]
      }
      // 올린 문서 이름 — 구축 지시문에 적어 두지 않으면 에이전트가 업로드 폴더를 보지 않고 「소스가 없다」고 묻는다(실측)
@@ -422,8 +424,8 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
      if (buildDatasources.value.length) {
        ctx.datasources = buildDatasources.value.map((item) => ({
          name: item.name,
-@@ -1354,7 +1363,7 @@
-     ])
+@@ -1381,7 +1390,7 @@ export function useOntologyStudio() {
+     }
    }
  
 -  async function uploadFiles(fileList) {
@@ -431,7 +433,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
      if (!fileList?.length) {
        return []
      }
-@@ -1366,25 +1375,28 @@
+@@ -1393,25 +1402,28 @@ export function useOntologyStudio() {
        names.push(file.name)
      }
      fd.append('session_id', sessionId.value)
@@ -465,7 +467,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
          files: names,
        })
        scrollBottom()
-@@ -1407,6 +1419,40 @@
+@@ -1434,6 +1446,40 @@ export function useOntologyStudio() {
      )
    }
  
@@ -506,7 +508,7 @@ diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntology
    async function deleteUploadFile(name) {
      await fetch(
        `${API}/api/files/${encodeURIComponent(name)}?session_id=${encodeURIComponent(sessionId.value)}`,
-@@ -2129,6 +2175,7 @@
+@@ -2156,6 +2202,7 @@ export function useOntologyStudio() {
      deleteRelationship,
      deleteUploadFile,
      doUploadAndNotify,

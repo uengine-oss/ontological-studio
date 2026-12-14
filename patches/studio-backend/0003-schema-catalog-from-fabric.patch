@@ -1,6 +1,8 @@
---- a/backend/src/modules/ontology/schema_ontology.py	2026-10-27 08:13:45.601312470 +0000
-+++ b/backend/src/modules/ontology/schema_ontology.py	2026-10-27 08:13:55.429508831 +0000
-@@ -157,11 +157,48 @@
+diff --git a/backend/src/modules/ontology/schema_ontology.py b/backend/src/modules/ontology/schema_ontology.py
+index 41ebecf..d799ced 100644
+--- a/backend/src/modules/ontology/schema_ontology.py
++++ b/backend/src/modules/ontology/schema_ontology.py
+@@ -157,11 +157,48 @@ def _query(cypher: str, params: dict) -> list[dict]:
          return [record.data() for record in session.run(cypher, params)]
  
  

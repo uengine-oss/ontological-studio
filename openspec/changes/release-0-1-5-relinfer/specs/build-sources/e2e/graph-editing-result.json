@@ -1,0 +1,198 @@
+{
+  "mode": "dev",
+  "lang": "ko",
+  "checks": [
+    {
+      "name": "drag: Supplier moved, nothing else did",
+      "ok": true,
+      "detail": {
+        "from": {
+          "x": 100.42765408467608,
+          "y": 271.00642087862866
+        },
+        "to": {
+          "x": 202.2844530918807,
+          "y": 324.93060858832524
+        }
+      }
+    },
+    {
+      "name": "schema change: every node that was there is where it was",
+      "ok": true,
+      "detail": {
+        "moved": [],
+        "nodes": 7
+      }
+    },
+    {
+      "name": "schema change: the new class sits next to its neighbor, on free ground",
+      "ok": true,
+      "detail": {
+        "carrier": {
+          "x": 239.2475589303038,
+          "y": 439.00108290660296
+        },
+        "shipment": {
+          "x": 130.12835805346452,
+          "y": 376.00108290660296
+        },
+        "nearest": 120
+      }
+    },
+    {
+      "name": "schema change: the screen did not jump (zoom and pan)",
+      "ok": true,
+      "detail": {
+        "before": {
+          "zoom": 1.669009841826812,
+          "pan": {
+            "x": 200.78939011331224,
+            "y": 31.669009841826778
+          }
+        },
+        "after": {
+          "zoom": 1.669009841826812,
+          "pan": {
+            "x": 200.78939011331224,
+            "y": 31.669009841826778
+          }
+        }
+      }
+    },
+    {
+      "name": "schema change: the edited class still selected, with its new property",
+      "ok": true
+    },
+    {
+      "name": "view: Shipment lists its Cypher behavior, certified, with its parameter and golden question",
+      "ok": true,
+      "detail": "Cypher | late_inbound_shipments | 인증 | 지연 일수가 기준을 넘는 입고 선적과 그 발주 · 협력사 | 매개변수 min_days: integer = 3 | “3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?”"
+    },
+    {
+      "name": "the sample has actions to show",
+      "ok": true,
+      "detail": [
+        {
+          "cls": "Customer",
+          "names": [
+            "notifyCustomer"
+          ]
+        },
+        {
+          "cls": "PurchaseOrder",
+          "names": [
+            "holdPurchaseOrder"
+          ]
+        },
+        {
+          "cls": "Shipment",
+          "names": [
+            "expediteShipment"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "view: Customer lists its actions",
+      "ok": true,
+      "detail": {
+        "listed": [
+          "notifyCustomer"
+        ],
+        "expected": [
+          "notifyCustomer"
+        ]
+      }
+    },
+    {
+      "name": "edit: the behaviors are in the class edit form",
+      "ok": true
+    },
+    {
+      "name": "edit: description saved, template untouched, still certified",
+      "ok": true,
+      "detail": {
+        "message": "저장했습니다 — 시험 실행을 통과했습니다. 다음 발행부터 질의에 쓰입니다.",
+        "certified": true
+      }
+    },
+    {
+      "name": "edit: a new Cypher behavior is smoke-run and listed",
+      "ok": true
+    },
+    {
+      "name": "edit: deleting removes it from the store",
+      "ok": true
+    },
+    {
+      "name": "behavior edits: nothing moved",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "rename: the class keeps its place and stays selected",
+      "ok": true,
+      "detail": {
+        "carrier": {
+          "x": 239.2475589303038,
+          "y": 439.00108290660296
+        },
+        "forwarder": {
+          "x": 239,
+          "y": 439
+        }
+      }
+    },
+    {
+      "name": "rename: nothing else moved",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "action: ✎ opens the 정보 tab editor on that action",
+      "ok": true,
+      "detail": {
+        "cls": "Customer",
+        "action": "notifyCustomer"
+      }
+    },
+    {
+      "name": "tab switch: every node where it was",
+      "ok": true,
+      "detail": {
+        "moved": [],
+        "nodes": 8
+      }
+    },
+    {
+      "name": "restart: every node where it was",
+      "ok": true,
+      "detail": {
+        "moved": [],
+        "nodes": 8
+      }
+    }
+  ],
+  "actions": [
+    {
+      "cls": "Customer",
+      "names": [
+        "notifyCustomer"
+      ]
+    },
+    {
+      "cls": "PurchaseOrder",
+      "names": [
+        "holdPurchaseOrder"
+      ]
+    },
+    {
+      "cls": "Shipment",
+      "names": [
+        "expediteShipment"
+      ]
+    }
+  ],
+  "totalMs": 22159,
+  "ok": true
+}

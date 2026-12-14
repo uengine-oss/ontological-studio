@@ -7,10 +7,10 @@ quality_checkup did not finish (20+ minutes, still going); with numbers fixed, 1
 Now: the digits in the two normalized names must be the same sequence before the fuzzy ratio counts, and
 equal-length names that differ in one character are capped below the auto threshold (review proposal at most).
 normalize_name is cached (the pair loop calls it twice per pair — 12.5M pairs for a 5,000-node class).
-
-diff -ruN a/backend/src/modules/quality/identity.py b/backend/src/modules/quality/identity.py
---- a/backend/src/modules/quality/identity.py	2026-11-23 11:15:08.699626499 +0000
-+++ b/backend/src/modules/quality/identity.py	2026-11-23 11:15:08.702227639 +0000
+diff --git a/backend/src/modules/quality/identity.py b/backend/src/modules/quality/identity.py
+index e237718..66521fe 100644
+--- a/backend/src/modules/quality/identity.py
++++ b/backend/src/modules/quality/identity.py
 @@ -13,6 +13,7 @@
  from __future__ import annotations
  
@@ -19,7 +19,7 @@ diff -ruN a/backend/src/modules/quality/identity.py b/backend/src/modules/qualit
  import re
  from collections.abc import Callable
  from typing import Any
-@@ -25,11 +26,22 @@
+@@ -25,11 +26,22 @@ _LEGAL = re.compile(r"\(주\)|㈜|주식회사|\(유\)|유한회사|co\.?,?\s*lt
                      re.IGNORECASE)
  
  
@@ -42,7 +42,7 @@ diff -ruN a/backend/src/modules/quality/identity.py b/backend/src/modules/qualit
  def identifier_props(cls: dict) -> list[str]:
      """식별 속성: 선언에 `identifier: true` 가 있거나 이름이 사업자번호·코드류인 것."""
  
-@@ -74,6 +86,16 @@
+@@ -74,6 +86,16 @@ def pair_score(a: dict, b: dict, id_props: list[str]) -> tuple[float, str]:
          return 0.0, "none"
      if na == nb:
          return 0.97, "name"

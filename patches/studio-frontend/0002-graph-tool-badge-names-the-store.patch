@@ -1,7 +1,8 @@
-diff -ruN a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
---- a/src/features/chat/ChatPanel.vue	2026-10-24 17:27:49
-+++ b/src/features/chat/ChatPanel.vue	2026-10-24 17:27:49
-@@ -389,9 +389,13 @@
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 02f2e73..81d69eb 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -389,9 +389,13 @@ function updateBuildFeedback(message, index, value) {
    item.feedback = value
  }
  

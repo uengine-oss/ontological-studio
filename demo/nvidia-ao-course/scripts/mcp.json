@@ -1,0 +1,172 @@
+{
+ "say": {
+  "체크 앤서러블": "check_answerable",
+  "애스크 퀘스천": "ask_question",
+  "체크 레디니스": "check_readiness",
+  "오스 토큰": "OAuth 토큰",
+  "사백일": "401",
+  "오소라이즈": "Authorize",
+  "어센티케이트": "Authenticate",
+  "니즈 어센티케이션": "Needs authentication",
+  "커버리지": "coverage",
+  "영 점 오": "0.5",
+  "파이썬": "Python",
+  "에스디케이": "SDK",
+  "프렌티스": "Frentis",
+  "오백": "500",
+  "딜리버리 인스트럭션스": "deliveryinstructions",
+  "삼천일백삼 번": "3103번",
+  "삼천삼 번": "3003번",
+  "레코멘디드 리테일 프라이스": "Recommended Retail Price"
+ },
+ "scenes": [
+  {
+   "show": [
+    "@title"
+   ],
+   "text": "제 육 장, 엠씨피로 다른 도구에 붙이기입니다. 클로드 코드를 오오스로 엠씨피 서버에 연결해 도구 목록까지 보고, 공식 엠씨피 파이썬 에스디케이 클라이언트로 도구를 실제로 불러 봅니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "MCP 서버의 도구 9개 (모두 읽기 전용)",
+      "md": "| 일 | 도구 |\n|---|---|\n| 준비 확인 | `check_readiness` |\n| 용어 | `search_terms` · `get_term` · `get_term_columns` · `get_term_sql_attributes` · `get_sql_attribute` · `describe_table` |\n| 답할 수 있나 | `check_answerable` — 개체를 얼마나 덮는지 (가벼움) |\n| 질문 | `ask_question` — 답·SQL·행을 따로 (Chat 과 같은 에이전트) |\n\nDB 비밀번호·모델 설정이 없는 **웹 앱 공개 API 의 클라이언트** — 부르는 사람의 권한으로 돎"
+     }
+    }
+   ],
+   "text": "엠씨피 서버는 의미 계층을 읽기 전용 도구 아홉 개로 제공합니다. 준비 상태를 확인하는 체크 레디니스, 용어를 찾는 도구들, 답할 수 있는지 평가하는 체크 앤서러블, 그리고 챗과 같은 에이전트를 부르는 애스크 퀘스천입니다. 서버는 데이터베이스 비밀번호도 모델 설정도 없이, 웹 앱의 공개 에이피아이를 부르는 사람의 권한으로 동작합니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "인증은 OAuth 만",
+      "md": "```text\n$ curl … -H \"x-api-key: $TOKEN\" http://localhost:3103/mcp\nHTTP/1.1 401 Unauthorized\nwww-authenticate: Bearer … resource_metadata=\"http://localhost:3103/.well-known/oauth-protected-resource/mcp\"\n```\n> \"There is no way to configure a token for the server itself.\" — docs/mcp.md\n\n- 클라이언트 설정에는 **주소만**, 사람이 Auto Ontology 에 로그인해 승인\n- 사람 없이 도는 작업은 REST API + API 토큰 (7장)"
+     }
+    }
+   ],
+   "text": "인증은 오오스만 받습니다. 다음 장에서 만들 에이피아이 토큰을 엠씨피 요청에 넣어 보면 사백일이 돌아옵니다. 서버 하나에 토큰을 고정해 두면 모두가 그 토큰 주인의 권한으로 동작하기 때문입니다. 클라이언트 설정에는 주소만 넣고, 사람이 로그인해 승인합니다."
+  },
+  {
+   "show": [
+    "term:mcp-03-list-needs-auth@0,0,0.95,0.3"
+   ],
+   "text": "클로드 코드에서는 클로드 엠씨피 애드로 주소를 추가합니다. 이 교재의 실행은 삼천일백삼 번, 공식 도커 배포라면 삼천삼 번 포트입니다. 목록을 보면 아직 로그인하지 않아 니즈 어센티케이션으로 나옵니다.",
+   "say": {
+    "클로드 엠씨피 애드": "claude mcp add"
+   }
+  },
+  {
+   "show": [
+    "term:mcp-05-server-list@0,0,0.95,0.75",
+    "term:mcp-07-authenticating@0,0.3,0.95,0.8"
+   ],
+   "text": "클로드 코드를 띄우고 슬래시 엠씨피에서 서버를 골라 어센티케이트를 누릅니다. 브라우저가 열리고, 열리지 않으면 화면의 주소를 복사해 엽니다.",
+   "say": {
+    "슬래시 엠씨피": "/mcp"
+   }
+  },
+  {
+   "show": [
+    "nv:mcp-oauth#2@0.3,0.15,0.7,0.85",
+    "nv:mcp-oauth#3@0.3,0.15,0.7,0.85"
+   ],
+   "text": "오토 온톨로지의 일반 로그인 화면이 나옵니다. 로그인하면 엠씨피 접근을 승인할지 묻고, 요청하는 권한을 보여 줍니다. 클라이언트는 자동으로 등록되므로 아이디나 비밀값을 미리 만들 필요가 없습니다. 오소라이즈를 누릅니다."
+  },
+  {
+   "show": [
+    "term:mcp-08-connected@0,0,0.95,0.35",
+    "term:mcp-09-tools@0,0.25,0.95,0.95"
+   ],
+   "text": "클로드 코드에 연결되었다는 표시가 뜨고, 도구 목록에서 아홉 개를 확인할 수 있습니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "이 교재의 Claude Code 화면에 대해",
+      "md": "- 사용자 계정·설정과 섞이지 않게 **따로 둔 설정 폴더 + 사내 모델 게이트웨이(Frentis)** 로 실행\n- 연결·로그인·도구 목록 ✔\n- 도구를 부르게 하는 요청은 게이트웨이가 `API Error: 500 Internal server error` 로 거절 (세 번 시도)\n- → 도구 호출은 **공식 MCP Python SDK** 클라이언트로 보입니다 — 같은 OAuth, 같은 도구\n\n평소 Anthropic 계정의 Claude Code 는 이 게이트웨이를 거치지 않음 (이 교재에서 확인 못 함)"
+     }
+    }
+   ],
+   "text": "이 교재의 클로드 코드는 사용자 계정과 섞이지 않게 사내 모델 게이트웨이에 연결해 띄웠습니다. 연결과 로그인, 도구 목록까지는 문제없었지만, 도구를 부르는 요청은 게이트웨이가 오백 오류로 거절했습니다. 그래서 도구 호출은 공식 엠씨피 파이썬 에스디케이로 만든 작은 클라이언트로 보여 드립니다. 같은 오오스, 같은 도구입니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "MCP Python SDK 클라이언트 (요지)",
+      "md": "```python\nauth = OAuthClientProvider(server_url=\"http://localhost:3103/mcp\",\n    client_metadata=OAuthClientMetadata(client_name=\"ax-school-mcp-client\",\n        redirect_uris=[\"http://localhost:18765/callback\"],\n        scope=\"openid profile email offline_access\"),\n    storage=MemoryStorage(), redirect_handler=open_login, callback_handler=wait_callback)\nasync with streamablehttp_client(MCP_URL, auth=auth, timeout=900) as (read, write, _):\n    async with ClientSession(read, write) as session:\n        await session.initialize()\n        await session.list_tools()\n        await session.call_tool(\"check_answerable\", {\"question\": check_q})\n        await session.call_tool(\"ask_question\", {\"question\": ask_q})\n```"
+     }
+    }
+   ],
+   "text": "에스디케이의 오오스 클라이언트 프로바이더가 인증 흐름을 맡습니다. 서버가 사백일과 함께 알려 주는 인증 서버를 찾고, 클라이언트를 등록하고, 사람이 승인하면 토큰을 받아 도구를 부릅니다. 토큰은 프로그램 메모리에만 둡니다.",
+   "say": {
+    "오오스 클라이언트 프로바이더": "OAuthClientProvider"
+   }
+  },
+  {
+   "show": [
+    "term:mcp2-02-login-url@0,0,0.95,0.35",
+    "nv:mcp2-oauth#3@0.3,0.15,0.7,0.85"
+   ],
+   "text": "실행하면 로그인 주소가 나오고, 브라우저에서 같은 승인 화면을 거칩니다."
+  },
+  {
+   "show": [
+    "term:mcp2-04-answerable@0,0.05,0.95,0.5"
+   ],
+   "text": "체크 앤서러블은 육 초 만에 커버리지 영 점 오를 돌려줬습니다. 리드미의 예와 같은 값입니다. 다만 다루지 못한 개념의 목록은 비어 있었고, 후보로 재고 품목의 권장 소매가를 골랐습니다. 이 결과만으로 광고비 데이터가 없다는 이유까지 읽어 내기는 어렵습니다.",
+   "say": {
+    "육 초": "6초"
+   }
+  },
+  {
+   "show": [
+    "term:mcp2-06-ask-done@0,0.4,0.95,0.92"
+   ],
+   "text": "애스크 퀘스천으로 첫 질문을 보내니 팔십삼 초 만에 답과 에스큐엘, 행이 따로 왔습니다. 오 장에서 만든 매출 정의대로 익스텐디드 프라이스를 더했지만, 펜실베이니아를 주문의 배송 메모로 걸러 빈 값이 나왔습니다.",
+   "badge": "답한 모델: gpt-6.1-sol · 83.4초",
+   "say": {
+    "팔십삼 초": "83초",
+    "오 장": "5장",
+    "익스텐디드 프라이스": "extendedprice"
+   }
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "같은 Q1, 세 경로 (Revenue 정의 뒤, gpt-6.1-sol)",
+      "md": "| 경로 | 걸린 시간 | 답 |\n|---|---|---|\n| 화면 Chat (5장) | 176.0초 | **588.80** |\n| REST API (7장) | 102.7초 | **588.8** |\n| MCP `ask_question` | 83.4초 | 빈 값 — 배송 메모로 주(州)를 거름 |\n\n세 답 모두 「Customers 표가 허용 목록에 없다」는 단서가 붙음 → 고객 표가 후보에 잘 오르지 않음 (원인은 확인 못 함)"
+     }
+    }
+   ],
+   "text": "같은 질문이 화면과 에이피아이에서는 오백팔십팔 점 팔, 엠씨피에서는 빈 값이었습니다. 세 답 모두 고객 표가 허용 목록에 없다는 말이 붙었는데, 질의 단계에서 고객 표가 후보로 잘 선택되지 않는 것으로 보입니다. 원인은 이 교재에서 확인하지 못했습니다.",
+   "say": {
+    "오백팔십팔 점 팔": "588.80"
+   }
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "막히면",
+      "md": "| 증상 | 원인 → 조치 |\n|---|---|\n| `401 Unauthorized` · `resource_metadata=…` | MCP 에 API 토큰을 넣음 → 주소만 넣고 OAuth 로그인·승인 |\n| `Protected resource … does not match expected …` | `127.0.0.1` 대 `localhost` → `AUTO_ONTOLOGY_MCP_PUBLIC_URL` 을 클라이언트 주소와 같게 (공식 문서) |\n| `ask_question` 이 끊김 | 몇 분 걸릴 수 있음 → 시간 제한 900초 (`AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_S`) |"
+     }
+    }
+   ],
+   "text": "문제가 생길 때의 대처법입니다. 사백일이 나오면 토큰 대신 오오스로 로그인하세요. 보호 자원 주소가 맞지 않는다는 오류는 로컬호스트와 백이십칠 점 영 점 영 점 일을 섞어 쓸 때 납니다. 애스크 퀘스천은 몇 분 걸릴 수 있으니 시간 제한을 넉넉히 둡니다.",
+   "say": {
+    "백이십칠 점 영 점 영 점 일": "127.0.0.1"
+   }
+  },
+  {
+   "show": [
+    "@next"
+   ],
+   "text": "다음 장에서는 사람 없이 실행되는 스크립트가 쓰는 레스트 에이피아이와 에이피아이 토큰을 봅니다."
+  }
+ ]
+}

@@ -1,6 +1,7 @@
-diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
---- a/src/host/AppShell.vue	2026-10-28 13:05:14
-+++ b/src/host/AppShell.vue	2026-10-28 13:05:14
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index defe5f2..9bd039b 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
 @@ -94,12 +94,13 @@
             겹쳐 읽히던 것을 푼 것이다) 회사는 레일 맨 아래에 로고로 남는다.
             원본이 검정 단색 벡터라 다크 테마에서 사라진다 — `<img>` 대신 마스크로 깔고

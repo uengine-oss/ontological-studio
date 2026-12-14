@@ -1,0 +1,94 @@
+{
+ "runs": {
+  "claude-code": {
+   "agent": "claude-code",
+   "checks": [
+    {
+     "name": "the question/action tab opens",
+     "ok": true
+    },
+    {
+     "name": "a turn is running with a tool call in flight",
+     "ok": true
+    },
+    {
+     "name": "the endpoint answers with a delivery state (delivered)",
+     "ok": true,
+     "detail": {
+      "delivered": true,
+      "state": "delivered",
+      "steering": "live",
+      "agent": "claude-code",
+      "reason": ""
+     }
+    },
+    {
+     "name": "the steering bubble shows its state at once",
+     "ok": true,
+     "detail": "Delivered"
+    },
+    {
+     "name": "the bubble says the steer was applied",
+     "ok": true,
+     "detail": {
+      "last": "Applied",
+      "state": "applied"
+     }
+    },
+    {
+     "name": "the answer follows the steer",
+     "ok": true,
+     "detail": "AI\n2 tools used\n▸\n\n[지시 반영]\nShenzhen Goldline PCB"
+    },
+    {
+     "name": "a refused steer says so on its bubble and goes back to the composer",
+     "ok": true,
+     "detail": {
+      "label": "This agent can't take instructions while it works",
+      "draft_restored": true
+     }
+    },
+    {
+     "name": "every steering label has an English entry",
+     "ok": true,
+     "detail": []
+    },
+    {
+     "name": "the label reads in English",
+     "ok": true,
+     "detail": "Applied"
+    }
+   ],
+   "started": "2026-11-15T14:56:38.906Z",
+   "home_agent": "Claude Code",
+   "tool_started_after_ms": 8895,
+   "steer_response": {
+    "delivered": true,
+    "state": "delivered",
+    "steering": "live",
+    "agent": "claude-code",
+    "reason": ""
+   },
+   "first_label": "Delivered",
+   "turn_ms": 16361,
+   "final_label": "Applied",
+   "final_state": "applied",
+   "answer_head": "AI\n2 tools used\n▸\n\n[지시 반영]\nShenzhen Goldline PCB",
+   "answer_follows_steer": true,
+   "refusal": {
+    "label": "This agent can't take instructions while it works",
+    "draft_restored": true
+   },
+   "screenshots": [
+    "docs/specs/ontological-studio_steering/e2e/claude-code-en-1-sent.png",
+    "docs/specs/ontological-studio_steering/e2e/claude-code-en-2-done.png",
+    "docs/specs/ontological-studio_steering/e2e/claude-code-en-3-refused.png"
+   ],
+   "finished": "2026-11-15T14:57:02.018Z"
+  }
+ },
+ "mode": "dev",
+ "root": ".",
+ "lang": "en",
+ "updated": "2026-11-15T14:57:02.432Z"
+}

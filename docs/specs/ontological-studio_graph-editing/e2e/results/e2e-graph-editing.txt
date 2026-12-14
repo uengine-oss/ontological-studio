@@ -1,0 +1,19 @@
+✔ drag: Supplier moved, nothing else did — {"from":{"x":234.46676413672708,"y":92.18779636095142},"to":{"x":341.36144015016293,"y":148.77909542688806}}
+✔ schema change: every node that was there is where it was — {"moved":[],"nodes":7}
+✔ schema change: the new class sits next to its neighbor, on free ground — {"carrier":{"x":447.75492517821834,"y":88.99999999999999},"shipment":{"x":338.63572430137907,"y":26},"nearest":116}
+✔ schema change: the screen did not jump (zoom and pan) — {"before":{"zoom":1.5903504864791609,"pan":{"x":37.95175243239578,"y":162.1362207435706}},"after":{"zoom":1.5903504864791609,"pan":{"x":37.95175243239578,"y":162.1362207435706}}}
+✔ schema change: the edited class still selected, with its new property
+✔ view: Shipment lists its Cypher behavior, certified, with its parameter and golden question — "Cypher | late_inbound_shipments | 인증 | 지연 일수가 기준을 넘는 입고 선적과 그 발주 · 협력사 | 매개변수 min_days: integer = 3 | “3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?”"
+✔ the sample has actions to show — [{"cls":"Customer","names":["notifyCustomer"]},{"cls":"PurchaseOrder","names":["holdPurchaseOrder"]},{"cls":"Shipment","names":["expediteShipment"]}]
+✔ view: Customer lists its actions — {"listed":["notifyCustomer"],"expected":["notifyCustomer"]}
+✔ edit: the behaviors are in the class edit form
+✔ edit: description saved, template untouched, still certified — {"message":"저장했습니다 — 시험 실행을 통과했습니다. 다음 발행부터 질의에 쓰입니다.","certified":true}
+✔ edit: a new Cypher behavior is smoke-run and listed
+✔ edit: deleting removes it from the store
+✔ behavior edits: nothing moved — []
+✔ rename: the class keeps its place and stays selected — {"carrier":{"x":447.75492517821834,"y":88.99999999999999},"forwarder":{"x":448,"y":89}}
+✔ rename: nothing else moved — []
+✔ action: ✎ opens the 정보 tab editor on that action — {"cls":"Customer","action":"notifyCustomer"}
+✔ tab switch: every node where it was — {"moved":[],"nodes":8}
+✔ restart: every node where it was — {"moved":[],"nodes":8}
+S7 passed (18 checks)

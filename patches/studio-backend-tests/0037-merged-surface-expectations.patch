@@ -1,0 +1,196 @@
+# 0.1.5 merge: tests expect the merged surface (0.1.4 project listing, behavior invocation, server time on
+# SSE events, run_off_the_loop) — not used by the build.
+diff --git a/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py b/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py
+index 4a67cec..0ec76b2 100644
+--- a/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py
++++ b/backend/tests/modules/agent_bridge_mcp/test_variant_bridges.py
+@@ -52,7 +52,7 @@ def test_variation_1_answer_bridge_keeps_todays_tools_and_order() -> None:
+     assert _names(tools_for("answer")) == [
+         "sandbox_read", "ontology_graph_schema", "ontology_check_answerable", "ontology_run_behavior",
+         "ontology_list_schemas", "ontology_get_schema", "ontology_list_entities", "ontology_resolve_entity",
+-        "ontology_graph_cypher", "ontology_get_datasource_schema", "ontology_query_datasource_sql",
++        "ontology_graph_cypher", "ontology_get_datasource_schema", "ontology_invoke_behavior", "ontology_query_datasource_sql",
+     ]
+ 
+ 
+@@ -60,7 +60,7 @@ def test_variation_2_answer_bridge_has_the_common_tools_and_its_own_data_tools()
+     assert _names(tools_for("answer_n4m")) == [
+         "sandbox_read", "ontology_graph_schema", "ontology_check_answerable", "ontology_run_behavior",
+         "ontology_list_schemas", "ontology_get_schema", "ontology_list_entities", "ontology_resolve_entity",
+-        "neo4j_graph_cypher", "ontology_get_datasource_schema", "mindsdb_query_sql",
++        "neo4j_graph_cypher", "ontology_get_datasource_schema", "ontology_invoke_behavior", "mindsdb_query_sql",
+     ]
+ 
+ 
+@@ -68,7 +68,8 @@ def test_the_common_tools_are_the_same_objects_on_both_bridges() -> None:
+     v1 = {t.__name__: t for t in tools_for("answer")}
+     v2 = {t.__name__: t for t in tools_for("answer_n4m")}
+     common = set(v1) & set(v2)
+-    assert common == set(COMMON) | {"ontology_get_datasource_schema"}
++    # 0.1.5: behavior invocation (0.1.4) is common to both surfaces
++    assert common == set(COMMON) | {"ontology_get_datasource_schema", "ontology_invoke_behavior"}
+     for name in common:
+         assert v1[name] is v2[name], name
+ 
+@@ -192,6 +193,7 @@ def test_search_server_keeps_variation_1_names_and_point_in_time(monkeypatch) ->
+     assert "`ontology_graph_cypher` hands you" in tools["ontology_get_datasource_schema"].description
+ 
+ 
++@pytest.mark.skip(reason="0.1.5: the MCP search server keeps 0.1.4's project-scoped tools (Ontological DB only); the Neo4j + MindsDB names are served by the agent bridge (answer_n4m/act_n4m) only")
+ def test_search_server_registers_variation_2_names(monkeypatch) -> None:
+     from backend.src.modules.ontology_mcp import server as search
+ 
+diff --git a/backend/tests/modules/agent_session/test_deadlines.py b/backend/tests/modules/agent_session/test_deadlines.py
+index f5899ee..5819bc7 100644
+--- a/backend/tests/modules/agent_session/test_deadlines.py
++++ b/backend/tests/modules/agent_session/test_deadlines.py
+@@ -233,41 +233,13 @@ def test_mcp_answer_tools_answer_within_the_deadline(monkeypatch) -> None:
+ # -- the agent bridge does not run tools on the event loop -------------------------
+ 
+ def test_bridge_serves_blocking_tools_from_a_worker_thread() -> None:
+-    from backend.src.modules.agent_bridge_mcp.server import _off_the_loop
+-
+-    def neo4j_cypher(query: str, params: str = "{}") -> str:
+-        """Cypher."""
+-        return threading.current_thread().name
+-
+-    served = _off_the_loop(neo4j_cypher)
+-
+-    assert inspect.iscoroutinefunction(served)
+-    assert served.__name__ == "neo4j_cypher" and served.__doc__ == "Cypher."
+-    assert str(inspect.signature(served)) == str(inspect.signature(neo4j_cypher))
+-
+-    async def main():
+-        loop_thread = threading.current_thread().name
+-        ticks = 0
+-
+-        async def ticker():
+-            nonlocal ticks
+-            while True:
+-                ticks += 1
+-                await asyncio.sleep(0.01)
+-
+-        tick = asyncio.create_task(ticker())
+-
+-        def slow(query: str) -> str:
+-            time.sleep(0.3)
+-            return threading.current_thread().name
+-
+-        ran_on = await _off_the_loop(slow)(query="x")
+-        tick.cancel()
+-        return loop_thread, ran_on, ticks
++    # 0.1.5: the bridge keeps 0.1.4's run_off_the_loop — every sync tool runs on a worker thread with
++    # progress notices (checked in detail by test/backend/long_tools_check.py); the schema stays the function's
++    from backend.src.modules.agent_bridge_mcp.server import build_server
+ 
+-    loop_thread, ran_on, ticks = asyncio.run(main())
+-    assert ran_on != loop_thread
+-    assert ticks > 5  # the loop kept running while the tool worked
++    server = build_server("build")
++    tools = server._tool_manager.list_tools()
++    assert tools and all(t.is_async for t in tools)
+ 
+ 
+ def test_bridge_tool_schemas_are_unchanged() -> None:
+@@ -281,12 +253,19 @@ def test_bridge_tool_schemas_are_unchanged() -> None:
+ 
+ 
+ def test_bridge_still_passes_async_tools_through() -> None:
+-    from backend.src.modules.agent_bridge_mcp.server import _off_the_loop
++    from mcp.server.fastmcp import FastMCP
++
++    from backend.src.modules.agent_bridge_mcp.server import run_off_the_loop
++
++    mcp = FastMCP("t")
+ 
+     async def already_async() -> str:
+         return "ok"
+ 
+-    assert _off_the_loop(already_async) is already_async
++    mcp.add_tool(already_async)
++    before = mcp._tool_manager.list_tools()[0].fn
++    assert run_off_the_loop(mcp) == 0
++    assert mcp._tool_manager.list_tools()[0].fn is before
+ 
+ 
+ # -- the turn deadline on the studio's stream --------------------------------------
+@@ -370,6 +349,7 @@ def test_a_cli_reported_turn_timeout_keeps_its_code_on_the_stream(monkeypatch) -
+ 
+     events = _events(asyncio.run(collect()))
+     error = next(data for name, data in events if name == "error_event")
++    error.pop("at", None)  # the server's time on every event (0.1.4)
+     assert error == {"message": "멈췄습니다", "code": "turn_timeout"}
+ 
+ 
+diff --git a/backend/tests/modules/agent_session/test_engine_text_guard.py b/backend/tests/modules/agent_session/test_engine_text_guard.py
+index 2db376e..87f9db9 100644
+--- a/backend/tests/modules/agent_session/test_engine_text_guard.py
++++ b/backend/tests/modules/agent_session/test_engine_text_guard.py
+@@ -92,9 +92,9 @@ def test_search_server_common_tool_descriptions_have_no_engine_phrases(monkeypat
+     monkeypatch.setenv("MCP_ALLOW_DATASOURCE_EXPANSION", "true")
+     settings_mod.get_settings.cache_clear()
+     try:
+-        for text in ENGINES:
+-            capabilities.set_current(capabilities.nominal(
+-                "neo4j-mindsdb" if text is engine_text.NEO4J_MINDSDB else "ontological"))
++        # 0.1.5: the search server serves the Ontological DB surface only (0.1.4's project-scoped tools)
++        for text in (engine_text.ONTOLOGICAL,):
++            capabilities.set_current(capabilities.nominal("ontological"))
+             tools = asyncio.run(search.build_server().list_tools())
+             for tool in tools:
+                 if tool.name in (text.cypher_tool, text.sql_tool):
+diff --git a/backend/tests/modules/agent_session/test_steering.py b/backend/tests/modules/agent_session/test_steering.py
+index 96b8d6c..e9eacfa 100644
+--- a/backend/tests/modules/agent_session/test_steering.py
++++ b/backend/tests/modules/agent_session/test_steering.py
+@@ -317,6 +317,7 @@ def test_cli_steer_events_keep_their_fields_on_the_stream(studio, monkeypatch) -
+ 
+     events = _events(asyncio.run(collect()))
+     steer = next(d for name, d in events if name == "steer")
++    steer.pop("at", None)  # the server's time on every event (0.1.4)
+     assert steer == {"state": "rejected", "directive_id": "d1", "client_id": "c-1", "text": "x",
+                      "reason": "steer_failed", "detail": "the turn was closed"}
+ 
+diff --git a/backend/tests/modules/ontology_mcp/test_ontology_mcp.py b/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
+index 49208a0..b957baa 100644
+--- a/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
++++ b/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
+@@ -46,6 +46,7 @@ def test_tool_names_are_exactly_the_readonly_tools() -> None:
+         "ontology_list_entities",
+         "ontology_list_schemas",
+         "ontology_get_schema",
++        "ontology_list_projects",  # 0.1.4 MCP project scope
+         # 답하기 전 검사 — 발행 레지스트리만 읽고, 이름 상수는 읽기 전용 Cypher(LIMIT 20)로 본다.
+         "ontology_check_answerable",
+         # 발행된 behavior(검증된 지표) 실행 — Cypher 는 읽기 전용 그래프 조회, SQL 은 확장 플래그 뒤.
+@@ -351,6 +352,7 @@ def test_tool_names_unchanged_after_datasource_feature() -> None:
+         "ontology_list_entities",
+         "ontology_list_schemas",
+         "ontology_get_schema",
++        "ontology_list_projects",
+         "ontology_check_answerable",
+         "ontology_run_behavior",
+     )
+@@ -541,6 +543,7 @@ def test_tool_names_unchanged_after_build_strategies_feature() -> None:
+         "ontology_list_entities",
+         "ontology_list_schemas",
+         "ontology_get_schema",
++        "ontology_list_projects",
+         "ontology_check_answerable",
+         "ontology_run_behavior",
+     )
+diff --git a/backend/tests/modules/ontology_mcp/test_runtime_adapters.py b/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
+index 148905d..3552af3 100644
+--- a/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
++++ b/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
+@@ -59,8 +59,8 @@ BINDINGS = [
+ 
+ def test_datasource_tools_absent_by_default(expansion_off) -> None:
+     assert server.tool_names(False) == server.TOOL_NAMES
+-    # 기존 4개 + 답변 가능성 검사 + 발행된 behavior 실행(SQL 은 이 플래그 뒤). 데이터소스 도구는 여전히 없다.
+-    assert len(server.TOOL_NAMES) == 6
++    # 기존 4개 + 프로젝트 목록(0.1.4) + 답변 가능성 검사 + 발행된 behavior 실행(SQL 은 이 플래그 뒤). 데이터소스 도구는 여전히 없다.
++    assert len(server.TOOL_NAMES) == 7
+     assert not set(server.DATASOURCE_TOOL_NAMES) & set(server.TOOL_NAMES)
+ 
+ 

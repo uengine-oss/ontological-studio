@@ -18,11 +18,11 @@ quality_report and graph_stats timed out, and Claude Code dropped the call after
 - quality/tools.py: extract_triples tells the agent about the 50-chunk limit and what to do when truncated.
 
 Check: test/backend/long_tools_check.py (npm test).
-
-diff -ruN a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules/agent_bridge_mcp/server.py
---- a/backend/src/modules/agent_bridge_mcp/server.py	2026-10-27 01:33:13.759847150 +0000
-+++ b/backend/src/modules/agent_bridge_mcp/server.py	2026-11-23 15:58:02.516738215 +0000
-@@ -17,6 +17,11 @@
+diff --git a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules/agent_bridge_mcp/server.py
+index 7468db6..cfd3c06 100644
+--- a/backend/src/modules/agent_bridge_mcp/server.py
++++ b/backend/src/modules/agent_bridge_mcp/server.py
+@@ -17,6 +17,11 @@ combined tool set would hand answer mode write access it does not have today.
  
  from __future__ import annotations
  
@@ -34,7 +34,7 @@ diff -ruN a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules
  from ..agent_session.service import (
      AgentMode,
      _BRIEF_DRAFT_TOOLS,
-@@ -59,4 +64,101 @@
+@@ -59,4 +64,101 @@ def build_server(mode: AgentMode = "build"):
      mcp = FastMCP(f"ontology-studio-agent-bridge-{mode}", streamable_http_path="/")
      for tool in tools_for(mode):
          mcp.add_tool(tool)
@@ -136,10 +136,11 @@ diff -ruN a/backend/src/modules/agent_bridge_mcp/server.py b/backend/src/modules
 +        tool.context_kwarg = _CTX_KWARG
 +        changed += 1
 +    return changed
-diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/quality/extraction.py
---- a/backend/src/modules/quality/extraction.py	2026-11-13 06:20:16.543081424 +0000
-+++ b/backend/src/modules/quality/extraction.py	2026-11-23 16:00:36.145197593 +0000
-@@ -15,9 +15,11 @@
+diff --git a/backend/src/modules/quality/extraction.py b/backend/src/modules/quality/extraction.py
+index 24c17d3..11e2a62 100644
+--- a/backend/src/modules/quality/extraction.py
++++ b/backend/src/modules/quality/extraction.py
+@@ -15,9 +15,11 @@ import logging
  import os
  import re
  from collections.abc import Callable
@@ -151,7 +152,7 @@ diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/qual
  from ...shared.kernel.settings import get_settings
  from . import codes, confidence, pipeline, store
  from .policy import QualityPolicy
-@@ -30,6 +32,19 @@
+@@ -30,6 +32,19 @@ SECTIONS = ("entities", "relations", "properties", "tbox_proposals")
  HEADER_CHARS = int(os.environ.get("QUALITY_HEADER_CHARS", "400"))
  
  
@@ -171,7 +172,7 @@ diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/qual
  @dataclass
  class Chunk:
      chunk_id: str
-@@ -330,17 +345,47 @@
+@@ -330,17 +345,47 @@ def _sentence(candidate: dict) -> str:
      return f"{s.get('name')} ({s.get('class')})"
  
  
@@ -224,7 +225,7 @@ diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/qual
          except Exception as exc:  # noqa: BLE001 — 한 샘플 실패는 빈도를 낮출 뿐이다
              errors.append(f"LLM 호출 실패: {str(exc)[:200]}")
              continue
-@@ -444,8 +489,15 @@
+@@ -444,8 +489,15 @@ def run_extraction(schema_id: str, text: str, *, doc: str = "document", actor: s
                     samples: int | None = None, llm: LLM | None = None,
                     embed: Callable[[list[str]], list[list[float]]] | None = None,
                     deps: pipeline.Deps | None = None, max_chunks: int = 200,
@@ -242,7 +243,7 @@ diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/qual
  
      from ..agent_session import session_store
      from ..ontology.embedding import embed_texts
-@@ -460,16 +512,60 @@
+@@ -460,16 +512,60 @@ def run_extraction(schema_id: str, text: str, *, doc: str = "document", actor: s
      feedback = store.recent_feedback(schema_id, limit=8)
      skill_body = _skill_body()
  
@@ -305,7 +306,7 @@ diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/qual
          if errors and not candidates and len(errors) >= m:
              call_failed = all(e.startswith("LLM 호출 실패") for e in errors)
              store.add_dlq(schema_id, stage="extract",
-@@ -488,5 +584,5 @@
+@@ -488,5 +584,5 @@ def run_extraction(schema_id: str, text: str, *, doc: str = "document", actor: s
              totals["by_reason"][code] = totals["by_reason"].get(code, 0) + n
          if on_progress:
              on_progress(index + 1, len(chunks))
@@ -313,10 +314,11 @@ diff -ruN a/backend/src/modules/quality/extraction.py b/backend/src/modules/qual
 -    return {"run_id": run_id, **totals}
 +        progress.report(index + 1, len(chunks), f"추출 중 — 청크 {index + 1}/{len(chunks)}")
 +    return len(chunks)
-diff -ruN a/backend/src/modules/quality/tools.py b/backend/src/modules/quality/tools.py
---- a/backend/src/modules/quality/tools.py	2026-10-27 01:33:13.767741225 +0000
-+++ b/backend/src/modules/quality/tools.py	2026-11-23 15:58:39.508858289 +0000
-@@ -16,7 +16,8 @@
+diff --git a/backend/src/modules/quality/tools.py b/backend/src/modules/quality/tools.py
+index c68b76e..46f45de 100644
+--- a/backend/src/modules/quality/tools.py
++++ b/backend/src/modules/quality/tools.py
+@@ -16,7 +16,8 @@ from . import pipeline
  def extract_triples(source: str, schema_name: str, samples: int = 0) -> str:
      """문서 텍스트(또는 /workspace/ 아래 파일 경로)에서 스키마 제약을 지키는 엔터티·관계·속성 후보를
      LLM 으로 추출한다. 결과는 바로 그래프에 쓰이지 않는다: 신뢰도 S_c ≥ 0.85 는 자동 적재,
@@ -326,7 +328,7 @@ diff -ruN a/backend/src/modules/quality/tools.py b/backend/src/modules/quality/t
  
      from . import extraction
  
-@@ -40,6 +41,9 @@
+@@ -40,6 +41,9 @@ def extract_triples(source: str, schema_name: str, samples: int = 0) -> str:
                                            samples=samples or None, max_chunks=50)
          stats["note"] = ("검수 대기(pending)와 DLQ 항목은 사용자가 품질 화면에서 판단합니다. "
                           "대신 승인하거나 재처리하지 마세요.")
@@ -336,9 +338,11 @@ diff -ruN a/backend/src/modules/quality/tools.py b/backend/src/modules/quality/t
          return json.dumps(stats, ensure_ascii=False, default=str)
      except Exception as exc:  # noqa: BLE001
          return json.dumps({"error": str(exc)}, ensure_ascii=False)
-diff -ruN a/backend/src/shared/progress.py b/backend/src/shared/progress.py
---- a/backend/src/shared/progress.py	1970-01-01 00:00:00.000000000 +0000
-+++ b/backend/src/shared/progress.py	2026-11-23 15:57:42.371876431 +0000
+diff --git a/backend/src/shared/progress.py b/backend/src/shared/progress.py
+new file mode 100644
+index 0000000..46397c2
+--- /dev/null
++++ b/backend/src/shared/progress.py
 @@ -0,0 +1,71 @@
 +"""오래 걸리는 도구가 진행 상황을 알리고, 부른 쪽이 그만두었는지 묻는 통로 (Ontological Studio 패치).
 +

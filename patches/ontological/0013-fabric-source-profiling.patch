@@ -1,0 +1,459 @@
+# Rebased onto ontological-db 42bb77b + patches 0001-0011 for 0.1.5 (was 0006 on feat/golden-augment).
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index 88c326a..81a47bf 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -27,6 +27,7 @@ use crate::catalog::types;
+ use crate::spiu::{ident, lit, one};
+ use pgrx::prelude::*;
+ 
++pub mod profile;
+ pub mod sqlish;
+ use pgrx::JsonB;
+ use serde_json::{json, Map, Value};
+diff --git a/engine/src/fabric/profile.rs b/engine/src/fabric/profile.rs
+new file mode 100644
+index 0000000..54a7535
+--- /dev/null
++++ b/engine/src/fabric/profile.rs
+@@ -0,0 +1,227 @@
++//! Source profiling — what a relationship-inference pass needs to know about a
++//! datasource's tables, read through the connector without copying anything.
++//!
++//! ```text
++//! SHOW COLUMN STATS FROM erp.purchase_order [SAMPLE 1000]
++//!     per column, over the first N rows: nulls, distinct values, whether the
++//!     non-null values are unique, the five most common, a few short samples
++//! SHOW VALUE OVERLAP FROM erp.purchase_order(supplier_id) IN erp.supplier(supplier_id) [SAMPLE 200]
++//!     how many of up to N distinct child values the parent column holds, and
++//!     whether the parent's values are unique in a sample of its own
++//! ```
++//!
++//! These are measurements. Which pair is a relationship is the caller's call
++//! (Ontological Studio's relationship suggestions), the way `ANALYZE` measures
++//! and the planner decides.
++
++use crate::spiu::{ident, one};
++use pgrx::prelude::*;
++use pgrx::JsonB;
++use serde_json::{json, Map, Value};
++use std::collections::HashMap;
++
++const MAX_ROWS: i64 = 10_000;
++const MAX_VALUES: i64 = 1_000;
++
++/// The relation a datasource table is read through (`"erp"."item"`), quoted. A server may be
++/// shared by several datasources (`attach_server`), so the table is the datasource's by schema.
++fn relation(ds: &str, table: &str) -> String {
++    one::<String>(
++        &format!(
++            "SELECT format('%I.%I', n.nspname, c.relname)
++               FROM pg_foreign_table ft
++               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
++               JOIN og_catalog.datasource d ON {}
++              WHERE d.name = $1 AND c.relname = $2
++              ORDER BY (n.nspname = $1) DESC LIMIT 1",
++            super::owns_sql("d.name", "n.nspname")
++        ),
++        &[ds.into(), table.into()],
++    )
++    .ok()
++    .flatten()
++    .unwrap_or_else(|| error!("no table '{table}' in datasource '{ds}'"))
++}
++
++struct Col {
++    name: String,
++    ty: String,
++    typname: String,
++    nullable: bool,
++    /// The column a virtual node over this table uses as its id.
++    key: bool,
++}
++
++fn columns(rel: &str) -> Vec<Col> {
++    Spi::connect(|c| {
++        c.select(
++            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), t.typname::text, NOT a.attnotnull,
++                    EXISTS (SELECT 1 FROM og_catalog.mapping m
++                             WHERE to_regclass(m.source_table) = a.attrelid AND m.id_column = a.attname)
++               FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
++              WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
++              ORDER BY a.attnum",
++            None,
++            &[rel.into()],
++        )
++        .expect("column lookup failed")
++        .filter_map(|r| {
++            Some(Col {
++                name: r.get::<String>(1).ok()??,
++                ty: r.get::<String>(2).ok()??,
++                typname: r.get::<String>(3).ok()??,
++                nullable: r.get::<bool>(4).ok()??,
++                key: r.get::<bool>(5).ok()??,
++            })
++        })
++        .collect()
++    })
++}
++
++fn column<'a>(cols: &'a [Col], name: &str, ds: &str, table: &str) -> &'a Col {
++    cols.iter()
++        .find(|c| c.name == name)
++        .unwrap_or_else(|| error!("no column '{name}' in {ds}.{table}"))
++}
++
++/// A value as text, the way a sample is shown and compared; NULL is none.
++fn text(v: &Value) -> Option<String> {
++    match v {
++        Value::Null => None,
++        Value::String(s) => Some(s.clone()),
++        other => Some(other.to_string()),
++    }
++}
++
++/// Per-column statistics over the first `sample` rows of a datasource table.
++#[pg_extern]
++fn og_fabric_column_stats(datasource: &str, table: &str, sample: default!(i64, 1000)) -> JsonB {
++    let n = sample.clamp(1, MAX_ROWS);
++    let rel = relation(datasource, table);
++    let cols = columns(&rel);
++    let rows: Vec<Map<String, Value>> = Spi::connect(|c| {
++        c.select(&format!("SELECT to_jsonb(s) FROM (SELECT * FROM {rel} LIMIT {n}) s"), None, &[])
++            .unwrap_or_else(|e| error!("could not read {datasource}.{table}: {e}"))
++            .filter_map(|r| match r.get::<JsonB>(1).ok().flatten() {
++                Some(JsonB(Value::Object(m))) => Some(m),
++                _ => None,
++            })
++            .collect()
++    });
++    let out: Vec<Value> = cols
++        .iter()
++        .map(|col| {
++            let mut counts: HashMap<String, i64> = HashMap::new();
++            let mut first_seen: Vec<String> = Vec::new();
++            let (mut nulls, mut longest) = (0_i64, 0_usize);
++            for r in &rows {
++                match r.get(&col.name).and_then(text) {
++                    None => nulls += 1,
++                    Some(v) => {
++                        longest = longest.max(v.chars().count());
++                        let e = counts.entry(v.clone()).or_insert(0);
++                        if *e == 0 {
++                            first_seen.push(v);
++                        }
++                        *e += 1;
++                    }
++                }
++            }
++            let non_null = rows.len() as i64 - nulls;
++            let distinct = counts.len() as i64;
++            let mut top: Vec<(&String, &i64)> = counts.iter().collect();
++            top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
++            let top_values: Vec<Value> = top.iter().take(5).map(|(v, c)| json!([v, c])).collect();
++            let samples: Vec<Value> =
++                first_seen.iter().filter(|v| v.chars().count() <= 40).take(10).map(|v| json!(v)).collect();
++            json!({
++                "column": col.name, "type": col.ty, "nullable": col.nullable, "key": col.key,
++                "sampled": rows.len(), "nulls": nulls, "distinct": distinct,
++                "unique": non_null > 0 && distinct == non_null,
++                "max_length": longest, "top_values": top_values, "samples": samples,
++            })
++        })
++        .collect();
++    JsonB(Value::Array(out))
++}
++
++fn integer_family(t: &str) -> bool {
++    matches!(t, "int2" | "int4" | "int8")
++}
++
++/// How much of a child column's values a parent column holds.
++///
++/// Up to `sample` distinct child values, taken from the first 5,000 non-null
++/// rows in an order that is fixed but not the source's (so not just its lowest
++/// keys), are looked up in the parent column — compared in the parent's type
++/// when both columns share one, so the connector can push the lookup down, and
++/// as text otherwise. The parent's uniqueness is judged on its first 1,000
++/// non-null values, as `SHOW COLUMN STATS` would.
++#[pg_extern]
++fn og_fabric_value_overlap(
++    child_datasource: &str,
++    child_table: &str,
++    child_column: &str,
++    parent_datasource: &str,
++    parent_table: &str,
++    parent_column: &str,
++    sample: default!(i64, 200),
++) -> JsonB {
++    let n = sample.clamp(1, MAX_VALUES);
++    let crel = relation(child_datasource, child_table);
++    let prel = relation(parent_datasource, parent_table);
++    let ccols = columns(&crel);
++    let pcols = columns(&prel);
++    let cc = column(&ccols, child_column, child_datasource, child_table);
++    let pc = column(&pcols, parent_column, parent_datasource, parent_table);
++    let (c, p) = (ident(&cc.name), ident(&pc.name));
++
++    let values: Vec<String> = Spi::connect(|cl| {
++        cl.select(
++            &format!(
++                "SELECT v FROM (SELECT DISTINCT {c}::text AS v
++                                  FROM (SELECT {c} FROM {crel} WHERE {c} IS NOT NULL LIMIT 5000) a) d
++                  ORDER BY md5(v) LIMIT {n}"
++            ),
++            None,
++            &[],
++        )
++        .unwrap_or_else(|e| error!("could not read {child_datasource}.{child_table}: {e}"))
++        .filter_map(|r| r.get::<String>(1).ok().flatten())
++        .collect()
++    });
++    let typed = cc.typname == pc.typname || (integer_family(&cc.typname) && integer_family(&pc.typname));
++    let matched = if values.is_empty() {
++        0
++    } else {
++        let q = if typed {
++            format!("SELECT count(DISTINCT {p})::bigint FROM {prel} WHERE {p} = ANY($1::text[]::{}[])", pc.ty)
++        } else {
++            format!("SELECT count(DISTINCT {p}::text)::bigint FROM {prel} WHERE {p}::text = ANY($1::text[])")
++        };
++        one::<i64>(&q, &[values.clone().into()])
++            .unwrap_or_else(|e| error!("could not read {parent_datasource}.{parent_table}: {e}"))
++            .unwrap_or(0)
++    };
++    let (ps, pd) = Spi::connect(|cl| {
++        cl.select(
++            &format!(
++                "SELECT count(*)::bigint, count(DISTINCT {p})::bigint
++                   FROM (SELECT {p} FROM {prel} WHERE {p} IS NOT NULL LIMIT 1000) s"
++            ),
++            Some(1),
++            &[],
++        )
++        .ok()
++        .and_then(|mut t| t.next())
++        .and_then(|r| Some((r.get::<i64>(1).ok()??, r.get::<i64>(2).ok()??)))
++    })
++    .unwrap_or((0, 0));
++    let sampled = values.len() as i64;
++    JsonB(json!({
++        "sampled": sampled, "matched": matched,
++        "ratio": if sampled > 0 { matched as f64 / sampled as f64 } else { 0.0 },
++        "parent_sampled": ps, "parent_distinct": pd, "parent_unique": ps > 0 && ps == pd,
++        "parent_key": pc.key, "compare": if typed { "typed" } else { "text" },
++    }))
++}
+diff --git a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
+index aed12b8..48668a9 100644
+--- a/engine/src/fabric/sqlish.rs
++++ b/engine/src/fabric/sqlish.rs
+@@ -18,6 +18,8 @@
+ //! ALTER DATASOURCE erp SET CREDENTIALS = {user: 'erp_ro', credentials: 'keychain:erp'}
+ //! SHOW DATASOURCES               SHOW CREDENTIALS               SHOW TABLES FROM erp
+ //! SHOW COLUMNS FROM erp.item      SHOW ROWS FROM erp.item LIMIT 5
++//! SHOW COLUMN STATS FROM erp.item [SAMPLE 1000]
++//! SHOW VALUE OVERLAP FROM erp.po(supplier_id) IN erp.supplier(supplier_id) [SAMPLE 200]
+ //! CREATE GRAPH scm               SHOW GRAPHS              USE GRAPH scm
+ //! CREATE VIRTUAL NODE Item FROM erp.item KEY item_id [PROPERTIES (name, safety_stock AS safety)]
+ //! CREATE VIRTUAL RELATIONSHIP SHIPS FROM Shipment(ref_po_no) TO PurchaseOrder(po_id)
+@@ -357,7 +359,7 @@ pub fn is_statement(stmt: &str) -> bool {
+         }
+         "DROP" => matches!(w1, "DATASOURCE" | "VIRTUAL"),
+         "ALTER" => w1 == "DATASOURCE",
+-        "SHOW" => matches!(w1, "DATASOURCES" | "CREDENTIALS" | "TABLES" | "COLUMNS" | "ROWS" | "VIRTUAL" | "GRAPHS"),
++        "SHOW" => matches!(w1, "DATASOURCES" | "CREDENTIALS" | "TABLES" | "COLUMNS" | "COLUMN" | "VALUE" | "ROWS" | "VIRTUAL" | "GRAPHS"),
+         "REFRESH" => w1 == "DATASOURCE",
+         "MATERIALIZE" => true,
+         "EXPLAIN" => w1 == "FABRIC",
+@@ -382,6 +384,12 @@ pub fn columns(stmt: &str) -> Vec<String> {
+         ["SHOW", "TABLES", ..] => &["table", "columns", "virtual_node"],
+         ["SHOW", "COLUMNS", ..] => &["column", "type", "nullable", "key"],
+         ["SHOW", "ROWS", ..] => &["row"],
++        ["SHOW", "COLUMN", ..] => &[
++            "column", "type", "nullable", "key", "sampled", "nulls", "distinct", "unique", "top_values", "samples",
++        ],
++        ["SHOW", "VALUE", ..] => &[
++            "sampled", "matched", "ratio", "parent_sampled", "parent_distinct", "parent_unique", "parent_key", "compare",
++        ],
+         ["SHOW", "VIRTUAL", "NODES"] => &["node", "source", "key", "properties", "storage"],
+         ["SHOW", "VIRTUAL", ..] => &["relationship", "from", "to"],
+         ["EXPLAIN", "FABRIC", ..] => &["step", "place", "operation", "rows", "detail"],
+@@ -765,6 +773,43 @@ fn translate_args(stmt: &str, graph: Option<&str>, params: &Map<String, Value>)
+             .flatten()
+             .ok_or_else(|| format!("'{ds}.{rel}' is not a table of a registered datasource"))?;
+             format!("SELECT to_jsonb(t) AS row FROM {local} t LIMIT {}", limit.clamp(1, 200))
++        } else if p.kw("COLUMN") {
++            p.expect_kw("STATS")?;
++            if !(p.kw("FROM") || p.kw("IN")) {
++                return Err(format!("expected FROM <datasource>.<table>{}", p.near()));
++            }
++            let (ds, rel) = ds_table(&mut p)?;
++            let n = sample(&mut p, 1000)?;
++            format!(
++                "SELECT x->>'column' AS \"column\", x->>'type' AS type, (x->>'nullable')::boolean AS nullable, \
++                        (x->>'key')::boolean AS key, (x->>'sampled')::bigint AS sampled, (x->>'nulls')::bigint AS nulls, \
++                        (x->>'distinct')::bigint AS \"distinct\", (x->>'unique')::boolean AS \"unique\", \
++                        x->'top_values' AS top_values, x->'samples' AS samples \
++                   FROM jsonb_array_elements(og_fabric_column_stats({}, {}, {n})) x",
++                lit(&ds),
++                lit(&rel)
++            )
++        } else if p.kw("VALUE") {
++            p.expect_kw("OVERLAP")?;
++            if !p.kw("FROM") {
++                return Err(format!("expected FROM <datasource>.<table>(<column>){}", p.near()));
++            }
++            let (cds, ct) = ds_table(&mut p)?;
++            let cc = paren_word(&mut p, "the child column")?;
++            if !(p.kw("IN") || p.kw("WITH") || p.kw("TO")) {
++                return Err(format!("expected IN <datasource>.<table>(<column>){}", p.near()));
++            }
++            let (pds, pt) = ds_table(&mut p)?;
++            let pcn = paren_word(&mut p, "the parent column")?;
++            let n = sample(&mut p, 200)?;
++            format!(
++                "SELECT (x->>'sampled')::bigint AS sampled, (x->>'matched')::bigint AS matched, \
++                        (x->>'ratio')::float8 AS ratio, (x->>'parent_sampled')::bigint AS parent_sampled, \
++                        (x->>'parent_distinct')::bigint AS parent_distinct, (x->>'parent_unique')::boolean AS parent_unique, \
++                        (x->>'parent_key')::boolean AS parent_key, x->>'compare' AS compare \
++                   FROM (SELECT og_fabric_value_overlap({}, {}, {}, {}, {}, {}, {n}) AS x) s",
++                lit(&cds), lit(&ct), lit(&cc), lit(&pds), lit(&pt), lit(&pcn)
++            )
+         } else if p.kw("VIRTUAL") {
+             if p.kw("NODES") {
+                 let graph = p.graph()?;
+@@ -803,6 +848,32 @@ fn translate_args(stmt: &str, graph: Option<&str>, params: &Map<String, Value>)
+     Ok((sql, args))
+ }
+ 
++/// `datasource.table`, split.
++fn ds_table(p: &mut P) -> R<(String, String)> {
++    let q = p.qualified("a datasource table")?;
++    match q.split_once('.') {
++        Some((ds, t)) => Ok((ds.to_string(), t.to_string())),
++        None => Err(format!("expected <datasource>.<table>, found '{q}'")),
++    }
++}
++
++/// `(name)`.
++fn paren_word(p: &mut P, what: &str) -> R<String> {
++    p.expect_sym('(')?;
++    let w = p.word(what)?;
++    p.expect_sym(')')?;
++    Ok(w)
++}
++
++/// An optional `SAMPLE n`.
++fn sample(p: &mut P, default: i64) -> R<i64> {
++    if !p.kw("SAMPLE") {
++        return Ok(default);
++    }
++    let w = p.word("a sample size")?;
++    w.parse::<i64>().map_err(|_| format!("SAMPLE takes a number, found '{w}'"))
++}
++
+ /// `Type(property)`.
+ fn endpoint(p: &mut P) -> R<(String, String)> {
+     let ty = p.word("a node type name")?;
+diff --git a/engine/tests/sql/17_fabric_profile.sql b/engine/tests/sql/17_fabric_profile.sql
+new file mode 100644
+index 0000000..1e836b6
+--- /dev/null
++++ b/engine/tests/sql/17_fabric_profile.sql
+@@ -0,0 +1,95 @@
++-- Source profiling: the measurements a relationship suggestion is made from.
++--
++-- SHOW COLUMN STATS and SHOW VALUE OVERLAP read a datasource's tables through
++-- the connector (a loopback here, as in 14) and decide nothing. No EXPECT_ERROR:
++-- any error fails the file.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src3;
++CREATE TABLE src3.supplier (supplier_id int PRIMARY KEY, name text, status text, code varchar(10));
++CREATE TABLE src3.purchase_order (po_id int PRIMARY KEY, supplier_id bigint, status text, priority int, supplier_code text);
++INSERT INTO src3.supplier
++    SELECT i, 'supplier ' || i, CASE WHEN i % 2 = 0 THEN 'ACTIVE' ELSE 'HOLD' END, 'S' || i FROM generate_series(1, 30) i;
++INSERT INTO src3.purchase_order
++    SELECT i, 1 + (i % 12), CASE WHEN i % 3 = 0 THEN 'HOLD' ELSE 'OPEN' END, 1 + i % 3, 'S' || (1 + i % 12)
++      FROM generate_series(1, 60) i;
++UPDATE src3.purchase_order SET supplier_id = NULL WHERE po_id IN (5, 6);
++
++SELECT og_fabric(format(
++  'CREATE DATASOURCE prof WITH ENGINE = ''postgres'', PARAMETERS = %s',
++  jsonb_build_object('host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++                     'schema', 'src3', 'user', current_user, 'password', '')));
++
++DO $$
++DECLARE got jsonb; n int;
++BEGIN
++    -- one row per column of the table
++    SELECT count(*) INTO n FROM og_fabric('SHOW COLUMN STATS FROM prof.purchase_order');
++    IF n <> 5 THEN RAISE EXCEPTION 'COLUMN STATS: expected 5 columns, got %', n; END IF;
++
++    SELECT r INTO got FROM og_fabric('show column stats from prof.purchase_order') r WHERE r->>'column' = 'po_id';
++    IF NOT (got->>'unique')::boolean OR (got->>'sampled')::int <> 60 OR (got->>'distinct')::int <> 60 THEN
++        RAISE EXCEPTION 'po_id should be unique over 60 rows: %', got;
++    END IF;
++    SELECT r INTO got FROM og_fabric('SHOW COLUMN STATS FROM prof.purchase_order') r WHERE r->>'column' = 'supplier_id';
++    IF (got->>'unique')::boolean OR (got->>'nulls')::int <> 2 OR (got->>'distinct')::int <> 12 OR got->>'type' <> 'bigint' THEN
++        RAISE EXCEPTION 'supplier_id stats: %', got;
++    END IF;
++    SELECT r INTO got FROM og_fabric('SHOW COLUMN STATS FROM prof.purchase_order') r WHERE r->>'column' = 'status';
++    IF got->'top_values'->0->>0 <> 'OPEN' OR (got->'top_values'->0->>1)::int <> 40 OR (got->>'distinct')::int <> 2 THEN
++        RAISE EXCEPTION 'status top values: %', got;
++    END IF;
++    -- SAMPLE limits the rows read
++    SELECT r INTO got FROM og_fabric('SHOW COLUMN STATS FROM prof.purchase_order SAMPLE 10') r WHERE r->>'column' = 'po_id';
++    IF (got->>'sampled')::int <> 10 OR jsonb_array_length(got->'samples') <> 10 THEN
++        RAISE EXCEPTION 'SAMPLE 10: %', got;
++    END IF;
++
++    -- a real reference: every child value is a parent key, and the parent is unique (bigint vs int: typed)
++    SELECT r INTO got FROM og_fabric('SHOW VALUE OVERLAP FROM prof.purchase_order(supplier_id) IN prof.supplier(supplier_id)') r;
++    IF (got->>'sampled')::int <> 12 OR (got->>'matched')::int <> 12 OR (got->>'ratio')::float8 <> 1
++       OR NOT (got->>'parent_unique')::boolean OR got->>'compare' <> 'typed' THEN
++        RAISE EXCEPTION 'po.supplier_id -> supplier.supplier_id: %', got;
++    END IF;
++    -- a text code against a varchar key: compared as text
++    SELECT r INTO got FROM og_fabric('SHOW VALUE OVERLAP FROM prof.purchase_order(supplier_code) IN prof.supplier(code) SAMPLE 5') r;
++    IF (got->>'sampled')::int <> 5 OR (got->>'ratio')::float8 <> 1 OR got->>'compare' <> 'text' THEN
++        RAISE EXCEPTION 'supplier_code -> code: %', got;
++    END IF;
++    -- the trap: status values overlap completely, but the "parent" is not unique
++    SELECT r INTO got FROM og_fabric('SHOW VALUE OVERLAP FROM prof.purchase_order(status) IN prof.supplier(status)') r;
++    IF (got->>'parent_unique')::boolean THEN RAISE EXCEPTION 'status should not look like a key: %', got; END IF;
++    -- small integer codes against a unique key: the overlap is real, uniqueness alone does not rule it out
++    -- (that is what the caller's name and cardinality checks are for)
++    SELECT r INTO got FROM og_fabric('SHOW VALUE OVERLAP FROM prof.purchase_order(priority) IN prof.supplier(supplier_id)') r;
++    IF (got->>'sampled')::int <> 3 OR (got->>'ratio')::float8 <> 1 THEN RAISE EXCEPTION 'priority overlap: %', got; END IF;
++
++    IF og_cypher_columns('SHOW VALUE OVERLAP FROM a.b(c) IN d.e(f)')
++       <> ARRAY['sampled','matched','ratio','parent_sampled','parent_distinct','parent_unique','parent_key','compare'] THEN
++        RAISE EXCEPTION 'VALUE OVERLAP columns: %', og_cypher_columns('SHOW VALUE OVERLAP FROM a.b(c) IN d.e(f)');
++    END IF;
++
++    -- refused: an unknown table or column, a sample that is not a number
++    BEGIN
++        PERFORM og_fabric('SHOW COLUMN STATS FROM prof.nothing');
++        RAISE EXCEPTION 'unknown table accepted';
++    EXCEPTION WHEN OTHERS THEN
++        IF SQLERRM NOT LIKE '%no table ''nothing''%' THEN RAISE; END IF;
++    END;
++    BEGIN
++        PERFORM og_fabric('SHOW VALUE OVERLAP FROM prof.purchase_order(nope) IN prof.supplier(supplier_id)');
++        RAISE EXCEPTION 'unknown column accepted';
++    EXCEPTION WHEN OTHERS THEN
++        IF SQLERRM NOT LIKE '%no column ''nope''%' THEN RAISE; END IF;
++    END;
++    BEGIN
++        PERFORM og_fabric('SHOW COLUMN STATS FROM prof.supplier SAMPLE many');
++        RAISE EXCEPTION 'SAMPLE many accepted';
++    EXCEPTION WHEN OTHERS THEN
++        IF SQLERRM NOT LIKE '%SAMPLE takes a number%' THEN RAISE; END IF;
++    END;
++END $$;
++
++-- Profiling is a read: nothing was written at the source.
++SELECT 1 / (SELECT (count(*) = 60)::int FROM src3.purchase_order) AS source_untouched;
++SELECT og_fabric('DROP DATASOURCE prof');

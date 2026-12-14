@@ -1,0 +1,2153 @@
+# 0.1.5: feat/golden-augment's studio-backend 0010, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index 2bf3e89..1d7782f 100644
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -34,8 +34,10 @@ from .skill_registry import in_reply_language
+ #: `ANSWER_MCP_COMMAND` · `ANSWER_MCP_TIMEOUT`. 값이 없으면 `MCP_PORT` 에서 유도한다.
+ ENV_PREFIX = "ANSWER_MCP"
+ 
+-#: 발행된 온톨로지 지도. MCP 에서는 도구가 아니라 **리소스**다.
++#: 발행된 온톨로지 지도. MCP 에서는 도구가 아니라 **리소스**다. 전체(예전 모양)·요약형·클래스 상세.
+ GRAPH_SCHEMA_URI = "graph://schema"
++GRAPH_SCHEMA_COMPACT_URI = "graph://schema/compact"
++GRAPH_SCHEMA_CLASSES_URI = "graph://schema/classes/"
+ 
+ #: 실데이터에 닿는 도구. `MCP_ALLOW_DATASOURCE_EXPANSION` 이 켜져야 서버가 등록한다.
+ #: `ontology_mcp.server.DATASOURCE_TOOL_NAMES` 와 **같아야 한다** —
+@@ -178,24 +180,55 @@ def _call_now(tool: str, arguments: dict) -> str:
+ # 도구. 이름은 MCP 서버의 도구 이름과 **같아야 한다** — SKILL.md 가 그 이름으로 쓰였다.
+ # ---------------------------------------------------------------------------
+ 
+-def ontology_graph_schema() -> str:
+-    """발행된 온톨로지 지도 — 어떤 클래스가 있고 어느 것이 데이터소스를 갖는지.
+-
+-    **여기서 시작하세요.** 컬럼과 SQL 은 일부러 빠져 있다. 필요한 클래스 하나의 컬럼은
+-    그때 `ontology_get_datasource_schema` 로 받는다.
+-
+-    MCP 에서 이것은 `graph://schema` 리소스다. 리소스를 읽지 못하는 에이전트를 위해 도구로
+-    감쌌을 뿐, 값은 그 리소스를 읽어서 온다.
++def _class_names(classes: Any) -> list[str]:
++    """`classes` 인자 — 목록, JSON 배열 문자열, 쉼표로 이은 문자열 어느 것이든."""
++
++    if classes is None:
++        return []
++    if isinstance(classes, str):
++        text = classes.strip()
++        if text.startswith("["):
++            try:
++                classes = json.loads(text)
++            except ValueError:
++                classes = text.strip("[]").split(",")
++        else:
++            classes = text.split(",")
++    if not isinstance(classes, (list, tuple)):
++        return []
++    return [str(c).strip().strip("'\"") for c in classes if str(c).strip().strip("'\"")]
++
++
++def ontology_graph_schema(classes: list[str] | str | None = None, detail: bool = False) -> str:
++    """발행된 온톨로지 지도 — **요약형**: 클래스 한 줄(이름 | 바인딩 원천 | 키 | 짧은 설명 | 동의어 |
++    속성:타입 — BOOLEAN·DATE 는 대문자), 관계 한 줄(`From -NAME-> To on 조인 열`). 2만 자 이하.
++
++    **여기서 시작하세요.** 속성 설명·표본 값·제약이 필요하면 그 클래스만 이름으로 다시 부른다:
++    `classes=["Supplier", "PurchaseOrder"]`(최대 10개). 줄 끝의 "+N more — ask with classes=[X]" 는
++    줄인 속성이 있다는 뜻이다. `detail=true`(classes 없이)는 예전 전체 지도다 — 크다. SQL 을 쓸
++    컬럼은 여전히 `ontology_get_datasource_schema` 로 받는다.
++
++    MCP 에서 이것은 `graph://schema/compact` · `graph://schema/classes/{names}` · `graph://schema`
++    리소스다. 리소스를 읽지 못하는 에이전트를 위해 도구로 감쌌을 뿐, 값은 그 리소스에서 온다.
+     """
+ 
++    from urllib.parse import quote
++
++    names = _class_names(classes)
++    if names:
++        uri = GRAPH_SCHEMA_CLASSES_URI + quote(",".join(names), safe=",")
++    elif detail:
++        uri = GRAPH_SCHEMA_URI
++    else:
++        uri = GRAPH_SCHEMA_COMPACT_URI
+     try:
+-        return _dump(run_sync(get_client().read_resource(GRAPH_SCHEMA_URI)))
++        return _dump(run_sync(get_client().read_resource(uri)))
+     except McpUnavailable as exc:
+         return json.dumps(
+             {"error": f"온톨로지 {exc}"}, ensure_ascii=False
+         )
+     except Exception as exc:  # noqa: BLE001
+-        return json.dumps({"error": f"graph://schema 를 읽지 못했습니다: {exc}"},
++        return json.dumps({"error": f"{uri} 를 읽지 못했습니다: {exc}"},
+                           ensure_ascii=False)
+ 
+ 
+@@ -211,7 +244,9 @@ def ontology_check_answerable(
+     partially_answerable(덮인 부분만 답하고 빈 곳을 밝힘), not_yet_answerable(멈추고 없는 말과
+     `nearest` 를 알림), needs_clarification(되묻기 — 모호한 상수, 가까운 값 `literals[].suggestions`),
+     not_published(발행부터). 일치마다 `certified`(인증) 가 붙고, `certified_only=true` 면 인증된
+-    용어만 덮은 것으로 본다.
++    용어만 덮은 것으로 본다. 덮지 못한 말이어도 이름·원천 열·동의어에 그 낱말이 있는 클래스·속성은
++    `query_candidates`(그리고 `uncovered[].candidates`)로 온다 — 그 후보는 조회해 확인해도 되고,
++    확인되지 않으면 없다고 답한다(값을 지어내지 않는다).
+     """
+ 
+     arguments: dict = {"question": question, "mentions": list(mentions or []),
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index fb5d8b5..f90a82d 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -863,7 +863,8 @@ async def get_neighbors(node_id: str, depth: int = 1):
+ # ---------------------------------------------------------------------------
+ 
+ class FromTablesBody(BaseModel):
+-    # [{datasource_table: "ds.table", class_name?, key?, properties?, description?}]
++    # [{datasource_table: "ds.table", class_name?, key?, properties?, description?, synonyms?, name_parts?}]
++    # synonyms: 사람이 검토한 동의어(주면 그것으로 바꾼다). 속성 항목에도 {column, synonyms} 를 줄 수 있다.
+     tables: list[dict] = []
+     # [{from_table, from_column, to_table, to_column, name?, description?}]
+     relationships: list[dict] = []
+diff --git a/backend/src/modules/ontology/from_tables.py b/backend/src/modules/ontology/from_tables.py
+index 12c3792..346c630 100644
+--- a/backend/src/modules/ontology/from_tables.py
++++ b/backend/src/modules/ontology/from_tables.py
+@@ -40,8 +40,9 @@ import json
+ import re
+ from typing import Any
+ 
++from . import naming as _naming
+ from . import publish as _publish
+-from .schema_ontology import humanize, map_sql_type, to_class_name
++from .schema_ontology import map_sql_type, to_class_name
+ from .tools import get_driver, session_kwargs
+ 
+ #: 패브릭 문장에 그대로 들어가는 이름 — 엔진·브리지와 같은 규칙.
+@@ -70,19 +71,9 @@ def _words(name: str) -> list[str]:
+ 
+ 
+ def singular(word: str) -> str:
+-    """영어 복수형 하나를 단수로 — 흔한 규칙만, 결정적으로. 모르면 그대로 둔다."""
++    """영어 복수형 하나를 단수로 — 흔한 규칙만, 결정적으로. 모르면 그대로 둔다(`naming.singular`)."""
+ 
+-    w = word
+-    lower = w.lower()
+-    if len(lower) <= 3 or lower.endswith(("ss", "us", "is", "ics", "news", "series", "status")):
+-        return w
+-    if lower.endswith("ies") and len(lower) > 4:
+-        return w[:-3] + ("Y" if w[-3].isupper() else "y")
+-    if lower.endswith(("sses", "shes", "ches", "xes", "zes")):
+-        return w[:-2]
+-    if lower.endswith("s"):
+-        return w[:-1]
+-    return w
++    return _naming.singular(word)
+ 
+ 
+ def class_name_for_table(table: str, words: list[str] | None = None) -> str:
+@@ -111,6 +102,18 @@ def class_name_for_table(table: str, words: list[str] | None = None) -> str:
+     return name
+ 
+ 
++def _class_name(table: str, given: Any, words: list[str]) -> str:
++    """요청 표의 기본 클래스 이름. 낱말을 받았거나 사전이 덩어리를 잘랐으면 그 낱말로, 아니면 예전
++    규칙 그대로(`class_name_for_table`) — 자를 근거가 없는 이름은 바뀌지 않는다."""
++
++    if given:
++        return class_name_for_table(table, words)
++    base = (table or "").split(".")[-1]
++    if words and words != [w.lower() for w in _naming.tokens(base)]:
++        return _naming.pascal(words)
++    return class_name_for_table(table)
++
++
+ def relationship_name_for(from_column: str, to_class: str) -> str:
+     """`supplier_id` → `SUPPLIER`, `ship_to_wh_id` → `SHIP_TO_WH`; 남는 것이 없으면 대상 클래스."""
+ 
+@@ -149,6 +152,9 @@ class Fabric:
+         self.session = session
+         self.graph = graph
+         self.ran: list[str] = []
++        #: `apoc.meta.schema()` 한 번의 결과(라벨 → 속성 → 타입). 호출 하나 안에서는 다시 읽지 않는다 —
++        #: 문장마다 왕복 시간이 드는데, 다시 보낸 요청에서 표마다 읽으면 그것만 표 수만큼 든다.
++        self._declared: dict[str, dict[str, str]] | None = None
+ 
+     @property
+     def _in(self) -> str:
+@@ -196,16 +202,78 @@ class Fabric:
+         return int((rows[0].get("c") if rows else 0) or 0)
+ 
+     def declared_properties(self, label: str) -> dict[str, str]:
+-        """라벨에 이미 선언된 속성과 그 타입(APOC 표기: STRING·INTEGER …). 모르면 빈 dict."""
++        """라벨에 이미 선언된 속성과 그 타입(APOC 표기: STRING·INTEGER …). 모르면 빈 dict.
+ 
+-        try:
+-            rows = self._read("CALL apoc.meta.schema() YIELD value RETURN value")
+-        except Exception:  # noqa: BLE001
+-            return {}
+-        value = (rows[0].get("value") if rows else None) or {}
+-        entry = value.get(label) if isinstance(value, dict) else None
+-        props = (entry or {}).get("properties") or {}
+-        return {str(k): str((v or {}).get("type") or "") for k, v in props.items() if isinstance(v, dict)}
++        스키마는 호출 하나에 한 번만 읽는다(`_declared`). 이 호출이 그 사이에 만드는 가상 노드는
++        새 라벨이라 여기서 물을 일이 없다 — 묻는 것은 이미 있던 라벨뿐이다.
++        """
++
++        if self._declared is None:
++            try:
++                rows = self._read("CALL apoc.meta.schema() YIELD value RETURN value")
++            except Exception:  # noqa: BLE001
++                return {}
++            value = (rows[0].get("value") if rows else None) or {}
++            self._declared = {}
++            for name, entry in (value.items() if isinstance(value, dict) else []):
++                props = (entry or {}).get("properties") or {} if isinstance(entry, dict) else {}
++                self._declared[str(name)] = {
++                    str(k): str((v or {}).get("type") or "") for k, v in props.items() if isinstance(v, dict)
++                }
++        return dict(self._declared.get(label) or {})
++
++    def declare_subtypes(self, labels: list[str]) -> tuple[list[str], dict[str, str]]:
++        """새 라벨 여럿을 `_Entity` 하위 타입으로 — 임시 노드를 **한 문장에** 만들고 한 문장에 지운다.
++
++        라벨마다 두 문장(만들기·지우기)이던 것을 묶음마다 두 문장으로 줄인다. 묶음 문장이 실패하면
++        (어느 라벨이 상속 사슬에 못 올라가는 등) 그 묶음은 라벨 하나씩 예전 방식(`publish._declare_subtype`)
++        으로 다시 해서 어느 것이 실패했는지 정확히 가린다. 돌려주는 것: (선언된 라벨, 라벨 → 오류).
++        """
++
++        done: list[str] = []
++        failed: dict[str, str] = {}
++        for start in range(0, len(labels), 40):
++            chunk = labels[start:start + 40]
++            if len(chunk) > 1:
++                creates = ", ".join(f"(n{i}:_Entity:`{label}`)" for i, label in enumerate(chunk))
++                returns = ", ".join(f"elementId(n{i}) AS e{i}" for i in range(len(chunk)))
++                try:
++                    rows = _rows(self.session.run(f"CREATE {creates} RETURN {returns}", {}))
++                except Exception:  # noqa: BLE001 - 만들어진 것이 없다. 하나씩 다시 해서 어느 라벨인지 가린다
++                    rows = None
++                # 행이 없으면 이 저장소가 여러 노드를 한 문장에 만드는 꼴을 받지 않은 것이다 — 하나씩.
++                if rows:
++                    # 문장 하나라 만들기는 전부 됐다. 임시 노드를 지우는 일만 남는다.
++                    eids = [rows[0].get(f"e{i}") for i in range(len(chunk))]
++                    try:
++                        if any(e is None for e in eids):
++                            raise RuntimeError("임시 노드의 id 를 받지 못했습니다")
++                        # 라벨마다 자기 라벨로 찾는다. `MATCH (n:_Entity)` 는 하위 타입이 많은 그래프에서
++                        # 엔진이 거절한다(실측: "cannot pass more than 100 arguments to a function").
++                        matches = " ".join(f"MATCH (n{i}:`{label}`) WHERE elementId(n{i}) = $e{i}"
++                                           for i, label in enumerate(chunk))
++                        _rows(self.session.run(
++                            f"{matches} DELETE {', '.join(f'n{i}' for i in range(len(chunk)))}",
++                            {f"e{i}": eid for i, eid in enumerate(eids)}))
++                    except Exception:  # noqa: BLE001 - 라벨마다 그 id 로 지운다
++                        for label, eid in zip(chunk, eids):
++                            if eid is None:
++                                failed[label] = "임시 노드의 id 를 받지 못해 지우지 못했습니다"
++                                continue
++                            try:
++                                _rows(self.session.run(
++                                    f"MATCH (n:_Entity:`{label}`) WHERE elementId(n) = $eid DELETE n", {"eid": eid}))
++                            except Exception as exc:  # noqa: BLE001
++                                failed[label] = f"임시 노드를 지우지 못했습니다: {str(exc)[:200]}"
++                    done.extend(label for label in chunk if label not in failed)
++                    continue
++            for label in chunk:
++                try:
++                    _publish._declare_subtype(self.session, label)
++                    done.append(label)
++                except Exception as exc:  # noqa: BLE001
++                    failed[label] = str(exc)[:300]
++        return done, failed
+ 
+     def create_virtual_node(self, label: str, datasource: str, table: str, key: str,
+                             picks: list[tuple[str, str]]) -> str:
+@@ -217,6 +285,41 @@ class Fabric:
+         self.write(statement)
+         return statement
+ 
++    def columns_many(self, sources: list[tuple[str, str]], workers: int = 6) -> dict[tuple[str, str], Any]:
++        """표 여럿의 열을 **동시에** 읽는다 — 읽기만 하는 문장이라 세션을 나눠 겹쳐 보낸다.
++
++        문장마다 왕복 시간이 고정으로 들어서(데스크톱 Bolt 에서 실측 약 0.1초) 표 30개를 하나씩 읽으면
++        그것만 3초다. 가상 노드·관계를 만드는 문장(DDL)은 동시에 보내지 않는다 — 엔진의 타입 카탈로그가
++        동시에 새 라벨을 받으면 충돌한다(실측: type_label_pkey 중복). 값은 열 목록 또는 그 표의 예외.
++        """
++
++        out: dict[tuple[str, str], Any] = {}
++        todo = list(dict.fromkeys(sources))
++        if len(todo) <= 1 or workers <= 1:
++            for ds, table in todo:
++                try:
++                    out[(ds, table)] = self.columns(ds, table)
++                except Exception as exc:  # noqa: BLE001
++                    out[(ds, table)] = exc
++            return out
++
++        from concurrent.futures import ThreadPoolExecutor
++
++        driver = get_driver()
++
++        def read(src: tuple[str, str]):
++            try:
++                with driver.session(**session_kwargs()) as other:
++                    return Fabric(other, self.graph).columns(*src)
++            except Exception as exc:  # noqa: BLE001
++                return exc
++
++        with ThreadPoolExecutor(max_workers=min(workers, len(todo)),
++                                thread_name_prefix="from-tables-columns") as pool:
++            for src, value in zip(todo, pool.map(read, todo)):
++                out[src] = value
++        return out
++
+     def drop_virtual_node(self, label: str) -> str:
+         statement = f"DROP VIRTUAL NODE {label}{self._in}"
+         self.write(statement)
+@@ -263,8 +366,25 @@ def _split_source(value: str) -> tuple[str, str]:
+     return ds, table
+ 
+ 
++def _synonym_list(raw: Any, what: str) -> list[str] | None:
++    """요청의 동의어 — 목록 또는 쉼표로 이은 문자열. 없으면 None(= 손대지 않음), 빈 목록은 지우기."""
++
++    if raw is None:
++        return None
++    if isinstance(raw, str):
++        text = raw.strip()
++        if text.startswith("["):
++            raw = json.loads(text)
++        else:
++            raw = [part for part in text.replace("\n", ",").split(",")]
++    if not isinstance(raw, (list, tuple)):
++        raise ValueError(f"{what} 의 synonyms 는 문자열 목록이어야 합니다: {raw!r}")
++    return [" ".join(str(v).split()) for v in raw
++            if isinstance(v, (str, int, float)) and str(v).strip()]
++
++
+ def _normalize_properties(raw: Any) -> list[dict] | None:
+-    """None(= 모든 열) 또는 [{column, property, type?, description?}]."""
++    """None(= 모든 열) 또는 [{column, property, type?, description?, synonyms?}]."""
+ 
+     if raw in (None, "", []):
+         return None
+@@ -276,11 +396,13 @@ def _normalize_properties(raw: Any) -> list[dict] | None:
+             out.append({"column": item, "property": item})
+         elif isinstance(item, dict) and (item.get("column") or item.get("name")):
+             column = str(item.get("column") or item.get("name"))
++            synonyms = _synonym_list(item.get("synonyms"), f"속성 {column}")
+             out.append({
+                 "column": column,
+                 "property": str(item.get("as") or item.get("property") or column),
+                 **({"type": str(item["type"])} if item.get("type") else {}),
+                 **({"description": str(item["description"])} if item.get("description") else {}),
++                **({"synonyms": synonyms} if synonyms is not None else {}),
+             })
+         else:
+             raise ValueError(f"속성 항목을 읽을 수 없습니다: {item!r}")
+@@ -297,13 +419,18 @@ def _normalize_tables(tables: Any) -> list[dict]:
+         if not isinstance(item, dict):
+             raise ValueError(f"표 항목을 읽을 수 없습니다: {item!r}")
+         source = str(item.get("datasource_table") or item.get("table") or "")
++        words = item.get("words") if item.get("words") is not None else item.get("name_parts")
++        if isinstance(words, str):
++            words = [w for w in re.split(r"[\s,_]+", words) if w]
+         out.append({
+             "source": source,
+             "class_name": str(item.get("class_name") or "").strip(),
+             "key": str(item.get("key") or "").strip(),
+             "properties": item.get("properties"),
+             "description": str(item.get("description") or "").strip(),
+-            "words": item.get("words"),
++            "words": words if isinstance(words, (list, tuple)) else None,
++            # 사람이 검토한 동의어 — 주면 그대로(바꾸기), 안 주면 새 클래스에만 자동(이름 낱말에서)
++            "synonyms": _synonym_list(item.get("synonyms"), source or "표"),
+         })
+     return out
+ 
+@@ -409,13 +536,37 @@ def classes_from_tables_for_schema(
+             join_columns.setdefault(rel["from_table"], set()).add(rel["from_column"])
+             join_columns.setdefault(rel["to_table"], set()).add(rel["to_column"])
+ 
++        # 열은 표마다 한 문장이라 한꺼번에(동시에) 읽어 둔다. 이름을 못 쓰는 표는 아래 검사가 거른다.
++        wanted = []
++        for req in reqs:
++            try:
++                wanted.append(_split_source(req["source"]))
++            except ValueError:
++                pass
++        prefetched = fabric.columns_many(wanted)
++
++        # 이 요청의 낱말 사전 — 표·열 이름과 주어진 낱말. 붙여 쓴 표 이름을 자르는 근거다.
++        vocab = _naming.vocabulary(
++            [t for _, t in wanted]
++            + [c["name"] for cols in prefetched.values() if isinstance(cols, list) for c in cols]
++            + [r[k] for r in rels for k in ("from_column", "to_column")],
++            [req["words"] for req in reqs if req.get("words")],
++        )
++        # 이미 이 스키마에서 그 표를 읽는 클래스 — 이름 짓는 규칙이 바뀌어도 같은 표는 같은 클래스다.
++        named_by_source = {
++            f"{b.get('datasource')}.{b.get('table_name')}": b["class_name"]
++            for b in bindings.values() if b.get("class_name") in existing_classes
++        }
++
+         for req in reqs:
+             entry: dict[str, Any] = {"datasource_table": req["source"], "status": "pending"}
+             result["classes"].append(entry)
+             try:
+                 ds, table = _split_source(req["source"])
+                 source = f"{ds}.{table}"
+-                name = req["class_name"] or class_name_for_table(table, req.get("words"))
++                words = _naming.name_words(table, req.get("words"), vocab)
++                name = (req["class_name"] or named_by_source.get(source)
++                        or _class_name(table, req.get("words"), words))
+                 entry["class_name"] = name
+                 if not IDENT.match(name):
+                     raise ValueError(f"클래스 이름 {name!r} 은(는) 가상 노드 라벨로 쓸 수 없습니다 "
+@@ -424,10 +575,9 @@ def classes_from_tables_for_schema(
+                     raise ValueError(f"클래스 이름 {name!r} 을(를) 이 요청의 다른 표({seen_names[name]})도 씁니다.")
+                 seen_names[name] = source
+ 
+-                try:
+-                    columns = fabric.columns(ds, table)
+-                except Exception as exc:  # noqa: BLE001
+-                    raise ValueError(f"{source} 의 열을 읽지 못했습니다: {exc}") from exc
++                columns = prefetched.get((ds, table))
++                if isinstance(columns, Exception):
++                    raise ValueError(f"{source} 의 열을 읽지 못했습니다: {columns}") from columns
+                 if not columns:
+                     raise ValueError(f"{source} 에 열이 없거나 그런 표가 없습니다.")
+                 by_name = {c["name"]: c for c in columns}
+@@ -538,6 +688,7 @@ def classes_from_tables_for_schema(
+                     "entry": entry, "name": name, "datasource": ds, "table": table, "source": source,
+                     "key": key, "key_prop": key_prop, "picks": picks, "columns": by_name,
+                     "reuse": reuse, "existing": existing, "description": req["description"],
++                    "words": words, "synonyms": req.get("synonyms"),
+                 })
+                 entry.update({"key": key_prop, "properties": len(picks),
+                               "virtual_node": {"label": name, "reused": reuse}})
+@@ -562,8 +713,28 @@ def classes_from_tables_for_schema(
+         failed_sources = {c["datasource_table"] for c in result["classes"] if c.get("status") == "error"}
+ 
+         # ── 2~4. 가상 노드와 클래스 ────────────────────────────────────────
++        from ..agent_session.skill_registry import english_mode
+         from . import provenance
+ 
++        english = english_mode()
++        # 클래스 사이의 연결(설명의 "관련:") — 이 요청의 관계와 양 끝 표.
++        related: dict[str, set[str]] = {}
++        plan_by_source = {p["source"]: p["name"] for p in plans}
++        for rel in rels:
++            a, b = plan_by_source.get(rel["from_table"]), plan_by_source.get(rel["to_table"])
++            if a and b and a != b:
++                related.setdefault(a, set()).add(b)
++                related.setdefault(b, set()).add(a)
++
++        # 가상 노드보다 **먼저** — 뷰가 된 뒤에는 하위 타입으로 둘 수 없다. 비어 있는 루트 타입(예전
++        # 발행이 제약으로 만든 것)도 이때 `_Entity` 아래로 옮겨진다. 새 라벨 전부를 한 번에 선언한다
++        # (라벨마다 두 문장이던 것을 두 문장으로).
++        declare_failed: dict[str, str] = {}
++        if not dry_run:
++            fresh = [p["name"] for p in plans if not p["reuse"]]
++            if fresh:
++                _done, declare_failed = fabric.declare_subtypes(fresh)
++
+         for plan in plans:
+             entry, name = plan["entry"], plan["name"]
+             created_node = False
+@@ -575,19 +746,17 @@ def classes_from_tables_for_schema(
+                         step("declare_subtype", name, "planned")
+                         step("virtual_node", name, "planned", statement=stmt)
+                     else:
+-                        # 가상 노드보다 **먼저** — 뷰가 된 뒤에는 하위 타입으로 둘 수 없다. 비어 있는
+-                        # 루트 타입(예전 발행이 제약으로 만든 것)도 이때 `_Entity` 아래로 옮겨진다.
+-                        try:
+-                            _publish._declare_subtype(session, name)
+-                            step("declare_subtype", name, "done")
+-                        except Exception as exc:  # noqa: BLE001 - 노드는 만들 수 있다
++                        if name in declare_failed:  # 노드는 만들 수 있다
++                            error = declare_failed[name]
+                             result["warnings"].append({
+                                 "class": name, "code": "declare_subtype_failed",
+                                 "message": f"{name} 을(를) _Entity 하위 타입으로 선언하지 못했습니다 — "
+                                            "이름 찾기·그래프 통계에 이 클래스가 잡히지 않습니다.",
+-                                "error": str(exc)[:300],
++                                "error": error,
+                             })
+-                            step("declare_subtype", name, "failed", error=str(exc)[:300])
++                            step("declare_subtype", name, "failed", error=error)
++                        else:
++                            step("declare_subtype", name, "done")
+                         stmt = fabric.create_virtual_node(
+                             name, plan["datasource"], plan["table"], plan["key"],
+                             [(p["column"], p["property"]) for p in plan["picks"]],
+@@ -598,29 +767,46 @@ def classes_from_tables_for_schema(
+                 else:
+                     step("virtual_node", name, "reused")
+ 
++                # 이미 있는 클래스의 속성 설명 — 요청이 설명을 주지 않으면 그대로 둔다(다시 보낸 요청이
++                # 사람이 쓴 설명을 지우거나 인증을 거두지 않게).
++                before_props = {
++                    str(bp.get("name")): str(bp.get("description") or "")
++                    for bp in ((plan["existing"] or {}).get("properties") or [])
++                    if isinstance(bp, dict) and bp.get("name")
++                }
+                 properties = []
+                 for p in plan["picks"]:
+                     col = plan["columns"][p["column"]]
+                     prop = {
+                         "name": p["property"],
+                         "type": p.get("type") or map_sql_type(col["type"]),
+-                        "description": p.get("description") or "",
++                        # 설명: 요청 → 이미 있던 설명 → (새 클래스면) 띄어 쓴 열 이름(`orderdate` → "order date")
++                        "description": p.get("description") or before_props.get(p["property"], "") or (
++                            "" if plan["existing"] else _naming.column_spaced(p["column"], vocab)),
+                         "source_column": p["column"],
+                         "source_type": col["type"],
+                         "virtual": True,
+                     }
+                     if p["column"] == plan["key"]:
+                         prop["key"] = True
++                    if p.get("synonyms") is not None:
++                        prop["synonyms"] = p["synonyms"]  # 용어집으로 간다(add_class_to_schema)
+                     properties.append(prop)
++                # 설명: 요청 → (이미 있는 클래스면) 있던 것 그대로 → 이름 낱말·원천 표·키·관련 클래스로 한 줄
+                 description = plan["description"] or (
+-                    f"{plan['source']} 원천 표를 읽는 클래스 — 데이터 패브릭 가상 노드 "
+-                    f"({humanize(plan['table'])})"
+-                )
++                    "" if (plan["existing"] or {}).get("description") else _naming.class_description(
++                        plan["words"], plan["source"], plan["key_prop"], related.get(name, ()), english=english))
++                # 동의어: 요청이 주면 그것으로 바꾸고, 새 클래스면 이름 낱말에서(단수·복수·원래 표 이름)
++                synonyms = plan["synonyms"]
++                if synonyms is None and not plan["existing"]:
++                    synonyms = _naming.table_synonyms(plan["table"], plan["words"], name)
++                entry["synonyms"] = synonyms if synonyms is not None else (plan["existing"] or {}).get("synonyms", [])
+                 if dry_run:
+                     step("define_class", name, "planned")
+                 else:
+                     store.add_class_to_schema(
+                         schema_id, name, description, json.dumps(properties, ensure_ascii=False),
++                        synonyms=synonyms,
+                     )
+                     store.upsert_class_binding(
+                         schema_id, name, datasource=plan["datasource"], table_name=plan["table"],
+@@ -834,16 +1020,22 @@ def classes_from_tables(
+     Args:
+       schema_name: target schema group (exact name; create it first with schema_group_create).
+       tables: JSON array. Each item: {"datasource_table": "erp.purchase_order", "class_name"?: "PurchaseOrder",
+-              "key"?: "po_id", "properties"?: ["po_id", {"column": "amount_usd", "as": "amount"}],
+-              "description"?: "..."}. Defaults: class_name = singular PascalCase of the table, key = the
++              "key"?: "po_id", "properties"?: ["po_id", {"column": "amount_usd", "as": "amount",
++              "synonyms"?: ["order amount"]}], "description"?: "...", "synonyms"?: ["purchase order", "PO"],
++              "name_parts"?: ["purchase", "order"]}. Defaults: class_name = singular PascalCase of the table
++              (cut into words by name_parts or by the words of the other tables/columns in this call), key = the
+               table's existing virtual node key or a column a relationship points at, properties = all columns.
++              A NEW class also gets synonyms from its name words (spaced singular/plural, the raw table name),
++              a one-line description (words, source table, key, related classes) and spaced property
++              descriptions; `synonyms` given here replace them (a human-reviewed list in one call). An
++              existing class keeps its description and synonyms unless you pass them.
+       relationships: JSON array of {"from_table": "erp.purchase_order", "from_column": "supplier_id",
+               "to_table": "erp.supplier", "to_column": "supplier_id", "name"?: "SUPPLIER"} — child column to
+               parent key. Both tables must be in `tables` or already raised in this schema.
+       publish: publish the schema afterwards (default true).
+       dry_run: check and list the statements without changing anything.
+ 
+-    Returns JSON: status ok|partial|error, classes[] (class_name, key, status, error?), relationships[]
++    Returns JSON: status ok|partial|error, classes[] (class_name, key, synonyms, status, error?), relationships[]
+     (name, from_class, to_class, status, renamed_from?), steps[] (each statement run and its outcome),
+     warnings[], published{}. Idempotent: the same request again changes nothing.
+     """
+diff --git a/backend/src/modules/ontology/naming.py b/backend/src/modules/ontology/naming.py
+new file mode 100644
+index 0000000..aecf114
+--- /dev/null
++++ b/backend/src/modules/ontology/naming.py
+@@ -0,0 +1,306 @@
++"""표·열 이름을 낱말로 — 클래스 이름·동의어·설명을 결정적으로 짓는다(LLM 없음).
++
++원천 표 이름은 흔히 붙여 쓴 소문자다(`workorderparts`). 그대로 클래스로 올리면 `Workorderpart`
++처럼 한 덩어리가 되고, 질문의 "work order part" 과도, 사람의 눈과도 닿지 않는다. 여기서는
++
++- 관계 제안(relinfer)이 이미 사전으로 자른 낱말(`tables{}.name_parts`)을 먼저 쓰고,
++- 그래도 덩어리로 남은 낱말은 **같은 카탈로그에서 모은 낱말**(다른 표·열 이름, 관계 제안이 자른
++  열 이름의 조각)로 다시 자른다 — 남김없이 잘릴 때만. 일반 영어 사전은 쓰지 않는다(카탈로그에
++  근거가 없는 자르기는 하지 않는다).
++
++자른 낱말에서 클래스 이름(파스칼), 띄어 쓴 이름(동의어·설명 첫머리), 동의어(단수·복수·원래 표
++이름)와 한 줄 설명을 만든다. 같은 입력이면 같은 결과다.
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Iterable
++
++#: 열 이름 끝의 키 표시 — 낱말 사전에 넣을 때 떼어 본다(`orderid` → `order`).
++KEY_SUFFIXES = ("id", "no", "code", "key", "cd", "num", "nbr", "seq")
++
++#: 사전 낱말의 최소 길이. 두 글자 조각("li", "ne")으로 잘게 자르지 않는다.
++MIN_WORD = 3
++
++#: 이 길이보다 짧은 덩어리는 자르지 않는다 — 이미 한 낱말일 가능성이 크다.
++MIN_FUSED = 6
++
++#: 느슨한 자르기(`Vocabulary.split(loose=True)`) — 사전 낱말은 이만큼 길어야 하고(짧은 낱말은 우연히
++#: 다른 낱말의 앞부분이다: part ⊂ partner), 모르는 조각은 이만큼 길어야 한다.
++LOOSE_KNOWN = 5
++LOOSE_UNKNOWN = 4
++
++#: 낱말이 아니라 어미인 꼬리 — 모르는 조각이 이것이면 자르지 않는다(state + ment ≠ statement).
++_AFFIXES = frozenset({
++    "ment", "ments", "ings", "tion", "tions", "sion", "sions", "ness", "able", "ible", "ence", "ance",
++    "ship", "ships", "hood", "less", "ful", "ally", "ward", "wards", "like", "wise", "ized", "ised",
++    "ization", "ation", "ations", "ings", "ists", "ism", "isms", "ance", "ancy", "ency",
++})
++
++
++def _has_vowel(text: str) -> bool:
++    return any(c in "aeiouy" for c in text)
++
++
++def tokens(name: str) -> list[str]:
++    """`ship_to_wh_id`·`ShipToWhId`·`SHIP-TO` → ['ship', 'to', 'wh', 'id'] (소문자, 순서 유지)."""
++
++    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name or ""))
++    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text)
++    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", text) if w]
++
++
++def singular(word: str) -> str:
++    """영어 복수형 하나를 단수로 — 흔한 규칙만, 결정적으로. 모르면 그대로 둔다."""
++
++    w = word
++    lower = w.lower()
++    if len(lower) <= 3 or lower.endswith(("ss", "us", "is", "ics", "news", "series", "status")):
++        return w
++    if lower.endswith("ies") and len(lower) > 4:
++        return w[:-3] + ("Y" if w[-3].isupper() else "y")
++    if lower.endswith(("sses", "shes", "ches", "xes", "zes")):
++        return w[:-2]
++    if lower.endswith("s"):
++        return w[:-1]
++    return w
++
++
++def plural(word: str) -> str:
++    """단수 → 복수(흔한 규칙만). 이미 복수처럼 보이면 그대로."""
++
++    lower = word.lower()
++    if singular(word) != word:
++        return word
++    if lower.endswith("y") and len(lower) > 2 and lower[-2] not in "aeiou":
++        return word[:-1] + "ies"
++    if lower.endswith(("s", "x", "z", "ch", "sh")):
++        return word + "es"
++    return word + "s"
++
++
++class Vocabulary:
++    """한 카탈로그의 낱말 — 덩어리 이름을 자르는 근거. 넣은 순서와 무관하게 같은 결과를 낸다."""
++
++    def __init__(self) -> None:
++        self.words: set[str] = set()
++
++    def _add_word(self, word: str) -> None:
++        w = (word or "").lower()
++        if len(w) >= MIN_WORD and w.isalpha():
++            self.words.add(w)
++            self.words.add(singular(w))
++
++    def add_name(self, name: str) -> None:
++        """표·열 이름 하나. 구분자로 자른 조각과, 끝의 키 표시를 뗀 앞부분(`orderid` → `order`)."""
++
++        for tok in tokens(name):
++            # 키 표시로 끝나는 이름(`lineid`)은 앞부분만 낱말로 둔다 — 덩어리째 두면 `contractlineid` 가
++            # contract + lineid 로 잘린다.
++            stem = next((tok[: -len(s)] for s in KEY_SUFFIXES
++                         if tok.endswith(s) and len(tok) - len(s) >= MIN_WORD), None)
++            self._add_word(stem if stem else tok)
++
++    def add_parts(self, parts: Iterable[str]) -> None:
++        """이미 낱말로 자른 결과(관계 제안의 `name_parts`) — 조각마다 넣는다."""
++
++        items = [p for p in (parts or []) if isinstance(p, str)]
++        if len(items) < 2:
++            return  # 한 조각이면 자르지 못한 덩어리다 — 사전 낱말로 쓰지 않는다
++        for part in items:
++            if part.lower() not in KEY_SUFFIXES:
++                self._add_word(part)
++
++    def split(self, token: str, loose: bool = False) -> list[str]:
++        """덩어리 하나를 사전 낱말로 **남김없이** 자른다. 못 자르면 [token].
++
++        조각 수가 가장 적은 자르기, 같으면 앞 조각이 긴 것. 덩어리 자신(과 그 단수형)은 조각으로
++        쓰지 않는다 — 표 이름이 사전에 들어 있어도 자기 자신으로 "자르지" 않게. 끝 조각은 키
++        표시(`id`·`no` …)여도 된다.
++
++        `loose` 면 남김없이 못 자를 때 **사전에 없는 조각 하나**를 허락한다 — 나머지가 다섯 글자
++        이상의 사전 낱말로 잘리고, 모르는 조각이 네 글자 이상이며 파생 어미(`ment`·`tion` …)가 아닐 때만
++        (`contractline` → contract + line). 사람이 만들기 전에 목록으로 보는 초안에서만 쓴다.
++        """
++
++        tok = (token or "").lower()
++        if len(tok) < MIN_FUSED or not tok.isalpha():
++            return [token]
++        strict = self._strict(tok)
++        if not strict and singular(tok) != tok:
++            # 복수형 덩어리는 단수형으로 자른다(`warehousebins` → warehouse + bin) — 끝 낱말은 어차피 단수로 쓴다
++            strict = self._strict(singular(tok))
++        if strict or not loose:
++            return strict or [token]
++        best: tuple | None = None
++        for i in range(LOOSE_UNKNOWN, len(tok) - LOOSE_UNKNOWN + 1):
++            for known, unknown, known_first in ((tok[:i], tok[i:], True), (tok[i:], tok[:i], False)):
++                if len(unknown) < LOOSE_UNKNOWN or unknown in _AFFIXES or not _has_vowel(unknown):
++                    continue
++                if known in self.words and known not in {tok, singular(tok)}:
++                    # 복수형 낱말 뒤에 모르는 조각이 붙는 자르기는 하지 않는다(parts + tock ≠ partstock)
++                    if singular(known) != known:
++                        continue
++                    pieces = [known]
++                elif known == "code" and known_first is False:
++                    pieces = [known]  # 끝의 코드 표시(`failurecode` → failure + code)
++                else:
++                    pieces = self._strict(known)
++                if not pieces or any(len(p) < LOOSE_KNOWN and p not in KEY_SUFFIXES for p in pieces):
++                    continue
++                cut = pieces + [unknown] if known_first else [unknown] + pieces
++                rank = (-len(known), len(cut), i)
++                if best is None or rank < best[0]:
++                    best = (rank, cut)
++        return best[1] if best else [token]
++
++    def _strict(self, tok: str) -> list[str]:
++        """남김없이 자르기 — 두 조각 이상일 때만, 아니면 []."""
++
++        if len(tok) < MIN_WORD or not tok.isalpha():
++            return []
++        own = {tok, singular(tok)}
++        n = len(tok)
++        # best[i] = tok[:i] 를 자른 가장 좋은 조각 목록
++        best: list[list[str] | None] = [None] * (n + 1)
++        best[0] = []
++        for i in range(1, n + 1):
++            for j in range(0, i):
++                prev = best[j]
++                if prev is None:
++                    continue
++                piece = tok[j:i]
++                ok = (piece in self.words and piece not in own) or (i == n and j > 0 and piece in KEY_SUFFIXES)
++                if not ok:
++                    continue
++                cand = prev + [piece]
++                cur = best[i]
++                if cur is None or (len(cand), [-len(p) for p in cand]) < (len(cur), [-len(p) for p in cur]):
++                    best[i] = cand
++        pieces = best[n]
++        if not pieces or len(pieces) < 2:
++            return []
++        return pieces
++
++
++def vocabulary(names: Iterable[str] = (), parts: Iterable[Iterable[str]] = ()) -> Vocabulary:
++    vocab = Vocabulary()
++    for name in names:
++        vocab.add_name(name)
++    for p in parts:
++        vocab.add_parts(p)
++    return vocab
++
++
++def vocabulary_from_suggestions(suggestions: dict) -> Vocabulary:
++    """관계 제안 결과 하나에서 — 표 이름, 표마다 자른 낱말, 관계·거절 행의 열 이름과 그 조각."""
++
++    names: list[str] = []
++    parts: list[list[str]] = []
++    for table, entry in (suggestions.get("tables") or {}).items():
++        names.append(str(table).split(".")[-1])
++        if isinstance(entry, dict):
++            for key in ("name_parts", "words"):
++                if isinstance(entry.get(key), list):
++                    parts.append(entry[key])
++            for col in entry.get("key_candidates") or []:
++                if isinstance(col, str):
++                    names.append(col)
++    for row in list(suggestions.get("relationships") or []) + list(suggestions.get("rejected") or []):
++        if not isinstance(row, dict):
++            continue
++        for key in ("child_column", "parent_column"):
++            if isinstance(row.get(key), str):
++                names.append(row[key])
++        evidence = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
++        if isinstance(evidence.get("name_parts"), list):
++            parts.append(evidence["name_parts"])
++    return vocabulary(names, parts)
++
++
++def name_words(name: str, given: Iterable[str] | None = None, vocab: Vocabulary | None = None,
++               loose: bool = False) -> list[str]:
++    """이름 → 낱말(소문자). `given`(이미 자른 낱말)이 있으면 그것에서 시작하고, 덩어리로 남은
++    조각만 `vocab` 으로 다시 자른다(`loose` 는 `Vocabulary.split`). 스키마 접두(`ds.table`)는 뗀다."""
++
++    base = str(name or "").split(".")[-1]
++    start = [str(w) for w in (given or []) if isinstance(w, str) and str(w).strip()]
++    raw = [w.lower() for p in (start or [base]) for w in tokens(p)]
++    out: list[str] = []
++    for w in raw:
++        out.extend(vocab.split(w, loose=loose) if vocab is not None else [w])
++    return [w for w in out if w]
++
++
++def pascal(words: list[str]) -> str:
++    """낱말 → 파스칼 클래스 이름(끝 낱말은 단수). 숫자로 시작하면 `T` 를 붙인다(라벨 규칙)."""
++
++    parts = [re.sub(r"[^A-Za-z0-9]", "", w) for w in words]
++    parts = [p for p in parts if p]
++    if not parts:
++        return "Table"
++    parts[-1] = singular(parts[-1])
++    name = "".join(p[:1].upper() + p[1:].lower() for p in parts)
++    return name if name[:1].isalpha() else "T" + name
++
++
++def spaced(words: list[str], keep_last: bool = False) -> str:
++    """낱말 → 띄어 쓴 이름(소문자, 끝 낱말 단수). `trade item`."""
++
++    parts = [w.lower() for w in words if w]
++    if not parts:
++        return ""
++    if not keep_last:
++        parts[-1] = singular(parts[-1])
++    return " ".join(parts)
++
++
++def table_synonyms(table: str, words: list[str], class_name: str = "") -> list[str]:
++    """표 하나의 동의어 — 띄어 쓴 단수·복수, 원래 표 이름. 클래스 이름과 같은 것·중복은 뺀다."""
++
++    base = str(table or "").split(".")[-1]
++    out: list[str] = []
++    seen = {class_name.casefold()} if class_name else set()
++
++    def add(text: str) -> None:
++        text = " ".join(str(text or "").split())
++        if text and text.casefold() not in seen:
++            seen.add(text.casefold())
++            out.append(text)
++
++    one = spaced(words)
++    add(one)
++    if one:
++        many = one.split(" ")
++        many[-1] = plural(many[-1])
++        add(" ".join(many))
++    add(base)
++    return out
++
++
++def column_spaced(column: str, vocab: Vocabulary | None = None) -> str:
++    """열 이름의 띄어 쓴 꼴 — 두 낱말 이상일 때만(`orderdate` → `order date`), 아니면 ''."""
++
++    words = name_words(column, None, vocab)
++    if len(words) < 2:
++        return ""
++    return " ".join(words)
++
++
++def class_description(words: list[str], source: str, key: str, related: Iterable[str] = (),
++                      *, english: bool = False, draft_note: str = "") -> str:
++    """한 줄 설명 — 띄어 쓴 이름이 첫머리(답변 가능 검사가 설명의 첫 용어를 쓴다), 원천 표·키·관련 클래스.
++
++    `draft_note` 를 주면("자동 초안(접합 표 · …)") 첫머리 뒤에 붙인다.
++    """
++
++    head = spaced(words) or str(source or "").split(".")[-1]
++    rel = sorted({str(r) for r in related if r})
++    if english:
++        body = draft_note or f"one row of source table {source} (key {key})"
++        tail = f". Related: {', '.join(rel[:6])}" if rel else ""
++    else:
++        body = draft_note or f"원천 표 {source} 의 한 행(키 {key})"
++        tail = f". 관련: {', '.join(rel[:6])}" if rel else ""
++    return f"{head} — {body}{tail}"
+diff --git a/backend/src/modules/ontology/ontology_draft.py b/backend/src/modules/ontology/ontology_draft.py
+index 2817044..a393a84 100644
+--- a/backend/src/modules/ontology/ontology_draft.py
++++ b/backend/src/modules/ontology/ontology_draft.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ from collections import Counter
+ from typing import Any
+ 
++from . import naming as _naming
+ from .from_tables import class_name_for_table, relationship_name_for
+ 
+ #: 관계 제안의 기본 채택 기준 — 데이터소스 탭이 처음에 골라 두는 것과 같다.
+@@ -163,6 +164,18 @@ def _pascal(word: str) -> str:
+     return "".join(p[:1].upper() + p[1:].lower() for p in str(word).replace("-", "_").split("_") if p)
+ 
+ 
++def _draft_class_name(table: str, given: Any, words: list[str]) -> str:
++    """표 → 클래스 이름. 관계 제안의 낱말이 있으면 (덩어리를 다시 자른) 그 낱말로, 없어도 사전이
++    덩어리를 잘랐으면 그 낱말로, 아니면 예전 규칙 그대로."""
++
++    if given:
++        return class_name_for_table(table, words)
++    base = table.split(".")[-1]
++    if words and words != [w.lower() for w in _naming.tokens(base)]:
++        return _naming.pascal(words)
++    return class_name_for_table(table)
++
++
+ def plan_draft(
+     suggestions: dict,
+     *,
+@@ -230,6 +243,12 @@ def plan_draft(
+         pointed.setdefault(r["parent_table"], Counter())[r["parent_column"]] += 1
+     node_key_by_source = {n.get("source"): n.get("key") for n in vnodes.values() if n.get("source")}
+ 
++    # 이 카탈로그의 낱말 — 관계 제안이 덩어리로 남긴 표 이름을 다른 표·열의 낱말로 다시 자른다.
++    vocab = _naming.vocabulary_from_suggestions(suggestions)
++    # 대상 스키마에서 이미 이 표를 읽는 클래스 — 이름 규칙이 바뀌어도 다시 만든 초안이 같은 클래스를 알아본다.
++    by_source = {info.get("source"): cname for cname, info in known.items()
++                 if info.get("source") and (not target_schema or info.get("schema") == target_schema)}
++
+     classes: list[dict] = []
+     taken_names: dict[str, str] = {}
+     for t in tables:
+@@ -238,7 +257,9 @@ def plan_draft(
+             continue
+         m = marks.get(t) or {}
+         ds = t.split(".")[0]
+-        name = class_name_for_table(t, m.get("words"))
++        # 초안은 만들기 전에 사람이 목록으로 본다 — 사전에 없는 조각 하나까지 허락하는 자르기를 쓴다.
++        words = _naming.name_words(t, m.get("words"), vocab, loose=True)
++        name = by_source.get(t) or _draft_class_name(t, m.get("words"), words)
+         if name in taken_names and taken_names[name] != t:
+             name = _pascal(ds) + name
+         # 키: 같은 이름으로 이 표를 이미 읽는 가상 노드의 키 → 받아들인 관계가 가리키는 부모 열
+@@ -256,7 +277,10 @@ def plan_draft(
+             skipped_tables.append({"table": t, "reason": "no_key", "junction": bool(m.get("junction")),
+                                    "detail": "선언된 키도, 표본에서 유일한 열도 없습니다"})
+             continue
+-        entry = {"table": t, "class_name": name, "key": key, "junction": bool(m.get("junction"))}
++        entry = {"table": t, "class_name": name, "key": key, "junction": bool(m.get("junction")),
++                 # 이름 낱말 — 띄어 쓴 이름·동의어·설명의 근거. 동의어는 만들기 전에 사람이 본다.
++                 "words": words, "display_name": _naming.spaced(words),
++                 "synonyms": _naming.table_synonyms(t, words, name)}
+ 
+         same = known.get(name)
+         node = vnodes.get(name)
+@@ -335,21 +359,33 @@ def draft_request(plan: dict) -> tuple[list[dict], list[dict]]:
+     """계획 → `from_tables` 요청(표·관계). 설명에 "자동 초안(…)"을 남긴다."""
+ 
+     en = _english()
++    related: dict[str, set[str]] = {}
++    for r in plan["relationships"]:
++        if r["from_class"] != r["to_class"]:
++            related.setdefault(r["from_class"], set()).add(r["to_class"])
++            related.setdefault(r["to_class"], set()).add(r["from_class"])
+     tables = []
+     for c in plan["classes"]:
+         if not c.get("create"):
+             continue
+         if en:
+             what = "junction table · " if c.get("junction") else ""
+-            description = f"Automatic draft ({what}source table {c['table']} · key {c['key']})"
++            note = f"Automatic draft ({what}source table {c['table']} · key {c['key']})"
+         else:
+             what = "접합 표 · " if c.get("junction") else ""
+-            description = f"자동 초안({what}원천 표 {c['table']} · 키 {c['key']})"
++            note = f"자동 초안({what}원천 표 {c['table']} · 키 {c['key']})"
++        words = c.get("words") or _naming.name_words(c["table"])
++        # 첫머리는 띄어 쓴 이름("trade item — 자동 초안(…)") — 답변 가능 검사가 설명의 첫 용어를 쓴다.
++        description = _naming.class_description(words, c["table"], c["key"], related.get(c["class_name"], ()),
++                                                english=en, draft_note=note)
+         tables.append({
+             "datasource_table": c["table"],
+             "class_name": c["class_name"],
+             "key": c["key"],
+             "description": description,
++            "name_parts": words,
++            "synonyms": c.get("synonyms") if c.get("synonyms") is not None
++            else _naming.table_synonyms(c["table"], words, c["class_name"]),
+         })
+     rels = []
+     for r in plan["relationships"]:
+diff --git a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+index 21538b5..5510057 100644
+--- a/backend/src/modules/ontology/publish.py
++++ b/backend/src/modules/ontology/publish.py
+@@ -125,6 +125,12 @@ _GLOSSARY_SET = (
+     "{v}.certified_by = $certified_by, {v}.certified_at = $certified_at"
+ )
+ 
++#: 묶음(UNWIND) 문장에서 같은 칸 — 값은 행(`row`)에서.
++_GLOSSARY_SET_ROW = (
++    "{v}.synonyms = row.synonyms, {v}.certified = row.certified, "
++    "{v}.certified_by = row.certified_by, {v}.certified_at = row.certified_at"
++)
++
+ 
+ def _write_cypher_behavior(session, schema_id: str, class_name: str, behavior: dict) -> None:
+     """Cypher behavior 하나 — `(c:_OntologyClass)-[:HAS_BEHAVIOR]->(h {behavior_type:'cypher'})`.
+@@ -422,70 +428,92 @@ def _write_registry(
+         },
+     )
+ 
+-    for cls in schema.get("classes", []):
+-        name = cls["class_name"]
+-        binding = bindings.get(name)
+-        session.run(
+-            f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
+-            f"CREATE (c:{CLASS_LABEL} {{class_name: $class_name}}) "
+-            "SET c.description = $description, c.binding_kind = $binding_kind, "
+-            "    c.properties = $properties, "
+-            + _GLOSSARY_SET.format(v="c") + " "
+-            "CREATE (m)-[:HAS_CLASS]->(c)",
+-            {
+-                "schema_id": schema_id,
+-                "class_name": name,
+-                "description": cls.get("description") or "",
+-                "binding_kind": cls.get("binding_kind") or "materialized",
+-                # 속성별 동의어·인증은 `get_schema` 가 속성 dict 에 붙여 둔 것이 그대로 실린다.
+-                "properties": _json(cls.get("properties")),
+-                **_glossary_params(cls),
+-            },
+-        )
++    classes = list(schema.get("classes", []))
++    class_rows = [
++        {
++            "class_name": cls["class_name"],
++            "description": cls.get("description") or "",
++            "binding_kind": cls.get("binding_kind") or "materialized",
++            # 속성별 동의어·인증은 `get_schema` 가 속성 dict 에 붙여 둔 것이 그대로 실린다.
++            "properties": _json(cls.get("properties")),
++            **_glossary_params(cls),
++        }
++        for cls in classes
++    ]
++    # 클래스·바인딩·관계는 **묶어서** 쓴다(UNWIND) — 문장마다 왕복 시간이 고정으로 들어서(데스크톱 Bolt
++    # 실측 약 0.1초) 클래스 30개·관계 60개를 하나씩 쓰면 그것만 12초다. 묶음 문장이 실패하면(그 저장소가
++    # 이 꼴을 받지 않으면) 아무것도 쓰이지 않은 것이므로 예전처럼 하나씩 쓴다.
++    _write_rows(
++        session, schema_id, class_rows,
++        f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) UNWIND $rows AS row "
++        f"CREATE (c:{CLASS_LABEL} {{class_name: row.class_name}}) "
++        "SET c.description = row.description, c.binding_kind = row.binding_kind, "
++        "    c.properties = row.properties, "
++        + _GLOSSARY_SET_ROW.format(v="c") + " "
++        "CREATE (m)-[:HAS_CLASS]->(c)",
++        f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
++        f"CREATE (c:{CLASS_LABEL} {{class_name: $class_name}}) "
++        "SET c.description = $description, c.binding_kind = $binding_kind, "
++        "    c.properties = $properties, "
++        + _GLOSSARY_SET.format(v="c") + " "
++        "CREATE (m)-[:HAS_CLASS]->(c)",
++    )
+ 
+-        # 바인딩 검사보다 **먼저**. 액션은 materialized 클래스에도 붙으므로 아래 continue
+-        # 뒤에 두면 바인딩 없는 클래스의 액션이 조용히 빠진다.
++    binding_rows = []
++    for cls in classes:
++        name = cls["class_name"]
++        # 액션은 materialized 클래스에도 붙는다 — 바인딩과 무관하게 클래스마다.
+         for action in (actions or {}).get(name, []):
+             _write_action(session, schema_id, name, action)
+         # Cypher behavior 도 같은 이유로 여기서 — 그래프만 읽으므로 바인딩이 필요 없다.
+         for behavior in behaviors.get(name, []):
+             if (behavior.get("behavior_type") or BEHAVIOR_TYPE_SQL) == BEHAVIOR_TYPE_CYPHER:
+                 _write_cypher_behavior(session, schema_id, name, behavior)
+-
++        binding = bindings.get(name)
+         if not binding:
+             continue
+-
+         # 자격증명은 어떤 형태로도 싣지 않는다 — 데이터소스는 이름으로만 지칭한다
+         # (constitution V, spec 009 FR-003). 카탈로그의 :DataSource 노드가 평문
+         # password 를 갖는 것과 대조된다. 발행물은 그것을 복제하지 않는다.
+-        session.run(
+-            f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}})"
+-            f"-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}}) "
+-            f"CREATE (b:{BINDING_LABEL} {{class_name: $class_name}}) "
+-            "SET b.datasource = $datasource, b.source_schema = $source_schema, "
+-            "    b.table_name = $table_name, b.extra_tables = $extra_tables, "
+-            "    b.key_columns = $key_columns, b.column_map = $column_map, "
+-            "    b.base_conditions = $base_conditions, b.label_property = $label_property, "
+-            "    b.default_limit = $default_limit, b.virtual_node = $virtual_node "
+-            "CREATE (c)-[:HAS_BINDING]->(b)",
+-            {
+-                "schema_id": schema_id,
+-                "class_name": name,
+-                "datasource": binding.get("datasource") or "",
+-                "source_schema": binding.get("source_schema") or "",
+-                "table_name": binding.get("table_name") or "",
+-                "extra_tables": _json(binding.get("extra_tables")),
+-                "key_columns": _json(binding.get("key_columns")),
+-                "column_map": _json(binding.get("column_map")),
+-                "base_conditions": _json(binding.get("base_conditions")),
+-                "label_property": binding.get("label_property") or "",
+-                "default_limit": int(binding.get("default_limit") or 100),
+-                # 데이터 패브릭 가상 노드를 통해 읽는 바인딩이면 그 라벨 — 리더가 "원천에서
+-                # 읽는다(Cypher)"를 알린다. 발행 형식 1 에 덧붙는 선택 칸이라 형식 버전은 그대로.
+-                "virtual_node": binding.get("virtual_node") or "",
+-            },
+-        )
++        binding_rows.append({
++            "class_name": name,
++            "datasource": binding.get("datasource") or "",
++            "source_schema": binding.get("source_schema") or "",
++            "table_name": binding.get("table_name") or "",
++            "extra_tables": _json(binding.get("extra_tables")),
++            "key_columns": _json(binding.get("key_columns")),
++            "column_map": _json(binding.get("column_map")),
++            "base_conditions": _json(binding.get("base_conditions")),
++            "label_property": binding.get("label_property") or "",
++            "default_limit": int(binding.get("default_limit") or 100),
++            # 데이터 패브릭 가상 노드를 통해 읽는 바인딩이면 그 라벨 — 리더가 "원천에서
++            # 읽는다(Cypher)"를 알린다. 발행 형식 1 에 덧붙는 선택 칸이라 형식 버전은 그대로.
++            "virtual_node": binding.get("virtual_node") or "",
++        })
+ 
++    binding_set = (
++        "SET b.datasource = {r}datasource, b.source_schema = {r}source_schema, "
++        "    b.table_name = {r}table_name, b.extra_tables = {r}extra_tables, "
++        "    b.key_columns = {r}key_columns, b.column_map = {r}column_map, "
++        "    b.base_conditions = {r}base_conditions, b.label_property = {r}label_property, "
++        "    b.default_limit = {r}default_limit, b.virtual_node = {r}virtual_node "
++    )
++    _write_rows(
++        session, schema_id, binding_rows,
++        f"UNWIND $rows AS row MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}})"
++        f"-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: row.class_name}}) "
++        f"CREATE (b:{BINDING_LABEL} {{class_name: row.class_name}}) "
++        + binding_set.format(r="row.") +
++        "CREATE (c)-[:HAS_BINDING]->(b)",
++        f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}})"
++        f"-[:HAS_CLASS]->(c:{CLASS_LABEL} {{class_name: $class_name}}) "
++        f"CREATE (b:{BINDING_LABEL} {{class_name: $class_name}}) "
++        + binding_set.format(r="$") +
++        "CREATE (c)-[:HAS_BINDING]->(b)",
++    )
++
++    for row in binding_rows:
++        name = row["class_name"]
+         for behavior in behaviors.get(name, []):
+             if (behavior.get("behavior_type") or BEHAVIOR_TYPE_SQL) != BEHAVIOR_TYPE_SQL:
+                 continue  # Cypher behavior 는 위에서 클래스 아래에 썼다
+@@ -520,24 +548,56 @@ def _write_registry(
+                 },
+             )
+ 
+-    for rel in schema.get("relationships", []):
+-        session.run(
+-            f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
+-            f"CREATE (r:{RELATIONSHIP_LABEL} {{name: $name}}) "
+-            "SET r.from_class = $from_class, r.to_class = $to_class, "
+-            "    r.description = $description, r.properties = $properties, "
+-            + _GLOSSARY_SET.format(v="r") + " "
+-            "CREATE (m)-[:HAS_RELATIONSHIP]->(r)",
+-            {
+-                "schema_id": schema_id,
+-                "name": rel["name"],
+-                "from_class": rel.get("from_class") or "",
+-                "to_class": rel.get("to_class") or "",
+-                "description": rel.get("description") or "",
+-                "properties": _json(rel.get("properties")),
+-                **_glossary_params(rel),
+-            },
+-        )
++    rel_rows = [
++        {
++            "name": rel["name"],
++            "from_class": rel.get("from_class") or "",
++            "to_class": rel.get("to_class") or "",
++            "description": rel.get("description") or "",
++            "properties": _json(rel.get("properties")),
++            **_glossary_params(rel),
++        }
++        for rel in schema.get("relationships", [])
++    ]
++    _write_rows(
++        session, schema_id, rel_rows,
++        f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) UNWIND $rows AS row "
++        f"CREATE (r:{RELATIONSHIP_LABEL} {{name: row.name}}) "
++        "SET r.from_class = row.from_class, r.to_class = row.to_class, "
++        "    r.description = row.description, r.properties = row.properties, "
++        + _GLOSSARY_SET_ROW.format(v="r") + " "
++        "CREATE (m)-[:HAS_RELATIONSHIP]->(r)",
++        f"MATCH (m:{MODEL_LABEL} {{schema_id: $schema_id}}) "
++        f"CREATE (r:{RELATIONSHIP_LABEL} {{name: $name}}) "
++        "SET r.from_class = $from_class, r.to_class = $to_class, "
++        "    r.description = $description, r.properties = $properties, "
++        + _GLOSSARY_SET.format(v="r") + " "
++        "CREATE (m)-[:HAS_RELATIONSHIP]->(r)",
++    )
++
++
++#: 한 묶음 문장에 싣는 행 수. 문장 하나가 매개변수 하나로 커지는 것을 막는 정도의 상한.
++_BATCH_ROWS = 200
++
++
++def _write_rows(session, schema_id: str, rows: list[dict], batch: str, single: str) -> None:
++    """같은 꼴의 레지스트리 노드 여럿 — 묶음(UNWIND) 한 문장으로, 안 되면 하나씩.
++
++    묶음 문장은 문장 하나라 실패하면 아무것도 쓰이지 않는다(부분 적용 없음). 그래서 실패한 묶음만
++    예전 문장(`single`)으로 하나씩 다시 써도 같은 상태가 된다. 결과는 여기서 다 읽는다 — 드라이버가
++    오류를 다음 문장에서야 올리면 엉뚱한 곳의 실패로 보인다.
++    """
++
++    for start in range(0, len(rows), _BATCH_ROWS):
++        chunk = rows[start:start + _BATCH_ROWS]
++        if len(chunk) > 1:
++            try:
++                list(session.run(batch, {"schema_id": schema_id, "rows": chunk}))
++                continue
++            except Exception:  # noqa: BLE001 - 하나씩 쓴다
++                pass
++        for row in chunk:
++            list(session.run(single, {"schema_id": schema_id, **row}))
+ 
+ 
+ #: 임시 노드로 키 열의 타입을 정해 둘 때 쓰는 값. 실제 키와 겹치지 않을 값이고, 노드는 곧바로
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 92d70a9..84a49c1 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -3553,7 +3553,10 @@ def ontology_check_answerable(
+     drop numbers, dates, question words, modifiers). `status` decides the next
+     step: answerable (follow `route`), partially_answerable (answer the covered
+     part, name the gap), not_yet_answerable (stop, explain `uncovered`),
+-    needs_clarification (ask), not_published (publish first).
++    needs_clarification (ask), not_published (publish first). `query_candidates` lists
++    classes/properties whose name, source column or synonyms carry an uncovered term's
++    words — querying those to check is allowed; if the query does not confirm, say so.
++    Never invent values.
+ 
+     Matches use the published business glossary (signal "synonym"), report `certified`, and
+     check filter values against the data (`literals`). `certified_only=true` (or env
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index e1a8e8c..023e874 100644
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
+@@ -7,6 +7,8 @@
+ 세 도구가 하나의 흐름을 이룬다 — 제안된 2-step JIT 스키마 전달 그대로다.
+ 
+     graph://schema            어떤 클래스가 있고 어느 것이 데이터소스를 갖는지 (컬럼 없음)
++    graph://schema/compact    같은 지도의 요약형 — 클래스·관계 한 줄씩, 속성은 이름:타입 (답변 에이전트용)
++    graph://schema/classes/{names}  이름을 댄 클래스의 상세 — 속성 설명·표본 값·제약·관계
+     ontology_graph_cypher     토폴로지 탐색. 결과 노드에 갈 곳(_datasource_refs)을 붙여 준다
+     ontology_get_datasource_schema   그 클래스 **하나**의 컬럼만
+     ontology_query_datasource_sql    바인딩된 테이블 안에서 집계
+@@ -161,6 +163,88 @@ def graph_schema_resource() -> dict:
+     }
+ 
+ 
++def _not_published() -> dict:
++    return {
++        "models": [],
++        "classes": [],
++        "relationships": [],
++        "note": "그래프에 발행된 온톨로지가 없습니다. Ontology Studio 에서 "
++                "POST /api/schema/{schema_id}/publish 로 발행하세요.",
++    }
++
++
++def graph_schema_compact_resource(max_chars: int | None = None) -> dict:
++    """`graph://schema/compact` — 클래스·관계를 한 줄씩 쓴 요약형 지도(기본 2만 자 이하).
++
++    답변 에이전트가 질문마다 읽는 지도다. 속성은 이름과 타입만(참/거짓·날짜는 대문자), 설명·표본
++    값·제약은 `graph://schema/classes/{이름들}` 로 그 클래스만. 예전 전체 지도는 `graph://schema`.
++    """
++
++    from ..ontology_runtime import schema_compact
++
++    try:
++        models = graph_schema.published_models()
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"그래프에서 온톨로지를 읽을 수 없습니다: {exc}"}
++    if not models:
++        return _not_published()
++    try:
++        classes = graph_schema.list_classes(definitions=True)
++        relationships = graph_schema.list_relationships(observe=False)
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"그래프에서 온톨로지를 읽을 수 없습니다: {exc}"}
++    return schema_compact.compact_schema(
++        classes, relationships, models=models,
++        max_chars=int(max_chars or schema_compact.DEFAULT_MAX_CHARS),
++    )
++
++
++def graph_schema_classes_resource(names: str | list[str]) -> dict:
++    """`graph://schema/classes/{names}` — 이름을 댄 클래스의 상세(쉼표로 여럿, 최대 10개).
++
++    속성 정의 전체(설명·표본 값·제약), 원천과 키, 그 클래스에 닿는 관계(설명·조인 열), behavior 요약
++    (템플릿 없음). 이름은 대소문자·밑줄을 가리지 않고 동의어로도 찾는다.
++    """
++
++    from urllib.parse import unquote
++
++    from ..ontology_runtime import schema_compact
++
++    if isinstance(names, str):
++        wanted = [unquote(n).strip() for n in re.split(r"[,\n]", unquote(names)) if n.strip()]
++    else:
++        wanted = [str(n).strip() for n in names or [] if str(n).strip()]
++    if not wanted:
++        return {"error": "클래스 이름이 필요합니다 — 예: graph://schema/classes/Supplier,PurchaseOrder"}
++    try:
++        models = graph_schema.published_models()
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"그래프에서 온톨로지를 읽을 수 없습니다: {exc}"}
++    if not models:
++        return _not_published()
++    try:
++        classes = graph_schema.list_classes(definitions=True)
++        relationships = graph_schema.list_relationships(observe=False)
++    except Exception as exc:  # noqa: BLE001
++        return {"error": f"그래프에서 온톨로지를 읽을 수 없습니다: {exc}"}
++    found, unknown = schema_compact.resolve_names(classes, wanted)
++    limited = found[: schema_compact.MAX_DETAIL_CLASSES]
++    details = []
++    for cls in limited:
++        try:
++            behaviors = graph_schema.list_class_behaviors(cls["class_name"], cls.get("schema_name"))
++        except Exception:  # noqa: BLE001 - behavior 요약은 부가 정보다
++            behaviors = []
++        details.append(schema_compact.class_detail(cls, relationships, behaviors))
++    out: dict = {"format": "detail", "classes": details}
++    if unknown:
++        out["unknown"] = unknown
++    if len(found) > len(limited):
++        out["truncated"] = (f"한 번에 {schema_compact.MAX_DETAIL_CLASSES}개까지 — 나머지: "
++                            + ", ".join(c["class_name"] for c in found[len(limited):]))
++    return out
++
++
+ # ---------------------------------------------------------------------------
+ # ontology_graph_cypher
+ # ---------------------------------------------------------------------------
+@@ -179,7 +263,9 @@ def _datasource_refs_by_class() -> dict[str, list[dict]]:
+     classes = {c["class_name"]: c for c in graph_schema.list_classes()}
+     refs: dict[str, list[dict]] = {}
+ 
+-    for rel in graph_schema.list_relationships():
++    # 조인 열만 쓴다 — `observed_in_graph` 를 재지 않는다(Ontological DB 에서는 관계 타입마다 한 문장이라
++    # Cypher 도구를 부를 때마다 몇 초가 들었다).
++    for rel in graph_schema.list_relationships(observe=False):
+         for near, far in (
+             (rel.get("from_class"), rel.get("to_class")),
+             (rel.get("to_class"), rel.get("from_class")),
+diff --git a/backend/src/modules/ontology_mcp/server.py b/backend/src/modules/ontology_mcp/server.py
+index 0c8da80..3d37f8b 100644
+--- a/backend/src/modules/ontology_mcp/server.py
++++ b/backend/src/modules/ontology_mcp/server.py
+@@ -258,7 +258,11 @@ def build_server():
+         golden question's behavior first, `graph` = traverse `path`);
+         `partially_answerable` → answer the covered part and name what is missing
+         (`uncovered`); `not_yet_answerable` → stop and say which terms the
+-        ontology lacks (with `nearest`), do not guess; `needs_clarification` →
++        ontology lacks (with `nearest`), do not guess — unless `query_candidates`
++        is non-empty: those classes/properties carry the term's words in their
++        name, source column or synonyms, and querying them to check is allowed
++        (if the query does not confirm it, say it is not there; never invent
++        values); `needs_clarification` →
+         ask the user (a constant matched instances of several classes);
+         `not_published` → nothing is published yet, ask the user to publish.
+         `unchecked` lists constants whose instances could not be checked in time
+@@ -349,6 +353,44 @@ def build_server():
+             return await projects.forward_resource(rt, "graph://schema")
+         return rt.annotate(runtime_adapters.graph_schema_resource())
+ 
++    # The same map, compact: one line per class (name | binding source | key |
++    # short description | synonyms | property:type, booleans and dates in
++    # capitals) and one line per relationship (with join columns). The full map
++    # above passes 50k characters at ~30 classes — more than an agent's tool
++    # result may hold — so the answer agent reads this one on every question.
++    @mcp.resource(
++        "graph://schema/compact",
++        name="published_ontology_map_compact",
++        title="Published ontology map (compact)",
++        mime_type="application/json",
++    )
++    def graph_schema_compact() -> dict:
++        """The published ontology as one line per class and per relationship —
++        property names with types (BOOLEAN / DATE flagged), keys, sources,
++        synonyms, join columns. Kept under 20,000 characters; property lists are
++        cut with an explicit "+N more" note when needed.
++
++        For full property descriptions, sample values and constraints read
++        `graph://schema/classes/{names}` for the classes you need; the long form
++        stays at `graph://schema`."""
++
++        return runtime_adapters.graph_schema_compact_resource()
++
++    @mcp.resource(
++        "graph://schema/classes/{names}",
++        name="published_ontology_class_detail",
++        title="Published ontology — named classes in detail",
++        mime_type="application/json",
++    )
++    def graph_schema_classes(names: str) -> dict:
++        """Named classes in detail (comma-separated, up to 10): every property
++        definition with its description, sample values and constraints, the
++        source table and key, the relationships touching the class with their
++        descriptions and join columns, and behavior summaries (no templates).
++        Names match case-insensitively and by synonym."""
++
++        return runtime_adapters.graph_schema_classes_resource(names)
++
+     # The 2-step reasoning guide. Its text is NOT assembled here — it comes from
+     # `skills/ontologic-agentic-rag/SKILL.md`, the single source both agent
+     # backends already read (constitution — "프롬프트는 SKILL.md 하나가 원천이다").
+diff --git a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+index 7bd7fde..4c53938 100644
+--- a/backend/src/modules/ontology_runtime/answerability.py
++++ b/backend/src/modules/ontology_runtime/answerability.py
+@@ -464,6 +464,8 @@ class Index:
+     vectors: Any = None
+     vectors_future: Any = None
+     vectors_failed_at: float = 0.0
++    #: 이름 조각 색인(`_lexicon`) — 덮지 못한 말에 조회해 볼 후보를 찾을 때 한 번 만든다.
++    lexicon: Any = None
+ 
+ 
+ _SYSTEM_PROPS = {"_id", "_type", "_source_id", "_parent_source_id", "created_at", "updated_at",
+@@ -559,6 +561,9 @@ def _prop_entries(cls: dict) -> list[dict]:
+             "certified": bool(prop.get("certified")),
+             # 알려진 값 — 설명에 나열된 값("OPEN/CLOSED")과 속성 정의의 values·enum·top_values.
+             "values": _known_values(prop),
++            # 원천 열 이름(속성 이름과 다를 때) — 이름 조각으로 후보를 찾을 때 쓴다.
++            "columns": [str(prop["source_column"])] if prop.get("source_column")
++            and str(prop["source_column"]) != name else [],
+         }
+     key_columns = {str(k) for k in cls.get("key_columns") or []}
+     for item in cls.get("column_map") or []:
+@@ -569,7 +574,10 @@ def _prop_entries(cls: dict) -> list[dict]:
+             continue
+         entry = entries.setdefault(name, {"name": name, "type": "", "description": "", "key": False,
+                                           "labels": [], "synonyms": [], "certified": False,
+-                                          "values": []})
++                                          "values": [], "columns": []})
++        column = str(item.get("column") or "")
++        if column and column != name and column not in entry.setdefault("columns", []):
++            entry["columns"].append(column)
+         entry["type"] = entry["type"] or str(item.get("type") or "").lower()
+         entry["description"] = entry["description"] or str(item.get("description") or "")
+         entry["values"] = entry["values"] or _known_values(item)
+@@ -658,7 +666,8 @@ def build_index(models: list[dict], snapshot: dict, version: tuple = ()) -> Inde
+         }
+         terms.append(Term("class", name, name, schema,
+                           _surfaces(name, description, [], cfg),
+-                          extra={"certified": class_certified},
++                          extra={"certified": class_certified, "synonym_texts": class_synonyms,
++                                 "lead": lead_term(description)},
+                           embed_text=f"{name}: {description} {' '.join(class_synonyms)}".strip(": "),
+                           synonyms=_synonym_surfaces(class_synonyms)))
+         owner = lead_term(description) or name
+@@ -667,7 +676,9 @@ def build_index(models: list[dict], snapshot: dict, version: tuple = ()) -> Inde
+             term = lead_term(prop["description"]) or prop["name"]
+             terms.append(Term("property", name, prop["name"], schema,
+                               _surfaces(prop["name"], prop["description"], prop["labels"], cfg, owner),
+-                              extra={"owner_tokens": owner_tokens, "certified": prop["certified"]},
++                              extra={"owner_tokens": owner_tokens, "certified": prop["certified"],
++                                     "synonym_texts": prop["synonyms"], "columns": prop.get("columns") or [],
++                                     "lead": lead_term(prop["description"]), "type": prop["type"]},
+                               embed_text=f"{name}.{prop['name']}: {prop['description']}".strip(": "),
+                               synonyms=_synonym_surfaces(
+                                   prop["synonyms"],
+@@ -1145,6 +1156,114 @@ def _near_known_names(index: Index, text: str, cfg) -> list[str]:
+     return [known[c] for c in close]
+ 
+ 
++# ---------------------------------------------------------------------------
++# 이름 조각으로 찾은 조회 후보 — "없는 말"이어도 이름·열·동의어에 그 낱말이 있으면 알린다
++# ---------------------------------------------------------------------------
++
++#: 말 하나에 돌려줄 후보 수, 전체 후보 수.
++_CANDIDATES_PER_MENTION = 5
++_CANDIDATES_TOTAL = 8
++
++
++def _lexicon(index: Index) -> list[dict]:
++    """클래스·속성마다 이름 조각 — 이름·원천 열 이름을 낱말로 자른 것(붙여 쓴 이름은 이 색인의
++    다른 이름에서 모은 낱말로 자른다), 동의어 낱말, 한글 표면(이름·설명 첫 용어·동의어).
++
++    점수 색인(`_score_terms`)은 영어에 글자 조각 비교를 쓰지 않는다("car" ⊂ "carbon"). 그래서
++    `homecityid` 같은 붙여 쓴 열은 "city" 라는 말에 닿지 못한다. 이 색인은 판정을
++    바꾸지 않고, 덮지 못한 말에 **조회해 볼 후보**를 붙이는 데만 쓴다.
++    """
++
++    if index.lexicon is not None:
++        return index.lexicon
++    from ..ontology import naming
++
++    terms = [t for t in index.terms if t.type in ("class", "property")]
++    vocab = naming.vocabulary(
++        [t.name for t in terms] + [c for t in terms for c in t.extra.get("columns") or []],
++        [naming.tokens(s) for t in terms for s in t.extra.get("synonym_texts") or []],
++    )
++    out = []
++    for term in terms:
++        parts: set[str] = set()
++        fused: list[tuple[str, list[int]]] = []
++        for raw in [term.name, *(term.extra.get("columns") or [])]:
++            pieces: list[str] = []
++            for tok in naming.tokens(raw):
++                pieces.extend(vocab.split(tok))
++            parts.update(_stem(p) for p in pieces)
++            collapsed = "".join(pieces)
++            bounds, at = [0], 0
++            for p in pieces:
++                at += len(p)
++                bounds.append(at)
++            fused.append((collapsed, bounds))
++        syn_words: set[str] = set()
++        for text in term.extra.get("synonym_texts") or []:
++            syn_words.update(_norm_tokens(text))
++        hangul_name = [x for x in (term.name, term.extra.get("lead") or "") if _HANGUL.search(x or "")]
++        hangul_syn = [x for x in term.extra.get("synonym_texts") or [] if _HANGUL.search(x or "")]
++        out.append({"term": term, "parts": parts, "fused": fused, "syn_words": syn_words,
++                    "hangul_name": hangul_name, "hangul_syn": hangul_syn})
++    index.lexicon = out
++    return out
++
++
++def _name_has(entry: dict, word: str) -> bool:
++    if _HANGUL.search(word):
++        return any(word in text for text in entry["hangul_name"])
++    if word in entry["parts"]:
++        return True
++    for collapsed, bounds in entry["fused"]:
++        # 낱말 경계에 맞는 이어진 조각("home"+"city" = "homecity")
++        for i, a in enumerate(bounds):
++            for b in bounds[i + 1:]:
++                if collapsed[a:b] == word or _stem(collapsed[a:b]) == word:
++                    return True
++        # 자르지 못한 덩어리의 앞·뒤 — 다섯 글자 이상만("warehouse" ⊂ "warehousename"), 끝의 키 표시
++        # 바로 앞이면 네 글자도("city" ⊂ "homecityid" — 키 표시가 낱말 경계다)
++        if len(collapsed) > len(word) and (
++                (len(word) >= 5 and (collapsed.startswith(word) or collapsed.rstrip("0123456789").endswith(word)))
++                or (len(word) >= 4 and any(collapsed.endswith(word + k) for k in ("id", "no", "code", "key")))):
++            return True
++    return False
++
++
++def _synonym_has(entry: dict, word: str) -> bool:
++    if _HANGUL.search(word):
++        return any(word in text for text in entry["hangul_syn"])
++    return word in entry["syn_words"]
++
++
++def _lexical_candidates(index: Index, text: str, certified_only: bool = False) -> list[dict]:
++    """덮지 못한 말 하나 → 이름·원천 열·동의어에 그 낱말이 있는 클래스·속성(조회해 볼 후보)."""
++
++    words = [w for w in _norm_tokens(text) if w not in _STOP and not _NUMERIC.match(w)
++             and len(w) >= (2 if _HANGUL.search(w) else 3)]
++    if not words:
++        return []
++    found = []
++    for entry in _lexicon(index):
++        term = entry["term"]
++        if certified_only and not term.extra.get("certified"):
++            continue
++        hits, via = 0, None
++        for word in words:
++            if _name_has(entry, word):
++                hits, via = hits + 1, via or "name"
++            elif _synonym_has(entry, word):
++                hits, via = hits + 1, via or "synonym"
++        if hits:
++            item = {"type": term.type, "class": term.cls, "name": term.name, "via": via,
++                    "matched": f"{hits}/{len(words)}"}
++            if term.type == "property" and term.extra.get("type"):
++                item["property_type"] = term.extra["type"]
++            found.append((-hits, 0 if via == "name" else 1, _TYPE_ORDER.get(term.type, 9), len(term.name),
++                          term.cls or "", term.name, item))
++    found.sort(key=lambda r: r[:-1])
++    return [r[-1] for r in found[:_CANDIDATES_PER_MENTION]]
++
++
+ # ---------------------------------------------------------------------------
+ # 리터럴 확인 — 필터 값("OPEN", 'SHIPPED')이 그 속성의 실제 값인가
+ # ---------------------------------------------------------------------------
+@@ -1815,9 +1934,33 @@ def check_answerable(
+             item["checked"] = False
+         mentions_out.append(item)
+ 
++    # 덮지 못한 말이라도 이름·원천 열·동의어에 그 낱말이 들어 있는 클래스·속성은 **조회해 볼 후보**다 —
++    # 판정은 그대로 두고, 그 후보를 조회해 확인하는 것은 된다고 알린다(없는 값을 지어내는 것은 여전히 안 된다).
++    candidates_by_text: dict[str, list[dict]] = {}
++    for e in uncovered:
++        if e["mention"].constant or e["mention"].code:
++            continue
++        found = _lexical_candidates(index, e["mention"].text, bool(cfg["certified_only"]))
++        if found:
++            candidates_by_text[e["mention"].text] = found
++    query_candidates: list[dict] = []
++    for text, found in candidates_by_text.items():
++        for c in found:
++            if len(query_candidates) >= _CANDIDATES_TOTAL:
++                break
++            if all((q["type"], q["class"], q["name"]) != (c["type"], c["class"], c["name"]) for q in query_candidates):
++                query_candidates.append({**c, "mention": text})
++    if query_candidates and status in ("not_yet_answerable", "partially_answerable"):
++        names = ", ".join(f"{c['class']}.{c['name']}" if c["type"] == "property" else str(c["name"])
++                          for c in query_candidates[:5])
++        reason += (f" 다만 이름·동의어로 찾은 조회 후보가 있습니다: {names}. 이 후보는 조회해 확인해도 됩니다"
++                   " — 조회로 확인되지 않으면 없다고 답하고, 값을 지어내지 마세요.")
++
+     uncovered_out = [
+         {"text": e["mention"].text,
+-         "nearest": [_public(x, with_signal=False) for x in e["scored"][:3]]}
++         "nearest": [_public(x, with_signal=False) for x in e["scored"][:3]],
++         **({"candidates": candidates_by_text[e["mention"].text]}
++            if e["mention"].text in candidates_by_text else {})}
+         for e in uncovered
+     ]
+ 
+@@ -1831,6 +1974,7 @@ def check_answerable(
+         "behavior_candidates": behavior_candidates,
+         "mentions": mentions_out,
+         "uncovered": uncovered_out,
++        "query_candidates": query_candidates,
+         "golden_match": golden_match,
+         "path": path if status != "not_yet_answerable" else None,
+         "path_relationships": hops if path else [],
+diff --git a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+index 62ee5ef..a47c939 100644
+--- a/backend/src/modules/ontology_runtime/graph_schema.py
++++ b/backend/src/modules/ontology_runtime/graph_schema.py
+@@ -298,9 +298,12 @@ def schema_api_relationships() -> list[tuple[str, str, str]]:
+     return edges
+ 
+ 
+-def list_classes(schema_name: str | None = None) -> list[dict]:
++def list_classes(schema_name: str | None = None, definitions: bool = False) -> list[dict]:
+     """발행된 클래스와 각 클래스의 바인딩 요약.
+ 
++    `definitions` 면 레지스트리의 속성 정의(타입·설명·키 표시 …)를 `property_defs` 로 함께 싣는다 —
++    요약형 지도가 속성 타입을, 클래스 상세가 설명을 쓴다. 기본은 예전 모양 그대로다.
++
+     **클래스의 존재와 키는 그래프 스키마 API(`SHOW CONSTRAINTS`)가 권위다.** 레지스트리는
+     스키마 API 가 구조적으로 담을 수 없는 것만 채운다 — 설명, 데이터소스 바인딩, 그리고
+     인스턴스가 0건이라 샘플링에 잡히지 않는 가상 클래스의 속성 목록.
+@@ -336,11 +339,8 @@ def list_classes(schema_name: str | None = None) -> list[dict]:
+         # 속성은 스키마 API 를 먼저 본다. 가상 클래스는 노드가 0건이라 거기 없으므로
+         # 레지스트리가 채운다 — 어느 쪽에서 왔는지 `property_source` 로 밝힌다.
+         sampled = sorted(set(native_props.get(name, [])))
+-        registry_props = [
+-            p.get("name")
+-            for p in _loads(row.get("properties"), [])
+-            if isinstance(p, dict) and p.get("name")
+-        ]
++        registry_defs = [p for p in _loads(row.get("properties"), []) if isinstance(p, dict) and p.get("name")]
++        registry_props = [p.get("name") for p in registry_defs]
+         entry = {
+             "schema_name": row.get("schema_name"),
+             "class_name": name,
+@@ -353,6 +353,8 @@ def list_classes(schema_name: str | None = None) -> list[dict]:
+             "native_key": native_keys.get(name, []),
+             "behavior_count": int(row.get("behavior_count") or 0),
+         }
++        if definitions:
++            entry["property_defs"] = registry_defs
+         # 업무 용어집(발행 형식 1 에 덧붙은 선택 칸) — 있을 때만 싣는다.
+         synonyms = _loads(row.get("synonyms"), [])
+         if synonyms:
+@@ -401,11 +403,15 @@ def list_classes(schema_name: str | None = None) -> list[dict]:
+     return sorted(classes, key=lambda c: c["class_name"])
+ 
+ 
+-def list_relationships(schema_name: str | None = None) -> list[dict]:
++def list_relationships(schema_name: str | None = None, observe: bool = True) -> list[dict]:
+     """발행된 관계 유형.
+ 
+     `properties` 의 `join` 항목이 "어느 컬럼으로 이어지는가"를 담는다 — 그래프 결과에서
+     데이터소스로 건너갈 때 쓰인다 (`schema_ontology.py` 가 FK 에서 만들어 넣는 값).
++
++    `observe=False` 면 `observed_in_graph`(그래프에 실제 엣지가 있는가)를 재지 않는다. 그 표시는
++    스키마 API 로 재는데, Ontological DB 에서는 관계 타입마다 엣지를 하나씩 찾아보는 문장이 되어
++    관계 60개면 그것만 몇 초다(요약형 지도는 이 표시를 쓰지 않는다).
+     """
+ 
+     rows = _read(
+@@ -419,7 +425,7 @@ def list_relationships(schema_name: str | None = None) -> list[dict]:
+ 
+     # 스키마 API 가 실제로 확인해 준 엣지. 인스턴스에서 유추하므로 가상 클래스가 걸린 관계는
+     # 여기 없다 — 그래서 이것을 **대체가 아니라 표시**로만 쓴다.
+-    observed = set(schema_api_relationships())
++    observed = set(schema_api_relationships()) if observe else set()
+ 
+     result = [
+         {
+@@ -431,11 +437,11 @@ def list_relationships(schema_name: str | None = None) -> list[dict]:
+             "properties": _loads(row.get("properties"), []),
+             # 그래프에 실제 인스턴스 엣지가 있는가. 가상 클래스가 걸린 관계는 false 이며
+             # 그것이 정상이다 — 키 값으로만 이어지기 때문이다.
+-            "observed_in_graph": (
++            **({"observed_in_graph": (
+                 str(row.get("from_class") or ""),
+                 str(row.get("name") or ""),
+                 str(row.get("to_class") or ""),
+-            ) in observed,
++            ) in observed} if observe else {}),
+         }
+         for row in rows
+     ]
+diff --git a/backend/src/modules/ontology_runtime/schema_compact.py b/backend/src/modules/ontology_runtime/schema_compact.py
+new file mode 100644
+index 0000000..0016e12
+--- /dev/null
++++ b/backend/src/modules/ontology_runtime/schema_compact.py
+@@ -0,0 +1,350 @@
++"""발행된 온톨로지 지도의 **요약형**과, 이름을 댄 클래스의 **상세**.
++
++답변 에이전트는 질문마다 지도를 한 번 읽는다(`ontology_graph_schema`). 예전 지도(`graph://schema`)는
++클래스마다 설명 문단·원천 설명 문장·속성 이름 목록을, 관계마다 설명과 `join` 속성 JSON 을 실어서
++클래스 30여 개에서 5만 자를 넘었다. Claude Code 는 그런 도구 결과를 파일로 빼 두고 Grep 으로 다시
++읽는다 — 질문마다 몇 번씩 왕복한다.
++
++요약형은 클래스 하나를 **한 줄**로 쓴다::
++
++    WorkOrder | virtual plant.work_orders | key work_order_id | work order — … | syn: work orders |
++        props: work_order_id:int, is_active:BOOLEAN, created_on:DATE, amount:num, asset_id:int
++
++관계도 한 줄이다(``WorkOrder -ASSET-> Asset on asset_id = asset_id``). 참/거짓·날짜 속성은 타입을
++대문자로(`BOOLEAN`·`DATE`·`DATETIME`) 써서 눈에 띄게 한다 — 참조 열이 채워졌는지로 상태를 짐작하지
++말고 그 속성을 쓰라는 것이 지도에 함께 적힌다. 속성 설명·표본 값·제약은 이름을 댄 클래스에만
++준다(`class_detail`). 크기 상한(`max_chars`, 기본 2만 자)을 넘으면 클래스마다 속성 수를 줄이고
++"N개 더 — classes=[…] 로 물어보세요"를 남긴다.
++
++그래프를 읽지 않는 순수 함수다 — 입력은 `graph_schema.list_classes(definitions=True)` 와
++`list_relationships()` 의 모양 그대로. 시험이 합성 스키마로 직접 부른다.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from typing import Any, Iterable
++
++#: 요약형의 기본 크기 상한(글자, JSON 직렬화 뒤). Claude Code 의 MCP 도구 결과 한도보다 넉넉히 작게.
++DEFAULT_MAX_CHARS = 20_000
++
++#: 상세를 한 번에 줄 클래스 수.
++MAX_DETAIL_CLASSES = 10
++
++#: 눈에 띄게(대문자로) 쓰는 타입 — 상태(참/거짓)와 시점.
++FLAGGED = {"BOOLEAN", "DATE", "DATETIME", "TIME"}
++
++_TYPE_SHORT = {
++    "string": "str", "str": "str", "text": "str", "varchar": "str", "char": "str", "keyword": "str",
++    "uuid": "str", "enum": "str", "id": "str",
++    "integer": "int", "int": "int", "bigint": "int", "smallint": "int", "long": "int",
++    "float": "num", "double": "num", "number": "num", "decimal": "num", "numeric": "num", "real": "num",
++    "boolean": "BOOLEAN", "bool": "BOOLEAN",
++    "date": "DATE", "datetime": "DATETIME", "timestamp": "DATETIME", "timestamptz": "DATETIME",
++    "time": "TIME", "list": "list", "array": "list", "json": "json", "map": "json", "object": "json",
++}
++
++#: 상세에서 속성 정의 중 표본 값으로 보는 칸 — 개인정보(pii) 속성에서는 뺀다.
++_SAMPLE_KEYS = ("values", "enum", "top_values", "examples", "example", "sample", "samples")
++
++_JOIN = re.compile(r"^\s*([A-Za-z_가-힣][\w가-힣]*)\.([\w가-힣]+)\s*=\s*([A-Za-z_가-힣][\w가-힣]*)\.([\w가-힣]+)\s*$")
++
++
++def short_type(prop_type: Any) -> str:
++    """속성 타입 → 요약형 표기. 참/거짓·날짜는 대문자. 모르면 소문자 그대로, 없으면 ''."""
++
++    text = str(prop_type or "").strip().lower()
++    if not text:
++        return ""
++    base = re.split(r"[\s(\[]", text, maxsplit=1)[0]
++    return _TYPE_SHORT.get(base, base)
++
++
++def _clip(text: Any, limit: int) -> str:
++    value = " ".join(str(text or "").split())
++    return value if len(value) <= limit else value[: max(0, limit - 1)].rstrip() + "…"
++
++
++def _key_of(cls: dict) -> str:
++    keys = cls.get("key_columns") or cls.get("native_key") or []
++    if isinstance(keys, str):
++        keys = [keys]
++    if keys:
++        return ",".join(str(k) for k in keys)
++    for prop in cls.get("property_defs") or []:
++        if isinstance(prop, dict) and prop.get("key"):
++            return str(prop.get("name") or "")
++    return ""
++
++
++def _source_of(cls: dict) -> str:
++    src = cls.get("source") or {}
++    if not isinstance(src, dict):
++        return ""
++    return ".".join(p for p in (src.get("datasource") or "", src.get("table") or "") if p)
++
++
++def join_of(rel: dict) -> str:
++    """관계의 `join` 속성(`A.x = B.y`) — 없으면 ''."""
++
++    for prop in rel.get("properties") or []:
++        if isinstance(prop, dict) and prop.get("name") == "join":
++            return str(prop.get("description") or "")
++    return ""
++
++
++def relationship_line(rel: dict) -> str:
++    """`From -NAME-> To on x = y` — 가상 관계는 조인 열까지, 아니면 방향만."""
++
++    frm, name, to = rel.get("from_class") or "?", rel.get("name") or "?", rel.get("to_class") or "?"
++    line = f"{frm} -{name}-> {to}"
++    join = join_of(rel)
++    if join:
++        m = _JOIN.match(join)
++        if m and m.group(1) == frm and m.group(3) == to:
++            line += f" on {m.group(2)} = {m.group(4)}"
++        else:
++            line += f" on {_clip(join, 80)}"
++    return line
++
++
++def _props(cls: dict, join_props: set[str]) -> list[tuple[str, str, int]]:
++    """(이름, 짧은 타입, 우선순위) — 정의 순서. 우선순위가 낮을수록 줄일 때 남는다:
++    키 0, 조인 열 1, 참/거짓·날짜 2, 나머지 3."""
++
++    out: list[tuple[str, str, int]] = []
++    seen: set[str] = set()
++    key = set(_key_of(cls).split(",")) - {""}
++    for prop in cls.get("property_defs") or []:
++        if not isinstance(prop, dict) or not prop.get("name"):
++            continue
++        name = str(prop["name"])
++        if name in seen:
++            continue
++        seen.add(name)
++        kind = short_type(prop.get("type"))
++        rank = 0 if (name in key or prop.get("key")) else 1 if name in join_props else 2 if kind in FLAGGED else 3
++        out.append((name, kind, rank))
++    for name in cls.get("property_names") or []:
++        name = str(name)
++        if name and name not in seen:
++            seen.add(name)
++            out.append((name, "", 0 if name in key else 1 if name in join_props else 3))
++    return out
++
++
++def _class_line(cls: dict, join_props: set[str], cap: int | None, desc_limit: int, syn_limit: int) -> str:
++    name = str(cls.get("class_name") or "?")
++    parts = [name]
++    kind = str(cls.get("binding_kind") or "materialized")
++    src = _source_of(cls)
++    parts.append(f"{kind} {src}" if src else kind)
++    key = _key_of(cls)
++    if key:
++        parts.append(f"key {key}")
++    desc = _clip(cls.get("description"), desc_limit) if desc_limit else ""
++    if desc:
++        parts.append(desc)
++    synonyms = [str(s) for s in (cls.get("synonyms") or []) if str(s).strip()]
++    if synonyms and syn_limit:
++        parts.append("syn: " + ", ".join(_clip(s, 40) for s in synonyms[:syn_limit]))
++    props = _props(cls, join_props)
++    if props:
++        if cap is not None and len(props) > cap:
++            keep = sorted(range(len(props)), key=lambda i: (props[i][2], i))[:cap]
++            shown = [props[i] for i in sorted(keep)]
++            more = len(props) - len(shown)
++        else:
++            shown, more = props, 0
++        text = ", ".join(f"{n}:{t}" if t else n for n, t, _ in shown)
++        if more:
++            text += f" (+{more} more — ask with classes=[{name}])"
++        parts.append("props: " + text)
++    if cls.get("behavior_count"):
++        parts.append(f"behaviors: {int(cls['behavior_count'])}")
++    if cls.get("orphaned"):
++        parts.append("orphaned: republish")
++    return " | ".join(parts)
++
++
++LEGEND = (
++    "클래스 한 줄 = 이름 | 바인딩(virtual 은 데이터 패브릭 가상 노드: MATCH 하면 원천 표를 그 자리에서 "
++    "읽는다, 그래프에 복사본 없음) 원천 | key 키 | 설명 | syn: 동의어 | props: 속성:타입 (int·num·str, "
++    "BOOLEAN·DATE·DATETIME 은 대문자). 관계 한 줄 = (From)-[:NAME]->(To) on 조인 열."
++)
++STATE_HINT = (
++    "참/거짓 상태(…인가, …했는가)는 BOOLEAN·상태 속성을 그대로 쓴다 — 이름이 비슷한 참조 열이 "
++    "채워졌는지로 짐작하지 않는다. 같은 측정값이 업무 단계가 다른 두 클래스에 있으면 질문이 말한 단계의 "
++    "클래스를 고르고 어느 것을 썼는지 답에 밝힌다."
++)
++DETAIL_HINT = (
++    "속성 설명·표본 값·제약은 ontology_graph_schema(classes=[클래스, …]) 로 그 클래스만 받는다. "
++    "detail=true 는 예전 전체 지도(속성 이름 목록·관계 설명 포함)를 준다."
++)
++
++
++def _size(payload: dict) -> int:
++    return len(json.dumps(payload, ensure_ascii=False, default=str))
++
++
++def compact_schema(
++    classes: list[dict],
++    relationships: list[dict],
++    *,
++    models: Iterable[dict] = (),
++    max_chars: int = DEFAULT_MAX_CHARS,
++) -> dict:
++    """요약형 지도. 상한을 넘으면 속성 목록 → 설명·동의어 → 클래스 목록 순으로 줄이고 그 사실을 싣는다."""
++
++    join_props: dict[str, set[str]] = {}
++    for rel in relationships:
++        m = _JOIN.match(join_of(rel))
++        if m:
++            join_props.setdefault(m.group(1), set()).add(m.group(2))
++            join_props.setdefault(m.group(3), set()).add(m.group(4))
++    rel_lines = [relationship_line(r) for r in relationships]
++    model_names = sorted({str(m.get("name")) for m in models if isinstance(m, dict) and m.get("name")})
++
++    def payload(lines: list[str], note: str = "", rels: list[str] | None = None) -> dict:
++        out: dict[str, Any] = {
++            "format": "compact",
++            "counts": {
++                "classes": len(classes),
++                "virtual_classes": sum(1 for c in classes if c.get("binding_kind") == "virtual"),
++                "relationships": len(relationships),
++            },
++        }
++        if model_names:
++            out["schemas"] = model_names
++        out["legend"] = LEGEND
++        out["state_hint"] = STATE_HINT
++        out["classes"] = lines
++        out["relationships"] = rel_lines if rels is None else rels
++        out["detail"] = DETAIL_HINT
++        if note:
++            out["truncated"] = note
++        return out
++
++    def lines_for(cap, desc_limit, syn_limit, subset=None):
++        return [_class_line(c, join_props.get(str(c.get("class_name")), set()), cap, desc_limit, syn_limit)
++                for c in (subset if subset is not None else classes)]
++
++    full = payload(lines_for(None, 100, 4))
++    if _size(full) <= max_chars:
++        return full
++
++    # 줄이는 순서: 설명·동의어를 먼저 짧게(속성 목록은 질의를 쓰는 데 더 필요하다), 그래도 넘으면
++    # 속성 수를 하나씩 줄인다(키·조인 열·BOOLEAN·DATE 를 먼저 남긴다).
++    most = max((len(_props(c, join_props.get(str(c.get("class_name")), set()))) for c in classes), default=0)
++    for cap in [None, *range(most - 1, 2, -1)]:
++        for desc_limit, syn_limit in ((100, 4), (60, 3), (40, 2), (0, 1)):
++            if cap is None and desc_limit == 100:
++                continue  # 위에서 이미 재 봤다
++            note = (f"속성 목록을 클래스마다 {cap}개로 줄였습니다(키·조인 열·BOOLEAN·DATE 먼저). "
++                    "나머지는 classes=[…] 로 물어보세요." if cap is not None else
++                    "설명·동의어를 줄였습니다 — 클래스 상세는 classes=[…] 로 물어보세요.")
++            attempt = payload(lines_for(cap, desc_limit, syn_limit), note)
++            if _size(attempt) <= max_chars:
++                return attempt
++
++    # 그래도 넘으면 속성 셋·설명 없이 쓰고, 그래도 넘는 클래스는 줄 대신 이름만, 관계는 남는 자리만큼.
++    lines = lines_for(3, 0, 1)
++    base = "클래스가 많아 속성은 클래스마다 3개(키·조인 열 먼저), 설명 없이 썼습니다 — classes=[…] 로 물어보세요."
++
++    def note_for(n_kept: int) -> str:
++        rest = [str(c.get("class_name")) for c in classes[n_kept:]]
++        return base + (f" 줄로 못 쓴 클래스 {len(rest)}개(이름만): " + ", ".join(rest) if rest else "")
++
++    kept: list[str] = []
++    for line in lines:
++        if kept and _size(payload(kept + [line], note_for(len(kept) + 1), rels=[])) > max_chars:
++            break
++        kept.append(line)
++    out = payload(kept, note_for(len(kept)), rels=[])
++    room = max_chars - _size(out)
++    dropped = 0
++    for line in rel_lines:
++        cost = len(json.dumps(line, ensure_ascii=False)) + 2
++        if cost > room:
++            dropped += 1
++            continue
++        out["relationships"].append(line)
++        room -= cost
++    if dropped:
++        out["truncated"] += f" 관계 {dropped}개는 자리가 없어 뺐습니다(클래스 상세에 있습니다)."
++        while _size(out) > max_chars and out["relationships"]:
++            out["relationships"].pop()
++    return out
++
++
++def resolve_names(classes: list[dict], wanted: Iterable[str]) -> tuple[list[dict], list[dict]]:
++    """댄 이름 → 클래스(대소문자·밑줄 무시, 동의어도 본다). 못 찾은 이름은 가까운 이름과 함께."""
++
++    def norm(text: str) -> str:
++        return re.sub(r"[\s_\-]+", "", str(text or "")).casefold()
++
++    by_norm: dict[str, dict] = {}
++    for cls in classes:
++        by_norm.setdefault(norm(cls.get("class_name")), cls)
++    for cls in classes:
++        for syn in cls.get("synonyms") or []:
++            by_norm.setdefault(norm(syn), cls)
++    found: list[dict] = []
++    unknown: list[dict] = []
++    for raw in wanted:
++        key = norm(raw)
++        if not key:
++            continue
++        cls = by_norm.get(key)
++        if cls is not None:
++            if cls not in found:
++                found.append(cls)
++            continue
++        near = sorted({str(c.get("class_name")) for c in classes
++                       if key in norm(c.get("class_name")) or norm(c.get("class_name")) in key})[:5]
++        unknown.append({"name": str(raw), "nearest": near})
++    return found, unknown
++
++
++def class_detail(cls: dict, relationships: list[dict], behaviors: list[dict] | None = None) -> dict:
++    """클래스 하나의 상세 — 속성 정의 전체(설명·표본 값·제약), 원천, 관계(설명·조인), behavior 요약."""
++
++    name = str(cls.get("class_name") or "")
++    props = []
++    for prop in cls.get("property_defs") or []:
++        if not isinstance(prop, dict) or not prop.get("name"):
++            continue
++        item = {k: v for k, v in prop.items() if v not in (None, "", [], {})}
++        if item.get("type"):
++            item["type_short"] = short_type(item["type"])
++        if prop.get("pii"):
++            for k in _SAMPLE_KEYS:
++                item.pop(k, None)
++        props.append(item)
++    defined = {p["name"] for p in props}
++    out: dict[str, Any] = {
++        "class_name": name,
++        "schema_name": cls.get("schema_name"),
++        "description": cls.get("description") or "",
++        "binding_kind": cls.get("binding_kind") or "materialized",
++        "key": _key_of(cls),
++    }
++    for k in ("source", "reads", "synonyms", "certified", "native", "orphaned"):
++        if cls.get(k):
++            out[k] = cls[k]
++    out["properties"] = props
++    sampled = [n for n in (cls.get("property_names") or []) if n not in defined]
++    if sampled:
++        out["sampled_property_names"] = sampled
++    out["relationships"] = [
++        {"line": relationship_line(r), "name": r.get("name"), "from_class": r.get("from_class"),
++         "to_class": r.get("to_class"), "description": r.get("description") or "",
++         **({"join": join_of(r)} if join_of(r) else {})}
++        for r in relationships if name in (r.get("from_class"), r.get("to_class"))
++    ]
++    if behaviors:
++        out["behaviors"] = behaviors
++    elif cls.get("behavior_count"):
++        out["behavior_count"] = cls["behavior_count"]
++    return out
+diff --git a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+index 1e65ad9..c03bdd4 100644
+--- a/skills/ontologic-agentic-rag/SKILL.md
++++ b/skills/ontologic-agentic-rag/SKILL.md
+@@ -28,8 +28,10 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ 
+ 답변 전에 다음이 있는지 확인하세요:
+ 
+-- 리소스 `graph://schema` — 리소스를 읽지 못하는 클라이언트에서는 같은 값을 주는 도구
+-  `ontology_graph_schema()` 로 옵니다. 둘 중 있는 쪽을 쓰세요.
++- 지도 — 도구 `ontology_graph_schema()` 가 **요약형**(클래스·관계 한 줄씩, 속성은 `이름:타입`)을
++  줍니다(리소스로는 `graph://schema/compact`). 속성 설명·표본 값·제약은 필요한 클래스만
++  `ontology_graph_schema(classes=["A", "B"])`(리소스 `graph://schema/classes/A,B`)로 받습니다.
++  예전 전체 지도는 `detail=true`(리소스 `graph://schema`) — 크니 꼭 필요할 때만.
+ - `ontology_resolve_entity`, `ontology_graph_cypher`,
+   `ontology_get_datasource_schema`, `ontology_query_datasource_sql`
+ - `ontology_list_entities`, `ontology_list_schemas`, `ontology_get_schema` — 문서·개념
+@@ -69,7 +71,9 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ 0. 질문이 **문서·개념**을 묻는다면(수치가 아니라 "무엇이/어떤 것이") 먼저
+    `ontology_list_entities(semantic_query=…)` 로 관련 노드를 찾습니다. 그 답만으로 끝나는
+    질문이면 아래 단계로 내려가지 않습니다.
+-1. `graph://schema` 를 **한 번** 읽어 어떤 클래스가 있고 어느 것이 데이터소스를 갖는지 봅니다
++1. `ontology_graph_schema()` 로 요약형 지도를 **한 번** 읽어 어떤 클래스가 있고 어느 것이
++   데이터소스를 갖는지 봅니다. 줄 끝의 "+N more — ask with classes=[X]" 는 줄인 속성이 있다는 뜻이고,
++   속성의 뜻이 헷갈리면 그 클래스만 `classes=[X]` 로 다시 받습니다(지도 전체를 다시 읽지 않습니다)
+ 2. 질문마다 **한 번** `ontology_check_answerable(question, mentions)` 를 부르고 `status` 대로
+    합니다(아래 절). `answerable`·`partially_answerable` 일 때만 3단계로 내려갑니다.
+    `route` 가 `behavior` 면 **검증된 behavior 를 먼저** — `ontology_run_behavior(behavior.class,
+@@ -113,7 +117,7 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ |---|---|
+ | `answerable` | `route` 를 따릅니다. `behavior` → 검사가 이름을 준 behavior(`behavior.class`·`behavior.name`)를 `ontology_invoke_behavior`(없으면 `ontology_run_behavior`)로 **먼저** 실행합니다(매개변수는 질문의 값, 나머지는 기본값). 그 도구가 없으면 `ontology_get_datasource_schema(behavior.class)` 로 behavior 의 설명·매개변수·출력 컬럼을 보고 그 정의대로 SQL 을 씁니다. `graph` → `path` 의 클래스들을 `path_relationships` 로 잇는 Cypher 부터 씁니다 |
+ | `partially_answerable` | 덮인 부분만 조회해 답하고, `uncovered` 의 말은 **발행된 온톨로지에 없다**고 답에 밝힙니다. `path` 가 `null` 이면 덮인 클래스들이 관계로 이어지지 않는다는 뜻입니다 — 클래스마다 따로 답하고 둘 사이의 연결을 지어내지 마세요 |
+-| `not_yet_answerable` | **조회하지 말고 멈춥니다.** `uncovered` 의 말과 `nearest`(가장 가까운 용어)를 보여 주고, 지금 온톨로지로는 답할 수 없다고 말합니다. 지어내지 않습니다 |
++| `not_yet_answerable` | **조회하지 말고 멈춥니다.** `uncovered` 의 말과 `nearest`(가장 가까운 용어)를 보여 주고, 지금 온톨로지로는 답할 수 없다고 말합니다. 지어내지 않습니다. **단, `query_candidates` 가 있으면** — 이름·원천 열·동의어에 그 말의 낱말이 든 클래스·속성입니다 — 그 후보를 조회해 확인해도 됩니다. 확인되면 답하고 어느 속성으로 답했는지 밝히며, 확인되지 않으면 없다고 말합니다 |
+ | `needs_clarification` | 이름 상수가 여러 클래스의 인스턴스와 같거나(`instance.candidates`), 필터 값이 그 속성에 정확히 없고 가까운 값이 있습니다(`literals[].suggestions`·`found_in`). 후보를 보여 주고 어느 것인지 사용자에게 묻습니다 — 가까운 값으로 바꿔 조회하지 않습니다 |
+ | `not_published` | 발행된 온톨로지가 없습니다. 구축 대화에서 「발행해 줘」라고 하면 발행된다고 안내하고 멈춥니다 |
+ 
+@@ -122,7 +126,9 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ - `unchecked` 의 이름은 인스턴스를 **확인하지 못한** 것입니다(시간·조회 예산). "없다"가 아닙니다 —
+   `ontology_resolve_entity` 로 확인하세요. `instance.status: "not_found"` 는 그 이름 그대로인
+   인스턴스가 없다는 뜻입니다. 비슷한 이름은 `ontology_resolve_entity` 로 한 번 찾아볼 수 있습니다.
+-- `not_yet_answerable` 이나 `uncovered` 가 나왔는데 `graph://schema` 에 **같은 뜻의 용어가 분명히**
++- `uncovered[].candidates`·`query_candidates` 는 판정을 바꾸지 않습니다. "조회해 볼 곳"일 뿐이라
++  후보 조회가 0건이거나 뜻이 다르면 그 말은 온톨로지에 없다고 답합니다 — 후보로 값을 지어내지 않습니다.
++- `not_yet_answerable` 이나 `uncovered` 가 나왔는데 지도에 **같은 뜻의 용어가 분명히**
+   있으면(`공급업체` ↔ `협력사 (ERP)`) 그 말로 바꿔 **한 번만** 다시 부르고, 바꾼 사실을 답에
+   밝힙니다. 두 번째 판정이 최종입니다. 발행된 동의어로 맞은 일치는 `signal: "synonym"` 입니다.
+ - **필터 값**(`literals`): `exact` 는 그대로, `case_variant` 는 `suggestions` 의 철자로 조회합니다.
+@@ -169,6 +175,10 @@ allowed-tools: mcp__ontology-studio-search Read Grep Glob
+ - `truncated_for_agent` 가 true 이면 "상위 N건만 표시"임을 밝히세요.
+ - 조회가 오류를 반환하면 "데이터가 없다"고 하지 말고 **조회에 실패했다**고 말하세요.
+   데이터소스 스키마가 바뀌었을 수 있습니다.
++- **참/거짓 상태는 그 속성으로** — "…인가/…했는가"를 물으면 지도에서 `BOOLEAN`(또는 상태) 속성을 먼저
++  찾아 그 값으로 거릅니다. 이름이 비슷한 참조 열이 채워졌는지(NULL 아님)로 상태를 짐작하지 마세요.
++- **같은 측정값이 업무 단계가 다른 두 클래스에 있으면**(예: 계획 수량과 실적 수량) 질문이 말한 단계의
++  클래스를 고르고, 어느 클래스의 값을 썼는지 답에 밝히세요.
+ 
+ ## 온톨로지가 모자라 답할 수 없을 때 — 구축 요청 표식
+ 
+diff --git a/skills/ontologic-agentic-rag/references/two-step-retrieval.md b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
+index 6236ff0..ea8cb07 100644
+--- a/skills/ontologic-agentic-rag/references/two-step-retrieval.md
++++ b/skills/ontologic-agentic-rag/references/two-step-retrieval.md
+@@ -8,9 +8,13 @@
+ 한 번에 모든 스키마를 받으면 세 가지가 동시에 나빠진다 — 토큰이 터지고, 추론 정확도가
+ 떨어지고, DB 구조가 전부 노출된다. 그래서 이 순서는 편의가 아니라 설계다.
+ 
+-## 0단계: 지도 한 번 — `graph://schema`
++## 0단계: 지도 한 번 — `ontology_graph_schema()` (요약형)
+ 
+ **세션당 한 번.** 클래스·관계와 "누가 데이터소스를 갖는가"만 들어 있다. **컬럼은 없다.**
++기본은 요약형이다 — 클래스 한 줄(`이름 | 바인딩 원천 | key 키 | 설명 | syn: 동의어 | props: 속성:타입`),
++관계 한 줄(`From -NAME-> To on 조인 열`). `BOOLEAN`·`DATE` 는 대문자라 상태·시점 속성이 눈에 띈다.
++속성 설명·표본 값·제약은 그 클래스만 `ontology_graph_schema(classes=["X"])` 로 받는다. 예전 전체
++지도(`graph://schema`, `detail=true`)는 클래스 30여 개에서 5만 자를 넘으니 쓰지 않는다.
+ 
+ 여기서 볼 것:
+ 
+diff --git a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+index d91cefd..6be06ff 100644
+--- a/skills/ontology-answer/SKILL.md
++++ b/skills/ontology-answer/SKILL.md
+@@ -106,7 +106,7 @@ allowed-tools: mcp__ontology-studio-answer Read Grep Glob
+ |---|---|
+ | `answerable` | `route` 를 따릅니다. `behavior` → 검사가 이름을 준 behavior(`behavior.class`·`behavior.name`)를 `ontology_run_behavior` 로 먼저 실행합니다(발행된 정의 — 없으면 `behavior_invoke`). `graph` → `path` 의 클래스들을 `path_relationships` 로 잇는 조회부터 합니다 |
+ | `partially_answerable` | 덮인 부분만 조회해 답하고, `uncovered` 의 말은 **발행된 온톨로지에 없다**고 답에 밝힙니다. `path` 가 `null` 이면 덮인 클래스들이 관계로 이어지지 않는다는 뜻입니다 — 클래스마다 따로 답하고 둘 사이의 연결을 지어내지 마세요 |
+-| `not_yet_answerable` | **조회하지 말고 멈춥니다.** `uncovered` 의 말과 `nearest`(가장 가까운 용어)를 보여 주고, 지금 온톨로지로는 답할 수 없다고 말합니다. 지어내지 않습니다 |
++| `not_yet_answerable` | **조회하지 말고 멈춥니다.** `uncovered` 의 말과 `nearest`(가장 가까운 용어)를 보여 주고, 지금 온톨로지로는 답할 수 없다고 말합니다. 지어내지 않습니다. **단, `query_candidates` 가 있으면** — 이름·원천 열·동의어에 그 말의 낱말이 든 클래스·속성입니다 — 그 후보를 조회해 확인해도 됩니다. 확인되면 답하고 어느 속성으로 답했는지 밝히며, 확인되지 않으면 없다고 말합니다 |
+ | `needs_clarification` | 이름 상수가 여러 클래스의 인스턴스와 같거나(`instance.candidates`), 필터 값이 그 속성에 정확히 없고 가까운 값이 있습니다(`literals[].suggestions`·`found_in`). 후보를 보여 주고 어느 것인지 사용자에게 묻습니다 — 가까운 값으로 바꿔 조회하지 않습니다 |
+ | `not_published` | 발행된 온톨로지가 없습니다. 구축 대화에서 「발행해 줘」라고 하면 발행된다고 안내하고 멈춥니다 |
+ 
+@@ -139,6 +139,10 @@ allowed-tools: mcp__ontology-studio-answer Read Grep Glob
+ - behavior 실행이 오류를 반환하면 데이터가 없다고 말하지 말고, **조회에 실패했다고** 명확히
+   말하세요 (데이터소스 스키마가 바뀌었을 수 있습니다).
+ - 참조 자료를 읽지 못했다면 그 사실을 알리세요.
++- **참/거짓 상태는 그 속성으로** — "…인가/…했는가"를 물으면 스키마에서 boolean(또는 상태) 속성을 먼저
++  찾아 그 값으로 거릅니다. 이름이 비슷한 참조 열이 채워졌는지(NULL 아님)로 상태를 짐작하지 마세요.
++- **같은 측정값이 업무 단계가 다른 두 클래스에 있으면**(예: 계획 수량과 실적 수량) 질문이 말한 단계의
++  클래스를 고르고, 어느 클래스의 값을 썼는지 답에 밝히세요.
+ 
+ ## 온톨로지가 모자라 답할 수 없을 때 — 구축 요청 표식
+ 

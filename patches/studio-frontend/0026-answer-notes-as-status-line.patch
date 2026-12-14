@@ -1,0 +1,50 @@
+# 0.1.5: feat/golden-augment's studio-frontend 0012, rebased onto the 0.1.4 series.
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 630d35c..45af37a 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -147,6 +147,14 @@
+               </div>
+             </div>
+ 
++            <!-- 답변 모드: 에이전트가 도구를 부르기 전에 쓴 작업 메모(SSE status) — 진행 줄로만 보이고 답에는 들어가지 않는다 -->
++            <div
++              v-if="showStatusLine(msg, index)"
++              class="agent-status-line"
++              data-testid="agent-status-line"
++              title="작업 메모"
++            >{{ msg.statusMessage }}</div>
++
+             <MarkdownContent
+               v-if="getTextContent(msg)"
+               :content="getTextContent(msg)"
+@@ -627,6 +635,12 @@ function showPreprocessCard(msg) {
+   )
+ }
+ 
++// Answering modes: the agent's working note (text it wrote before a tool call, sent as `status`)
++// is a progress line of the running turn — never part of the answer, gone when the turn ends.
++function showStatusLine(msg, msgIndex) {
++  return Boolean(msg.mode !== 'build' && msg.statusMessage && props.isStreaming && isLastAssistantMessage(msgIndex))
++}
++
+ function hasRunningTools(msg) {
+   return msg.steps.some((s) => s.type === 'tool_start' && !s.done)
+ }
+@@ -738,6 +752,16 @@ async function onSendWithFiles() {
+   to { transform: rotate(360deg); }
+ }
+ 
++.agent-status-line {
++  margin: 2px 0 8px;
++  font-size: 12.5px;
++  font-style: italic;
++  opacity: 0.7;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++
+ .preprocess-card {
+   margin-bottom: 12px;
+   padding: 12px 14px;

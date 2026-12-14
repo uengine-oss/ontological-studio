@@ -1,0 +1,322 @@
+{
+ "date": "2026-11-15",
+ "edition": "2판 — 보완 후",
+ "nvidia_version": "1.2.0",
+ "studio_version": "0.1.2 · 보완 후 빌드",
+ "models_note": "모델이 다릅니다 — NVIDIA는 NVIDIA 키가 없어 OpenAI 모델(GPT-4.1, GPT-6.1 sol)로, Studio 질의 에이전트는 Claude Code로 답합니다. 정확도 차이에는 모델 차이도 섞여 있습니다.",
+ "method": [
+  [
+   "같은 원천",
+   "Wide World Importers (PostgreSQL 판, 표 51개) — 1판과 같은 데이터베이스"
+  ],
+  [
+   "같은 질문 · 같은 채점",
+   "튜토리얼 질문 + 평가 세트 21문항 · 정답 SQL의 결과 행과 같은지 같은 규칙으로 비교(Claude)"
+  ],
+  [
+   "세 차례 보완, 매번 측정",
+   "3회차는 21문항을 문항마다 세 번씩 물음"
+  ],
+  [
+   "고치는 쪽은 정답을 보지 않음",
+   "벤치마크 DB와 정답은 비공개 — 집계 결과와 일반적인 실패 유형만 전달"
+  ],
+  [
+   "NVIDIA는 다시 돌리지 않음",
+   "11-14 화면과 숫자를 그대로 씀"
+  ]
+ ],
+ "recap": [
+  [
+   "관계 제안이 부정확",
+   "업무 키 맞은 비율 24.2% — 이력 표·1:1 표·붙여 쓴 이름에 약함",
+   "이력 표·뷰를 알아보고, 감사 열을 거르고, 값을 못 잰 후보는 따로 보여 줌"
+  ],
+  [
+   "표를 클래스로 올리는 길이 없음",
+   "「발행 먼저 → 가상 노드」 우회 순서로만 됨",
+   "「온톨로지 초안 만들기」 한 번 · 검토 목록은 호출 한 번"
+  ],
+  [
+   "질의에 시간 제한·취소가 없음",
+   "질의가 멈추면 앱 백엔드를 꺼야 했음",
+   "문장마다 시간 제한, 도중 취소"
+  ],
+  [
+   "답이 느리고, 구축 에이전트가 밖으로 나감",
+   "질문당 41초 · 앱 소스와 웹까지 조회",
+   "질문당 약 16초 · 작업 폴더 안으로 제한"
+  ]
+ ],
+ "rel": {
+  "truth": 69,
+  "precision": [
+   {
+    "label": "NVIDIA 의미 컴파일 (11-14)",
+    "value": 82.5,
+    "product": "nvidia"
+   },
+   {
+    "label": "Studio 1판 (11-14)",
+    "value": 24.2,
+    "product": "studio_before"
+   },
+   {
+    "label": "Studio 지금 (3회차)",
+    "value": 100.0,
+    "product": "studio",
+    "text": "100% (64/64)"
+   }
+  ],
+  "recall": [
+   {
+    "label": "NVIDIA 의미 컴파일 (11-14)",
+    "value": 68.1,
+    "product": "nvidia"
+   },
+   {
+    "label": "Studio 1판 (11-14)",
+    "value": 20.3,
+    "product": "studio_before"
+   },
+   {
+    "label": "Studio 지금 (3회차)",
+    "value": 92.8,
+    "product": "studio"
+   }
+  ],
+  "notes": [
+   "「확인 못 한 후보」 3개(자식 열이 비어 값을 못 잼)는 체크를 꺼 두고 사람에게 맡김 — 3개 모두 맞는 관계",
+   "감사 열(마지막으로 고친 사람) 조인은 만들지 않음 · 이력 표 17개와 뷰 3개는 관계의 끝으로 쓰지 않음",
+   "제안에 걸린 시간 0.41초 (기본 설정, AI 사용 안 함) · 아직 못 찾는 참조 열 2개"
+  ]
+ },
+ "ontology": {
+  "draft": {
+   "classes": 31,
+   "relationships": 64,
+   "seconds": 1.9,
+   "skipped": 20
+  },
+  "review": {
+   "classes": 31,
+   "relationships": 69,
+   "seconds": 2.0
+  }
+ },
+ "nv_model": "GPT-4.1",
+ "nv_frontier": "GPT-6.1 sol",
+ "tutorial": [
+  {
+   "q": "Q1 2015년 6월 펜실베이니아 sushi roll 매출 (영어)",
+   "gold": "588.80",
+   "nv": {
+    "ok": false,
+    "text": "물을 때마다 다른 오답"
+   },
+   "nvf": {
+    "ok": false,
+    "text": "답 없음"
+   },
+   "draft": {
+    "ok": "partial",
+    "text": "부분 — 세전 512.00을 매출로, 588.80은 함께"
+   },
+   "review": {
+    "ok": true,
+    "text": "588.80"
+   }
+  },
+  {
+   "q": "Q1 같은 질문 (한국어)",
+   "gold": "588.80",
+   "nv": {
+    "ok": false,
+    "text": "오답"
+   },
+   "nvf": {
+    "ok": false,
+    "text": "오답"
+   },
+   "draft": {
+    "ok": true,
+    "text": "588.80 (세전 값과 구분)"
+   },
+   "review": {
+    "ok": true,
+    "text": "588.80"
+   }
+  },
+  {
+   "q": "Q2 매출·고객 수를 끄는 품목",
+   "gold": "Air cushion machine",
+   "nv": {
+    "ok": true,
+    "text": "Air cushion machine"
+   },
+   "nvf": {
+    "ok": true,
+    "text": "Air cushion machine"
+   },
+   "draft": {
+    "ok": true,
+    "text": "Air cushion machine"
+   },
+   "review": {
+    "ok": true,
+    "text": "Air cushion machine"
+   }
+  },
+  {
+   "q": "광고비 대비 매출(ROAS) (영어)",
+   "gold": "답할 수 없음",
+   "nv": {
+    "ok": true,
+    "text": "못 만든다고 답함"
+   },
+   "nvf": {
+    "ok": true,
+    "text": "못 만든다고 답함"
+   },
+   "draft": {
+    "ok": true,
+    "text": "광고비 없음 + 매출 제시"
+   },
+   "review": {
+    "ok": true,
+    "text": "광고비 없음 + 매출 제시"
+   }
+  }
+ ],
+ "tutorial_note": "NVIDIA 칸은 11-14 결과 그대로입니다(GPT-4.1의 Q1: 빈 결과 · 147.20 · 0.00 · 128 — 물을 때마다 달랐음). Studio 칸은 3회차 측정을 사람이 채점한 것. 이 영상의 녹화(초안)에서는 영어·한국어 모두 세전 512.00과 세금 포함 588.80을 이름 붙여 함께 내놓았습니다.",
+ "eval": {
+  "n": 21,
+  "bars": [
+   {
+    "label": "NVIDIA · GPT-4.1 (11-14)",
+    "value": 14,
+    "product": "nvidia",
+    "text": "14 (한 번)"
+   },
+   {
+    "label": "NVIDIA · GPT-6.1 sol (11-14)",
+    "value": 14,
+    "product": "nvidia",
+    "text": "14 (한 번)"
+   },
+   {
+    "label": "Studio 1판 (11-14)",
+    "value": 12,
+    "product": "studio_before",
+    "text": "12 (한 번)"
+   },
+   {
+    "label": "Studio 지금 · 자동 초안",
+    "value": 15.3,
+    "product": "studio",
+    "text": "16 · 14 · 16  (평균 15.3)"
+   },
+   {
+    "label": "Studio 지금 · 사람 검토본",
+    "value": 15.7,
+    "product": "studio",
+    "text": "16 · 16 · 15  (평균 15.7)"
+   }
+  ],
+  "notes": [
+   "NVIDIA는 11-14에 한 번씩 물은 결과(재사용) · Studio 지금은 문항마다 세 번씩 물은 세 번의 결과",
+   "채점: 정답 SQL의 결과 행과 같은지 같은 규칙으로 비교(Claude) — 1판과 같은 채점기 · 정답 SQL이 깨진 문항은 제외"
+  ]
+ },
+ "time": {
+  "bars": [
+   {
+    "label": "NVIDIA · GPT-4.1 (11-14)",
+    "value": 9.1,
+    "product": "nvidia",
+    "text": "9.1초"
+   },
+   {
+    "label": "NVIDIA · GPT-6.1 sol (11-14)",
+    "value": 29.8,
+    "product": "nvidia",
+    "text": "30초"
+   },
+   {
+    "label": "Studio 1판 (11-14)",
+    "value": 40.7,
+    "product": "studio_before",
+    "text": "41초"
+   },
+   {
+    "label": "Studio 지금 · 자동 초안",
+    "value": 16.5,
+    "product": "studio",
+    "text": "16.5초"
+   },
+   {
+    "label": "Studio 지금 · 사람 검토본",
+    "value": 15.8,
+    "product": "studio",
+    "text": "15.8초"
+   }
+  ],
+  "tools": [
+   [
+    "11-14 (1판)",
+    9.1
+   ],
+   [
+    "1회차",
+    11.8
+   ],
+   [
+    "3회차 (지금)",
+    2.1
+   ]
+  ],
+  "notes": [
+   "Studio는 아직 NVIDIA의 가장 빠른 구성(GPT-4.1, 9.1초)보다 느립니다",
+   "평가 세트 21문항, 질문당 걸린 시간의 중앙값 · Studio 지금은 세 번 실행한 63개 답의 중앙값"
+  ]
+ },
+ "stability": {
+  "facts": [
+   [
+    "0",
+    "끝나지 않고 멈춘 대화"
+   ],
+   [
+    "0",
+    "시간 초과"
+   ],
+   [
+    "0",
+    "질의 에이전트의 작업 폴더 밖 접근"
+   ]
+  ],
+  "notes": [
+   "질의 문장마다 시간 제한이 있고, 도중에 취소할 수 있음 — 원천 쪽 질의도 함께 멈춤",
+   "구축 에이전트는 작업 폴더(샌드박스) 안에서만 움직임 — 1판에서는 앱 소스·웹·사용자 메모리까지 건드림",
+   "3회차 측정 134개 질문 기준 · 1·2회차도 시간 초과·멈춤 0"
+  ]
+ },
+ "open": [
+  [
+   "원천 SQL 경로",
+   "질의 에이전트가 원천 SQL을 어떤 경로로 실행할지 — 설계 결정 대기"
+  ],
+  [
+   "속도",
+   "질문당 약 16초 — NVIDIA의 가장 빠른 구성(9.1초)보다 느림"
+  ],
+  [
+   "업무 지표의 정의",
+   "세전 매출인가, 세후 매출인가 — 이런 정의는 자동 초안이 만들지 않음. 사람이 정해야 함"
+  ],
+  [
+   "못 찾은 참조 열 두 개",
+   "stockitems.outerpackageid · unitpackageid → packagetypes — 아직 제안하지 못함"
+  ]
+ ]
+}

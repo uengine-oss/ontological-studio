@@ -1,0 +1,856 @@
+{
+ "meta": {
+  "label": "sol-low",
+  "answered_by": [
+   "gpt-6.1-sol"
+  ],
+  "effort": [
+   "low"
+  ],
+  "chat_calls": 57,
+  "measured_at": "2026-11-15 08:40:47"
+ },
+ "answers": {
+  "q1ko": {
+   "q": "2015년 6월 펜실베이니아에서 USB food flash drive - sushi roll 의 매출은 얼마였나?",
+   "steps": [
+    [
+     0.4,
+     "question_intent",
+     "start"
+    ],
+    [
+     3.2,
+     "question_intent",
+     "end"
+    ],
+    [
+     3.2,
+     "question_extraction",
+     "start"
+    ],
+    [
+     5.9,
+     "question_extraction",
+     "end"
+    ],
+    [
+     5.9,
+     "retrieve_candidates",
+     "start"
+    ],
+    [
+     7.2,
+     "retrieve_candidates",
+     "end"
+    ],
+    [
+     7.2,
+     "prepare_candidates",
+     "start"
+    ],
+    [
+     19.6,
+     "prepare_candidates",
+     "end"
+    ],
+    [
+     19.6,
+     "construct_sql_from_candidates",
+     "start"
+    ],
+    [
+     31.0,
+     "construct_sql_from_candidates",
+     "end"
+    ],
+    [
+     31.0,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     34.1,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     34.1,
+     "execute_sql_query",
+     "start"
+    ],
+    [
+     34.1,
+     "execute_sql_query",
+     "end"
+    ],
+    [
+     34.1,
+     "check_empty_like_result",
+     "start"
+    ],
+    [
+     34.1,
+     "check_empty_like_result",
+     "end"
+    ],
+    [
+     34.1,
+     "check_value_repair",
+     "start"
+    ],
+    [
+     34.1,
+     "check_value_repair",
+     "end"
+    ],
+    [
+     34.1,
+     "format_and_respond",
+     "start"
+    ],
+    [
+     34.1,
+     "format_and_respond",
+     "end"
+    ]
+   ],
+   "sql_events": 1,
+   "t0": 1794699442.325004,
+   "response": "This calculates pre-tax sales for USB food flash drive - sushi roll by summing extended prices minus tax amounts from Invoice Lines, matched to Stock Items. It uses Customer Transactions dated June 1–30, 2015 and identifies Pennsylvania customers through customer names ending in “, PA)”. Because the supplied tables lack a reliable customer-to-state relationship, this is an approximation and may omit Pennsylvania customers; the result is a single total without grouping.",
+   "sql": "SELECT SUM(il.extendedprice - il.taxamount) AS sales_excluding_tax\nFROM wideworldimporters.sales.invoicelines AS il\nINNER JOIN wideworldimporters.warehouse.stockitems AS si\n    ON il.stockitemid = si.stockitemid\nWHERE si.stockitemname = 'USB food flash drive - sushi roll'\n  AND EXISTS (\n      SELECT 1\n      FROM wideworldimporters.sales.customertransactions AS ct\n      INNER JOIN wideworldimporters.website.customers AS wc\n          ON ct.customerid = wc.customerid\n      WHERE ct.invoiceid = il.invoiceid\n        AND ct.transactiondate >= DATE '2015-06-01'\n        AND ct.transactiondate < DATE '2015-07-01'\n        AND wc.customername LIKE '%, PA)'\n  );",
+   "rows": [
+    "[{\"sales_excluding_tax\":null}]"
+   ],
+   "seconds": 34.1,
+   "t1": 1794699476.396357,
+   "node_counts": {
+    "check_empty_like_result": 1,
+    "check_value_repair": 1,
+    "construct_sql_from_candidates": 1,
+    "execute_sql_query": 1,
+    "format_and_respond": 1,
+    "prepare_candidates": 1,
+    "question_extraction": 1,
+    "question_intent": 1,
+    "retrieve_candidates": 1,
+    "validate_sql_query": 1
+   }
+  },
+  "q2": {
+   "q": "Which products drive the most revenue and highest customer count?",
+   "steps": [
+    [
+     2.6,
+     "question_intent",
+     "start"
+    ],
+    [
+     5.7,
+     "question_intent",
+     "end"
+    ],
+    [
+     5.7,
+     "question_extraction",
+     "start"
+    ],
+    [
+     7.5,
+     "question_extraction",
+     "end"
+    ],
+    [
+     7.5,
+     "retrieve_candidates",
+     "start"
+    ],
+    [
+     7.7,
+     "retrieve_candidates",
+     "end"
+    ],
+    [
+     7.7,
+     "prepare_candidates",
+     "start"
+    ],
+    [
+     19.4,
+     "prepare_candidates",
+     "end"
+    ],
+    [
+     19.4,
+     "construct_sql_from_candidates",
+     "start"
+    ],
+    [
+     34.1,
+     "construct_sql_from_candidates",
+     "end"
+    ],
+    [
+     34.1,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     36.6,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     36.6,
+     "execute_sql_query",
+     "start"
+    ],
+    [
+     37.2,
+     "execute_sql_query",
+     "end"
+    ],
+    [
+     37.2,
+     "check_empty_like_result",
+     "start"
+    ],
+    [
+     37.2,
+     "check_empty_like_result",
+     "end"
+    ],
+    [
+     37.2,
+     "check_value_repair",
+     "start"
+    ],
+    [
+     37.2,
+     "check_value_repair",
+     "end"
+    ],
+    [
+     37.2,
+     "format_and_respond",
+     "start"
+    ],
+    [
+     37.2,
+     "format_and_respond",
+     "end"
+    ]
+   ],
+   "sql_events": 1,
+   "t0": 1794699442.325093,
+   "response": "This returns product names ranked by total revenue excluding tax, with distinct customer count used to order products with equal revenue. It combines product names from Stock Items, extended prices and tax amounts from Invoice Lines, and customer IDs from Invoices. All available dates and invoice types are included, and products without invoice lines are excluded.",
+   "sql": "WITH product_totals AS (\n    SELECT\n        p.stockitemid AS product_id,\n        p.stockitemname AS product_name,\n        SUM(l.extendedprice - l.taxamount) AS total_revenue,\n        COUNT(DISTINCT h.customerid) AS customer_count\n    FROM wideworldimporters.warehouse.stockitems AS p\n    INNER JOIN wideworldimporters.sales.invoicelines AS l\n        ON p.stockitemid = l.stockitemid\n    INNER JOIN wideworldimporters.sales.invoices AS h\n        ON l.invoiceid = h.invoiceid\n    GROUP BY p.stockitemid, p.stockitemname\n)\nSELECT t.product_name\nFROM product_totals AS t\nGROUP BY t.product_id, t.product_name, t.total_revenue, t.customer_count\nORDER BY t.total_revenue DESC, t.customer_count DESC, t.product_id ASC;",
+   "rows": [
+    "[{\"product_name\":\"Air cushion machine (Blue)\"},{\"product_name\":\"32 mm Anti static bubble wrap (Blue) 50m\"},{\"product_name\":\"10 mm Anti static bubble wrap (Blue) 50m\"},{\"product_name\":\"20 mm Double sided bubble wrap 50m\"},{\"product_name\":\"32 mm Double sided bubble wrap 50m\"},{\"product_name\":\"10 mm Double sided bubble wrap 50m\"},{\"product_name\":\"20 mm Anti static bubble wrap (Blue) 50m\"},{\"product_name\":\"32 mm Anti static bubble wrap (Blue) 20m\"},{\"product_name\":\"Void fill 400 L bag (White) 400L\"},{\"product_name\":\"20 mm Anti static bubble wrap (Blue) 20m\"},{\"product_name\":\"10 mm Anti static bubble wrap (Blue) 20m\"},{\"product_name\":\"Void fill 300 L bag (White) 300L\"},{\"product_name\":\"32 mm Double sided bubble wrap 20m\"},{\"product_name\":\"Ride on big wheel monster truck (Black) 1\\/12 scale\"},{\"product_name\":\"20 mm Double sided bubble wrap 20m\"},{\"product_name\":\"32 mm Anti static bubble wrap (Blue) 10m\"},{\"product_name\":\"Tape dispenser (Blue)\"},{\"product_name\":\"Tape dispenser (Black)\"},{\"product_name\":\"Ride on vintage American toy coupe (Black) 1\\/12 scale\"},{\"product_name\":\"10 mm Double sided bubble wrap 20m\"},{\"product_name\":\"Ride on vintage American toy coupe (Red) 1\\/12 scale\"},{\"product_name\":\"10 mm Anti static bubble wrap (Blue) 10m\"},{\"product_name\":\"20 mm Anti static bubble wrap (Blue) 10m\"},{\"product_name\":\"Bubblewrap dispenser (Red) 1.5m\"},{\"product_name\":\"Void fill 200 L bag (White) 200L\"},{\"product_name\":\"USB food flash drive - dessert 10 drive variety pack\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) 7XL\"},{\"product_name\":\"Ride on toy sedan car (Blue) 1\\/12 scale\"},{\"product_name\":\"Ride on toy sedan car (Pink) 1\\/12 scale\"},{\"product_name\":\"32 mm Double sided bubble wrap 10m\"},{\"product_name\":\"Ride on toy sedan car (Yellow) 1\\/12 scale\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) S\"},{\"product_name\":\"Ride on toy sedan car (Red) 1\\/12 scale\"},{\"product_name\":\"Halloween skull mask (Gray) L\"},{\"product_name\":\"Bubblewrap dispenser (Black) 1.5m\"},{\"product_name\":\"Bubblewrap dispenser (Blue) 1.5m\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) XXS\"},{\"product_name\":\"Ride on toy sedan car (Black) 1\\/12 scale\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) 7XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) XS\"},{\"product_name\":\"Halloween zombie mask (Light Brown) XL\"},{\"product_name\":\"Ride on toy sedan car (Green) 1\\/12 scale\"},{\"product_name\":\"Large sized bubblewrap roll 50m\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) XXL\"},{\"product_name\":\"USB food flash drive - dim sum 10 drive variety pack\"},{\"product_name\":\"Halloween zombie mask (Light Brown) S\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) 6XL\"},{\"product_name\":\"Halloween skull mask (Gray) S\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) 6XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) 3XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) M\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) 3XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) 3XS\"},{\"product_name\":\"Halloween skull mask (Gray) XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) XXL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) 4XL\"},{\"product_name\":\"Halloween skull mask (Gray) M\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) 3XS\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) L\"},{\"product_name\":\"Halloween zombie mask (Light Brown) M\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) S\"},{\"product_name\":\"Medium sized bubblewrap roll 20m\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) L\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) 5XL\"},{\"product_name\":\"Halloween zombie mask (Light Brown) L\"},{\"product_name\":\"Office cube periscope (Black)\"},{\"product_name\":\"20 mm Double sided bubble wrap 10m\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) M\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) XL\"},{\"product_name\":\"10 mm Double sided bubble wrap 10m\"},{\"product_name\":\"Black and orange fragile despatch tape 48mmx100m\"},{\"product_name\":\"Black and orange fragile despatch tape 48mmx75m\"},{\"product_name\":\"Tape dispenser (Red)\"},{\"product_name\":\"Void fill 100 L bag (White) 100L\"},{\"product_name\":\"Black and orange this way up despatch tape  48mmx100m\"},{\"product_name\":\"Black and orange glass with care despatch tape  48mmx100m\"},{\"product_name\":\"Black and yellow heavy despatch tape 48mmx100m\"},{\"product_name\":\"Black and orange handle with care despatch tape  48mmx100m\"},{\"product_name\":\"Air cushion film 200mmx200mm 325m\"},{\"product_name\":\"Red and white urgent  heavy despatch tape  48mmx100m\"},{\"product_name\":\"Red and white urgent despatch tape 48mmx75m\"},{\"product_name\":\"Black and yellow heavy despatch tape  48mmx75m\"},{\"product_name\":\"Air cushion film 200mmx100mm 325m\"},{\"product_name\":\"Black and orange handle with care despatch tape  48mmx75m\"},{\"product_name\":\"Black and orange this way up despatch tape 48mmx75m\"},{\"product_name\":\"Clear packaging tape 48mmx75m\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) XXS\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) 5XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (Black) 4XL\"},{\"product_name\":\"\\\"The Gu\\\" red shirt XML tag t-shirt (White) XS\"},{\"product_name\":\"Clear packaging tape 48mmx100m\"},{\"product_name\":\"Shipping carton (Brown) 480x270x320mm\"},{\"product_name\":\"Shipping carton (Brown) 305x305x305mm\"},{\"product_name\":\"Shipping carton (Brown) 500x310x310mm\"},{\"product_name\":\"Furry animal socks (Pink) M\"},{\"product_name\":\"Furry animal socks (Pink) S\"},{\"product_name\":\"Furry animal socks (Pink) XL\"},{\"product_name\":\"Furry animal socks (Pink) L\"},{\"product_name\":\"Shipping carton (Brown) 356x356x279mm\"},{\"product_name\":\"Shipping carton (Brown) 457x457x457mm\"},{\"product_name\":\"Large  replacement blades 18mm\"},{\"product_name\":\"Small sized bubblewrap roll 10m\"},{\"product_name\":\"RC big wheel monster truck with remote control (Black) 1\\/50 scale\"},{\"product_name\":\"Small 9mm replacement blades 9mm\"},{\"product_name\":\"Black and orange glass with care despatch tape 48mmx75m\"},{\"product_name\":\"Alien officer hoodie (Black) 3XL\"},{\"product_name\":\"Alien officer hoodie (Black) XL\"},{\"product_name\":\"Alien officer hoodie (Black) 4XL\"},{\"product_name\":\"Superhero action jacket (Blue) 3XL\"},{\"product_name\":\"Superhero action jacket (Blue) 5XL\"},{\"product_name\":\"Dinosaur battery-powered slippers (Green) L\"},{\"product_name\":\"Alien officer hoodie (Black) XXL\"},{\"product_name\":\"Alien officer hoodie (Black) 5XL\"},{\"product_name\":\"Permanent marker blue 5mm nib (Blue) 5mm\"},{\"product_name\":\"Animal with big feet slippers (Brown) XL\"},{\"product_name\":\"Dinosaur battery-powered slippers (Green) M\"},{\"product_name\":\"Dinosaur battery-powered slippers (Green) XL\"},{\"product_name\":\"USB food flash drive - shrimp cocktail\"},{\"product_name\":\"Ogre battery-powered slippers (Green) M\"},{\"product_name\":\"Furry gorilla with big eyes slippers (Black) L\"},{\"product_name\":\"Ogre battery-powered slippers (Green) L\"},{\"product_name\":\"Ogre battery-powered slippers (Green) S\"},{\"product_name\":\"Superhero action jacket (Blue) 4XL\"},{\"product_name\":\"Ogre battery-powered slippers (Green) XL\"},{\"product_name\":\"Dinosaur battery-powered slippers (Green) S\"},{\"product_name\":\"Permanent marker red 5mm nib (Red) 5mm\"},{\"product_name\":\"Furry gorilla with big eyes slippers (Black) S\"},{\"product_name\":\"Plush shark slippers (Gray) XL\"},{\"product_name\":\"Furry gorilla with big eyes slippers (Black) M\"},{\"product_name\":\"Animal with big feet slippers (Brown) L\"},{\"product_name\":\"Furry gorilla with big eyes slippers (Black) XL\"},{\"product_name\":\"USB food flash drive - donut\"},{\"product_name\":\"USB food flash drive - fortune cookie\"},{\"product_name\":\"Plush shark slippers (Gray) M\"},{\"product_name\":\"Animal with big feet slippers (Brown) S\"},{\"product_name\":\"Plush shark slippers (Gray) S\"},{\"product_name\":\"USB food flash drive - sushi roll\"},{\"product_name\":\"USB food flash drive - cookie\"},{\"product_name\":\"Superhero action jacket (Blue) M\"},{\"product_name\":\"Animal with big feet slippers (Brown) M\"},{\"product_name\":\"Plush shark slippers (Gray) L\"},{\"product_name\":\"USB food flash drive - chocolate bar\"},{\"product_name\":\"RC vintage American toy coupe with remote control (Red) 1\\/50 scale\"},{\"product_name\":\"Shipping carton (Brown) 457x279x279mm\"},{\"product_name\":\"Permanent marker black 5mm nib (Black) 5mm\"},{\"product_name\":\"RC vintage American toy coupe with remote control (Black) 1\\/50 scale\"},{\"product_name\":\"USB food flash drive - banana\"},{\"product_name\":\"USB food flash drive - hamburger\"},{\"product_name\":\"Chocolate beetles 250g\"},{\"product_name\":\"USB food flash drive - pizza slice\"},{\"product_name\":\"USB food flash drive - hot dog\"},{\"product_name\":\"Superhero action jacket (Blue) L\"},{\"product_name\":\"Shipping carton (Brown) 356x229x229mm\"},{\"product_name\":\"Superhero action jacket (Blue) XXL\"},{\"product_name\":\"Superhero action jacket (Blue) XL\"},{\"product_name\":\"Shipping carton (Brown) 279x254x217mm\"},{\"product_name\":\"White chocolate snow balls 250g\"},{\"product_name\":\"Shipping carton (Brown) 413x285x187mm\"},{\"product_name\":\"Shipping carton (Brown) 229x229x229mm\"},{\"product_name\":\"Superhero action jacket (Blue) XS\"},{\"product_name\":\"Superhero action jacket (Blue) XXS\"},{\"product_name\":\"RC toy sedan car with remote control (Black) 1\\/50 scale\"},{\"product_name\":\"RC toy sedan car with remote control (Green) 1\\/50 scale\"},{\"product_name\":\"USB rocket launcher (Gray)\"},{\"product_name\":\"Novelty chilli chocolates 250g\"},{\"product_name\":\"RC toy sedan car with remote control (Blue) 1\\/50 scale\"},{\"product_name\":\"RC toy sedan car with remote control (Yellow) 1\\/50 scale\"},{\"product_name\":\"Superhero action jacket (Blue) 3XS\"},{\"product_name\":\"Express post box 5kg (White) 350x280x130mm\"},{\"product_name\":\"USB missile launcher (Green)\"},{\"product_name\":\"RC toy sedan car with remote control (Pink) 1\\/50 scale\"},{\"product_name\":\"RC toy sedan car with remote control (Red) 1\\/50 scale\"},{\"product_name\":\"White chocolate moon rocks 250g\"},{\"product_name\":\"Superhero action jacket (Blue) S\"},{\"product_name\":\"Chocolate sharks 250g\"},{\"product_name\":\"Chocolate echidnas 250g\"},{\"product_name\":\"Novelty chilli chocolates 500g\"},{\"product_name\":\"Chocolate frogs 250g\"},{\"product_name\":\"3 kg Courier post bag (White) 300x190x95mm\"},{\"product_name\":\"Pack of 12 action figures (female)\"},{\"product_name\":\"Pack of 12 action figures (male)\"},{\"product_name\":\"Pack of 12 action figures (variety)\"},{\"product_name\":\"DBA joke mug - mind if I join you? (White)\"},{\"product_name\":\"Developer joke mug - inheritance is the OO way to become wealthy (Black)\"},{\"product_name\":\"Developer joke mug - fun was unexpected at this time (Black)\"},{\"product_name\":\"Developer joke mug - that's a hardware problem (White)\"},{\"product_name\":\"Developer joke mug - fun was unexpected at this time (White)\"},{\"product_name\":\"DBA joke mug - two types of DBAs (White)\"},{\"product_name\":\"Developer joke mug - (hip, hip, array) (White)\"},{\"product_name\":\"Developer joke mug - this code was generated by a tool (White)\"},{\"product_name\":\"DBA joke mug - daaaaaa-ta (White)\"},{\"product_name\":\"Developer joke mug - understanding recursion requires understanding recursion (White)\"},{\"product_name\":\"Developer joke mug - that's a hardware problem (Black)\"},{\"product_name\":\"Developer joke mug - there are 10 types of people in the world (White)\"},{\"product_name\":\"DBA joke mug - it depends (White)\"},{\"product_name\":\"IT joke mug - hardware: part of the computer that can be kicked (Black)\"},{\"product_name\":\"IT joke mug - that behavior is by design (Black)\"},{\"product_name\":\"Developer joke mug - old C developers never die (White)\"},{\"product_name\":\"DBA joke mug - you might be a DBA if (Black)\"},{\"product_name\":\"DBA joke mug - I will get you in order (Black)\"},{\"product_name\":\"DBA joke mug - it depends (Black)\"},{\"product_name\":\"Developer joke mug - when your hammer is C++ (White)\"},{\"product_name\":\"Developer joke mug - Oct 31 = Dec 25 (Black)\"},{\"product_name\":\"Developer joke mug - a foo walks into a bar (Black)\"},{\"product_name\":\"DBA joke mug - SELECT caffeine FROM mug (White)\"},{\"product_name\":\"IT joke mug - hardware: part of the computer that can be kicked (White)\"},{\"product_name\":\"DBA joke mug - two types of DBAs (Black)\"},{\"product_name\":\"Developer joke mug - (hip, hip, array) (Black)\"},{\"product_name\":\"DBA joke mug - you might be a DBA if (White)\"},{\"product_name\":\"DBA joke mug - daaaaaa-ta (Black)\"},{\"product_name\":\"Developer joke mug - Oct 31 = Dec 25 (White)\"},{\"product_name\":\"IT joke mug - keyboard not found \\u2026 press F1 to continue (Black)\"},{\"product_name\":\"IT joke mug - keyboard not found \\u2026 press F1 to continue (White)\"},{\"product_name\":\"IT joke mug - that behavior is by design (White)\"},{\"product_name\":\"Developer joke mug - a foo walks into a bar (White)\"},{\"product_name\":\"Developer joke mug - this code was generated by a tool (Black)\"},{\"product_name\":\"Developer joke mug - there are 10 types of people in the world (Black)\"},{\"product_name\":\"Developer joke mug - inheritance is the OO way to become wealthy (White)\"},{\"product_name\":\"DBA joke mug - I will get you in order (White)\"},{\"product_name\":\"Developer joke mug - old C developers never die (Black)\"},{\"product_name\":\"Developer joke mug - understanding recursion requires understanding recursion (Black)\"},{\"product_name\":\"Developer joke mug - when your hammer is C++ (Black)\"},{\"product_name\":\"DBA joke mug - SELECT caffeine FROM mug (Black)\"},{\"product_name\":\"DBA joke mug - mind if I join you? (Black)\"},{\"product_name\":\"Packing knife with metal insert blade (Yellow) 18mm\"},{\"product_name\":\"Packing knife with metal insert blade (Yellow) 9mm\"}]"
+   ],
+   "seconds": 37.2,
+   "t1": 1794699479.485287,
+   "node_counts": {
+    "check_empty_like_result": 1,
+    "check_value_repair": 1,
+    "construct_sql_from_candidates": 1,
+    "execute_sql_query": 1,
+    "format_and_respond": 1,
+    "prepare_candidates": 1,
+    "question_extraction": 1,
+    "question_intent": 1,
+    "retrieve_candidates": 1,
+    "validate_sql_query": 1
+   }
+  },
+  "q1en": {
+   "q": "What was revenue for the USB food flash drive - sushi roll in Pennsylvania in June 2015?",
+   "steps": [
+    [
+     2.6,
+     "question_intent",
+     "start"
+    ],
+    [
+     4.7,
+     "question_intent",
+     "end"
+    ],
+    [
+     4.7,
+     "question_extraction",
+     "start"
+    ],
+    [
+     6.9,
+     "question_extraction",
+     "end"
+    ],
+    [
+     6.9,
+     "retrieve_candidates",
+     "start"
+    ],
+    [
+     7.5,
+     "retrieve_candidates",
+     "end"
+    ],
+    [
+     7.5,
+     "prepare_candidates",
+     "start"
+    ],
+    [
+     18.9,
+     "prepare_candidates",
+     "end"
+    ],
+    [
+     18.9,
+     "construct_sql_from_candidates",
+     "start"
+    ],
+    [
+     24.9,
+     "construct_sql_from_candidates",
+     "end"
+    ],
+    [
+     24.9,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     24.9,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     24.9,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     36.6,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     36.6,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     39.9,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     39.9,
+     "execute_sql_query",
+     "start"
+    ],
+    [
+     39.9,
+     "execute_sql_query",
+     "end"
+    ],
+    [
+     39.9,
+     "check_empty_like_result",
+     "start"
+    ],
+    [
+     39.9,
+     "check_empty_like_result",
+     "end"
+    ],
+    [
+     39.9,
+     "check_value_repair",
+     "start"
+    ],
+    [
+     39.9,
+     "check_value_repair",
+     "end"
+    ],
+    [
+     39.9,
+     "format_and_respond",
+     "start"
+    ],
+    [
+     39.9,
+     "format_and_respond",
+     "end"
+    ]
+   ],
+   "sql_events": 1,
+   "t0": 1794699442.3249059,
+   "response": "This calculates total revenue excluding sales tax for the USB food flash drive - sushi roll on invoices dated June 1–30, 2015. It sums extended price minus tax amount from invoice lines, matches the product through stock items, and identifies Pennsylvania through customer transactions, customers, delivery cities, and state provinces. The result is a single total, with NULL returned if no matching records exist.",
+   "sql": "SELECT SUM(detail.extendedprice - detail.taxamount) AS revenue\nFROM wideworldimporters.sales.invoicelines AS detail\nINNER JOIN wideworldimporters.warehouse.stockitems AS product ON detail.stockitemid = product.stockitemid\nINNER JOIN wideworldimporters.sales.invoices AS bill ON detail.invoiceid = bill.invoiceid\nWHERE product.stockitemname = 'USB food flash drive - sushi roll'\n  AND bill.invoicedate >= DATE '2015-06-01'\n  AND bill.invoicedate < DATE '2015-07-01'\n  AND EXISTS (\n    SELECT 1\n    FROM wideworldimporters.sales.customertransactions AS movement\n    INNER JOIN wideworldimporters.sales.customers AS buyer ON movement.customerid = buyer.customerid\n    INNER JOIN wideworldimporters.application.cities AS locality ON buyer.deliverycityid = locality.cityid\n    INNER JOIN wideworldimporters.application.stateprovinces AS region ON locality.stateprovinceid = region.stateprovinceid\n    WHERE movement.invoiceid = bill.invoiceid\n      AND region.stateprovincename = 'Pennsylvania'\n  );",
+   "rows": [
+    "[{\"revenue\":128.0}]"
+   ],
+   "seconds": 39.9,
+   "t1": 1794699482.2068741,
+   "node_counts": {
+    "check_empty_like_result": 1,
+    "check_value_repair": 1,
+    "construct_sql_from_candidates": 1,
+    "execute_sql_query": 1,
+    "format_and_respond": 1,
+    "prepare_candidates": 1,
+    "question_extraction": 1,
+    "question_intent": 1,
+    "reconstruct_sql": 1,
+    "retrieve_candidates": 1,
+    "validate_sql_query": 2
+   }
+  },
+  "roas": {
+   "q": "What was return on ad spend for the sushi roll flash drive in June 2015?",
+   "steps": [
+    [
+     2.6,
+     "question_intent",
+     "start"
+    ],
+    [
+     5.7,
+     "question_intent",
+     "end"
+    ],
+    [
+     5.7,
+     "question_extraction",
+     "start"
+    ],
+    [
+     7.7,
+     "question_extraction",
+     "end"
+    ],
+    [
+     7.7,
+     "retrieve_candidates",
+     "start"
+    ],
+    [
+     8.2,
+     "retrieve_candidates",
+     "end"
+    ],
+    [
+     8.2,
+     "prepare_candidates",
+     "start"
+    ],
+    [
+     18.6,
+     "prepare_candidates",
+     "end"
+    ],
+    [
+     18.6,
+     "construct_sql_from_candidates",
+     "start"
+    ],
+    [
+     23.7,
+     "construct_sql_from_candidates",
+     "end"
+    ],
+    [
+     23.7,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     23.7,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     23.7,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     33.3,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     33.3,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     36.1,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     36.1,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     43.2,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     43.2,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     46.5,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     46.5,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     56.4,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     56.4,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     60.5,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     60.5,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     68.4,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     68.4,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     71.8,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     71.8,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     81.2,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     81.2,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     81.2,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     81.2,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     92.6,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     92.6,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     92.8,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     92.8,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     99.5,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     99.5,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     102.8,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     102.8,
+     "unconstructable_sql_response",
+     "start"
+    ],
+    [
+     102.8,
+     "unconstructable_sql_response",
+     "end"
+    ],
+    [
+     102.8,
+     "question_intent",
+     "start"
+    ],
+    [
+     104.6,
+     "question_intent",
+     "end"
+    ],
+    [
+     104.6,
+     "question_extraction",
+     "start"
+    ],
+    [
+     106.9,
+     "question_extraction",
+     "end"
+    ],
+    [
+     106.9,
+     "retrieve_candidates",
+     "start"
+    ],
+    [
+     107.4,
+     "retrieve_candidates",
+     "end"
+    ],
+    [
+     107.4,
+     "prepare_candidates",
+     "start"
+    ],
+    [
+     116.8,
+     "prepare_candidates",
+     "end"
+    ],
+    [
+     116.8,
+     "construct_sql_from_candidates",
+     "start"
+    ],
+    [
+     122.3,
+     "construct_sql_from_candidates",
+     "end"
+    ],
+    [
+     122.3,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     122.3,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     122.3,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     133.3,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     133.3,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     136.1,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     136.1,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     144.9,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     144.9,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     148.0,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     148.0,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     156.1,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     156.1,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     156.1,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     156.1,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     162.9,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     162.9,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     165.5,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     165.5,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     175.2,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     175.2,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     178.5,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     178.5,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     191.7,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     191.7,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     194.8,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     194.8,
+     "reconstruct_sql",
+     "start"
+    ],
+    [
+     201.9,
+     "reconstruct_sql",
+     "end"
+    ],
+    [
+     201.9,
+     "validate_sql_query",
+     "start"
+    ],
+    [
+     204.9,
+     "validate_sql_query",
+     "end"
+    ],
+    [
+     204.9,
+     "unconstructable_sql_response",
+     "start"
+    ],
+    [
+     204.9,
+     "unconstructable_sql_response",
+     "end"
+    ]
+   ],
+   "sql_events": 0,
+   "t0": 1794699442.325162,
+   "response": "SQL can't be constructed from the data.",
+   "sql": "SELECT present_item.stockitemname\nFROM wideworldimporters.warehouse.stockitems AS present_item\nWHERE LOWER(present_item.stockitemname) LIKE '%sushi roll%'\n  AND LOWER(present_item.stockitemname) LIKE '%flash drive%'\nUNION ALL\nSELECT prior_item.stockitemname\nFROM wideworldimporters.warehouse.stockitems_archive AS prior_item\nWHERE LOWER(prior_item.stockitemname) LIKE '%sushi roll%'\n  AND LOWER(prior_item.stockitemname) LIKE '%flash drive%';",
+   "rows": null,
+   "seconds": 204.9,
+   "t1": 1794699647.259681,
+   "node_counts": {
+    "construct_sql_from_candidates": 2,
+    "prepare_candidates": 2,
+    "question_extraction": 2,
+    "question_intent": 2,
+    "reconstruct_sql": 14,
+    "retrieve_candidates": 2,
+    "unconstructable_sql_response": 2,
+    "validate_sql_query": 16
+   }
+  }
+ }
+}

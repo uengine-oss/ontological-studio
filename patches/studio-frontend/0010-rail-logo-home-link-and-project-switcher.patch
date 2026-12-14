@@ -1,3 +1,5 @@
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 9bd039b..e9b8fb2 100644
 --- a/src/host/AppShell.vue
 +++ b/src/host/AppShell.vue
 @@ -9,7 +9,9 @@
@@ -21,7 +23,7 @@
  
        <button
          v-for="item in navItems"
-@@ -435,6 +438,8 @@
+@@ -435,6 +438,8 @@ import AnalyzerDataSourcePanel from '../features/datasources/AnalyzerDataSourceP
  // and the rail uses line icons in the Ontological portal's style.
  import FabricDataSourcePanel from '../lite/FabricDataSourcePanel.vue'
  import LiteIcon from '../lite/LiteIcon.vue'

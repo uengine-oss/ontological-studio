@@ -16,15 +16,38 @@ const GRAPH_DB = 'ogstudio'
 const GRAPH = 'ontology'
 const SAMPLE_DB = 'sample'
 
-function secrets(userData) {
+/**
+ * The app's own secrets (superuser password, sample systems' keys …). Kept encrypted by the
+ * credentials keeper (OS keychain) when it can encrypt; an older secrets.json in clear is moved
+ * there and deleted. Without encryption (some Linux desktops) they stay in secrets.json (0600).
+ */
+function secrets(userData, keeper) {
   const f = path.join(userData, 'secrets.json')
-  if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'))
-  const s = { pgPassword: crypto.randomBytes(18).toString('base64url'), fabricPassword: crypto.randomBytes(18).toString('base64url') }
+  const plain = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null
+  // a keeper that only reads (a background project's worker: the app's main process decrypts) uses what is kept
+  if (keeper && !keeper.encrypted() && keeper.canRead && keeper.canRead()) {
+    const kept = keeper.getApp()
+    if (kept) return kept
+  }
+  if (keeper && keeper.encrypted()) {
+    const kept = keeper.getApp()
+    if (kept) { if (plain) fs.rmSync(f, { force: true }); return kept }
+    const s = plain || fresh()
+    keeper.putApp(s)
+    fs.rmSync(f, { force: true })
+    return s
+  }
+  if (plain) return plain
+  const s = fresh()
   fs.writeFileSync(f, JSON.stringify(s, null, 2), { mode: 0o600 })
   return s
 }
+function fresh() {
+  return { pgPassword: crypto.randomBytes(18).toString('base64url'), fabricPassword: crypto.randomBytes(18).toString('base64url') }
+}
 
-function saveSecrets(userData, sec) {
+function saveSecrets(userData, sec, keeper) {
+  if (keeper && keeper.encrypted()) return keeper.putApp(sec)
   fs.writeFileSync(path.join(userData, 'secrets.json'), JSON.stringify(sec, null, 2), { mode: 0o600 })
 }
 
@@ -74,7 +97,43 @@ async function initdb(rt, dataDir, password, log) {
   return true
 }
 
-function start(rt, dataDir, port) {
+/**
+ * Whether a datasource may keep a source password inline (`password: …` — in clear in pg_user_mapping) or must carry a
+ * credentials reference (`credentials: 'keychain:ds/<name>'`, `'vault:…'`) whose secret this app keeps
+ * (patches/ontological/0021, `ontological.fabric_inline_passwords`). 'refuse' wherever the credentials keeper can hold
+ * every password — then every path that makes a datasource (the datasource tab through the fabric bridge, the sample
+ * seed, the move of an older inline datasource to the keychain) sends a reference, and an inline password typed into the
+ * portal or sent over Bolt is refused (42501, Bolt Neo.ClientError.Security.Forbidden). 'allow' only where the keeper
+ * cannot encrypt (no OS keychain): those paths then fall back to an inline password, as before.
+ */
+const INLINE_PASSWORDS = ['allow', 'refuse']
+// `inlineEngines`: engines whose connector here cannot read a password file — their datasources keep the
+// password inline, so the engine must take one (0.1.4's behaviour for them)
+function inlinePasswordsFor(keeper, { inlineEngines = [] } = {}) {
+  const keeps = keeper && (keeper.encrypted() || (keeper.canRead && keeper.canRead()))
+  return keeps && !inlineEngines.length ? 'refuse' : 'allow'
+}
+
+/** The server settings this app passes at every start, as `-c name=value` pairs (Windows: inside pg_ctl's -o). */
+function serverSettings({ credDir = null, inlinePasswords = 'allow' } = {}) {
+  if (!INLINE_PASSWORDS.includes(inlinePasswords)) throw new Error(`ontological.fabric_inline_passwords: ${inlinePasswords} (allow | refuse)`)
+  return [
+    ['listen_addresses', '127.0.0.1'],
+    // where the credentials keeper writes the connectors' password files (src/main/credentials.js)
+    ...(credDir ? [['ontological.fabric_credentials_dir', credDir]] : []),
+    // superuser-only (PGC_SUSET): no other role can turn the refusal off with a SET of its own
+    ['ontological.fabric_inline_passwords', inlinePasswords],
+  ]
+}
+
+/** postgres' argv (macOS · Linux): TCP on 127.0.0.1 only, no Unix socket, and the settings above. */
+function serverArgs(dataDir, port, opts = {}) {
+  return ['-D', dataDir, '-p', String(port), '-c', 'unix_socket_directories=',
+    ...serverSettings(opts).flatMap(([k, v]) => ['-c', `${k}=${v}`])]
+}
+
+function start(rt, dataDir, port, credDir, { inlinePasswords = 'allow' } = {}) {
+  const settings = serverSettings({ credDir, inlinePasswords })
   // A server killed hard leaves postmaster.pid behind; nothing listens on our port, so it is stale.
   const pidFile = path.join(dataDir, 'postmaster.pid')
   if (fs.existsSync(pidFile)) {
@@ -94,13 +153,12 @@ function start(rt, dataDir, port) {
     // pg_ctl starts it with a restricted token. It is then not our child process: stopFast() stops
     // it with pg_ctl, and waitReady() watches the port instead of the process.
     const logFile = path.join(path.dirname(dataDir), 'logs', 'postgres.log')
-    execFile(bin(rt, 'pg_ctl'), ['start', '-W', '-D', dataDir, '-l', logFile, '-o', `-p ${port} -c listen_addresses=127.0.0.1`],
+    const opts = settings.map(([k, v]) => (k === 'ontological.fabric_credentials_dir' ? ` -c "${k}=${v}"` : ` -c ${k}=${v}`)).join('')
+    execFile(bin(rt, 'pg_ctl'), ['start', '-W', '-D', dataDir, '-l', logFile, '-o', `-p ${port}${opts}`],
       { env, windowsHide: true }, () => {})
     return null
   }
-  return procs.start('postgres', bin(rt, 'postgres'), [
-    '-D', dataDir, '-p', String(port), '-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories=',
-  ], { env, stopSignal: 'SIGINT' })
+  return procs.start('postgres', bin(rt, 'postgres'), serverArgs(dataDir, port, { credDir, inlinePasswords }), { env, stopSignal: 'SIGINT' })
 }
 
 async function waitReady(rt, port) {
@@ -154,6 +212,32 @@ async function migrateServices(rt, dataDir, port, sec, log) {
 }
 
 /**
+ * Datasources made before credentials references (or while the keychain was unavailable) keep their
+ * password in the user mapping. This reads them once, so the keeper can move them out — an
+ * installer-level step, like bootstrap; nothing else reads the catalog directly.
+ */
+async function inlineMappings(rt, port, password) {
+  // by datasource: since 0.1.4 a datasource's server is shared per connection (og_src_<hash>,
+  // patches/ontological/0010), so the catalog's server_name is the way from a datasource to its mapping
+  const out = await run(bin(rt, 'psql'), ['-h', '127.0.0.1', '-p', String(port), '-U', SUPERUSER, '-d', GRAPH_DB, '-X', '-q', '-t', '-A', '-c',
+    `SELECT coalesce(json_agg(json_build_object('datasource', d.name, 'server', s.srvname, 'options', m.umoptions)), '[]')
+       FROM og_catalog.datasource d JOIN pg_foreign_server s ON s.srvname = d.server_name
+       JOIN pg_user_mapping m ON m.umserver = s.oid
+      WHERE EXISTS (SELECT 1 FROM unnest(m.umoptions) o WHERE o LIKE 'password=%')`],
+  { PGPASSWORD: password, PGCONNECT_TIMEOUT: '5' })
+  return JSON.parse(out.trim() || '[]').map((r) => {
+    const o = Object.fromEntries((r.options || []).map((kv) => { const i = kv.indexOf('='); return [kv.slice(0, i), kv.slice(i + 1)] }))
+    return { datasource: r.datasource, server: r.server, user: o.user || o.username || '', password: o.password || '' }
+  })
+}
+
+/** After moving passwords out: rewrite the user mapping table so the old rows do not linger in its pages. */
+async function scrubMappings(rt, port, password) {
+  await psql(rt, port, password, GRAPH_DB, 'VACUUM FULL pg_catalog.pg_user_mapping')
+  await psql(rt, port, password, GRAPH_DB, 'CHECKPOINT')
+}
+
+/**
  * Windows: a child process cannot be sent SIGINT (Node's kill() terminates it), and PostgreSQL
  * would then recover from WAL at the next start. pg_ctl asks for a fast shutdown instead.
  * Elsewhere procs.stop('postgres') sends SIGINT, which is the same fast shutdown.
@@ -163,4 +247,4 @@ async function stopFast(rt, dataDir) {
   await run(bin(rt, 'pg_ctl'), ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '20']).catch(() => {})
 }
 
-module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, initdb, start, waitReady, bootstrap, migrateServices, stopFast }
+module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, initdb, start, waitReady, bootstrap, migrateServices, stopFast, inlineMappings, scrubMappings, serverSettings, serverArgs, inlinePasswordsFor }

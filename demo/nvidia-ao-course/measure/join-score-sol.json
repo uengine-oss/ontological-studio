@@ -1,0 +1,64 @@
+{
+ "all_semantic_fks": {
+  "all": {
+   "pred": 117,
+   "truth": 98,
+   "tp": 84,
+   "precision": 0.718,
+   "recall": 0.857
+  },
+  "business": {
+   "pred": 77,
+   "truth": 69,
+   "tp": 58,
+   "precision": 0.753,
+   "recall": 0.841
+  },
+  "audit": {
+   "pred": 40,
+   "truth": 29,
+   "tp": 26,
+   "precision": 0.65,
+   "recall": 0.897
+  }
+ },
+ "use_in_join_paths": {
+  "all": {
+   "pred": 103,
+   "truth": 98,
+   "tp": 74,
+   "precision": 0.718,
+   "recall": 0.755
+  },
+  "business": {
+   "pred": 66,
+   "truth": 69,
+   "tp": 50,
+   "precision": 0.758,
+   "recall": 0.725
+  },
+  "audit": {
+   "pred": 37,
+   "truth": 29,
+   "tp": 24,
+   "precision": 0.649,
+   "recall": 0.828
+  }
+ },
+ "audit_not_in_source": [
+  "cities_archive.lasteditedby -> people.personid",
+  "colors_archive.lasteditedby -> people.personid",
+  "countries_archive.lasteditedby -> people.personid",
+  "customercategories_archive.lasteditedby -> people.personid",
+  "customers_archive.lasteditedby -> people.personid",
+  "deliverymethods_archive.lasteditedby -> people.personid",
+  "paymentmethods_archive.lasteditedby -> people.personid",
+  "people_archive.lasteditedby -> people.personid",
+  "stateprovinces_archive.lasteditedby -> people.personid",
+  "stockgroups_archive.lasteditedby -> people.personid",
+  "stockitems_archive.lasteditedby -> people.personid",
+  "suppliercategories_archive.lasteditedby -> people.personid",
+  "suppliers_archive.lasteditedby -> people.personid",
+  "transactiontypes_archive.lasteditedby -> people.personid"
+ ]
+}

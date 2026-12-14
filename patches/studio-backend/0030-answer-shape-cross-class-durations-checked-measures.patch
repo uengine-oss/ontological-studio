@@ -1,0 +1,1838 @@
+# 0.1.5: feat/golden-augment's studio-backend 0017, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/agent_session/answer_shape.py b/backend/src/modules/agent_session/answer_shape.py
+new file mode 100644
+index 0000000..cb60466
+--- /dev/null
++++ b/backend/src/modules/agent_session/answer_shape.py
+@@ -0,0 +1,154 @@
++"""답의 모양 확인 — 판정이 "답에 꼭 들어가야 한다"고 한 것이 마지막 답에 있는지 보고, 없으면 한 번 고쳐 쓰게 한다.
++
++5회차(2026-11-15). 평가에서 되풀이된 일반 실패 유형:
++
++- 같은 측정값이 업무 단계가 다른 두 클래스에 있고 질문이 단계를 말하지 않을 때(`answer_each`), 두 단계를 다
++  보여 줘야 맞는데 절반쯤은 한쪽만 답했다 — 판정·스킬이 **권하기만** 했다.
++- 기준 말 없는 순위("biggest", "top", "가장 큰")를 한 기준으로만 매겼다.
++- 기간의 날짜 쌍(특히 두 클래스에 걸친 쌍)을 답에 밝히지 않았다.
++
++판정(`answerability.check_answerable`)이 이제 `answer_shape.required` 로 그것을 싣는다. 답하는 턴이 끝나면
++`cliagents_backend` 가 그 턴의 도구 결과에서 요구를 모으고(`requirements_from_tool_result`), 마지막 답에서 빠진 것
++(`missing`)이 있으면 같은 대화를 이어 **한 번만** 고쳐 쓰게 한다(`corrective_prompt`). 고친 답도 모자라면 그대로
++둔다(되풀이하지 않는다). 순수 함수 — 시험이 직접 부른다. LLM 없음.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from typing import Any, Iterable
++
++#: 요구를 싣는 도구(판정을 돌려주는 것) — 이름 앞의 MCP 서버 접두는 떼고 본다.
++VERDICT_TOOLS = ("ontology_graph_schema", "ontology_check_answerable")
++
++_AMOUNT_WORDS = re.compile(
++    r"amount|revenue|spend|turnover|\$|금액|매출|판매액|합계액", re.IGNORECASE)
++_QUANTITY_WORDS = re.compile(
++    r"quantit|units?\b|qty|volume|count|orders?\b|number of|times|수량|개수|건수|\d\s*건|\d\s*개|주문\s*수|횟수",
++    re.IGNORECASE)
++
++
++def _bare(name: str) -> str:
++    return re.sub(r"^mcp__.+?__", "", str(name or ""))
++
++
++def _verdict_of(payload: Any) -> dict | None:
++    if not isinstance(payload, dict):
++        return None
++    if isinstance(payload.get("answerability"), dict):
++        return payload["answerability"]
++    if "status" in payload and ("reason" in payload or "answer_shape" in payload):
++        return payload
++    return None
++
++
++def requirements_from_tool_result(name: str, content: str) -> list[dict]:
++    """판정 도구의 결과(JSON 글) → `answer_shape.required` 목록. 판정이 아니거나 읽지 못하면 []."""
++
++    if _bare(name) not in VERDICT_TOOLS:
++        return []
++    try:
++        payload = json.loads(content) if isinstance(content, str) else content
++    except (TypeError, ValueError):
++        return []
++    verdict = _verdict_of(payload)
++    shape = (verdict or {}).get("answer_shape")
++    if not isinstance(shape, dict):
++        return []
++    return [r for r in shape.get("required") or [] if isinstance(r, dict) and r.get("kind")]
++
++
++def _name_parts(name: str) -> list[str]:
++    from ..ontology import naming
++
++    vocab = naming.vocabulary((), general=True)
++    out: list[str] = []
++    for tok in naming.tokens(name):
++        out.extend(vocab.split(tok))
++    return [p.lower() for p in out if p]
++
++
++def stage_labels(ref: str, others: Iterable[str] = ()) -> list[str]:
++    """단계 `Class.property` 를 답에서 알아볼 말 — 클래스 이름(붙여·띄어), 다른 단계와 나누는 이름 낱말과 그 굴절형,
++    그 낱말의 흔한 비슷한 말(한국어 포함: order → 주문, invoice → 송장)."""
++
++    from ..ontology import common_words
++
++    cls = str(ref).split(".", 1)[0]
++    parts = _name_parts(cls)
++    others = [str(o).split(".", 1)[0] for o in others]
++    shared = set(parts)
++    for other in others:
++        shared &= set(_name_parts(other))
++    distinct = [p for p in parts if len(p) >= 4 and (not others or p not in shared)] or [p for p in parts if len(p) >= 4]
++    labels = [cls, " ".join(parts)]
++    for p in distinct:
++        labels += [p, p + "ed", p + "d", p + "ing"]
++        labels += [w for w in common_words.near_synonyms(p) if len(w) >= 2]
++    return list(dict.fromkeys(x for x in labels if x))
++
++
++def _has_any(text: str, labels: Iterable[str]) -> bool:
++    low = text.lower()
++    for label in labels:
++        lab = str(label).lower()
++        if not lab:
++            continue
++        if re.fullmatch(r"[a-z][a-z ]*", lab):
++            if re.search(r"(?<![a-z])" + re.escape(lab), low):
++                return True
++        elif lab in low:
++            return True
++    return False
++
++
++def missing(answer: str, required: Iterable[dict]) -> list[dict]:
++    """답에서 빠진 요구. 요구마다 {kind, what} — what 은 고쳐 쓰게 할 때 보여 줄 말."""
++
++    text = str(answer or "")
++    out: list[dict] = []
++    seen: set[str] = set()
++    for req in required:
++        kind = req.get("kind")
++        key = json.dumps(req, sort_keys=True, ensure_ascii=False)
++        if key in seen:
++            continue
++        seen.add(key)
++        if kind == "each_stage":
++            stages = [str(s) for s in req.get("stages") or []]
++            absent = [s for s in stages if not _has_any(text, stage_labels(s, [o for o in stages if o != s]))]
++            if absent and len(stages) >= 2:
++                out.append({"kind": kind, "what": stages, "absent": absent, "mention": req.get("mention")})
++        elif kind == "both_bases":
++            if not (_AMOUNT_WORDS.search(text) and _QUANTITY_WORDS.search(text)):
++                out.append({"kind": kind, "what": req.get("bases") or ["amount", "quantity"]})
++        elif kind == "date_pair":
++            pair = [str(p) for p in req.get("pair") or []]
++            props = [p.split(".", 1)[-1] for p in pair]
++            if props and not all(_has_any(text, [p, " ".join(_name_parts(p))]) for p in props):
++                out.append({"kind": kind, "what": pair})
++    return out
++
++
++def corrective_prompt(gaps: list[dict], english: bool = False) -> str:
++    """빠진 것을 채워 같은 모양으로 다시 쓰라는 지시(한 번만 보낸다)."""
++
++    lines = []
++    for gap in gaps:
++        if gap["kind"] == "each_stage":
++            what = ", ".join(gap["what"])
++            lines.append(f"- each stage side by side on the first line: {what} (the question names no stage)" if english
++                         else f"- 첫 줄에 단계마다의 값을 나란히: {what} (질문이 단계를 말하지 않았다)")
++        elif gap["kind"] == "both_bases":
++            lines.append("- the top by amount AND the top by quantity (or count) side by side on the first line"
++                         if english else "- 첫 줄에 금액 기준 1위와 수량(또는 건수) 기준 1위를 나란히")
++        elif gap["kind"] == "date_pair":
++            lines.append(f"- the evidence line names the date pair and its join: {' → '.join(gap['what'])}" if english
++                         else f"- 근거 줄에 날짜 쌍과 조인: {' → '.join(gap['what'])}")
++    head = ("Your answer is missing what the verdict's answer_shape requires. Rewrite the whole answer in the same "
++            "short shape, adding:" if english else
++            "답에 판정의 answer_shape 가 요구한 것이 빠졌습니다. 같은 짧은 모양으로 답 전체를 다시 쓰되 다음을 넣으세요:")
++    tail = ("Query again only if a value is missing. Reply with the answer only." if english else
++            "값이 없을 때만 다시 조회하세요. 답만 쓰세요.")
++    return "\n".join([head, *lines, tail])
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index bbcf396..6204415 100644
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -19,14 +19,18 @@ started with (`_RUNNERS`) and how its events become the studio's.
+ 
+ from __future__ import annotations
+ 
++import errno
+ import json
+ import os
++import re
+ import threading
++import time
+ import uuid
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+ from cliagents import (
++    AgentNotInstalledError,
+     ArtifactBundle,
+     DirectorySink,
+     ExecEventKind,
+@@ -42,9 +46,10 @@ from cliagents import (
+ from ...shared.kernel import engine_text
+ from ...shared.kernel.settings import get_settings
+ from ...shared.logging import SmartLogger
++from . import answer_shape as _answer_shape
+ from . import steering as _steering
+ from .deadlines import turn_timeout_message, turn_timeout_seconds
+-from .skill_registry import environment_binding_block, load_skill
++from .skill_registry import english_mode, environment_binding_block, load_skill, question_language, reply_language_note
+ 
+ #: Name the MCP server is registered under; the agent sees its tools prefixed
+ #: with this, so it appears in transcripts and allow-lists. That is the
+@@ -188,16 +193,21 @@ def supported_flags(executable: str) -> frozenset[str]:
+         if executable in _flag_cache:
+             return _flag_cache[executable]
+     found: frozenset[str] = frozenset()
++    answered = False
+     try:
+         import subprocess
+ 
+         done = subprocess.run([executable, "--help"], capture_output=True, text=True, timeout=20)
+         text = f"{done.stdout}\n{done.stderr}"
+         found = frozenset(f for f in _OPTIONAL_FLAGS if f in text)
++        answered = done.returncode == 0 and bool(done.stdout.strip())
+     except Exception:  # noqa: BLE001 - not knowing means not passing the options: the turn runs as before
+         found = frozenset()
+-    with _flag_lock:
+-        _flag_cache[executable] = found
++    if answered:
++        # Only a real answer is remembered — a binary that is missing or half-written while the CLI updates
++        # itself would otherwise leave every later turn without the options until the backend restarts.
++        with _flag_lock:
++            _flag_cache[executable] = found
+     return found
+ 
+ 
+@@ -790,6 +800,70 @@ _RUNNERS = {
+     "codex": _codex_turn,
+ }
+ 
++
++# ---------------------------------------------------------------------------
++# The CLI binary going missing (5회차, 2026-11-15)
++# ---------------------------------------------------------------------------
++#
++# Seen while the agent CLI updated itself: the binary was gone (or half written) for a moment, the turn
++# could not start, and the stream reported one error event and then `done` with empty text — the screen
++# showed the turn as finished. Now the turn waits for the binary (bounded), tries once more, and otherwise
++# ends as a failure with a message the person can act on (`code: "agent_cli_missing"`).
++
++#: Check an answering turn's final answer against the verdict's `answer_shape` and ask once to rewrite it
++#: when something it requires is missing (`answer_shape.py`). `0` turns the check off.
++ANSWER_SHAPE_CHECK_ENV = "AGENT_ANSWER_SHAPE_CHECK"
++
++
++def answer_shape_check_enabled() -> bool:
++    return os.environ.get(ANSWER_SHAPE_CHECK_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
++
++
++#: How long a turn waits for a missing CLI binary to come back before it gives up (seconds).
++CLI_MISSING_WAIT_ENV = "AGENT_CLI_MISSING_WAIT_SECONDS"
++DEFAULT_CLI_MISSING_WAIT = 20.0
++#: What a turn that could not start because of the binary says about it (stderr, a spawn error).
++_MISSING_TEXT = re.compile(
++    r"No such file or directory|ENOENT|command not found|not found:|cannot execute|Exec format error|"
++    r"Text file busy|is not installed|exited with 12[67]\b|FileNotFoundError|AgentNotInstalledError", re.IGNORECASE)
++_MISSING_ERRNOS = {errno.ENOENT, errno.ENOEXEC, errno.EACCES, errno.ETXTBSY}
++
++
++def cli_missing_wait_seconds() -> float:
++    try:
++        return max(0.0, float(os.environ.get(CLI_MISSING_WAIT_ENV, DEFAULT_CLI_MISSING_WAIT)))
++    except ValueError:
++        return DEFAULT_CLI_MISSING_WAIT
++
++
++def is_missing_cli(exc: BaseException) -> bool:
++    """A turn that could not start because the CLI binary is not there (or not runnable yet)."""
++
++    if isinstance(exc, AgentNotInstalledError):
++        return True
++    if isinstance(exc, OSError) and (exc.errno in _MISSING_ERRNOS or isinstance(exc, FileNotFoundError)):
++        return True
++    return bool(_MISSING_TEXT.search(f"{type(exc).__name__}: {exc}"))
++
++
++def looks_missing(message: str) -> bool:
++    return bool(_MISSING_TEXT.search(str(message or "")))
++
++
++def cli_missing_message(agent_id: str, executable: str, waited: float, detail: str = "") -> str:
++    """The failure the person sees — in the UI language."""
++
++    name = os.path.basename(executable or "") or agent_id
++    if english_mode():
++        text = (f"The agent CLI ({name}) could not be started — its program file is missing or not runnable "
++                f"(it may be updating itself). Waited {waited:.0f} s and tried once more; it is still missing. "
++                "Ask again in a moment; if it keeps failing, reinstall or update the CLI.")
++    else:
++        text = (f"에이전트 CLI({name})를 실행하지 못했습니다 — 실행 파일이 없거나 아직 실행할 수 없습니다(스스로 업데이트 "
++                f"중일 수 있습니다). {waited:.0f}초 기다려 한 번 더 시도했지만 여전히 없습니다. 잠시 뒤 다시 물어보세요 — "
++                "계속되면 CLI 를 다시 설치하거나 업데이트하세요.")
++    return text + (f" ({detail[:300]})" if detail else "")
++
+ def _codex_server_key(server_name: str) -> str:
+     """Codex config keys are dotted TOML paths, so the server name cannot carry a
+     hyphen the way it does for Claude Code's JSON config."""
+@@ -917,7 +991,14 @@ class CliAgentAdapter:
+             )
+         # Raises with an install hint rather than falling back to another agent.
+         self.provider = registry.resolve(self.agent_id, surface=Surface.TERMINAL)
+-        self.executable = self.provider.resolve_executable()
++        #: Why the binary could not be found at construction — the turn waits for it (`_wait_for_cli`) and
++        #: reports this if it never comes (a CLI updating itself is gone for a moment; one not installed stays gone).
++        self._missing_detail = ""
++        try:
++            self.executable = self.provider.resolve_executable()
++        except AgentNotInstalledError as exc:
++            self.executable = ""
++            self._missing_detail = str(exc)
+         self._runner = _RUNNERS[self.agent_id]
+         self._prepared: set[str] = set()
+         self._last_text: dict[str, str] = {}
+@@ -981,10 +1062,26 @@ class CliAgentAdapter:
+         skill_dir = f"{workspace}/{_emitted_skill_dir(self.provider, pkg.name)}"
+         return pkg.body + _host_environment_block(workspace, skill_dir)
+ 
++    def _wait_for_cli(self, stop: "_Stop", limit: float) -> bool:
++        """Wait (at most `limit` seconds) for the CLI binary to be there and runnable; then use it."""
++
++        deadline = time.monotonic() + limit
++        while True:
++            try:
++                path = self.provider.resolve_executable(refresh=True)
++            except AgentNotInstalledError as exc:
++                path, self._missing_detail = "", str(exc)
++            if path and os.path.isfile(os.path.realpath(path)) and os.access(path, os.X_OK):
++                self.executable = path
++                return True
++            if stop.is_set() or time.monotonic() >= deadline:
++                return False
++            time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
++
+     def _answer_options(self) -> dict:
+         """`cli_args`·`cli_env` of a turn — Claude Code answering modes only; build keeps every tool."""
+ 
+-        if self.agent_id != "claude-code" or self.mode not in ANSWER_MODES:
++        if self.agent_id != "claude-code" or self.mode not in ANSWER_MODES or not self.executable:
+             return {}
+         args, env = answer_turn_options(self.executable)
+         return {"cli_args": tuple(args), "cli_env": env}
+@@ -1084,28 +1181,81 @@ class CliAgentAdapter:
+         workspace = self._workspace(thread_id)
+         self._prepare(thread_id, workspace)
+         _, server_name = self._bridge()
++        prompt = _prompt_text(input_msg)
++        answering = self.mode in ANSWER_MODES
++        # 답하는 모드: 질문의 언어가 화면 언어와 다르면 답은 질문의 언어로(시스템 프롬프트 끝에 한 단락 — 5회차).
++        language_note = reply_language_note(prompt) if answering else ""
++        stop, live = _Stop(), _Live()
++
++        def make_ctx(text: str, session_id: str) -> _TurnContext:
++            return _TurnContext(
++                agent_id=self.agent_id,
++                executable=self.executable,
++                workspace=workspace,
++                prompt=text,
++                system_prompt=self._system_prompt(workspace) + language_note,
++                mcp_url=self._mcp_url(),
++                session_id=session_id,
++                env=self.provider.launch_env(dict(os.environ)),
++                inbox=self._inboxes.setdefault(thread_id, SteerInbox()),
++                provider=self.provider,
++                # Confinement is Claude Code's flags; Codex keeps its own runner.
++                confinement=confinement_from_env(server_name) if self.agent_id == "claude-code" else None,
++                mcp_server=server_name,
++                # 답변 모드에서만 도구 앞의 글을 작업 메모로 뗀다 — 구축은 진행 설명이 곧 기록이다.
++                notes_apart=answering,
++                live=live,
++                stop=stop,
++                **self._answer_options(),
++            )
+ 
+-        ctx = _TurnContext(
+-            agent_id=self.agent_id,
+-            executable=self.executable,
+-            workspace=workspace,
+-            prompt=_prompt_text(input_msg),
+-            system_prompt=self._system_prompt(workspace),
+-            mcp_url=self._mcp_url(),
+-            session_id=self._cli_sessions.get(thread_id, ""),
+-            env=self.provider.launch_env(dict(os.environ)),
+-            inbox=self._inboxes.setdefault(thread_id, SteerInbox()),
+-            provider=self.provider,
+-            # Confinement is Claude Code's flags; Codex keeps its own runner.
+-            confinement=confinement_from_env(server_name) if self.agent_id == "claude-code" else None,
+-            mcp_server=server_name,
+-            # 답변 모드에서만 도구 앞의 글을 작업 메모로 뗀다 — 구축은 진행 설명이 곧 기록이다.
+-            notes_apart=self.mode in ANSWER_MODES,
+-            **self._answer_options(),
+-        )
++        ctx = make_ctx(prompt, self._cli_sessions.get(thread_id, ""))
++
++        def run(first: _TurnContext):
++            """One turn — waiting once for a CLI binary that is missing (updating), then failing visibly."""
++
++            nonlocal ctx
++            ctx = first
++            waited = 0.0
++            for attempt in (0, 1):
++                held = ""
++                progressed = False
++                try:
++                    if not ctx.executable:
++                        raise AgentNotInstalledError(self.agent_id, self.agent_id, self._missing_detail or "")
++                    for event in self._runner(ctx):
++                        if event.kind == "error" and not progressed and looks_missing(event.data.get("message")):
++                            held = str(event.data.get("message") or "")
++                            continue
++                        if event.kind != "session":
++                            progressed = True
++                        yield event
++                except Exception as exc:  # noqa: BLE001 - only a missing binary is handled here
++                    if progressed or not is_missing_cli(exc):
++                        raise
++                    held = f"{type(exc).__name__}: {exc}"
++                if not held:
++                    return
++                if attempt == 0 and not ctx.stop.is_set():
++                    limit = cli_missing_wait_seconds()
++                    started = time.monotonic()
++                    SmartLogger.log("WARNING", "Agent CLI binary missing — waiting for it", category="agent_backend",
++                                    params={"agent_id": self.agent_id, "executable": ctx.executable,
++                                            "wait_seconds": limit, "detail": held[:300]})
++                    found = self._wait_for_cli(ctx.stop, limit)
++                    waited = time.monotonic() - started
++                    if found:
++                        ctx = make_ctx(ctx.prompt, ctx.session_id)
++                        self._turns[thread_id] = ctx
++                        continue
++                yield TurnEvent("error", {"code": "agent_cli_missing", "message": cli_missing_message(
++                    self.agent_id, ctx.executable or self.agent_id, waited, self._missing_detail or held)})
++                return
+ 
+         collected = []
+         final = ""
++        requirements: list[dict] = []
++        failed = False
+         # Steering can only be delivered while this is set.
+         self._running.add(thread_id)
+         self._turns[thread_id] = ctx
+@@ -1114,37 +1264,60 @@ class CliAgentAdapter:
+         limit = turn_timeout_seconds()
+         watchdog = None
+         if limit > 0:
+-            watchdog = threading.Timer(limit, ctx.stop, kwargs={"reason": "turn_timeout"})
++            watchdog = threading.Timer(limit, stop, kwargs={"reason": "turn_timeout"})
+             watchdog.daemon = True
+             watchdog.start()
+         try:
+-            for event in self._runner(ctx):
+-                if event.kind == "session":
+-                    self._cli_sessions[thread_id] = event.data["session_id"]
+-                    _update_cli_sessions({thread_id: event.data["session_id"]})
+-                    continue
+-                if ctx.stop.is_set() and event.kind in ("error", "final"):
+-                    # The process was closed under the turn; "exited with -15" is
+-                    # not why it ended. The reason is reported below.
+-                    continue
+-                if event.kind == "final":
+-                    # In the answering modes the agent's own final message is the answer — not every
+-                    # text block of the turn joined together (those include working notes written
+-                    # between tools). Other modes keep the whole transcript as before.
+-                    final = event.data["text"]
+-                    if self.mode not in ANSWER_MODES:
+-                        collected.append(final)
+-                    yield "cli", {"kind": "token", "text": final, "final": True}
+-                else:
+-                    if event.kind == "token":
+-                        collected.append(event.data.get("text", ""))
+-                    yield "cli", {"kind": event.kind, **event.data}
+-            if ctx.stop.is_set():
+-                if ctx.stop.reason == "turn_timeout":
++            turns = [run(ctx)]
++            corrected = False
++            while turns:
++                for event in turns.pop():
++                    if event.kind == "session":
++                        self._cli_sessions[thread_id] = event.data["session_id"]
++                        _update_cli_sessions({thread_id: event.data["session_id"]})
++                        continue
++                    if stop.is_set() and event.kind in ("error", "final"):
++                        # The process was closed under the turn; "exited with -15" is
++                        # not why it ended. The reason is reported below.
++                        continue
++                    if event.kind == "final":
++                        # In the answering modes the agent's own final message is the answer — not every
++                        # text block of the turn joined together (those include working notes written
++                        # between tools). Other modes keep the whole transcript as before.
++                        final = event.data["text"]
++                        if not answering:
++                            collected.append(final)
++                        yield "cli", {"kind": "token", "text": final, "final": True}
++                    else:
++                        if event.kind == "token":
++                            collected.append(event.data.get("text", ""))
++                        elif event.kind == "error":
++                            failed = True
++                        elif event.kind == "tool_result" and answering and not corrected:
++                            requirements += _answer_shape.requirements_from_tool_result(
++                                event.data.get("name", ""), event.data.get("content", ""))
++                        yield "cli", {"kind": event.kind, **event.data}
++                # 판정이 답에 꼭 넣으라고 한 것(answer_shape)이 빠졌으면 같은 대화를 이어 한 번만 고쳐 쓰게 한다.
++                if (answering and not corrected and final and not failed and not stop.is_set()
++                        and requirements and answer_shape_check_enabled()):
++                    gaps = _answer_shape.missing(final, requirements)
++                    if gaps:
++                        corrected = True
++                        english = question_language(prompt) == "en" or (english_mode() and question_language(prompt) != "ko")
++                        SmartLogger.log("INFO", "Answer misses what the verdict requires — asking once to rewrite",
++                                        category="agent_backend",
++                                        params={"thread_id": thread_id, "gaps": [g["kind"] for g in gaps]})
++                        yield "cli", {"kind": "note", "text": ("Answer check: adding what the verdict requires …"
++                                                               if english_mode() else
++                                                               "답 확인: 판정이 요구한 것을 넣어 다시 씁니다 …")}
++                        turns.append(run(make_ctx(_answer_shape.corrective_prompt(gaps, english=english),
++                                                  self._cli_sessions.get(thread_id, ""))))
++            if stop.is_set():
++                if stop.reason == "turn_timeout":
+                     yield "cli", {"kind": "error", "code": "turn_timeout",
+                                   "message": turn_timeout_message(limit)}
+                 else:
+-                    yield "cli", {"kind": "error", "code": ctx.stop.reason or "cancelled",
++                    yield "cli", {"kind": "error", "code": stop.reason or "cancelled",
+                                   "message": "agent turn was stopped"}
+         finally:
+             if watchdog is not None:
+@@ -1155,7 +1328,7 @@ class CliAgentAdapter:
+             # A steer still queued was closed out by the cliagents turn — reported
+             # as rejected, not dropped, and never carried into a later turn.
+ 
+-        answer = final if self.mode in ANSWER_MODES and final else "".join(collected)
++        answer = final if answering and final else "".join(collected)
+         self._last_text[thread_id] = answer.strip()
+ 
+     def invoke(self, input_msg: dict, config: dict) -> dict:
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index 5cf95d8..634b2d1 100644
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -268,8 +268,8 @@ def ontology_graph_schema(
+ #: 판정에서 지도와 함께 싣는 칸 — 점수 내역(`scorer`)·시간 같은 진단 값은 뺀다.
+ _VERDICT_KEYS = (
+     "status", "route", "behavior", "reason", "path", "path_relationships", "next_step", "assumptions",
+-    "state_properties", "durations", "measure_choices", "query_candidates", "literals", "unchecked",
+-    "draft_only", "uncertified", "golden_match", "behavior_candidates",
++    "state_properties", "durations", "measure_choices", "ranking", "answer_shape", "query_candidates", "literals",
++    "unchecked", "draft_only", "uncertified", "golden_match", "behavior_candidates",
+ )
+ 
+ #: `focus` 에 실을 클래스 수와 글자 수 상한.
+@@ -331,6 +331,14 @@ def _focus_classes_all(verdict: dict) -> list[str]:
+         if isinstance(name, str) and name and name not in names:
+             names.append(name)
+ 
++    # 답에 반드시 들어갈 것의 클래스가 먼저 — 단계마다 답할 측정값의 단계들, 기간 쌍의 두 클래스(5회차: focus 가
++    # 클래스 4개로 잘리면서 둘째 단계가 빠질 수 있었다).
++    for c in verdict.get("measure_choices") or []:
++        if c.get("answer_each"):
++            for ref in c.get("stages") or []:
++                add(str(ref).split(".", 1)[0])
++    for ref in ((verdict.get("durations") or {}).get("suggested_pair") or []):
++        add(str(ref).split(".", 1)[0])
+     for name in verdict.get("path") or []:
+         add(name)
+     for m in verdict.get("mentions") or []:
+@@ -382,9 +390,9 @@ def _focus(detail: Any) -> dict:
+         if behaviors:
+             entry["behaviors"] = behaviors
+         # 초안이 클래스 설명에 적은 측정값 메모(금액·수량 열과 이름으로 본 관계 — 세전·세후 …)
+-        from ..ontology.naming import measures_in
++        from ..ontology.naming import measures_in, measures_view
+ 
+-        measures = measures_in(cls.get("description") or "")
++        measures = measures_view(measures_in(cls.get("description") or ""))
+         if measures:
+             entry["measures"] = measures[:400]
+         if entry and name:
+@@ -467,6 +475,7 @@ def _with_answerability(schema: Any, question: str, mentions: Any) -> dict:
+             except Exception:  # noqa: BLE001 - 열 설명은 덧붙이는 것이다. 없으면 지도로 충분하다
+                 pass
+     if isinstance(schema, dict):
++        _join_columns(out.get("answerability") or {}, schema.get("relationships") or [])
+         if (isinstance(verdict, dict) and verdict.get("status") == "answerable"
+                 and len(json.dumps(schema, ensure_ascii=False, default=str)) > _TRIM_ABOVE_CHARS):
+             schema = _trim_map(schema, _map_classes(verdict))
+@@ -476,6 +485,30 @@ def _with_answerability(schema: Any, question: str, mentions: Any) -> dict:
+     return out
+ 
+ 
++def _join_columns(answerability: dict, rel_lines: list) -> None:
++    """판정의 기간 쌍이 두 클래스에 걸치면 그 관계를 지도의 관계 줄(`A -R-> B on x = y`)로 바꿔 조인 열까지 싣는다 —
++    판정은 관계 이름만 안다. `evidence`(근거 줄에 쓸 글)와 `answer_shape` 의 줄도 같은 것으로."""
++
++    durations = answerability.get("durations")
++    if not isinstance(durations, dict) or not durations.get("pair_join"):
++        return
++    full = {str(line).split(" on ", 1)[0].strip(): str(line) for line in rel_lines if " on " in str(line)}
++    joins = durations["pair_join"] if isinstance(durations["pair_join"], list) else [durations["pair_join"]]
++    upgraded = [full.get(str(j).strip(), str(j)) for j in joins]
++    if upgraded == [str(j) for j in joins]:
++        return
++    durations["pair_join"] = upgraded[0] if len(upgraded) == 1 else upgraded
++    old_evidence = durations.get("evidence") or ""
++    pair = durations.get("suggested_pair") or []
++    if len(pair) == 2:
++        durations["evidence"] = f"{pair[0]} → {pair[1]} ({'; '.join(upgraded)})"
++        shape = answerability.get("answer_shape")
++        if isinstance(shape, dict) and old_evidence:
++            shape["lines"] = [str(line).replace(old_evidence, durations["evidence"]) for line in shape.get("lines") or []]
++        if old_evidence and isinstance(answerability.get("reason"), str):
++            answerability["reason"] = answerability["reason"].replace(old_evidence, durations["evidence"])
++
++
+ def _mention_list(mentions: Any) -> list[str]:
+     if mentions is None:
+         return []
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index 7555bf3..670463c 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -2158,6 +2158,13 @@ def _run_agent_in_thread(
+                 steer_key, thread_id,
+                 lambda payload: loop.call_soon_threadsafe(queue.put_nowait, ("steer", payload)),
+             )
++        if mode in ("answer", "answer_nods", "act") and getattr(agent, "steer", None) is None:
++            # 내장 에이전트는 시스템 프롬프트가 고정이라 답 언어 덧붙임을 질문과 함께 보낸다(CLI 는 cliagents_backend).
++            from .skill_registry import reply_language_note
++
++            note = reply_language_note(prompt)
++            if note:
++                prompt = f"{prompt}\n\n---{note}"
+         input_msg = {"messages": [HumanMessage(content=prompt)]}
+         max_raw_retries = 10  # prevent infinite loops
+ 
+@@ -2869,13 +2876,28 @@ async def generate_sse(
+                 ]
+             },
+         )
+-    yield _format_sse(
+-        "done",
+-        {
+-            "message": "완료!",
+-            "files": all_files,
+-            "text": final_text,
+-            "build_report": build_report,
+-            "schema_gap": schema_gap,
+-        },
+-    )
++    done = {
++        "message": "완료!",
++        "files": all_files,
++        "text": final_text,
++        "build_report": build_report,
++        "schema_gap": schema_gap,
++    }
++    if run_failed:
++        # 실패한 턴은 「완료」가 아니다 — 오류 이벤트 하나 뒤에 빈 글로 「완료!」가 가면 화면·호출자는 끝난 턴으로
++        # 읽었다(5회차: 에이전트 CLI 실행 파일이 업데이트로 잠깐 없던 때). 실패 상태와 이유를 싣고, 답 글이 없으면
++        # 그 이유를 글로(화면 언어).
++        from .skill_registry import english_mode as _english_mode
++
++        english = _english_mode()
++        done.update({
++            "message": "Failed" if english else "실패",
++            "status": "failed",
++            "failed": True,
++            "error": error_message or ("the agent run failed" if english else "에이전트 실행이 실패했습니다"),
++        })
++        if not final_text.strip():
++            done["text"] = (f"Failed: {done['error']}" if english else f"실패: {done['error']}")
++    else:
++        done["status"] = "done"
++    yield _format_sse("done", done)
+diff --git a/backend/src/modules/agent_session/skill_registry.py b/backend/src/modules/agent_session/skill_registry.py
+index 17451b2..8d9429b 100644
+--- a/backend/src/modules/agent_session/skill_registry.py
++++ b/backend/src/modules/agent_session/skill_registry.py
+@@ -269,6 +269,41 @@ def in_reply_language(text: str) -> str:
+     return ENGLISH_NOTE + "\n\n" + text.replace("한국어로 응답하세요.", "Respond in English.")
+ 
+ 
++_HANGUL = re.compile(r"[가-힣]")
++_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
++
++
++def question_language(text: str) -> str | None:
++    """질문의 언어 — 한글이 있으면 'ko', 없고 영어 낱말이 둘 이상이면 'en', 아니면 None(정하지 않음)."""
++
++    text = str(text or "")
++    if _HANGUL.search(text):
++        return "ko"
++    if len(_LATIN_WORD.findall(text)) >= 2:
++        return "en"
++    return None
++
++
++def reply_language_note(question: str) -> str:
++    """질문의 언어가 화면 언어와 다르면, 답을 질문의 언어로 쓰라는 덧붙임(시스템 프롬프트 끝) — 같으면 ''.
++
++    5회차(2026-11-15): 한국어 화면의 앱에서 영어로 물은 질문에 한국어로 답했다(지시문 첫 줄이 "한국어로
++    응답하세요"). 답은 질문의 언어로, 작업 메모·상태 줄은 화면 언어 그대로. 덧붙임은 두 가지뿐이라 시스템
++    프롬프트 캐시는 언어마다 그대로 쓰인다."""
++
++    lang = question_language(question)
++    ui = "en" if english_mode() else "ko"
++    if lang is None or lang == ui:
++        return ""
++    if lang == "en":
++        return ("\n\n## 답 언어 — 이번 질문\n이번 질문은 **영어**입니다. 위의 \"한국어로 응답하세요\"보다 이것이 앞섭니다: "
++                "답(첫 줄 · 근거 줄 · 표)을 **영어로** 씁니다. 데이터 값은 저장된 그대로 인용합니다. 도구를 부르기 전에 "
++                "메모를 쓴다면 그 메모만 한국어로.")
++    return ("\n\n## Reply language — this question\nThis question is in **Korean**. This overrides \"Respond in "
++            "English\" above: write the answer (first line, evidence line, table) **in Korean**. Quote data values as "
++            "stored. A note written before a tool call, if any, stays in English.")
++
++
+ def _english_file(content: str) -> str:
+     if not content.startswith("---"):
+         return in_reply_language(content)
+diff --git a/backend/src/modules/ontology/from_tables.py b/backend/src/modules/ontology/from_tables.py
+index 2824a1c..2d5b335 100644
+--- a/backend/src/modules/ontology/from_tables.py
++++ b/backend/src/modules/ontology/from_tables.py
+@@ -324,6 +324,29 @@ class Fabric:
+                 out[src] = value
+         return out
+ 
++    def sample_rows(self, datasource: str, table: str, columns: list[str], limit: int,
++                    timeout: float) -> list[dict] | None:
++        """한 원천 표의 행 몇 개 — 측정값 메모를 값으로 확인할 때만. 읽기 전용 패브릭 문장 `QUERY FABRIC`
++        (원천 읽기 전용 역할, 언제나 되돌리는 하위 트랜잭션), 행 수(`limit`)·시간(`timeout` 초) 상한. 못 읽으면 None."""
++
++        if not columns:
++            return None
++        cols = ", ".join(_sql_ident(c) for c in columns)
++        stmt = (f"QUERY FABRIC WITH {{datasource: $datasource, max_rows: {int(limit)}}} "
++                f"SELECT {cols} FROM {_sql_ident(datasource)}.{_sql_ident(table)} LIMIT {int(limit)}")
++        try:
++            from neo4j import Query
++
++            rows = _rows(self.session.run(Query(stmt, timeout=timeout), {"datasource": datasource}))
++        except Exception:  # noqa: BLE001 - 메모는 "값으로 확인하지 못함"으로 내려간다
++            return None
++        if not rows or not isinstance(rows[0], dict):
++            return None
++        names = [str(n) for n in rows[0].get("columns") or []]
++        data = rows[0].get("rows") or []
++        out = [dict(zip(names, r)) for r in data if isinstance(r, (list, tuple))]
++        return out or None
++
+     def drop_virtual_node(self, label: str) -> str:
+         statement = f"DROP VIRTUAL NODE {label}{self._in}"
+         self.write(statement)
+@@ -342,6 +365,44 @@ class Fabric:
+ _NUMERIC = ("INTEGER", "FLOAT")
+ 
+ 
++_PLAIN_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
++
++
++def _sql_ident(name: str) -> str:
++    """SQL 이름 — 소문자 이름은 그대로, 아니면 큰따옴표로(대소문자를 지킨다)."""
++
++    text = str(name)
++    return text if _PLAIN_IDENT.match(text) else '"' + text.replace('"', '""') + '"'
++
++
++def measure_sampler(fabric: "Fabric", datasource: str, table: str):
++    """측정값 메모를 값으로 확인할 때 쓰는 표본 읽기 — 배포 구성의 원천 SQL 경로를 따른다.
++
++    구성 1(Ontological DB): 이 호출의 Bolt 세션으로 `QUERY FABRIC`. 구성 2(Neo4j + MindsDB)처럼 원천 SQL 이
++    패브릭이 아니면 원천 SQL 도구 경로(`datasource_exec.run_direct_sql`, 읽기 전용 · 시간 상한). 행 수
++    `naming.SAMPLE_ROWS`, 시간 `naming.SAMPLE_SECONDS`."""
++
++    limit, seconds = _naming.SAMPLE_ROWS, _naming.SAMPLE_SECONDS
++    try:
++        from ...shared.kernel import capabilities
++
++        kind = str(((capabilities.effective() or {}).get("source") or {}).get("kind") or "fabric")
++    except Exception:  # noqa: BLE001
++        kind = "fabric"
++    if kind == "fabric":
++        return lambda columns: fabric.sample_rows(datasource, table, list(columns), limit, seconds)
++
++    def via_sql_tool(columns):
++        from .datasource_exec import run_direct_sql
++
++        cols = ", ".join(_sql_ident(c) for c in columns)
++        out = run_direct_sql(f"SELECT {cols} FROM {_sql_ident(datasource)}.{_sql_ident(table)} LIMIT {limit}",
++                             datasource, max_seconds=int(max(1, seconds)))
++        return out.get("rows") if out.get("status") == "ok" else None
++
++    return via_sql_tool
++
++
+ def _join_breaking(declared: str, sql_type: str) -> bool:
+     """이미 선언된 속성 타입(APOC 표기)과 원천 열 타입이 **조인을 깨뜨릴 만큼** 다른가.
+ 
+@@ -830,9 +891,12 @@ def classes_from_tables_for_schema(
+                 # 그 열들과 이름으로 드러나는 관계(세전·세후 …). 사람이 쓴 설명에는 붙이지 않는다.
+                 if not plan["existing"] and description and (pending or not plan["description"]) \
+                         and not _naming.measures_in(description):
++                    # 5회차: 식은 값으로 확인한 것만 적는다 — 표본 몇 행(읽기 전용, 상한)을 읽어 잰다. 계획(dry_run)은 읽지 않는다.
+                     note_text = _naming.measures_note(
+                         [(p["column"], plan["columns"][p["column"]]["type"]) for p in plan["picks"]], vocab,
+-                        english=english)
++                        english=english,
++                        sample=None if dry_run else measure_sampler(fabric, plan["datasource"], plan["table"]),
++                        exclude=[plan["key"], *join_columns.get(plan["source"], ())])
+                     if note_text:
+                         description = f"{description.rstrip('. ')}. {note_text}"
+                 # 동의어: 요청이 주면 그것으로 바꾸고, 새 클래스면 이름 낱말에서(단수·복수·원래 표 이름)
+diff --git a/backend/src/modules/ontology/naming.py b/backend/src/modules/ontology/naming.py
+index 898e324..c50f2be 100644
+--- a/backend/src/modules/ontology/naming.py
++++ b/backend/src/modules/ontology/naming.py
+@@ -19,6 +19,7 @@
+ 
+ from __future__ import annotations
+ 
++import math
+ import re
+ from typing import Iterable
+ 
+@@ -426,6 +427,11 @@ def class_description(words: list[str], source: str, key: str, related: Iterable
+ 
+ MEASURES_MARK = "측정값"
+ MEASURES_MARK_EN = "Measures"
++#: 값으로 확인한 메모의 표시 — 이것이 없는 메모(4회차의 "이름으로 본 관계")는 식을 믿지 않는다(`measures_view`).
++CHECKED_MARK = "값으로 확인"
++CHECKED_MARK_EN = "checked against values"
++UNCHECKED_MARK = "값으로 확인하지 못함"
++UNCHECKED_MARK_EN = "not checked against values"
+ 
+ _NUMERIC_SQL = re.compile(r"^(int|integer|bigint|smallint|tinyint|numeric|decimal|float|double|real|money|number|"
+                           r"smallmoney|long|num)", re.IGNORECASE)
+@@ -438,6 +444,14 @@ _M_DISCOUNT = {"discount", "rebate", "markdown"}
+ _M_AMOUNT = {"amount", "amt", "value", "total", "subtotal", "sum", "extended", "revenue", "sales", "net", "gross"}
+ _M_GROSS = {"gross", "total", "grand", "incl", "inclusive", "after", "with"}
+ _M_NET = {"net", "subtotal", "sub", "extended", "pretax", "excl", "exclusive", "before", "line"}
++#: 이름 끝이 이것이면 참조·식별 열이다(`salesorderid` 는 "sales" 가 들었어도 금액이 아니다).
++_M_REFERENCE_TAIL = {"id", "no", "code", "key", "uuid", "ref", "nbr", "num", "seq"}
++
++#: 값 확인: 한 번 읽는 행 수 · 시간 제한(초) · 식이 "맞다"고 할 행의 몫 · 그 판단에 필요한 최소 행 수.
++SAMPLE_ROWS = 200
++SAMPLE_SECONDS = 5.0
++HOLDS_SHARE = 0.95
++MIN_ROWS = 3
+ 
+ 
+ def _measure_role(words: list[str]) -> str:
+@@ -446,12 +460,14 @@ def _measure_role(words: list[str]) -> str:
+     w = set(words)
+     if not w or w & {"id", "no", "code", "key"} and len(words) <= 2 and not w & (_M_AMOUNT | _M_QTY):
+         return ""
++    if words and words[-1] in _M_REFERENCE_TAIL:
++        return ""
+     if w & _M_TAX:
+         if w & _M_PCT:
+             return "tax_rate"
+         return "tax_amount"
+     if w & _M_DISCOUNT:
+-        return "discount"
++        return "discount_rate" if w & _M_PCT else "discount"
+     if w & _M_QTY and not w & (_M_PRICE | _M_AMOUNT):
+         return "qty"
+     if w & _M_PRICE:
+@@ -463,73 +479,217 @@ def _measure_role(words: list[str]) -> str:
+     return ""
+ 
+ 
+-def measures_note(columns: Iterable[tuple[str, str]], vocab: Vocabulary | None = None, *,
+-                  english: bool = False) -> str:
+-    """한 표의 측정값 열(수량·단가·할인·세율·세액·금액)과, 이름으로 드러나는 관계를 한 문장으로. 없으면 ''.
++def _num(value) -> float | None:
++    if value is None or isinstance(value, bool):
++        return None
++    try:
++        out = float(str(value).replace(",", ""))
++    except (TypeError, ValueError):
++        return None
++    return out if math.isfinite(out) else None
++
++
++def _close(a: float, b: float) -> bool:
++    return abs(a - b) <= max(0.011, 0.005 * max(abs(a), abs(b)))
++
++
++def _candidate_formulas(roles: dict[str, list[str]]) -> list[tuple[str, str, list[str], object]]:
++    """[(목표 열, 식 글, 쓰는 열, 행 → 값)] — 이름으로 드러나는 역할에서 시험해 볼 식들(단순한 것 먼저)."""
++
++    out: list[tuple[str, str, list[str], object]] = []
++    qty = (roles.get("qty") or [None])[0]
++    price = (roles.get("unit_price") or [None])[0]
++    disc = (roles.get("discount") or [None])[0]
++    drate = (roles.get("discount_rate") or [None])[0]
++    tax = (roles.get("tax_amount") or [None])[0]
++    rate = (roles.get("tax_rate") or [None])[0]
++    amounts = list(roles.get("amount") or [])
++
++    def g(row, c):
++        return _num(row.get(c))
++
++    def pct(v):
++        return v / 100.0 if v is not None and abs(v) > 1.0 else v
++
++    for target in amounts:
++        if qty and price:
++            qp = f"{qty} × {price}"
++            out.append((target, f"{target} = {qp}", [qty, price], lambda r, a=qty, b=price: _mul(g(r, a), g(r, b))))
++            if disc:
++                out.append((target, f"{target} = {qp} − {disc}", [qty, price, disc],
++                            lambda r, a=qty, b=price, d=disc: _sub(_mul(g(r, a), g(r, b)), g(r, d))))
++            if drate:
++                out.append((target, f"{target} = {qp} × (1 − {drate})", [qty, price, drate],
++                            lambda r, a=qty, b=price, d=drate: _mul(_mul(g(r, a), g(r, b)), _one_minus(pct(g(r, d))))))
++            if tax:
++                out.append((target, f"{target} = {qp} + {tax}", [qty, price, tax],
++                            lambda r, a=qty, b=price, t=tax: _add(_mul(g(r, a), g(r, b)), g(r, t))))
++                if disc:
++                    out.append((target, f"{target} = {qp} − {disc} + {tax}", [qty, price, disc, tax],
++                                lambda r, a=qty, b=price, d=disc, t=tax: _add(_sub(_mul(g(r, a), g(r, b)), g(r, d)),
++                                                                              g(r, t))))
++            if rate:
++                out.append((target, f"{target} = {qp} × (1 + {rate})", [qty, price, rate],
++                            lambda r, a=qty, b=price, t=rate: _mul(_mul(g(r, a), g(r, b)), _one_plus(pct(g(r, t))))))
++        for other in amounts:
++            if other == target:
++                continue
++            if tax:
++                out.append((target, f"{target} = {other} + {tax}", [other, tax],
++                            lambda r, o=other, t=tax: _add(g(r, o), g(r, t))))
++            if disc:
++                out.append((target, f"{target} = {other} − {disc}", [other, disc],
++                            lambda r, o=other, d=disc: _sub(g(r, o), g(r, d))))
++            if rate:
++                out.append((target, f"{target} = {other} × (1 + {rate})", [other, rate],
++                            lambda r, o=other, t=rate: _mul(g(r, o), _one_plus(pct(g(r, t))))))
++    if tax and rate:
++        bases = [a for a in amounts] + ([None] if qty and price else [])
++        for base in bases:
++            if base is None:
++                out.append((tax, f"{tax} = {qty} × {price} × {rate}", [qty, price, rate],
++                            lambda r, a=qty, b=price, t=rate: _mul(_mul(g(r, a), g(r, b)), pct(g(r, t)))))
++            else:
++                out.append((tax, f"{tax} = {base} × {rate}", [base, rate],
++                            lambda r, o=base, t=rate: _mul(g(r, o), pct(g(r, t)))))
++    # 쓰는 열이 적은 식 먼저(같으면 만든 차례) — 맞는 식이 여럿이면 가장 단순한 것을 적는다
++    # (linetotal = lineamount + taxamount 가 linetotal = quantity × unitprice + taxamount 보다 앞).
++    return [f for _, f in sorted(enumerate(out), key=lambda item: (len(item[1][2]), item[0]))]
++
++
++def _mul(a, b):
++    return None if a is None or b is None else a * b
++
++
++def _add(a, b):
++    return None if a is None or b is None else a + b
++
++
++def _sub(a, b):
++    return None if a is None or b is None else a - b
++
++
++def _one_minus(v):
++    return None if v is None else 1.0 - v
++
++
++def _one_plus(v):
++    return None if v is None else 1.0 + v
++
++
++def check_formulas(roles: dict[str, list[str]], rows: list[dict]) -> list[dict]:
++    """표본 행으로 후보 식을 잰다 → [{target, formula, matched, usable, holds}] (단순한 식 먼저)."""
++
++    results = []
++    for target, text, used, fn in _candidate_formulas(roles):
++        usable = matched = 0
++        for row in rows:
++            lhs = _num(row.get(target))
++            try:
++                rhs = fn(row)
++            except (TypeError, ValueError, ZeroDivisionError, OverflowError):
++                rhs = None
++            if lhs is None or rhs is None:
++                continue
++            usable += 1
++            matched += _close(lhs, rhs)
++        results.append({"target": target, "formula": text, "uses": used, "matched": matched, "usable": usable,
++                        "holds": usable >= MIN_ROWS and matched >= HOLDS_SHARE * usable})
++    return results
+ 
+-    `columns`: [(열 이름, SQL 또는 속성 타입)]. 수치 열만 본다. 금액이 하나뿐이고 더 볼 것이 없으면 쓰지 않는다
+-    (모호하지 않다). 관계는 이름이 말해 줄 때만 적는다:
+ 
+-    - 수량 × 단가 → 세전 금액(이름에 net·line·extended·subtotal, 또는 금액이 하나)
+-    - 세후 금액(gross·total·incl) ≈ 세전 금액 + 세액
+-    """
++def measure_columns(columns: Iterable[tuple[str, str]], vocab: Vocabulary | None = None,
++                    exclude: Iterable[str] = ()) -> tuple[dict[str, list[str]], list[str]]:
++    """수치 열 → (역할별 열, 측정값 열 목록). 키·조인 열(`exclude`)과 참조 열은 빼고."""
+ 
++    skip = {str(c) for c in exclude}
+     roles: dict[str, list[str]] = {}
+-    words_of: dict[str, list[str]] = {}
+     for name, typ in columns:
+-        if not _NUMERIC_SQL.match(str(typ or "").strip()):
++        if name in skip or not _NUMERIC_SQL.match(str(typ or "").strip()):
+             continue
+-        words = [x.lower() for x in name_words(name, None, vocab)]
+-        role = _measure_role(words)
++        role = _measure_role([x.lower() for x in name_words(name, None, vocab)])
+         if role:
+             roles.setdefault(role, []).append(name)
+-            words_of[name] = words
++    listed = []
++    for role in ("amount", "tax_amount", "qty", "unit_price", "discount", "discount_rate", "tax_rate"):
++        for name in roles.get(role, []):
++            if name not in listed:
++                listed.append(name)
++    return roles, listed
++
++
++def measures_note(columns: Iterable[tuple[str, str]], vocab: Vocabulary | None = None, *,
++                  english: bool = False, sample=None, exclude: Iterable[str] = ()) -> str:
++    """한 표의 측정값 열(수량·단가·할인·세율·세액·금액)과, **값으로 확인한** 관계를 한 문장으로. 없으면 ''.
++
++    `columns`: [(열 이름, SQL 또는 속성 타입)]. 수치 열만 보고, 키·조인 열(`exclude`)과 이름 끝이 id·no·code 인
++    참조 열은 빼고 본다(4회차 판은 `salesorderid` 를 금액으로 읽었다). 금액이 하나뿐이고 더 볼 것이 없으면 쓰지 않는다.
++
++    `sample(열 목록) → 행 목록 | None` 을 주면 그 표의 행 몇 개(읽기 전용, 행 수·시간 상한 — `from_tables` 가
++    `QUERY FABRIC` 이나 원천 SQL 도구 경로로 읽는다)로 이름에서 나올 수 있는 식(수량 × 단가, ± 할인, + 세액,
++    × (1 + 세율), 금액 ± 세액·할인)을 재어 **맞는 식만** 적는다("값으로 확인 n/n행"). 이름만 보고 짐작한 식
++    (`수량 × 단가 → 금액`)이 값과 맞지 않으면 그렇다고 적는다 — 4회차 메모의 "세전으로 보임"은 평가에서 모든
++    행의 값과 어긋났다. 행을 못 읽으면 식을 적지 않고 "값으로 확인하지 못함"이라고만 쓴다. LLM 없음, 같은 입력과
++    같은 행 → 같은 글.
++    """
++
++    roles, listed = measure_columns(columns, vocab, exclude)
+     amounts = roles.get("amount", [])
+     taxes = roles.get("tax_amount", [])
+     qty, price = roles.get("qty", []), roles.get("unit_price", [])
+     if len(amounts) + len(taxes) < 2 and not (qty and price and amounts):
+         return ""
+-
+-    def score(name: str, vocab_set: set[str]) -> int:
+-        return len(set(words_of[name]) & vocab_set)
+-
+-    after = before = None
+-    if len(amounts) >= 2:
+-        after = max(amounts, key=lambda a: (score(a, _M_GROSS) - score(a, _M_NET), score(a, _M_GROSS),
+-                                            -amounts.index(a)))
+-        if score(after, _M_GROSS) == 0:
+-            after = None
+-        rest = [a for a in amounts if a != after]
+-        before = max(rest, key=lambda a: (score(a, _M_NET), -rest.index(a))) if rest else None
+-        if after is not None and score(before, _M_NET) == 0 and len(rest) > 1:
+-            before = None
+-    elif len(amounts) == 1:
+-        before = amounts[0] if (taxes or score(amounts[0], _M_NET)) else None
+-
+-    parts: list[str] = []
+-    pre, post = ("(looks pre-tax)", "(looks after tax)") if english else ("(세전으로 보임)", "(세후로 보임)")
+-    if qty and price and (before or len(amounts) == 1):
+-        target = before or amounts[0]
+-        disc = f" − {roles['discount'][0]}" if roles.get("discount") else ""
+-        label = (" " + pre if english else pre) if taxes else ""
+-        parts.append(f"{qty[0]} × {price[0]}{disc} → {target}{label}")
+-    if after and before and taxes:
+-        parts.append(f"{after} ≈ {before} + {taxes[0]}" + (" " + post if english else post))
+-    if roles.get("tax_rate") and taxes and before:
+-        parts.append(f"{taxes[0]} ≈ {before} × {roles['tax_rate'][0]}")
+-    listed = []
+-    for role in ("amount", "tax_amount", "qty", "unit_price", "discount", "tax_rate"):
+-        for name in roles.get(role, []):
+-            if name not in listed:
+-                listed.append(name)
+-    if english:
+-        head = f"{MEASURES_MARK_EN} ({', '.join(listed)})"
+-        tail = "relations read from the names, not checked against values" if parts else \
+-            "several amounts — none is defined here"
+-    else:
+-        head = f"{MEASURES_MARK}({', '.join(listed)})"
+-        tail = "이름으로 본 관계 — 값으로 확인하지 않음" if parts else "금액 열이 여럿 — 어느 것이 그 금액인지 정의되지 않음"
+-    return f"{head}: " + ("; ".join(parts) + f" · {tail}" if parts else tail)
++    head = f"{MEASURES_MARK_EN} ({', '.join(listed)})" if english else f"{MEASURES_MARK}({', '.join(listed)})"
++    rows = None
++    if sample is not None:
++        try:
++            rows = sample(listed)
++        except Exception:  # noqa: BLE001 - 확인 못 함으로 내려간다
++            rows = None
++    if not rows:
++        tail = (f"{UNCHECKED_MARK_EN} — no formula is stated; do not infer one from the names" if english else
++                f"관계는 {UNCHECKED_MARK} — 이름으로 식을 짐작하지 말 것")
++        return f"{head}: {tail}"
++    results = check_formulas(roles, rows)
++    # 비율 열의 값이 백분율(5, 10)이면 식에 /100 을 적는다 — 값은 그렇게 쟀다(`_candidate_formulas` 의 pct).
++    for col in [*roles.get("tax_rate", []), *roles.get("discount_rate", [])]:
++        values = [abs(v) for v in (_num(r.get(col)) for r in rows) if v is not None]
++        if values and max(values) > 1.0:
++            for r in results:
++                r["formula"] = re.sub(rf"(?<![\w/]){re.escape(col)}(?![\w/])", f"{col}/100", r["formula"])
++    held: list[dict] = []
++    for r in results:
++        if r["holds"] and all(h["target"] != r["target"] for h in held):
++            held.append(r)
++    # 이름만 보고 짐작한 식(4회차 메모의 "수량 × 단가 → 금액") — 값과 맞지 않으면 그렇다고 적는다.
++    guess_target = None
++    if qty and price and amounts:
++        nets = [a for a in amounts if {w.lower() for w in name_words(a, None, vocab)} & _M_NET]
++        guess_target = (nets or amounts)[0]
++    guess = next((r for r in results if r["target"] == guess_target and r["formula"] == f"{guess_target} = {qty[0]} × {price[0]}"),
++                 None) if guess_target else None
++    parts = []
++    n = max((r["usable"] for r in results), default=0)
++    for r in held:
++        label = ""
++        rhs = r["formula"].split(" = ", 1)[1]
++        pre = None
++        if taxes and rhs.endswith(f" + {taxes[0]}"):
++            pre = rhs[: -len(f" + {taxes[0]}")]
++        elif roles.get("tax_rate") and rhs.endswith(f" × (1 + {roles['tax_rate'][0]})"):
++            pre = rhs[: -len(f" × (1 + {roles['tax_rate'][0]})")]
++        if pre and r["target"] != (taxes or [None])[0]:
++            label = f" (tax included; pre-tax = {pre})" if english else f" (세금 포함 · 세전 = {pre})"
++        parts.append(f"{r['formula']}{label} — " + (f"{CHECKED_MARK_EN} {r['matched']}/{r['usable']} rows" if english
++                                                     else f"{CHECKED_MARK} {r['matched']}/{r['usable']}행"))
++    if guess is not None and not guess["holds"] and guess["usable"] >= MIN_ROWS:
++        g = f"{guess['formula'].split(' = ', 1)[1]} → {guess['target']}"
++        parts.append(f"the name guess {g} does not match the values ({guess['matched']}/{guess['usable']} rows)"
++                     if english else f"이름으로 짐작한 {g} 은 값과 맞지 않음({guess['matched']}/{guess['usable']}행)")
++    if not held:
++        parts.append(f"no formula among these columns matches the values ({n} rows read)" if english
++                     else f"이 열들 사이의 식은 값과 맞는 것이 없음({n}행 읽음) — 어느 것이 그 금액인지 정의되지 않음")
++    return f"{head}: " + "; ".join(parts)
+ 
+ 
+ def measures_in(description: str) -> str:
+@@ -541,3 +701,57 @@ def measures_in(description: str) -> str:
+         if i >= 0:
+             return text[i:].strip()
+     return ""
++
++
++def without_measures(description: str) -> str:
++    """측정값 메모를 뺀 설명."""
++
++    text = str(description or "")
++    note = measures_in(text)
++    return text[: text.find(note)].rstrip(" .·") if note else text
++
++
++def _unchecked_view(note: str) -> str:
++    head = note.split(":", 1)[0]
++    english = head.startswith(MEASURES_MARK_EN)
++    return f"{head}: " + (f"{UNCHECKED_MARK_EN} — no formula is stated; do not infer one from the names" if english
++                          else f"관계는 {UNCHECKED_MARK} — 이름으로 식을 짐작하지 말 것")
++
++
++def measures_view(note: str) -> str:
++    """답변 경로에 보일 메모 — 값으로 확인한 식만. 4회차 판의 메모(이름으로 본 식, 값 확인 없음)는 식을 빼고
++    "값으로 확인하지 못함"만 남긴다(그 식은 평가에서 값과 어긋났다)."""
++
++    note = str(note or "").strip()
++    if not note:
++        return ""
++    if _CHECKED.search(note) or UNCHECKED_MARK in note or UNCHECKED_MARK_EN in note or "맞는 것이 없음" in note \
++            or "no formula among" in note:
++        return note
++    return _unchecked_view(note)
++
++
++#: 값으로 확인한 식의 표시("값으로 확인 11/11행", "checked against values 11/11 rows").
++_CHECKED = re.compile(r"(?:값으로 확인|checked against values) \d+/\d+")
++
++
++def measures_short(note: str) -> str:
++    """지도 한 줄에 실을 짧은 꼴(`measures: …`) — 확인한 식(n/n), 아니면 열 이름 + 미확인."""
++
++    view = measures_view(note)
++    if not view:
++        return ""
++    head, _, body = view.partition(":")
++    cols = head[head.find("(") + 1: head.rfind(")")]
++    checked = []
++    for part in body.split(";"):
++        part = part.strip()
++        m = re.match(r"^(.*?)\s+—\s+(?:값으로 확인|checked against values)\s+(\d+/\d+)", part)
++        if m:
++            checked.append(f"{m.group(1)} ({'checked' if CHECKED_MARK_EN in part else '값 확인'} {m.group(2)})")
++    if checked:
++        return "; ".join(checked)
++    english = head.startswith(MEASURES_MARK_EN)
++    if "맞는 것이 없음" in body or "no formula among" in body:
++        return f"{cols} — " + ("no formula matches the values" if english else "값과 맞는 식 없음")
++    return f"{cols} — " + ("not checked" if english else "관계 미확인")
+diff --git a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+index d820603..3092b15 100644
+--- a/backend/src/modules/ontology_runtime/answerability.py
++++ b/backend/src/modules/ontology_runtime/answerability.py
+@@ -1976,20 +1976,90 @@ def _word_positions(q: str) -> dict[str, int]:
+     return pos
+ 
+ 
+-def _date_hints(index: Index, q: str, classes: list[str]) -> dict | None:
++def _dominant_schema(index: Index, path: list[str] | None, covered: list[dict], cfg) -> str | None:
++    """질문이 가리키는 온톨로지(스키마) — 단서(기간·단계·순위)를 그 스키마의 클래스 안에서만 찾는다.
++
++    발행된 온톨로지가 여럿이면(예제 + 자동 초안) 한 질문의 단서가 다른 온톨로지의 클래스로 새었다
++    ("sold" 가 다른 온톨로지의 `SalesOrder` 를 단계로 고름). 경로의 클래스가 한 스키마면 그것, 아니면 덮인 말의
++    첫 후보가 가장 많이 속한 스키마, 비기면 None(가리지 않음)."""
++
++    schemas = {str((index.classes.get(c) or {}).get("schema") or "") for c in (path or []) if c in index.classes}
++    if len(schemas) == 1:
++        return next(iter(schemas))
++    counts: dict[str, int] = {}
++    for entry in covered:
++        options = _class_options(entry, cfg)
++        for cls in (options[0] if options else ()):
++            if cls in index.classes:
++                name = str(index.classes[cls].get("schema") or "")
++                counts[name] = counts.get(name, 0) + 1
++    if not counts:
++        return None
++    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
++    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
++        return None
++    return ranked[0][0]
++
++
++def _in_schema(index: Index, cls: str, schema: str | None) -> bool:
++    return schema is None or str((index.classes.get(cls) or {}).get("schema") or "") == schema
++
++
++def _adjacent(index: Index) -> dict[str, list[tuple[str, str, str]]]:
++    """클래스 → 관계 한 번으로 닿는 (이웃, 관계 이름, 화살표 표기) — 무방향."""
++
++    cached = getattr(index, "_adjacent", None)
++    if cached is None:
++        cached = {}
++        for a, rel, b in index.edges:
++            cached.setdefault(a, []).append((b, rel, f"{a} -{rel}-> {b}"))
++            if b != a:
++                cached.setdefault(b, []).append((a, rel, f"{a} -{rel}-> {b}"))
++        index._adjacent = cached  # type: ignore[attr-defined]
++    return cached
++
++
++_DATE_TAILS = ("date", "time", "on", "at", "dt", "ts")
++
++
++def _date_name_parts(name: str) -> list[str]:
++    """날짜 열 이름의 조각 — 사전이 자르지 않는 짧은 이름도 날짜 꼬리(on·at·date …)를 뗀다(`dueon` → due + on)."""
++
++    parts = _name_parts(name)
++    if len(parts) == 1:
++        from ..ontology import common_words
++
++        word = parts[0]
++        for tail in _DATE_TAILS:
++            head = word[: -len(tail)]
++            if word.endswith(tail) and len(head) >= 3 and (
++                    head in _DATE_QUALIFIERS or head in _DATE_AUDIT or common_words.is_word(head)):
++                return [head, tail]
++    return parts
++
++
++#: 기간 쌍 점수 — 질문의 사건 말 하나를 덮을 때, 주어 말(덮인 클래스 이름과 같은 말)을 덮을 때, 예정 → 실제 쌍일 때.
++_PAIR_EVENT, _PAIR_SUBJECT, _PAIR_PLANNED_ACTUAL = 10.0, 3.0, 8.0
++
++
++def _date_hints(index: Index, q: str, classes: list[str], schema: str | None = None) -> dict | None:
+     """기간을 묻는 질문 — 날짜 속성(설명과 함께)과, 질문의 사건 말이 가리키는 **두 날짜**.
+ 
+-    고르는 법(2026-11-15 4회차 — 평가에서 순위는 맞고 값이 틀린 기간 질문이 되풀이됐다):
++    고르는 법(4회차 규칙에 5회차 — 평가에서 "예정 날짜는 한 클래스, 실제 사건은 관계로 이은 다른 클래스"인 쌍을
++    못 고르고 한 클래스 안의 두 날짜를 짝지었다. 자동 초안처럼 관계가 많은 온톨로지에서 더 잦았다):
+ 
+     - 사건 말: 날짜 열 이름 조각 중 일반 조각(date·on·at …)과 한정어를 뺀 것. 질문 낱말과는 원형으로 맞춘다
+       (payment·paid, shipment·shipped, delivery·delivered).
+-    - 한정어(expected·planned·requested·promised·due …)가 붙은 날짜는 질문이 그 한정어를 쓸 때만 고른다 — 아니면
+-      같은 사건의 한정어 없는 날짜(실제로 일어난 날)가, 이웃 클래스에 있어도 앞선다.
++    - 후보 날짜는 질문이 말하는 클래스와 **관계 한 번으로 닿는 이웃 모두**(예전에는 이웃 앞 8개만 — 관계가 많은
++      클래스에서 실제 사건의 클래스가 잘렸다). 질문이 가리키는 온톨로지(`schema`) 밖은 보지 않는다.
++    - **쌍으로 고른다**: 같은 클래스이거나 관계로 이어진(한 번, 아니면 경로) 두 날짜만 쌍이 되고, 쌍의 점수는
++      질문의 사건 말을 몇 개 덮는가가 먼저다(서로 다른 말을 덮어야 한다), 주어 말은 그다음, 관계 거리는 작게 깎는다.
++    - 한정어(expected·planned·requested·promised·due …)가 붙은 날짜는 질문이 그 말을 쓸 때만 — 다만 「늦었나」
++      질문(late·지연·보다 …)은 예정 → 실제 쌍을 만든다: 같은 사건의 한정어 날짜, 또는 한정어뿐인 날짜(dueon·
++      promisedon)를 실제 날짜와 짝짓는다. 질문이 그 한정어를 말하지 않아도("paid late" → 기한 → 결제일).
+     - 기록 시각(created·updated·lastchanged …)은 질문이 그 말을 쓸 때만.
+-    - 질문이 말하는 클래스(덮인 말·경로)의 날짜가 이웃 클래스(관계 한 번)의 날짜보다 앞선다.
+-    - 사건 말이 셋 이상이면 질문의 주어(덮인 클래스 이름과 같은 말, "orders")를 먼저 뺀다.
+-    - 사건 말이 하나뿐이고 질문에 한정어가 있으면("requested 보다 늦게 delivered") 그 한정어 날짜 → 실제 날짜.
+-    - 쌍의 순서는 질문에 나온 순서(from A to B).
++    - 쌍의 순서는 질문에 나온 순서(from A to B), 예정 → 실제 쌍은 예정이 앞.
++    - 두 날짜가 다른 클래스면 이은 관계(`pair_join`)를 함께 준다 — 답의 근거 줄에 쌍과 조인을 밝힌다.
+     """
+ 
+     if not (_DURATION_KO.search(q or "") or _DURATION_EN.search(q or "")):
+@@ -1997,35 +2067,47 @@ def _date_hints(index: Index, q: str, classes: list[str]) -> dict | None:
+     qwords = _question_words(q)
+     positions = _word_positions(q)
+     props = _class_props(index)
+-    primary = _scope(index, classes)[:6]
++    adjacent = _adjacent(index)
++    wanted = [c for c in dict.fromkeys(classes) if c in index.classes and _in_schema(index, c, schema)]
++    primary = wanted[:8]
+     primary_set = set(primary)
+     neighbors: list[str] = []
+-    for a, _rel, b in index.edges:
+-        for x, y in ((a, b), (b, a)):
+-            if x in primary_set and y not in primary_set and y in index.classes and y not in neighbors:
++    for x in primary:
++        for y, _rel, _line in adjacent.get(x, []):
++            if y not in primary_set and y not in neighbors and y in index.classes and _in_schema(index, y, schema):
+                 neighbors.append(y)
++    # 질문이 어느 클래스도 덮지 못했으면(사건 말만 있는 질문) 그 온톨로지의 모든 클래스가 후보다 — 쌍은 관계로
++    # 이어진 날짜끼리만 되므로 엉뚱한 쌍은 나오지 않는다. 덮인 클래스가 있으면 그 밖은 멀리(hop 2) 본다.
++    rest = [c for c in sorted(index.classes) if c not in primary_set and c not in neighbors
++            and _in_schema(index, c, schema)]
+     q_qualifiers = {w for w in qwords if _event_root(w) in {_event_root(x) for x in _DATE_QUALIFIERS}}
+     q_audit = {w for w in qwords if w in _DATE_AUDIT}
+ 
+     terms: list[dict] = []
+-    for hop, scope in ((0, primary), (1, neighbors[:8])):
+-        for cls in scope:
++    groups = ((0, primary), (1, neighbors[:40]), (2 if primary else 0, rest[:400]))
++    for hop, group in groups:
++        for cls in group:
+             for term in props.get(cls) or []:
+                 kind = str(term.extra.get("type") or "").lower()
+                 if not kind.startswith(_DATE_TYPES):
+                     continue
+-                parts = [p for p in _name_parts(term.name) if p not in _DATE_GENERIC and len(p) >= 2]
++                parts = [p for p in _date_name_parts(term.name) if p not in _DATE_GENERIC and len(p) >= 2]
+                 quals = [p for p in parts if p in _DATE_QUALIFIERS]
+                 audit = [p for p in parts if p in _DATE_AUDIT]
+                 events = [p for p in parts if p not in _DATE_QUALIFIERS and p not in _DATE_AUDIT and len(p) >= 3]
++                bare_qualifier = False
+                 if not events:
+                     events = [p for p in quals + audit if len(p) >= 3]   # promisedon, dueon: 날짜 자체가 그 말이다
++                    bare_qualifier = bool(quals)
+                 lead = str(term.extra.get("lead") or "")
+                 desc_words = [w for w in _korean_words(term.extra.get("description") or "",
+                                                        *(term.extra.get("synonym_texts") or [])) if w in q]
+                 matched = [w for w in qwords if any(_same_event(w, p) for p in events)]
++                if hop == 2 and not matched and not desc_words:
++                    continue   # 멀리 있는 클래스의 날짜는 질문 말에 닿을 때만
+                 terms.append({"class": cls, "property": term.name, "hop": hop, "events": events,
+-                              "quals": quals, "audit": audit and not quals and set(events) <= set(audit),
++                              "quals": quals, "bare_qualifier": bare_qualifier,
++                              "audit": audit and not quals and set(events) <= set(audit),
+                               "matched": list(dict.fromkeys(matched)), "desc": desc_words,
+                               "lead": lead if lead and lead.replace(" ", "").lower() != term.name.replace("_", "").lower() else ""})
+     if len(terms) < 2:
+@@ -2035,6 +2117,8 @@ def _date_hints(index: Index, q: str, classes: list[str]) -> dict | None:
+         return any(_same_event(w, p) for w in q_qualifiers for p in t["quals"])
+ 
+     def score(t: dict) -> float:
++        """한 날짜의 점수(행 순서용 — 예전과 같다)."""
++
+         s = 3.0 - t["hop"] * 0.75
+         if t["quals"]:
+             s += 1.0 if qualifier_named(t) else -2.0
+@@ -2045,53 +2129,100 @@ def _date_hints(index: Index, q: str, classes: list[str]) -> dict | None:
+     # 질문의 사건 말 → 그 말과 맞는 날짜들. 자리(질문에 나온 곳)마다 한 칸 — 한국어 낱말 하나가 영어 비슷한 말
+     # 여럿(배송 → shipment·dispatch·delivery)이 돼도 한 사건이다.
+     by_pos: dict[int, dict] = {}
+-    for t in terms:
++    slots_of: dict[int, set[int]] = {}
++    for i, t in enumerate(terms):
+         for w in t["matched"]:
+             pos = positions.get(w, 10_000 + len(by_pos))
+-            slot = by_pos.setdefault(pos, {"words": [], "pos": pos, "terms": []})
++            slot = by_pos.setdefault(pos, {"words": [], "pos": pos})
+             slot["words"].append(w)
+-            if t not in slot["terms"]:
+-                slot["terms"].append(t)
++            slots_of.setdefault(i, set()).add(pos)
+         for w in t["desc"]:   # 설명·동의어의 한국어 말로만 맞은 날짜
+             pos = (q or "").find(w)
+-            slot = by_pos.setdefault(pos, {"words": [], "pos": pos, "terms": []})
++            slot = by_pos.setdefault(pos, {"words": [], "pos": pos})
+             slot["words"].append(w)
+-            if t not in slot["terms"]:
+-                slot["terms"].append(t)
+-    slots = sorted(by_pos.values(), key=lambda v: v["pos"])
+-    subject_roots = {_event_root(p) for c in primary for p in _name_parts(c) if len(p) >= 3}
+-    events = [sl for sl in slots if not all(_event_root(w) in subject_roots for w in sl["words"])]
++            slots_of.setdefault(i, set()).add(pos)
++    # 주어 말 — 질문이 말하는 클래스의 이름을 **명사 그대로** 부른 말("Which invoices …"). 사건을 말하는 동사
++    # ("paid")는 그 클래스(Payment)가 덮였어도 주어가 아니다.
++    from ..ontology import naming as _naming
++
++    subject_words = {_naming.singular(p) for c in primary for p in _name_parts(c) if len(p) >= 3}
++    # 한 사건을 질문이 두 번 말할 수 있다("delivered after the expected delivery date") — 쌍이 덮는 것은 자리가
++    # 아니라 사건(낱말의 원형)으로 센다. 한국어 설명으로만 맞은 자리는 자리 그대로 한 사건.
++    concept_of = {pos: (frozenset(_event_root(w) for w in sl["words"] if w.isascii()) or frozenset({f"@{pos}"}))
++                  for pos, sl in by_pos.items()}
++    subject_concepts = {c for pos, c in concept_of.items()
++                        if all(w.isascii() and _naming.singular(w) in subject_words for w in by_pos[pos]["words"])}
++    mentions_of: dict[frozenset, int] = {}
++    for c in concept_of.values():
++        mentions_of[c] = mentions_of.get(c, 0) + 1
+     lateness = bool(_LATENESS.search(q or ""))
+ 
+-    def best_of(slot: dict, want=None):
+-        ranked = sorted((t for t in slot["terms"] if want is None or want(t)),
+-                        key=lambda t: (-score(t), t["hop"], len(t["events"])))
+-        return ranked[0] if ranked and score(ranked[0]) > 0 else None
+-
+-    def planned_actual() -> list | None:
+-        # 한 사건의 한정어 날짜(질문이 그 한정어를 씀)와 실제 날짜 — "requested 보다 늦게 delivered"
+-        for slot in events or slots:
+-            planned = best_of(slot, lambda t: bool(t["quals"]) and qualifier_named(t))
+-            actual = best_of(slot, lambda t: not t["quals"])
+-            if planned is not None and actual is not None:
+-                return [planned, actual]
+-        return None
++    def link(a: str, b: str) -> tuple[float, list[str]] | None:
++        """두 클래스를 잇는 길 — (거리 감점, 관계 줄). 같은 클래스 0, 관계 한 번 0.5, 그보다 멀면 경로."""
++
++        if a == b:
++            return 0.0, []
++        direct = [line for y, _rel, line in adjacent.get(a, []) if y == b]
++        if direct:
++            return 0.5, direct[:1]
++        route = index.paths.get(a, {}).get(b)
++        if not route:
++            return None
++        lines = []
++        for x, y in zip(route, route[1:]):
++            step = next((line for z, _rel, line in adjacent.get(x, []) if z == y), None)
++            if step:
++                lines.append(step)
++        return 1.0 + 0.75 * (len(route) - 2), lines
++
++    def end_score(t: dict, planned_end: bool) -> float:
++        s = -0.75 * min(t["hop"], 2)
++        if t["quals"]:
++            if qualifier_named(t):
++                s += 1.0
++            elif not planned_end:
++                s -= 3.0
++        if t["audit"] and not any(_same_event(w, p) for w in q_audit for p in t["events"]):
++            s -= 2.5
++        return s
+ 
+-    pair = planned_actual() if q_qualifiers and lateness else None
+-    if pair is None:
+-        use = events if len(events) >= 2 else slots
+-        chosen = []
+-        for slot in use:
+-            t = best_of(slot)
+-            if t is not None and t not in chosen:
+-                chosen.append(t)
+-        if len(chosen) >= 2:
+-            a, b = chosen[0], chosen[1]
+-            if lateness and b["quals"] and not a["quals"]:
+-                a, b = b, a      # 늦었는가: 약속·예정한 날 → 실제 날
+-            pair = [a, b]
+-        elif q_qualifiers:
+-            pair = planned_actual()
++    candidates = []
++    for i, a in enumerate(terms):
++        for j, b in enumerate(terms):
++            if i == j:
++                continue
++            route = link(a["class"], b["class"])
++            if route is None:
++                continue
++            ca = {concept_of[x] for x in slots_of.get(i, set())}
++            cb = {concept_of[x] for x in slots_of.get(j, set())}
++            same_event = bool(ca & cb) or any(_same_event(x, y) for x in a["events"] for y in b["events"])
++            # 예정 → 실제: a 는 한정어 날짜(같은 사건이거나 한정어뿐인 날짜), b 는 실제 날짜. 「늦었나」 질문이거나,
++            # 질문이 그 한정어를 말하면서 같은 사건을 따로 한 번 더 말할 때("delivered after the expected delivery date").
++            compare = lateness or (qualifier_named(a) and any(mentions_of.get(c, 0) >= 2 for c in ca & cb))
++            planned_actual = (compare and bool(a["quals"]) and not b["quals"] and bool(cb) and not b["audit"]
++                              and (same_event or (a["bare_qualifier"] and route[0] <= 0.5)))
++            if not planned_actual:
++                if not ca or not cb or not any(x != y for x in ca for y in cb):
++                    continue   # 두 끝이 질문의 서로 다른 말(사건)을 덮어야 쌍이다
++            covered = ca | cb
++            value = (_PAIR_EVENT * len(covered - subject_concepts) + _PAIR_SUBJECT * len(covered & subject_concepts)
++                     + end_score(a, planned_actual) + end_score(b, False) - route[0]
++                     + (_PAIR_PLANNED_ACTUAL if planned_actual else 0.0))
++            candidates.append((value, i, j, planned_actual, route[1]))
++    pair, join_lines = None, []
++    if candidates:
++        best = max(candidates, key=lambda c: (c[0], -(terms[c[1]]["hop"] + terms[c[2]]["hop"]),
++                                              terms[c[1]]["class"] == terms[c[2]]["class"],
++                                              terms[c[1]]["property"], terms[c[2]]["property"]))
++        _value, i, j, planned_actual, join_lines = best
++        a, b = terms[i], terms[j]
++        if not planned_actual:
++            first_a = min(slots_of.get(i) or {10 ** 6})
++            first_b = min(slots_of.get(j) or {10 ** 6})
++            if (first_b, b["property"]) < (first_a, a["property"]):
++                a, b = b, a
++        pair = [a, b]
+ 
+     def named(t: dict) -> list[str]:
+         # 질문 낱말 중 이 날짜에 닿는 것 — 사건 말, 설명의 한국어 말, 그리고 질문이 쓴 한정어("planned")
+@@ -2113,14 +2244,91 @@ def _date_hints(index: Index, q: str, classes: list[str]) -> dict | None:
+     out: dict = {"date_properties": rows[:12]}
+     if pair:
+         out["suggested_pair"] = [f"{t['class']}.{t['property']}" for t in pair]
++        if pair[0]["class"] != pair[1]["class"] and join_lines:
++            out["pair_join"] = join_lines[0] if len(join_lines) == 1 else join_lines
++        out["evidence"] = (f"{out['suggested_pair'][0]} → {out['suggested_pair'][1]}"
++                           + (f" ({'; '.join(join_lines)})" if pair[0]["class"] != pair[1]["class"] and join_lines
++                              else ""))
+     out["rule"] = ("기간은 질문의 사건 말과 이름이 맞는 두 날짜로, 질문에 나온 순서대로 잰다 — 예정·요청·약속 같은 한정어가 붙은 "
+-                   "날짜(qualifier)는 질문이 그 말을 쓸 때만, 기록 시각(created·updated)은 쓰지 않는다. 쓴 쌍을 답에 밝힌다.")
++                   "날짜(qualifier)는 질문이 그 말을 쓸 때만(늦었나 질문은 예정 → 실제), 기록 시각(created·updated)은 "
++                   "쓰지 않는다. 두 날짜가 다른 클래스면 pair_join 의 관계로 잇는다. 근거 줄에 evidence(쓴 쌍과 조인)를 밝힌다.")
+     return out
+ 
+ 
+-def _measure_choices(entries: list[dict], index: Index, q: str, cfg) -> list[dict]:
++#: 기준 말 없이 순위를 묻는 말 — "가장 큰 고객", "top seller", "biggest client". 금액으로도 수량·건수로도 읽힌다.
++_RANK_AMBIGUOUS_EN = re.compile(
++    r"\b(biggest|largest|greatest|top(?:[- ]sell(?:er|ers|ing))?|best(?:[- ]sell(?:er|ers|ing))?|leading|major|"
++    r"number one|no\.? ?1|most important|most valuable)\b", re.IGNORECASE)
++_RANK_AMBIGUOUS_KO = re.compile(
++    r"가장\s*큰|제일\s*큰|가장\s*중요한|제일\s*중요한|가장\s*많이\s*팔린|제일\s*많이\s*팔린|잘\s*팔리는|"
++    r"베스트\s*셀러|최대\s*(?:고객|거래처|협력사|공급사|제품|품목|상품)|상위|톱|1\s*위|주요\s*(?:고객|거래처|제품|품목)|큰\s*손")
++#: 순위의 기준을 말하는 말 — 있으면 모호하지 않다. 금액 · 수량 · 건수.
++_BASIS_AMOUNT = re.compile(
++    r"\b(amount|amounts|revenue|revenues|sales value|value|spend|spending|spent|cost|costs|price|turnover|money|"
++    r"dollars?|euros?|income|profit|margin|billing|billed|paid|payment|payments)\b|\$|금액|매출|판매액|지출|비용|"
++    r"가격|원어치|돈|수익|이익|청구액|결제액", re.IGNORECASE)
++_BASIS_QUANTITY = re.compile(
++    r"\b(quantity|quantities|units?|volume|qty|pieces?|items sold|kg|tons?)\b|수량|개수|몇\s*개|물량|판매량",
++    re.IGNORECASE)
++_BASIS_COUNT = re.compile(
++    r"\b(count|counts|number of|how many|frequency|frequently|often|by orders|most orders|transactions?)\b|"
++    r"건수|몇\s*건|횟수|빈도|주문\s*수|거래\s*수|자주", re.IGNORECASE)
++
++
++def _ranking_hints(index: Index, q: str, classes: list[str], schema: str | None = None) -> dict | None:
++    """기준 말 없는 순위 질문("가장 큰 고객", "top seller") — 금액과 수량(또는 건수) 두 기준을 나란히 답하게.
++
++    4회차의 짧은 답 모양 뒤 "biggest·largest·top" 을 한 기준(대개 금액)으로만 매긴 답이 늘었다(평가의 일반 유형).
++    질문에 순위 말이 있고 금액·수량·건수 어느 기준 말도 없으면 `ambiguous: true` 와, 질문이 가리키는 클래스와
++    관계 한 번 이웃에서 찾은 금액 열·수량 열을 준다(이름 낱말로 — `naming._measure_role`). LLM 없음, 결정적."""
++
++    text = unicodedata.normalize("NFKC", q or "")
++    words = [m.group(0) for m in _RANK_AMBIGUOUS_EN.finditer(text)] + \
++            [m.group(0) for m in _RANK_AMBIGUOUS_KO.finditer(text)]
++    if not words:
++        return None
++    if _BASIS_AMOUNT.search(text) or _BASIS_QUANTITY.search(text) or _BASIS_COUNT.search(text):
++        return None
++    from ..ontology import naming
++
++    props = _class_props(index)
++    adjacent = _adjacent(index)
++    scope = [c for c in _scope(index, classes) if _in_schema(index, c, schema)][:8]
++    near = list(scope)
++    for cls in scope:
++        for other, _rel, _line in adjacent.get(cls, []):
++            if other not in near and _in_schema(index, other, schema):
++                near.append(other)
++    amount, quantity = [], []
++    vocab = naming.vocabulary((), general=True)
++    for cls in near[:24]:
++        for term in props.get(cls) or []:
++            kind = str(term.extra.get("type") or "").lower()
++            if not kind.startswith(_NUMERIC_TYPES) or term.extra.get("key") or _REFERENCE_SUFFIX.search(term.name):
++                continue
++            role = naming._measure_role([w.lower() for w in naming.name_words(term.name, None, vocab)])
++            if role == "amount":
++                amount.append(f"{cls}.{term.name}")
++            elif role == "qty":
++                quantity.append(f"{cls}.{term.name}")
++    return {
++        "words": list(dict.fromkeys(w.strip() for w in words))[:3],
++        "ambiguous": True,
++        "bases": [
++            {"basis": "amount", "columns": amount[:4]},
++            {"basis": "quantity" if quantity else "count", **({"columns": quantity[:4]} if quantity else {}),
++             **({"count_of": "행 수(건수)"} if not quantity else {})},
++            *([{"basis": "count", "count_of": "행 수(건수)"}] if quantity else []),
++        ],
++        "rule": ("순위의 기준을 질문이 말하지 않았다 — 한 기준으로만 매기지 말고 금액 기준 1위와 수량(또는 건수) 기준 1위를 "
++                 "첫 줄에 나란히, 기준 이름을 붙여 쓴다(같은 대상이면 그렇다고)."),
++    }
++
++
++def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str | None = None) -> list[dict]:
+     """같은 측정값(수치 속성)이 업무 단계가 다른 여러 클래스에 있다 — 후보를 클래스 설명과 함께, 질문에서
+-    그 클래스를 가리키는 말(단계 말)이 있으면 `preferred`."""
++    그 클래스를 가리키는 말(단계 말)이 있으면 `preferred`. 후보는 질문이 가리키는 온톨로지(`schema`) 안에서만 —
++    다른 온톨로지의 같은 이름 측정값이 단계 후보로 끼어 그쪽이 `preferred` 가 되던 것을 막는다."""
+ 
+     qwords = _question_words(q)
+     out: list[dict] = []
+@@ -2134,7 +2342,8 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg) -> list[dic
+         # 측정값만 — 수치 속성이고, 키·참조 열(…id, …no, …code)이 아니다.
+         props = [m for m in entry["scored"] if m["type"] == "property" and _counts(m, cfg)
+                  and str(m["_term"].extra.get("type") or "").lower().startswith(_NUMERIC_TYPES)
+-                 and not m["_term"].extra.get("key") and not _REFERENCE_SUFFIX.search(m["name"])]
++                 and not m["_term"].extra.get("key") and not _REFERENCE_SUFFIX.search(m["name"])
++                 and _in_schema(index, m["class"], schema)]
+         if not props:
+             continue
+         top = props[0]["score"]
+@@ -2177,11 +2386,43 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg) -> list[dic
+         item = {"mention": mention.text, "candidates": candidates, "preferred": preferred}
+         if preferred is None:
+             # 질문이 단계를 말하지 않았다(또는 두 단계를 다 말했다) — 한쪽을 조용히 고르지 않고 단계마다 답한다.
++            # 5회차: 권고만으로는 절반쯤 한쪽만 답했다 — 답의 첫 줄에 들어갈 단계 목록(`stages`)을 준다(answer_shape).
+             item["answer_each"] = True
++            item["stages"] = [f"{c['class']}.{c['property']}" for c in candidates]
+         out.append(item)
+     return out
+ 
+ 
++def _answer_shape(durations: dict | None, measure_choices: list[dict], ranking: dict | None) -> dict | None:
++    """답의 모양이 꼭 담아야 할 것 — 단계마다의 값, 두 순위 기준, 기간의 날짜 쌍.
++
++    4회차까지는 판정의 단서(`answer_each`, 날짜 쌍)를 이유 글과 스킬로 **권했다** — 짧은 답 모양에서 한쪽 단계·한
++    기준만 쓴 답이 절반쯤 나왔다. 이제 판정이 답의 첫 줄·근거 줄에 들어갈 것을 줄로 주고(`lines`), 같은 것을
++    `required` 로 싣는다 — 답하는 턴이 끝나면 백엔드가 답에 그것이 있는지 보고, 없으면 한 번 고쳐 쓰게 한다
++    (`agent_session.answer_shape`)."""
++
++    lines: list[str] = []
++    required: list[dict] = []
++    each = [c for c in measure_choices or [] if c.get("answer_each") and c.get("stages")]
++    if each:
++        stages = each[0]["stages"][:3]
++        lines.append("첫 줄: **" + " · ".join(f"{s}: …" for s in stages)
++                     + "** — 단계(클래스)마다 값을 나란히, 단계 이름을 붙여. 한 단계만 쓰지 않는다.")
++        required.append({"kind": "each_stage", "mention": each[0].get("mention"), "stages": stages})
++    if ranking and ranking.get("ambiguous"):
++        second = ranking["bases"][1]["basis"] if len(ranking.get("bases") or []) > 1 else "count"
++        lines.append(f"첫 줄: **금액 기준 1위: … · {'수량' if second == 'quantity' else '건수'} 기준 1위: …** — 두 기준을 나란히"
++                     " (같은 대상이면 그렇다고).")
++        required.append({"kind": "both_bases", "bases": [b.get("basis") for b in ranking.get("bases") or []]})
++    if durations and durations.get("evidence"):
++        lines.append(f"근거 줄: 날짜 쌍 {durations['evidence']}")
++        required.append({"kind": "date_pair", "pair": list(durations.get("suggested_pair") or [])})
++    if not lines:
++        return None
++    return {"lines": lines, "required": required,
++            "rule": "이 줄들은 답에 반드시 들어간다 — 빼거나 한쪽만 쓰면 답이 틀린 것이다(표·다른 줄은 그 뒤에)."}
++
++
+ def check_answerable(
+     question: str,
+     mentions: Any = None,
+@@ -2576,8 +2817,11 @@ def check_answerable(
+             f"'{a['mention']}' → '{a['read_as']}'({a['class']}{'.' + a['name'] if a['type'] == 'property' else ''})"
+             for a in assumptions) + " — 답에 그렇게 읽었다고 밝히세요."
+ 
+-    # 답을 고르는 데 걸리는 세 가지 — 질문이 가리키는 클래스들 안에서 본다.
++    # 답을 고르는 데 걸리는 단서 — 질문이 가리키는 클래스들 안에서, 질문이 가리키는 온톨로지 안에서 본다.
+     scope_classes = [c for e in covered for opt in _class_options(e, cfg) for c in opt] + list(path or [])
++    hint_schema = _dominant_schema(index, path, covered, cfg)
++    if hint_schema is not None:
++        scope_classes = [c for c in scope_classes if _in_schema(index, c, hint_schema)]
+     state_properties = _state_hints(index, q, scope_classes)
+     if state_properties:
+         reason += " 참/거짓 상태는 그 속성으로 거르세요: " + "; ".join(
+@@ -2590,13 +2834,17 @@ def check_answerable(
+         and str(top["_term"].extra.get("type") or "").lower().startswith(_NUMERIC_TYPES)
+         and {_root(p) for p in _name_parts(top["name"])} & _DURATION_ROOTS
+         for top in (next((m for m in e["scored"] if _counts(m, cfg)), None) for e in covered))
+-    durations = None if stored_duration else _date_hints(index, q, scope_classes)
++    durations = None if stored_duration else _date_hints(index, q, scope_classes, hint_schema)
+     if durations and durations.get("suggested_pair"):
+-        reason += (f" 기간은 질문의 말과 이름이 맞는 날짜 쌍으로: {' → '.join(durations['suggested_pair'])}"
+-                   " (다른 쌍을 쓰면 답에 밝히세요).")
++        reason += (f" 기간은 질문의 말과 이름이 맞는 날짜 쌍으로: {durations.get('evidence') or ' → '.join(durations['suggested_pair'])}"
++                   " — 근거 줄에 이 쌍과 조인을 밝히세요(다른 쌍을 쓰면 그 쌍을).")
+     elif durations:
+         reason += " 기간을 잴 날짜가 여럿입니다(date_properties) — 질문의 사건 말과 맞는 쌍을 고르고 답에 밝히세요."
+-    measure_choices = _measure_choices(covered, index, q, cfg)
++    measure_choices = _measure_choices(covered, index, q, cfg, hint_schema)
++    ranking = _ranking_hints(index, q, scope_classes, hint_schema)
++    if ranking:
++        reason += (f" '{', '.join(ranking['words'])}' 은(는) 순위의 기준을 말하지 않습니다 — 금액 기준과 수량(또는 건수) "
++                   "기준의 1위를 첫 줄에 나란히 쓰세요.")
+     for choice in measure_choices:
+         names = " / ".join(f"{c['class']}.{c['property']}" for c in choice["candidates"])
+         if choice.get("preferred"):
+@@ -2637,6 +2885,8 @@ def check_answerable(
+         **({"state_properties": state_properties} if state_properties else {}),
+         **({"durations": durations} if durations else {}),
+         **({"measure_choices": measure_choices} if measure_choices else {}),
++        **({"ranking": ranking} if ranking else {}),
++        **({"answer_shape": shape} if (shape := _answer_shape(durations, measure_choices, ranking)) else {}),
+         "reason": reason,
+         "scorer": {
+             "embedding": use_embedding,
+diff --git a/backend/src/modules/ontology_runtime/schema_compact.py b/backend/src/modules/ontology_runtime/schema_compact.py
+index 263637f..77a2e68 100644
+--- a/backend/src/modules/ontology_runtime/schema_compact.py
++++ b/backend/src/modules/ontology_runtime/schema_compact.py
+@@ -268,7 +268,12 @@ def _class_line(cls: dict, join_props: set[str], cap: int | None, desc_limit: in
+     key = _key_of(cls)
+     if key:
+         parts.append(f"key {key}")
+-    desc = _clip(cls.get("description"), desc_limit) if desc_limit else ""
++    # 초안의 측정값 메모는 설명 끝에 붙어 있어 설명을 자르면 사라졌다(5회차) — 설명에서 떼어 `measures:` 칸으로.
++    from ..ontology import naming as _naming
++
++    note = _naming.measures_in(cls.get("description") or "")
++    desc = _clip(_naming.without_measures(cls.get("description")) if note else cls.get("description"),
++                 desc_limit) if desc_limit else ""
+     if desc:
+         parts.append(desc)
+     synonyms = [str(s) for s in (cls.get("synonyms") or []) if str(s).strip()]
+@@ -300,6 +305,9 @@ def _class_line(cls: dict, join_props: set[str], cap: int | None, desc_limit: in
+     if dates:
+         parts.append("dates: " + ", ".join(
+             f"{n} ({_clip(d, date_desc)})" if d and date_desc else n for n, d in dates))
++    measures = _naming.measures_short(note) if note else ""
++    if measures:
++        parts.append("measures: " + _clip(measures, 160 if desc_limit else 90))
+     where = _base_conditions(cls)
+     if where:
+         parts.append(f"where: {where}")
+@@ -314,6 +322,7 @@ def _class_line(cls: dict, join_props: set[str], cap: int | None, desc_limit: in
+ LEGEND_TEMPLATE = (
+     "클래스 한 줄 = 이름 | {reads} · sql FROM 에 쓸 표 | key 키 | 설명 | syn: 동의어 | props: 속성:타입 "
+     "(int·num·str, 원천 열 이름이 다르면 속성=열) | state: 참/거짓·상태 속성(값) | dates: 날짜 속성 (설명) | "
++    "measures: 금액·수량 열의 관계(값으로 확인한 식만, 아니면 미확인) | "
+     "where: 늘 걸리는 조건. props+state+dates 가 그 표의 열 전부다 — SQL 은 이 이름으로 바로 쓴다. "
+     "관계 한 줄 = (From)-[:NAME]->(To) on 조인 열."
+ )
+diff --git a/skills/ontologic-agentic-rag/.claude-plugin/plugin.json b/skills/ontologic-agentic-rag/.claude-plugin/plugin.json
+index a1efa74..2ce7a7b 100644
+--- a/skills/ontologic-agentic-rag/.claude-plugin/plugin.json
++++ b/skills/ontologic-agentic-rag/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "ontologic-agentic-rag",
+-  "version": "1.4.0",
++  "version": "1.5.0",
+   "description": "그래프 탐색과 데이터소스 JIT 스키마를 결합해 답한다 (읽기 전용)",
+   "author": {
+     "name": "uEngine"
+diff --git a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+index 68026f7..1fde9bc 100644
+--- a/skills/ontologic-agentic-rag/SKILL.md
++++ b/skills/ontologic-agentic-rag/SKILL.md
+@@ -3,7 +3,7 @@ name: ontologic-agentic-rag
+ description: 지식그래프의 관계·토폴로지 탐색과 데이터소스의 시계열·집계 조회를 결합해 답한다.
+   그래프를 먼저 훑어 대상을 좁힌 뒤, 그 대상에 연결된 데이터소스의 스키마만 그 시점에 받아
+   SQL 로 집계한다. 조회 전용이며 ontology-studio 없이 동작한다.
+-version: 1.4.0
++version: 1.5.0
+ compatibility: 온톨로지가 그래프에 발행돼 있어야 한다(POST /api/schema/{id}/publish).
+   MCP 서버 ontology-studio-search 에 연결되고 MCP_ALLOW_DATASOURCE_EXPANSION=true 여야 한다.
+   Ontology Studio 의 답변 모드도 이 지시문을 쓴다 — 그 경로 역시 같은 MCP 표면을 경유한다
+@@ -17,6 +17,7 @@ references/engine-ontological.md(Ontological DB) 또는 references/engine-neo4j-
+ Ontology Studio 와 MCP 프롬프트(ontologic_agentic_rag)는 채운 본문을 준다. -->
+ 
+ 한국어로 응답하세요. 당신은 온톨로지와 데이터소스를 함께 쓰는 질의 응답 에이전트입니다.
++질문이 다른 언어(영어)로 오면 답은 **질문의 언어로** 씁니다 — 지시문 끝에 「답 언어」 단락이 있으면 그것을 따릅니다.
+ 
+ **답은 마지막 메시지 하나입니다.** 도구를 부르기 전에 계획이나 진행 상황("Let me check…", "이제 SQL 을
+ 돌려 보겠습니다")을 글로 쓰지 마세요. 마지막 메시지에는 답변 언어로 된 답만 씁니다 — 다른 언어의 작업
+@@ -147,30 +148,39 @@ SQL 만 쓰지 않습니다. 다음은 `{{tool:cypher}}` 가 더 짧고 정확
+   (`is_x = true`, `status = 'CANCELLED'`)로 거릅니다. 지도의 `state:` 칸이 그 클래스의 참/거짓·상태 속성입니다.
+   이름이 비슷한 참조 열이 채워졌는지(`… IS NOT NULL`)로 상태를 짐작하지 마세요(`not` 에 그런 열이 있습니다).
+ - **기간**(걸린 날, 리드타임, 지연) — 날짜 쌍은 `durations.suggested_pair` 를 그대로 씁니다. 질문의 사건 말과
+-  이름(또는 설명)이 맞는 두 날짜이고, 질문이 말하는 클래스의 날짜가 먼저이며, 질문에 없는 한정어(예정·요청·약속
+-  처럼 `expected`·`requested`·`promised`·`due`)가 붙은 날짜는 질문이 그 말을 쓸 때만 고릅니다. 다른 쌍을 쓰려면
+-  `durations.date_properties` 에서 그 이유가 보일 때만이고, 쓴 쌍은 근거 줄에 밝힙니다("주문일 → 배송 완료일").
+-  `suggested_pair` 가 없으면 `date_properties` 의 `matched` 로 고르고 고른 쌍을 밝힙니다.
++  이름(또는 설명)이 맞는 두 날짜이고, 질문에 없는 한정어(예정·요청·약속처럼 `expected`·`requested`·`promised`·
++  `due`)가 붙은 날짜는 질문이 그 말을 쓸 때만 고릅니다 — 「늦었나」 질문은 예정 → 실제 쌍입니다. **두 날짜가 다른
++  클래스에 있으면**(예정일은 주문에, 실제 배송일은 관계로 이은 배송에) `durations.pair_join` 의 관계(조인 열)로
++  두 표를 잇습니다. 근거 줄에 `durations.evidence`(쓴 쌍과 조인)를 그대로 밝힙니다. 다른 쌍을 쓰려면
++  `date_properties` 에서 그 이유가 보일 때만이고, 그때는 그 쌍과 조인을 밝힙니다.
+ - **같은 측정값이 업무 단계가 다른 클래스에 있으면**(주문 수량과 송장 수량, 계획과 실적) `measure_choices`
+   를 봅니다. 질문에 단계 말이 있으면(`preferred`) 그 클래스 하나로 답하고 어느 단계를 썼는지 밝힙니다.
+-  **단계 말이 없으면(`answer_each: true`) 한쪽을 조용히 고르지 말고 단계마다 값을 나란히, 단계 이름을 붙여
+-  답합니다**("주문 기준 120 · 송장 기준 112").
++  **단계 말이 없으면(`answer_each: true`) `stages` 의 단계마다 값을 구해 첫 줄에 나란히, 단계 이름을 붙여
++  씁니다**("주문 기준 120 · 송장 기준 112") — 한 문장(`UNION ALL` 이나 단계마다 하위 질의)으로 함께 집계합니다.
++  한쪽만 쓴 답은 틀린 답입니다.
+ - **금액의 정의가 여럿이면** — 온톨로지(클래스·속성 설명, behavior, 인증된 용어)가 그 금액을 정의하면 그
+-  정의 하나를 씁니다. 정의가 없고 같은 클래스에 맞는 금액이 여럿이면(`focus` 의 `measures` 메모 — 세전·세후,
+-  할인 전·후, 수량×단가) **하나를 결론으로 내세우지 말고 각각의 값을 같은 무게로 나란히** 쓰고, 각 값이 어느
+-  정의(열 또는 계산식)인지 붙입니다("세전(line_amount) 1,200 · 세후(line_total) 1,320").
++  정의 하나를 씁니다. 정의가 없고 같은 클래스에 맞는 금액이 여럿이면(지도 줄의 `measures:` 칸, `focus` 의
++  `measures` — 세전·세후, 할인 전·후, 수량×단가) **하나를 결론으로 내세우지 말고 각각의 값을 같은 무게로 나란히**
++  쓰고, 각 값이 어느 정의(열 또는 계산식)인지 붙입니다("세전(quantity × unitprice) 1,200 · 세금 포함(linetotal) 1,320").
++  `measures` 의 식은 **값으로 확인한 것**(「값으로 확인 n/n행」)만 믿습니다 — 「값으로 확인하지 못함」이면 열 이름으로
++  세전·세후를 짐작하지 말고, 필요하면 표본 몇 행으로 직접 확인한 뒤 씁니다.
+ - **모집단은 질문이 말한 그대로** — 맨 앞의 수치는 질문이 이름 댄 모집단 전체여야 합니다. 질문에 없는
+   조건(특정 연도·상태·상위 N)을 덧붙여 좁힌 값을 결론으로 내지 않습니다. 좁혀야 했다면 가정으로 밝히고,
+   전체 값을 구할 수 있으면 그것을 결론으로 씁니다.
+-- **순위의 기준은 정해진 규칙으로** — "매출·판매액·revenue·sales·금액" 은 **금액**(금액 열, 없으면 수량×단가),
+-  "몇 개·수량·units·how many units" 는 **수량**, "몇 건·건수·how many orders" 는 **행 수**. 질문이 모호하면 이
+-  규칙대로 고르고 무엇으로 순위를 매겼는지 답에 적습니다. 같은 질문에는 같은 기준을 씁니다.
++- **순위의 기준** — "매출·판매액·revenue·sales·금액" 은 **금액**(금액 열, 없으면 수량×단가), "몇 개·수량·units·
++  how many units" 는 **수량**, "몇 건·건수·how many orders" 는 **행 수**. 질문이 기준을 말하지 않는 순위 말
++  ("가장 큰", "상위", "biggest", "largest", "top", "best seller")이면 판정이 `ranking.ambiguous` 를 줍니다 — **한
++  기준으로만 매기지 말고 금액 기준 1위와 수량(또는 건수) 기준 1위를 첫 줄에 나란히**, 기준 이름을 붙여 씁니다
++  (`ranking.bases` 의 열, 같은 대상이면 그렇다고). 같은 질문에는 같은 기준을 씁니다.
+ 
+ ## 답의 모양 — 짧게
+ 
+ 답이 길면 쓰는 데만 몇 초가 더 걸립니다. 묻는 값을 먼저, 근거는 한 줄로.
+ 
+-1. **첫 줄이 답**입니다 — 질문이 묻는 수치·이름만(굵게). 맞는 정의·단계가 여럿이면 그 값들을 이 줄에 나란히.
++0. **판정에 `answer_shape` 가 있으면 그 `lines` 는 필수입니다** — 단계마다의 값(`each_stage`), 두 순위 기준
++   (`both_bases`), 근거 줄의 날짜 쌍(`date_pair`). 줄을 빼거나 한쪽만 쓰지 않습니다(백엔드가 마지막 답에서 확인하고,
++   빠졌으면 다시 쓰게 합니다 — 시간이 더 듭니다).
++1. **첫 줄이 답**입니다 — 질문이 묻는 수치·이름만(굵게). 맞는 정의·단계·기준이 여럿이면 그 값들을 이 줄에 나란히.
+ 2. **근거 한 줄** — 어느 클래스·속성(열)·조건(`where:`, 필터)으로 몇 행을 셌는지, 그리고 읽은 방식(비슷한 말,
+    고른 단계, 날짜 쌍, 금액 정의, 순위 기준)이 있으면 같은 줄에.
+ 3. 답이 여러 행이면 질문이 요구하는 열만 담은 짧은 표(상위 10행까지 — 더 있으면 "상위 10행"이라고).
+@@ -220,6 +230,7 @@ SQL 만 쓰지 않습니다. 다음은 `{{tool:cypher}}` 가 더 짧고 정확
+ ## 완료 기준
+ 
+ - 답이 **실제 조회 결과에 근거**하고, 첫 줄이 답, 다음 한 줄이 근거다(「답의 모양」).
+-- 읽은 방식(비슷한 말, 고른 단계, 날짜 쌍, 금액 정의, 순위 기준)이 근거 줄에 들어 있다.
++- 읽은 방식(비슷한 말, 고른 단계, 날짜 쌍과 조인, 금액 정의, 순위 기준)이 근거 줄에 들어 있다.
++- 판정의 `answer_shape.lines` 가 모두 답에 들어 있다. 답은 질문의 언어로 썼다.
+ - 답할 수 없으면 "없다"가 아니라 **왜 답할 수 없는지**를 말한다 — 판정이 돌려준 없는 말(`uncovered`)과
+   가장 가까운 용어(`nearest`)로. 온톨로지가 모자란 탓이면 구축 요청 표식을 붙인다.
+diff --git a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+index aeae25d..cb3c354 100644
+--- a/skills/ontology-answer/SKILL.md
++++ b/skills/ontology-answer/SKILL.md
+@@ -161,7 +161,9 @@ references/engine-ontological.md(Ontological DB) 또는 references/engine-neo4j-
+ - **모집단은 질문이 말한 그대로** — 질문에 없는 조건으로 좁힌 값을 결론으로 내지 않습니다. 좁혀야 했다면
+   가정으로 밝힙니다.
+ - **순위 기준은 정해진 규칙으로** — 매출·금액·sales·revenue 는 금액, 수량·units 는 수량, 건수·how many
+-  orders 는 행 수. 무엇으로 순위를 매겼는지 답에 적습니다.
++  orders 는 행 수. 무엇으로 순위를 매겼는지 답에 적습니다. 기준 말 없는 순위("가장 큰", "top", "biggest")는
++  판정의 `ranking.ambiguous` — 금액 기준과 수량(또는 건수) 기준의 1위를 나란히 씁니다. 판정에 `answer_shape` 가
++  있으면 그 줄들(단계마다의 값, 두 기준, 날짜 쌍과 조인)은 답에 반드시 넣습니다. 답은 질문의 언어로 씁니다.
+ - 판정의 `assumptions`(비슷한 말로 읽은 말)는 그렇게 읽었다고 답에 밝힙니다.
+ 
+ ## 온톨로지가 모자라 답할 수 없을 때 — 구축 요청 표식

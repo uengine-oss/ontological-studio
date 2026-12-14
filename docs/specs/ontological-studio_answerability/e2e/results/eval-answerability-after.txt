@@ -1,0 +1,44 @@
+A01 answerable             ✔ answerable             | ✔ answerable
+A02 answerable             ✔ answerable             | ✔ answerable
+A03 answerable             ✔ answerable             | ✘ partially_answerable
+A04 answerable             ✔ answerable             | ✘ partially_answerable
+A05 answerable             ✔ answerable             | ✔ answerable
+A06 answerable             ✔ answerable             | ✔ answerable
+A07 answerable             ✔ answerable             | ✔ answerable
+A08 answerable             ✔ answerable             | ✔ answerable
+A09 answerable             ✔ answerable             | ✘ partially_answerable
+A10 answerable             ✔ answerable             | ✔ answerable
+A11 answerable             ✔ answerable             | ✘ partially_answerable
+A12 answerable             ✔ answerable             | ✔ answerable
+A13 answerable             ✔ answerable             | ✔ answerable
+A14 answerable             ✔ answerable             | ✔ answerable
+A15 answerable             ✔ answerable             | ✔ answerable
+P01 partially_answerable   ✔ partially_answerable   | ✔ partially_answerable
+P02 partially_answerable   ✔ partially_answerable   | ✔ partially_answerable
+P03 partially_answerable   ✔ partially_answerable   | ✔ partially_answerable
+P04 partially_answerable   ✔ partially_answerable   | ✔ partially_answerable
+P05 partially_answerable   ✔ partially_answerable   | ✔ partially_answerable
+P06 partially_answerable   ✔ partially_answerable   | ✔ partially_answerable
+N01 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N02 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N03 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N04 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N05 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N06 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N07 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+N08 not_yet_answerable     ✔ not_yet_answerable     | ✔ not_yet_answerable
+S01 answerable             ✔ answerable             | ✔ answerable
+S02 answerable             ✔ answerable             | ✔ answerable
+S03 answerable             ✔ answerable             | ✔ answerable
+S04 answerable             ✔ answerable             | ✘ partially_answerable
+C01 needs_clarification    ✔ needs_clarification    | ✔ needs_clarification
+C02 needs_clarification    ✔ needs_clarification    | ✔ needs_clarification
+U01 not_published          ✔ not_published          | ✔ not_published
+U02 not_published          ✔ not_published          | ✔ not_published
+
+with_mentions: 37/37 = 100.0%  p50 42 ms  p95 202 ms
+  by group: answerable 15/15 · partial 6/6 · not_yet 8/8 · synonym 4/4 · clarify 2/2 · unpublished 2/2
+
+question_only: 32/37 = 86.5%  p50 43 ms  p95 161 ms
+  by group: answerable 11/15 · partial 6/6 · not_yet 8/8 · synonym 3/4 · clarify 2/2 · unpublished 2/2
+→ docs/benchmark/eval/answerability-ko-result-after.json

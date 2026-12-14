@@ -1,0 +1,351 @@
+{
+  "schema_name": "노스윈드 영업 (보강 확인)",
+  "build_seconds": 240,
+  "turns": [
+    {
+      "prompt": "업로드된 문서를 바탕으로 Golden Question에 답할 수 있는 온톨로지를 구축해줘.",
+      "session_id": "0bd02be1e858",
+      "ms": 227311,
+      "seconds": 227.3,
+      "status": "done",
+      "error": null,
+      "timed_out": false,
+      "tool_calls": 55,
+      "tools": [
+        "Glob",
+        "Read",
+        "Read",
+        "Read",
+        "Read",
+        "Read",
+        "Read",
+        "build_strategy_recommend",
+        "datasource_describe",
+        "schema_group_list",
+        "datasource_describe",
+        "datasource_describe",
+        "datasource_describe",
+        "datasource_describe",
+        "datasource_describe",
+        "datasource_describe",
+        "datasource_query_preview",
+        "datasource_query_preview",
+        "datasource_view_create",
+        "schema_group_create",
+        "schema_ontology_generate",
+        "class_bind_datasource",
+        "class_bind_datasource",
+        "class_bind_datasource",
+        "class_bind_datasource",
+        "class_bind_datasource",
+        "class_bind_datasource",
+        "schema_create_relationship_type",
+        "schema_create_relationship_type",
+        "schema_create_relationship_type",
+        "schema_create_relationship_type",
+        "schema_create_relationship_type",
+        "schema_create_relationship_type",
+        "behavior_create",
+        "behavior_create",
+        "behavior_create",
+        "behavior_create",
+        "behavior_create",
+        "behavior_create",
+        "glossary_set",
+        "glossary_set",
+        "glossary_set",
+        "glossary_set",
+        "glossary_set",
+        "glossary_set",
+        "behavior_invoke",
+        "behavior_invoke",
+        "behavior_invoke",
+        "behavior_invoke",
+        "behavior_invoke",
+        "Write",
+        "Write",
+        "schema_publish",
+        "graph_stats",
+        "quality_checkup"
+      ],
+      "ask_user": 0,
+      "steers": [],
+      "build_report": {
+        "intent": "식품 도매회사 영업팀장이 거래처 주문·매출과 영업사원 실적, 제품 판매 현황을 챙기는 데 쓴다.",
+        "summary": "northwind 6개 테이블을 가상 클래스 6개·관계 6개로 바인딩하고, 골든 퀘스천 5개를 behavior로 고정해 모두 실제 행으로 검증함",
+        "next_action": "검수 대기·보류 0건. 발행 레지스트리에서 클래스가 materialized로 표시되고 OrderLine 키가 order_id만 잡힌 부분 확인 필요. 매출 지표 인증이 필요하면 요청해 주세요. 뷰가 지원되는 환경이면 매출 라인 뷰로 조인을 일원화 권장",
+        "golden_questions": [
+          {
+            "question": "1997년 매출 1위 영업사원 누구야?",
+            "answer": "Margaret Peacock (Sales Representative) — 1997년 매출 $128,809.79, 주문 81건. 2위 Janet Leverling $108,026.16",
+            "status": "answerable",
+            "confidence": "high"
+          },
+          {
+            "question": "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+            "answer": "Spegesild($319.20), Inlagd Sill($304.00), Jack's New England Clam Chowder($135.10), Konbu($96.00), Röd Kaviar($45.00) — 5개 제품",
+            "status": "answerable",
+            "confidence": "high"
+          },
+          {
+            "question": "연도별로 영업사원 매출 순위 보여줘",
+            "answer": "1996년 1위 Margaret Peacock($49,945.12), 1997년 1위 Margaret Peacock($128,809.79), 1998년(5월까지) 1위 Janet Leverling($76,562.73) — 연도별 9명 전체 순위 제공",
+            "status": "answerable",
+            "confidence": "high"
+          },
+          {
+            "question": "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+            "answer": "Confections $4,807.70(Sir Rodney's Marmalade $3,847.50 등), Dairy Products $2,174.25, Grains/Cereals $2,128.00, Beverages $1,227.00, Meat/Poultry $1,094.40, Produce $1,060.00, Seafood $899.30 — 24개 제품별 금액 제공",
+            "status": "answerable",
+            "confidence": "high"
+          },
+          {
+            "question": "1997년 매출 상위 10개 거래처는 어디야?",
+            "answer": "1 QUICK-Stop $61,109.91, 2 Save-a-lot Markets $57,713.57, 3 Ernst Handel $48,096.26, 4 Mère Paillarde, 5 Hungry Owl All-Night Grocers, 6 Rattlesnake Canyon Grocery, 7 Simons bistro, 8 Berglunds snabbköp, 9 HILARION-Abastos, 10 Folk och fä HB $13,314.67",
+            "status": "answerable",
+            "confidence": "high"
+          }
+        ],
+        "quality": {
+          "schema_id": "10b2444c7624",
+          "to_review": 0,
+          "held": 0,
+          "held_by_reason": {},
+          "in_graph": 0,
+          "pending_by_kind": {},
+          "schema_name": "노스윈드 영업 (보강 확인)"
+        }
+      }
+    }
+  ],
+  "rest_publish": null,
+  "watch": [
+    {
+      "t_s": 27,
+      "schema_exists": false,
+      "golden_questions": null,
+      "classes": null,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 42,
+      "schema_exists": false,
+      "golden_questions": null,
+      "classes": null,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 57,
+      "schema_exists": false,
+      "golden_questions": null,
+      "classes": null,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 72,
+      "schema_exists": false,
+      "golden_questions": null,
+      "classes": null,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 87,
+      "schema_exists": false,
+      "golden_questions": null,
+      "classes": null,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 102,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 0,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 117,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 1,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 132,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 5,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 147,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 162,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 177,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 192,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 207,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 222,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": false,
+      "published_golden_questions": null
+    },
+    {
+      "t_s": 237,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": true,
+      "published_golden_questions": 5
+    },
+    {
+      "t_s": 252,
+      "schema_exists": true,
+      "golden_questions": 5,
+      "classes": 6,
+      "published": true,
+      "published_golden_questions": 5
+    }
+  ],
+  "store": {
+    "id": "10b2444c7624",
+    "intent": "식품 도매회사 영업팀장이 거래처 주문·매출과 영업사원 실적, 제품 판매 현황을 챙기는 데 쓴다.",
+    "golden_questions": [
+      "1997년 매출 1위 영업사원 누구야?",
+      "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+      "연도별로 영업사원 매출 순위 보여줘",
+      "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+      "1997년 매출 상위 10개 거래처는 어디야?"
+    ],
+    "golden_question_meta": [
+      {
+        "question": "1997년 매출 1위 영업사원 누구야?",
+        "origin": "user"
+      },
+      {
+        "question": "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+        "origin": "user"
+      },
+      {
+        "question": "연도별로 영업사원 매출 순위 보여줘",
+        "origin": "suggestion",
+        "kind": "generalised"
+      },
+      {
+        "question": "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+        "origin": "suggestion",
+        "kind": "generalised"
+      },
+      {
+        "question": "1997년 매출 상위 10개 거래처는 어디야?",
+        "origin": "suggestion",
+        "kind": "neighbour"
+      }
+    ],
+    "classes": [
+      "Category",
+      "Customer",
+      "Employee",
+      "Order",
+      "OrderLine",
+      "Product"
+    ]
+  },
+  "published_model": {
+    "intent": "식품 도매회사 영업팀장이 거래처 주문·매출과 영업사원 실적, 제품 판매 현황을 챙기는 데 쓴다.",
+    "golden_questions": [
+      "1997년 매출 1위 영업사원 누구야?",
+      "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+      "연도별로 영업사원 매출 순위 보여줘",
+      "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+      "1997년 매출 상위 10개 거래처는 어디야?"
+    ],
+    "golden_question_meta": [
+      {
+        "question": "1997년 매출 1위 영업사원 누구야?",
+        "origin": "user"
+      },
+      {
+        "question": "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+        "origin": "user"
+      },
+      {
+        "question": "연도별로 영업사원 매출 순위 보여줘",
+        "origin": "suggestion",
+        "kind": "generalised"
+      },
+      {
+        "question": "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+        "origin": "suggestion",
+        "kind": "generalised"
+      },
+      {
+        "question": "1997년 매출 상위 10개 거래처는 어디야?",
+        "origin": "suggestion",
+        "kind": "neighbour"
+      }
+    ]
+  },
+  "checks": {
+    "store_has_all_questions": true,
+    "store_origins": [
+      "user",
+      "user",
+      "suggestion:generalised",
+      "suggestion:generalised",
+      "suggestion:neighbour"
+    ],
+    "published_has_all_questions": true,
+    "published_origins": [
+      "user",
+      "user",
+      "suggestion:generalised",
+      "suggestion:generalised",
+      "suggestion:neighbour"
+    ],
+    "declined_not_stored": true,
+    "schema_had_questions_when_first_seen": true
+  }
+}
