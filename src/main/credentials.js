@@ -3,7 +3,7 @@
 //
 // The database never holds a source password. A datasource names a reference
 // (`credentials: 'keychain:ds/erp'`, or `'vault:kv/ontological/erp#password'`) and its connector
-// reads the password from a file under ontological.fabric_credentials_dir (patches/ontological/0005).
+// reads the password from a file under ontological.fabric_credentials_dir (patches/ontological/0012).
 // This module is the other half:
 //   at rest  <userData>/credentials.json — every value encrypted with Electron safeStorage
 //            (macOS Keychain, Windows DPAPI, libsecret on Linux), never in clear

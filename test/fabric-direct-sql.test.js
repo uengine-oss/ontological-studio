@@ -5,7 +5,7 @@
 // erp and wms made with CREATE DATASOURCE over Bolt, the way the datasource tab makes them.
 //   node --test test/fabric-direct-sql.test.js
 // The statement checks and the error mapping at the top need nothing. The rest needs PostgreSQL with an
-// engine that knows QUERY FABRIC (patches/ontological/0010) and its Bolt gateway: runtime/pg/bin and
+// engine that knows QUERY FABRIC (patches/ontological/0017) and its Bolt gateway: runtime/pg/bin and
 // runtime/bin/ontological-bolt, or OG_TEST_PG_BIN / OG_TEST_BOLT (an engine stage). It is skipped, with
 // the reason, when they are missing or the engine predates the statement.
 const test = require('node:test')
@@ -216,7 +216,7 @@ test('direct-sql over foreign tables, answered by the engine', { skip: HAVE_RUNT
     GRANT UPDATE ON erp.supplier TO src_ro;`)
   su('fabric', 'CREATE EXTENSION ontological CASCADE')
   if (su('fabric', "SELECT coalesce(og_cypher_check('QUERY FABRIC SELECT 1')->>'fabric', 'false')") !== 'true') {
-    t.skip(`the engine in ${PG_BIN} predates QUERY FABRIC (patches/ontological/0010) — rebuild runtime/ or set OG_TEST_PG_BIN`)
+    t.skip(`the engine in ${PG_BIN} predates QUERY FABRIC (patches/ontological/0017) — rebuild runtime/ or set OG_TEST_PG_BIN`)
     return
   }
   su('fabric', "SELECT og_create_graph('ontology')")

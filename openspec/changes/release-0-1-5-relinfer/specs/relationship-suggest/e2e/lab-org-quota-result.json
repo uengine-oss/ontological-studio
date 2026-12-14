@@ -1,0 +1,1497 @@
+{
+  "at": "2026-12-14T11:15:54.638Z",
+  "datasources": {
+    "org": {
+      "ok": true,
+      "ms": 120,
+      "statement": "CREATE DATASOURCE org WITH ENGINE = 'oracle', PARAMETERS = {host: '127.0.0.1', port: 15211, service: 'FREEPDB1', schema: 'ORG', user: 'FABRIC_RO', credentials: 'keychain:ds/org'}"
+    },
+    "toe": {
+      "ok": true,
+      "ms": 22,
+      "statement": "CREATE DATASOURCE toe WITH ENGINE = 'oracle', PARAMETERS = {host: '127.0.0.1', port: 15211, service: 'FREEPDB1', schema: 'TOE', user: 'FABRIC_RO', credentials: 'keychain:ds/toe'}"
+    },
+    "quota": {
+      "ok": true,
+      "ms": 76,
+      "statement": "CREATE DATASOURCE quota WITH ENGINE = 'oracle', PARAMETERS = {host: '127.0.0.1', port: 15211, service: 'FREEPDB1', schema: 'QUOTA', user: 'FABRIC_RO', credentials: 'keychain:ds/quota'}"
+    },
+    "code": {
+      "ok": true,
+      "ms": 75,
+      "statement": "CREATE DATASOURCE code WITH ENGINE = 'oracle', PARAMETERS = {host: '127.0.0.1', port: 15211, service: 'FREEPDB1', schema: 'CODE', user: 'FABRIC_RO', credentials: 'keychain:ds/code'}"
+    },
+    "hist": {
+      "ok": true,
+      "ms": 68,
+      "statement": "CREATE DATASOURCE hist WITH ENGINE = 'oracle', PARAMETERS = {host: '127.0.0.1', port: 15211, service: 'FREEPDB1', schema: 'HIST', user: 'FABRIC_RO', credentials: 'keychain:ds/hist'}"
+    },
+    "plan": {
+      "ok": true,
+      "ms": 51,
+      "statement": "CREATE DATASOURCE plan WITH ENGINE = 'postgres', PARAMETERS = {host: '127.0.0.1', port: 15432, database: 'unitplan', schema: 'plan', user: 'fabric_ro', credentials: 'keychain:ds/plan'}"
+    },
+    "budget": {
+      "ok": true,
+      "ms": 50,
+      "statement": "CREATE DATASOURCE budget WITH ENGINE = 'postgres', PARAMETERS = {host: '127.0.0.1', port: 15432, database: 'unitplan', schema: 'budget', user: 'fabric_ro', credentials: 'keychain:ds/budget'}"
+    },
+    "pers": {
+      "ok": true,
+      "ms": 28,
+      "statement": "CREATE DATASOURCE pers WITH ENGINE = 'mysql', PARAMETERS = {host: '127.0.0.1', port: 13311, database: 'pers', user: 'fabric_ro', credentials: 'keychain:ds/pers'}"
+    },
+    "eapv": {
+      "ok": true,
+      "ms": 16,
+      "statement": "CREATE DATASOURCE eapv WITH ENGINE = 'mysql', PARAMETERS = {host: '127.0.0.1', port: 13311, database: 'eapv', user: 'fabric_ro', credentials: 'keychain:ds/eapv'}"
+    }
+  },
+  "probes": {
+    "SHOW TABLES FROM org": {
+      "ok": true,
+      "ms": 14,
+      "rows": 1,
+      "first": [
+        {
+          "table": "org.tb01",
+          "columns": {
+            "low": 8,
+            "high": 0
+          },
+          "virtual_node": null,
+          "kind": "table",
+          "primary_key": [
+            "c001"
+          ]
+        }
+      ]
+    },
+    "SHOW COLUMN STATS org.TB01": {
+      "ok": false,
+      "error": "no table 'TB01' in datasource 'org'"
+    },
+    "SHOW TABLES FROM quota": {
+      "ok": true,
+      "ms": 2,
+      "rows": 1,
+      "first": [
+        {
+          "table": "quota.tb09",
+          "columns": {
+            "low": 4,
+            "high": 0
+          },
+          "virtual_node": null,
+          "kind": "table",
+          "primary_key": [
+            "c001",
+            "c012",
+            "c090"
+          ]
+        }
+      ]
+    },
+    "SHOW COLUMN STATS quota.TB09": {
+      "ok": false,
+      "error": "no table 'TB09' in datasource 'quota'"
+    },
+    "SHOW TABLES FROM plan": {
+      "ok": true,
+      "ms": 1,
+      "rows": 2,
+      "first": [
+        {
+          "table": "plan.tb41",
+          "columns": {
+            "low": 10,
+            "high": 0
+          },
+          "virtual_node": null,
+          "kind": "table",
+          "primary_key": []
+        },
+        {
+          "table": "plan.tb42",
+          "columns": {
+            "low": 3,
+            "high": 0
+          },
+          "virtual_node": null,
+          "kind": "table",
+          "primary_key": []
+        }
+      ]
+    },
+    "SHOW COLUMN STATS plan.tb41": {
+      "ok": true,
+      "ms": 15,
+      "rows": 10,
+      "first": [
+        {
+          "column": "c001",
+          "type": "character varying(12)",
+          "nullable": false,
+          "key": false,
+          "sampled": {
+            "low": 10,
+            "high": 0
+          },
+          "nulls": {
+            "low": 0,
+            "high": 0
+          },
+          "distinct": {
+            "low": 10,
+            "high": 0
+          },
+          "unique": true,
+          "top_values": [
+            [
+              "BP25-0012",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "BP26-0003",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "BP26-0005",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "BP26-0008",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "BP26-0009",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ]
+          ],
+          "samples": [
+            "BP25-0012",
+            "BP26-0003",
+            "BP26-0005",
+            "BP26-0008",
+            "BP26-0009",
+            "BP26-0011",
+            "BP26-0014",
+            "BP26-0017",
+            "BP26-0019",
+            "BP26-0021"
+          ],
+          "primary_key": false
+        },
+        {
+          "column": "c002",
+          "type": "character varying(10)",
+          "nullable": false,
+          "key": false,
+          "sampled": {
+            "low": 10,
+            "high": 0
+          },
+          "nulls": {
+            "low": 0,
+            "high": 0
+          },
+          "distinct": {
+            "low": 10,
+            "high": 0
+          },
+          "unique": true,
+          "top_values": [
+            [
+              "A1110",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "A1200",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "A1220",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "A1300",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "A2210",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ]
+          ],
+          "samples": [
+            "A3230",
+            "A1110",
+            "A1220",
+            "A1200",
+            "A2300",
+            "A3004",
+            "A2210",
+            "A3200",
+            "A1300",
+            "A3110"
+          ],
+          "primary_key": false
+        },
+        {
+          "column": "c003",
+          "type": "character varying(2)",
+          "nullable": false,
+          "key": false,
+          "sampled": {
+            "low": 10,
+            "high": 0
+          },
+          "nulls": {
+            "low": 0,
+            "high": 0
+          },
+          "distinct": {
+            "low": 4,
+            "high": 0
+          },
+          "unique": false,
+          "top_values": [
+            [
+              "2",
+              {
+                "low": 6,
+                "high": 0
+              }
+            ],
+            [
+              "4",
+              {
+                "low": 2,
+                "high": 0
+              }
+            ],
+            [
+              "1",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ],
+            [
+              "3",
+              {
+                "low": 1,
+                "high": 0
+              }
+            ]
+          ],
+          "samples": [
+            "3",
+            "4",
+            "2",
+            "1"
+          ],
+          "primary_key": false
+        }
+      ]
+    },
+    "SHOW TABLES FROM pers": {
+      "ok": true,
+      "ms": 1,
+      "rows": 1,
+      "first": [
+        {
+          "table": "pers.tb33",
+          "columns": {
+            "low": 4,
+            "high": 0
+          },
+          "virtual_node": null,
+          "kind": "table",
+          "primary_key": [
+            "c001",
+            "c012",
+            "c091"
+          ]
+        }
+      ]
+    },
+    "SHOW COLUMN STATS pers.tb33": {
+      "ok": true,
+      "ms": 13,
+      "rows": 4,
+      "first": [
+        {
+          "column": "c001",
+          "type": "character varying(10)",
+          "nullable": true,
+          "key": false,
+          "sampled": {
+            "low": 1000,
+            "high": 0
+          },
+          "nulls": {
+            "low": 0,
+            "high": 0
+          },
+          "distinct": {
+            "low": 56,
+            "high": 0
+          },
+          "unique": false,
+          "top_values": [
+            [
+              "A1110",
+              {
+                "low": 24,
+                "high": 0
+              }
+            ],
+            [
+              "A0001",
+              {
+                "low": 22,
+                "high": 0
+              }
+            ],
+            [
+              "A1120",
+              {
+                "low": 22,
+                "high": 0
+              }
+            ],
+            [
+              "A1202",
+              {
+                "low": 22,
+                "high": 0
+              }
+            ],
+            [
+              "A1210",
+              {
+                "low": 22,
+                "high": 0
+              }
+            ]
+          ],
+          "samples": [
+            "A0001",
+            "A0002",
+            "A1000",
+            "A1001",
+            "A1002",
+            "A1003",
+            "A1100",
+            "A1101",
+            "A1102",
+            "A1110"
+          ],
+          "primary_key": true
+        },
+        {
+          "column": "c012",
+          "type": "character varying(4)",
+          "nullable": true,
+          "key": false,
+          "sampled": {
+            "low": 1000,
+            "high": 0
+          },
+          "nulls": {
+            "low": 0,
+            "high": 0
+          },
+          "distinct": {
+            "low": 13,
+            "high": 0
+          },
+          "unique": false,
+          "top_values": [
+            [
+              "K06",
+              {
+                "low": 112,
+                "high": 0
+              }
+            ],
+            [
+              "K13",
+              {
+                "low": 110,
+                "high": 0
+              }
+            ],
+            [
+              "K05",
+              {
+                "low": 94,
+                "high": 0
+              }
+            ],
+            [
+              "K09",
+              {
+                "low": 90,
+                "high": 0
+              }
+            ],
+            [
+              "K10",
+              {
+                "low": 90,
+                "high": 0
+              }
+            ]
+          ],
+          "samples": [
+            "K01",
+            "K02",
+            "K03",
+            "K04",
+            "K05",
+            "K06",
+            "K09",
+            "K10",
+            "K11",
+            "K12"
+          ],
+          "primary_key": true
+        },
+        {
+          "column": "c086",
+          "type": "integer",
+          "nullable": true,
+          "key": false,
+          "sampled": {
+            "low": 1000,
+            "high": 0
+          },
+          "nulls": {
+            "low": 0,
+            "high": 0
+          },
+          "distinct": {
+            "low": 58,
+            "high": 0
+          },
+          "unique": false,
+          "top_values": [
+            [
+              "1",
+              {
+                "low": 294,
+                "high": 0
+              }
+            ],
+            [
+              "2",
+              {
+                "low": 132,
+                "high": 0
+              }
+            ],
+            [
+              "6",
+              {
+                "low": 102,
+                "high": 0
+              }
+            ],
+            [
+              "3",
+              {
+                "low": 86,
+                "high": 0
+              }
+            ],
+            [
+              "5",
+              {
+                "low": 58,
+                "high": 0
+              }
+            ]
+          ],
+          "samples": [
+            "1",
+            "2",
+            "4",
+            "3",
+            "11",
+            "12",
+            "6",
+            "5",
+            "10",
+            "65"
+          ],
+          "primary_key": false
+        }
+      ]
+    },
+    "SHOW VALUE OVERLAP quota.TB09(C001) IN org.TB01(C001)": {
+      "ok": false,
+      "error": "no table 'TB09' in datasource 'quota'"
+    },
+    "SHOW VALUE OVERLAP pers.tb33(c001) IN org.TB01(C001)": {
+      "ok": false,
+      "error": "no table 'TB01' in datasource 'org'"
+    },
+    "SHOW VALUE OVERLAP plan.tb42(c012) IN budget.tb51(c012)": {
+      "ok": true,
+      "ms": 8,
+      "rows": 1,
+      "first": [
+        {
+          "sampled": {
+            "low": 11,
+            "high": 0
+          },
+          "matched": {
+            "low": 11,
+            "high": 0
+          },
+          "ratio": {
+            "low": 1,
+            "high": 0
+          },
+          "parent_sampled": {
+            "low": 26,
+            "high": 0
+          },
+          "parent_distinct": {
+            "low": 13,
+            "high": 0
+          },
+          "parent_unique": false,
+          "parent_key": false,
+          "compare": "typed"
+        }
+      ]
+    },
+    "QUERY FABRIC oracle": {
+      "ok": true,
+      "ms": 399,
+      "rows": 1,
+      "first": [
+        {
+          "columns": [
+            "n"
+          ],
+          "types": [
+            "bigint"
+          ],
+          "rows": [
+            [
+              {
+                "low": 86,
+                "high": 0
+              }
+            ]
+          ],
+          "row_count": {
+            "low": 1,
+            "high": 0
+          },
+          "truncated": false,
+          "bytes": {
+            "low": 3,
+            "high": 0
+          },
+          "elapsed_ms": 395.759
+        }
+      ]
+    },
+    "QUERY FABRIC mysql": {
+      "ok": true,
+      "ms": 5,
+      "rows": 1,
+      "first": [
+        {
+          "columns": [
+            "n"
+          ],
+          "types": [
+            "bigint"
+          ],
+          "rows": [
+            [
+              {
+                "low": 1444,
+                "high": 0
+              }
+            ]
+          ],
+          "row_count": {
+            "low": 1,
+            "high": 0
+          },
+          "truncated": false,
+          "bytes": {
+            "low": 5,
+            "high": 0
+          },
+          "elapsed_ms": 2.676
+        }
+      ]
+    },
+    "QUERY FABRIC postgres": {
+      "ok": true,
+      "ms": 4,
+      "rows": 1,
+      "first": [
+        {
+          "columns": [
+            "n"
+          ],
+          "types": [
+            "bigint"
+          ],
+          "rows": [
+            [
+              {
+                "low": 10,
+                "high": 0
+              }
+            ]
+          ],
+          "row_count": {
+            "low": 1,
+            "high": 0
+          },
+          "truncated": false,
+          "bytes": {
+            "low": 3,
+            "high": 0
+          },
+          "elapsed_ms": 2.374
+        }
+      ]
+    }
+  },
+  "suggest": {
+    "all": {
+      "ms": 487,
+      "relationships": [
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 90,
+            "matched": 90,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        },
+        {
+          "child_table": "pers.tb33",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 81,
+            "matched": 81,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        },
+        {
+          "child_table": "plan.tb42",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.855,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 10,
+            "matched": 10,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 80,
+            "matched": 80,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 90,
+            "matched": 90,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        }
+      ],
+      "composites": [],
+      "unverified": [],
+      "rejected_count": 41,
+      "rejected": [
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "code.tb90",
+          "child_column": "c002",
+          "parent_table": "plan.tb41",
+          "parent_column": "c002",
+          "reason": "low_overlap",
+          "detail": "matched 0/60 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "eapv.appr_doc",
+          "child_column": "doc_id",
+          "parent_table": null,
+          "parent_column": null,
+          "reason": "value_only_low_distinct",
+          "detail": "7 distinct value(s) < value_only_min_distinct 8 without strong name evidence"
+        },
+        {
+          "child_table": "eapv.appr_doc",
+          "child_column": "src_key",
+          "parent_table": null,
+          "parent_column": null,
+          "reason": "value_only_low_distinct",
+          "detail": "7 distinct value(s) < value_only_min_distinct 8 without strong name evidence"
+        },
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/86 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/86 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/86 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c002",
+          "parent_table": "plan.tb41",
+          "parent_column": "c002",
+          "reason": "low_overlap",
+          "detail": "matched 0/86 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c008",
+          "parent_table": "plan.tb41",
+          "parent_column": "c008",
+          "reason": "low_overlap",
+          "detail": "matched 0/2 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "pers.tb33",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/81 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "pers.tb33",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/81 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "pers.tb33",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/81 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "plan.tb41",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "plan.tb41",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "plan.tb41",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "plan.tb41",
+          "child_column": "c008",
+          "parent_table": null,
+          "parent_column": null,
+          "reason": "value_only_low_distinct",
+          "detail": "6 distinct value(s) < value_only_min_distinct 8 without strong name evidence"
+        },
+        {
+          "child_table": "plan.tb42",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "plan.tb42",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "plan.tb42",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/80 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/80 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/80 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb05",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb05",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb05",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb05",
+          "child_column": "c002",
+          "parent_table": "plan.tb41",
+          "parent_column": "c002",
+          "reason": "low_overlap",
+          "detail": "matched 9/85 = 0.11 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c002",
+          "parent_table": "plan.tb41",
+          "parent_column": "c002",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb07",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb07",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb07",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb07",
+          "child_column": "c002",
+          "parent_table": "plan.tb41",
+          "parent_column": "c002",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.v_unit_position",
+          "child_column": null,
+          "parent_table": null,
+          "parent_column": null,
+          "reason": "view_of",
+          "detail": "the catalog says this is a view"
+        }
+      ],
+      "checks": 42,
+      "junctions": [],
+      "notes": [
+        "left out, neither parent nor child: 0 archive/history table(s), 1 view(s) — toe.v_unit_position"
+      ]
+    },
+    "oracle": {
+      "ms": 351,
+      "relationships": [
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 90,
+            "matched": 90,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 80,
+            "matched": 80,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.95,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 90,
+            "matched": 90,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        }
+      ],
+      "composites": [],
+      "unverified": [],
+      "rejected_count": 16,
+      "rejected": [
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "code.tb90",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/10 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "hist.tb95",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/86 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "org.tb01",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/86 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/80 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "quota.tb09",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/80 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb05",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb05",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb06",
+          "child_column": "c001",
+          "parent_table": "toe.tb07",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/90 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb07",
+          "child_column": "c001",
+          "parent_table": "org.tb01",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.tb07",
+          "child_column": "c001",
+          "parent_table": "toe.tb05",
+          "parent_column": "c001",
+          "reason": "low_overlap",
+          "detail": "matched 0/48 = 0.00 < min_ratio 0.80"
+        },
+        {
+          "child_table": "toe.v_unit_position",
+          "child_column": null,
+          "parent_table": null,
+          "parent_column": null,
+          "reason": "view_of",
+          "detail": "the catalog says this is a view"
+        }
+      ],
+      "checks": 18,
+      "junctions": [],
+      "notes": [
+        "left out, neither parent nor child: 0 archive/history table(s), 1 view(s) — toe.v_unit_position"
+      ]
+    },
+    "postgres": {
+      "ms": 164,
+      "relationships": [
+        {
+          "child_table": "plan.tb42",
+          "child_column": "c001",
+          "parent_table": "plan.tb41",
+          "parent_column": "c001",
+          "cardinality": "N:1",
+          "confidence": 0.855,
+          "suggested_name": "C_001",
+          "primary": true,
+          "evidence": {
+            "name_rule": "same_key",
+            "name_score": 0.9,
+            "sampled": 10,
+            "matched": 10,
+            "ratio": 1,
+            "parent_unique": true,
+            "llm": false,
+            "name_parts": [
+              "c",
+              "001"
+            ],
+            "role": null,
+            "unverified": false,
+            "sparse": false,
+            "non_null_share": 1
+          }
+        }
+      ],
+      "composites": [],
+      "unverified": [],
+      "rejected_count": 0,
+      "rejected": [],
+      "checks": 1,
+      "junctions": [],
+      "notes": []
+    },
+    "mysql": {
+      "ms": 173,
+      "relationships": [],
+      "composites": [],
+      "unverified": [],
+      "rejected_count": 0,
+      "rejected": [],
+      "checks": 0,
+      "junctions": [],
+      "notes": []
+    }
+  },
+  "credentials": {
+    "keeper": {
+      "encrypted": true,
+      "backend": "macOS 키체인",
+      "vault": false,
+      "dir": "/Users/uengine/worktrees/rel015/ud/lab/run/creds",
+      "last": {
+        "written": [],
+        "failed": [],
+        "inline": [],
+        "at": "2026-12-14T11:15:56.542Z"
+      }
+    },
+    "inline_passwords": "refuse",
+    "datasources": [
+      {
+        "name": "crm",
+        "engine": "postgres",
+        "user": "fabric_ro",
+        "host": "127.0.0.1",
+        "credentials": "keychain:ds/crm",
+        "kind": "keychain"
+      },
+      {
+        "name": "erp",
+        "engine": "postgres",
+        "user": "fabric_ro",
+        "host": "127.0.0.1",
+        "credentials": "keychain:ds/erp",
+        "kind": "keychain"
+      },
+      {
+        "name": "wms",
+        "engine": "postgres",
+        "user": "fabric_ro",
+        "host": "127.0.0.1",
+        "credentials": "keychain:ds/wms",
+        "kind": "keychain"
+      }
+    ]
+  }
+}

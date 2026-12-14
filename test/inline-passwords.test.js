@@ -1,6 +1,6 @@
 'use strict'
 // Datasource passwords by reference only (round 6): PostgreSQL starts with ontological.fabric_inline_passwords =
-// refuse (patches/ontological/0014) wherever the credentials keeper can encrypt — every path that makes a
+// refuse (patches/ontological/0021) wherever the credentials keeper can encrypt — every path that makes a
 // datasource in this app sends a reference (the datasource tab through the fabric bridge, the sample seed, the
 // move of an older inline datasource) — and the engine then refuses an inline password from anywhere else.
 //   node --test test/inline-passwords.test.js
@@ -156,7 +156,7 @@ test('started the app\'s way, the engine refuses an inline password and takes a 
   let refused = null
   try { await run(head('inl') + 'password: $pw}', { port: neo4j.int(port), pw: sourcePw }) } catch (e) { refused = e }
   if (!refused && su('fabric', "SELECT vartype FROM pg_settings WHERE name = 'ontological.fabric_inline_passwords'") !== 'enum') {
-    t.skip(`the engine in ${PG_BIN} predates ontological.fabric_inline_passwords (patches/ontological/0014) — rebuild runtime/ or set OG_TEST_PG_BIN`)
+    t.skip(`the engine in ${PG_BIN} predates ontological.fabric_inline_passwords (patches/ontological/0021) — rebuild runtime/ or set OG_TEST_PG_BIN`)
     return
   }
   assert.ok(refused, 'an inline password was stored')

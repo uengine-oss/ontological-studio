@@ -95,7 +95,7 @@ async function initdb(rt, dataDir, password, log) {
 /**
  * Whether a datasource may keep a source password inline (`password: …` — in clear in pg_user_mapping) or must carry a
  * credentials reference (`credentials: 'keychain:ds/<name>'`, `'vault:…'`) whose secret this app keeps
- * (patches/ontological/0014, `ontological.fabric_inline_passwords`). 'refuse' wherever the credentials keeper can hold
+ * (patches/ontological/0021, `ontological.fabric_inline_passwords`). 'refuse' wherever the credentials keeper can hold
  * every password — then every path that makes a datasource (the datasource tab through the fabric bridge, the sample
  * seed, the move of an older inline datasource to the keychain) sends a reference, and an inline password typed into the
  * portal or sent over Bolt is refused (42501, Bolt Neo.ClientError.Security.Forbidden). 'allow' only where the keeper

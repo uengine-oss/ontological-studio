@@ -11,7 +11,7 @@
 // (ontological-layering rule). Studio's SQL tools (ontology_query_datasource_sql, entity resolution,
 // quality checks) send theirs here.
 //
-// What the engine keeps (patches/ontological/0010, engine/src/fabric/query.rs): one SELECT/WITH; run as
+// What the engine keeps (patches/ontological/0017, engine/src/fabric/query.rs): one SELECT/WITH; run as
 // og_source_reader (no login, SELECT on the datasources' foreign tables only, granted as datasources bring
 // tables in) in a read-only subtransaction that is always rolled back; no other relation (catalogs,
 // og_catalog/og_data, local tables) and no pg_*/og_* function; the statement timer; max_rows (`truncated`)

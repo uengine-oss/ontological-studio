@@ -17,7 +17,7 @@ export HOST_OS="$(uname -s)"   # Darwin (the desktop app) or Linux (server mode)
 export NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 # cliagents in the Studio backend: a pinned commit, not whatever the Studio checkout's submodule holds —
 # uengine-oss/cliagents feat/steerable-turns (open_turn: steering for Claude Code and Codex) merged with
-# the process management (ManagedProcess) the Studio runners also import. patches/studio-backend/0014
+# the process management (ManagedProcess) the Studio runners also import. patches/studio-backend/0027
 # needs it. CLIAGENTS_SRC: any clone of that repository that has the commit.
 export CLIAGENTS_SRC="${CLIAGENTS_SRC:-/Users/uengine/worktrees/cliagents-steer}"
 export CLIAGENTS_REV="${CLIAGENTS_REV:-9adb52b26c83d9bd4c1bd2ee8da52125aa6b5be9}"
