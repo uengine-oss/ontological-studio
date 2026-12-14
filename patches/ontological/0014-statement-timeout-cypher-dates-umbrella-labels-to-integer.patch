@@ -1,0 +1,1968 @@
+# Rebased onto ontological-db 42bb77b + patches 0001-0011 for 0.1.5 (was 0007 on feat/golden-augment).
+diff --git a/bolt/README.md b/bolt/README.md
+index 4b1834a..74ac9b9 100644
+--- a/bolt/README.md
++++ b/bolt/README.md
+@@ -31,6 +31,27 @@ OG_BOLT_PGPORT=28816 OG_BOLT_PGDATABASE=og \
+ | `OG_BOLT_PGDATABASE` | `og` | PostgreSQL database |
+ | `OG_BOLT_GRAPH` | `default` | graph used when a session names no database |
+ | `OG_BOLT_ADVERTISED` | same as `OG_BOLT_LISTEN` | address returned in the routing table |
++| `OG_BOLT_STATEMENT_TIMEOUT` | unset: the engine's `og.statement_timeout` (2 min) | every session's statement limit: `300s`, `2min`, `120000` (ms), `0` for none |
++
++## Time limits and cancellation
++
++A statement is cancelled — in PostgreSQL and, on virtual nodes, at the source —
++when any of these happens:
++
++| Event | Bolt answer |
++|---|---|
++| it runs past its limit: the driver's transaction timeout (`tx_timeout`, ms) if it sent one, otherwise the session's (`OG_BOLT_STATEMENT_TIMEOUT`, otherwise the engine's two minutes) | `FAILURE Neo.ClientError.Transaction.TransactionTimedOut`, with what to change; the session goes on after `RESET`, as after any failure |
++| the client closes the connection, or it breaks | nobody to answer — the query stops instead of running on |
++| the client sends `RESET` while it runs | `FAILURE Neo.TransientError.Transaction.Terminated`, then `IGNORED`, `SUCCESS` |
++| the backend is cancelled from outside (`pg_cancel_backend`) | `FAILURE Neo.TransientError.Transaction.Terminated` |
++| the gateway itself dies | PostgreSQL notices within about two seconds (`client_connection_check_interval`, not available on Windows) |
++
++The limit is the engine's (`og.statement_timeout`, see `docs/cypher.md`): the
++gateway only passes the driver's value on. While a query runs a second thread
++reads the client socket — that is the only way to see a close behind the PULL a
++driver has already pipelined — and sends PostgreSQL a cancel request when the
++client is gone or sends `RESET`. It also cancels a few seconds after the limit
++if the engine has not, as a backstop.
+ 
+ `start.sh` starts it alongside PostgreSQL. Nothing on the PostgreSQL path
+ depends on it: stop the gateway and every `og_cypher()` caller is unaffected.
+diff --git a/bolt/src/main.rs b/bolt/src/main.rs
+index af85d34..59ad97a 100644
+--- a/bolt/src/main.rs
++++ b/bolt/src/main.rs
+@@ -14,6 +14,10 @@
+ //!     OG_BOLT_PGDATABASE  default og
+ //!     OG_BOLT_GRAPH       default "default" — used when a session names no database
+ //!     OG_BOLT_MAX_SESSIONS default 256
++//!     OG_BOLT_STATEMENT_TIMEOUT  unset — the engine's og.statement_timeout
++//!                         (two minutes) applies. "300s", "2min", 120000 (ms),
++//!                         "0" for no limit. A driver's transaction timeout
++//!                         (`tx_timeout`) overrides it for one transaction.
+ //!
+ //! The listen default is loopback. Bolt carries the password in the clear on
+ //! the way in — there is no TLS here — and this process authenticates by
+@@ -56,6 +60,8 @@ pub struct Config {
+     pub pg_database: String,
+     pub default_graph: String,
+     pub advertised: String,
++    /// `og.statement_timeout` for every session, when the deployment sets one.
++    pub statement_timeout: Option<String>,
+ }
+ 
+ fn env_or(key: &str, default: &str) -> String {
+@@ -73,6 +79,7 @@ fn main() {
+         pg_database: env_or("OG_BOLT_PGDATABASE", "og"),
+         default_graph: env_or("OG_BOLT_GRAPH", "default"),
+         advertised: env_or("OG_BOLT_ADVERTISED", &listen),
++        statement_timeout: env::var("OG_BOLT_STATEMENT_TIMEOUT").ok().filter(|v| !v.trim().is_empty()),
+     };
+ 
+     let listener = match TcpListener::bind(&listen) {
+diff --git a/bolt/src/session.rs b/bolt/src/session.rs
+index 44e5af6..ac0b57c 100644
+--- a/bolt/src/session.rs
++++ b/bolt/src/session.rs
+@@ -3,10 +3,15 @@
+ 
+ use crate::packstream::{self as ps, map, string, Value};
+ use crate::Config;
+-use postgres::{Client, NoTls};
+-use std::collections::BTreeMap;
++use postgres::error::SqlState;
++use postgres::{CancelToken, Client, NoTls};
++use std::collections::{BTreeMap, VecDeque};
+ use std::io::{self, Read, Write};
+ use std::net::TcpStream;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::thread;
++use std::time::{Duration, Instant};
+ 
+ const MAGIC: [u8; 4] = [0x60, 0x60, 0xB0, 0x17];
+ /// Bolt 4.4, encoded as the protocol does it: major in the low byte.
+@@ -65,6 +70,15 @@ struct Session<'a> {
+     /// Settings from the open transaction's `tx_metadata` (spec 014 FR-010,
+     /// spec 013 FR-009), re-applied with every RUN inside it.
+     tx_meta: Vec<(String, String)>,
++    /// Bytes the client sent while a query ran. They were read so that a
++    /// closed connection could be seen (see [`Watch`]); the message loop
++    /// consumes them before reading the socket again.
++    early: VecDeque<u8>,
++    /// The session's statement limit in milliseconds, as the engine reports it
++    /// (`og_statement_timeout()`); 0 when there is none or it is unknown.
++    timeout_ms: i64,
++    /// The open transaction's own limit, from BEGIN's `tx_timeout`.
++    tx_timeout_ms: Option<i64>,
+ }
+ 
+ /// The `tx_metadata` keys the gateway understands, and the setting each one
+@@ -87,6 +101,14 @@ const TX_SETTINGS: &[(&str, &str)] = &[
+     ("validTo", "og.valid_to"),
+ ];
+ 
++/// A driver's transaction timeout — `extra.tx_timeout`, in milliseconds, which
++/// Neo4j drivers send for `Query(…, timeout=…)` and `begin_transaction(timeout=…)`.
++/// It becomes the engine's `og.statement_timeout` for that transaction; 0 means
++/// no limit, as it does for Neo4j.
++fn tx_timeout(extra: &Value) -> Option<i64> {
++    extra.map_get("tx_timeout").and_then(Value::as_i64).filter(|ms| *ms >= 0)
++}
++
+ /// `extra.tx_metadata` → (setting, value) pairs.
+ fn tx_settings(extra: &Value) -> Vec<(String, String)> {
+     let Some(Value::Map(meta)) = extra.map_get("tx_metadata") else { return Vec::new() };
+@@ -125,10 +147,33 @@ pub fn serve(mut stream: TcpStream, config: &Config) -> io::Result<()> {
+         cursor: 0,
+         qtype: "r",
+         tx_meta: Vec::new(),
++        early: VecDeque::new(),
++        timeout_ms: 0,
++        tx_timeout_ms: None,
+     };
+     sess.run(&mut stream)
+ }
+ 
++/// The message loop's view of the connection: bytes read ahead first, then
++/// the socket.
++struct Incoming<'a> {
++    early: &'a mut VecDeque<u8>,
++    stream: &'a mut TcpStream,
++}
++
++impl Read for Incoming<'_> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        if self.early.is_empty() {
++            return self.stream.read(buf);
++        }
++        let n = buf.len().min(self.early.len());
++        for (slot, byte) in buf.iter_mut().zip(self.early.drain(..n)) {
++            *slot = byte;
++        }
++        Ok(n)
++    }
++}
++
+ /// Magic preamble plus four proposed versions; we answer with the one we speak
+ /// or with zero, which drivers report as a clean negotiation failure (FR-001).
+ fn handshake(stream: &mut TcpStream) -> io::Result<bool> {
+@@ -159,7 +204,7 @@ fn speaks(proposal: u32) -> bool {
+ impl Session<'_> {
+     fn run(&mut self, stream: &mut TcpStream) -> io::Result<()> {
+         loop {
+-            let msg = ps::read_message(stream)?;
++            let msg = ps::read_message(&mut Incoming { early: &mut self.early, stream: &mut *stream })?;
+             let Value::Struct(sig, fields) = msg else {
+                 return Err(io::Error::new(io::ErrorKind::InvalidData, "bolt: not a message"));
+             };
+@@ -187,7 +232,7 @@ impl Session<'_> {
+     ) -> io::Result<Option<Value>> {
+         let result = match sig {
+             HELLO => self.hello(fields.pop().unwrap_or(Value::Null)),
+-            RUN => self.run_query(fields),
++            RUN => self.run_query(fields, stream),
+             PULL => return self.pull(fields.pop().unwrap_or(Value::Null), stream, true),
+             DISCARD => return self.pull(fields.pop().unwrap_or(Value::Null), stream, false),
+             BEGIN => self.begin(fields.pop().unwrap_or(Value::Null)),
+@@ -219,9 +264,16 @@ impl Session<'_> {
+         let password =
+             extra.map_get("credentials").and_then(Value::as_str).unwrap_or("").to_string();
+ 
+-        let client = self.connect(&user, &password).map_err(|e| {
++        let mut client = self.connect(&user, &password).map_err(|e| {
+             Failure::client("Neo.ClientError.Security.Unauthorized", pg_message(&e))
+         })?;
++        // If this process dies mid-query its PostgreSQL connection closes, but a
++        // busy backend only finds out when it next writes — after the query, which
++        // may be never. With a check interval it looks while it works. Windows
++        // has no way to ask, and refuses the setting; that is not worth failing
++        // a login over.
++        let _ = client.batch_execute("SET client_connection_check_interval = '2s'");
++        self.session_limits(&mut client)?;
+         self.pg = Some(client);
+         self.login = Some((user, password));
+ 
+@@ -233,6 +285,23 @@ impl Session<'_> {
+         ]))
+     }
+ 
++    /// The statement time limit of this gateway, on a new PostgreSQL connection (at HELLO, and
++    /// again when `revive` reconnects).
++    fn session_limits(&mut self, client: &mut Client) -> Result<(), Failure> {
++        if let Some(limit) = &self.config.statement_timeout {
++            client
++                .execute("SELECT set_config('og.statement_timeout', $1, false)", &[limit])
++                .map_err(|e| Failure::from_pg(&e))?;
++        }
++        // What the limit is, to say so when it is hit and to stand behind it
++        // (see `Watch`). An engine without the function simply has none here.
++        self.timeout_ms = client
++            .query_one("SELECT og_statement_timeout()", &[])
++            .map(|r| r.get::<_, i64>(0))
++            .unwrap_or(0);
++        Ok(())
++    }
++
+     fn connect(&self, user: &str, password: &str) -> Result<Client, postgres::Error> {
+         let mut cfg = postgres::Config::new();
+         cfg.host(&self.config.pg_host)
+@@ -258,7 +327,9 @@ impl Session<'_> {
+             return Ok(());
+         }
+         let Some((user, password)) = self.login.clone() else { return Ok(()) };
+-        let client = self.connect(&user, &password).map_err(|e| Failure::from_pg(&e))?;
++        let mut client = self.connect(&user, &password).map_err(|e| Failure::from_pg(&e))?;
++        let _ = client.batch_execute("SET client_connection_check_interval = '2s'");
++        self.session_limits(&mut client)?;
+         self.pg = Some(client);
+         Ok(())
+     }
+@@ -272,6 +343,8 @@ impl Session<'_> {
+             }
+             self.in_tx = false;
+         }
++        self.tx_meta.clear();
++        self.tx_timeout_ms = None;
+         self.state = State::Ready;
+         Ok(Value::Map(BTreeMap::new()))
+     }
+@@ -282,6 +355,10 @@ impl Session<'_> {
+         self.sql("BEGIN")?;
+         self.in_tx = true;
+         self.tx_meta = tx_settings(&extra);
++        self.tx_timeout_ms = tx_timeout(&extra);
++        if let Some(ms) = self.tx_timeout_ms {
++            self.tx_meta.push(("og.statement_timeout".into(), ms.to_string()));
++        }
+         let meta = self.tx_meta.clone();
+         self.apply_settings(&meta)?;
+         Ok(Value::Map(BTreeMap::new()))
+@@ -301,6 +378,7 @@ impl Session<'_> {
+         self.sql(verb)?;
+         self.in_tx = false;
+         self.tx_meta.clear();
++        self.tx_timeout_ms = None;
+         Ok(map(vec![("bookmark", string("ontological:0"))]))
+     }
+ 
+@@ -325,7 +403,7 @@ impl Session<'_> {
+ 
+     // --------------------------------------------------------------- query
+ 
+-    fn run_query(&mut self, mut fields: Vec<Value>) -> Result<Value, Failure> {
++    fn run_query(&mut self, mut fields: Vec<Value>, stream: &mut TcpStream) -> Result<Value, Failure> {
+         let extra = if fields.len() > 2 { fields.remove(2) } else { Value::Null };
+         let params = if fields.len() > 1 { fields.remove(1) } else { Value::Null };
+         let query = fields
+@@ -385,9 +463,18 @@ impl Session<'_> {
+             row.get(0)
+         };
+ 
+-        // An auto-commit RUN may carry its own tx_metadata. Settings are
+-        // transaction-local, so the query gets a transaction to hold them.
+-        let own = if self.in_tx { Vec::new() } else { tx_settings(&extra) };
++        // An auto-commit RUN may carry its own tx_metadata and timeout. Settings
++        // are transaction-local, so the query gets a transaction to hold them.
++        let (own, limit_ms) = if self.in_tx {
++            (Vec::new(), self.tx_timeout_ms.unwrap_or(self.timeout_ms))
++        } else {
++            let mut own = tx_settings(&extra);
++            let limit = tx_timeout(&extra);
++            if let Some(ms) = limit {
++                own.push(("og.statement_timeout".into(), ms.to_string()));
++            }
++            (own, limit.unwrap_or(self.timeout_ms))
++        };
+         let wrap = !own.is_empty();
+         if wrap {
+             self.sql("BEGIN")?;
+@@ -399,11 +486,17 @@ impl Session<'_> {
+         let rows = {
+             let graph = self.graph.clone();
+             let pg = self.client()?;
+-            pg.query(
++            // While PostgreSQL works this thread is blocked, so another one
++            // watches the client: a closed connection or a RESET cancels the
++            // query, which otherwise ran on with nobody left to read it.
++            let watch = Watch::start(stream, pg.cancel_token(), limit_ms);
++            let result = pg.query(
+                 "SELECT og_cypher($1::text, $2::text, $3::text::jsonb)::text",
+                 &[&graph, &query, &params_json],
+-            )
+-            .map_err(|e| Failure::from_pg(&e))
++            );
++            let seen = watch.finish(stream);
++            self.early.extend(seen.bytes);
++            result.map_err(|e| Failure::from_query(&e, seen.interrupt, limit_ms))
+         };
+         let rows = match (rows, wrap) {
+             (Ok(r), true) => {
+@@ -687,6 +780,141 @@ fn to_json(v: &Value) -> serde_json::Value {
+     }
+ }
+ 
++// ------------------------------------------------------------ watching
++
++/// Why a running query was cancelled from this side.
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Interrupt {
++    /// The client closed the connection, or it broke.
++    ClientGone,
++    /// The client sent RESET: Bolt's way of interrupting what is running.
++    Reset,
++    /// The engine's own limit should have ended it by now and has not.
++    Deadline,
++}
++
++/// What a watch saw: the bytes it read, and whether it cancelled the query.
++struct Seen {
++    bytes: Vec<u8>,
++    interrupt: Option<Interrupt>,
++}
++
++/// A second thread that reads the client while the session thread waits on
++/// PostgreSQL.
++///
++/// Before this, a query outlived everyone who wanted it. The session thread
++/// sat in `query()` and read nothing, so a client that gave up — a driver
++/// timeout, Ctrl-C, a closed tab — went unnoticed; the gateway never asked
++/// PostgreSQL to stop, and PostgreSQL, whose client (this gateway) was still
++/// connected, had no reason to. A cartesian product over two source tables
++/// ran until the source finished.
++///
++/// Reading is the only way to see a close: the driver has usually pipelined
++/// PULL behind RUN, so the end of the stream sits behind bytes that must be
++/// consumed first. They are kept and handed back to the message loop.
++///
++/// The deadline is a backstop. The engine cancels at `og.statement_timeout`
++/// itself; this cancels a few seconds later only if that did not happen.
++struct Watch {
++    stop: Arc<AtomicBool>,
++    handle: Option<thread::JoinHandle<Seen>>,
++}
++
++/// How long past the engine's limit the gateway waits before cancelling itself.
++const DEADLINE_GRACE: Duration = Duration::from_secs(5);
++/// How often the watcher looks at the socket, the clock and the stop flag.
++const WATCH_TICK: Duration = Duration::from_millis(100);
++
++impl Watch {
++    fn start(stream: &TcpStream, token: CancelToken, limit_ms: i64) -> Watch {
++        let stop = Arc::new(AtomicBool::new(false));
++        // Non-blocking rather than a read timeout: on Windows a timed-out
++        // receive leaves the socket in an undefined state. The session thread
++        // is blocked in PostgreSQL and does not touch the socket meanwhile.
++        let sock = match stream.try_clone() {
++            Ok(s) if s.set_nonblocking(true).is_ok() => s,
++            // No second handle on the socket: run unwatched, as before.
++            _ => return Watch { stop, handle: None },
++        };
++        let deadline = (limit_ms > 0)
++            .then(|| Instant::now() + Duration::from_millis(limit_ms as u64) + DEADLINE_GRACE);
++        let flag = stop.clone();
++        let handle = thread::spawn(move || {
++            let mut bytes = Vec::new();
++            let mut buf = [0u8; 4096];
++            let mut interrupt = None;
++            while !flag.load(Ordering::SeqCst) {
++                match (&sock).read(&mut buf) {
++                    Ok(0) => interrupt = Some(Interrupt::ClientGone),
++                    Ok(n) => {
++                        bytes.extend_from_slice(&buf[..n]);
++                        if holds_reset(&bytes) {
++                            interrupt = Some(Interrupt::Reset);
++                        }
++                    }
++                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(WATCH_TICK),
++                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                    Err(_) => interrupt = Some(Interrupt::ClientGone),
++                }
++                if interrupt.is_none() && deadline.is_some_and(|d| Instant::now() >= d) {
++                    interrupt = Some(Interrupt::Deadline);
++                }
++                if interrupt.is_some() {
++                    // The query may have finished a moment ago; a cancel request
++                    // that finds the backend idle is ignored.
++                    if !flag.load(Ordering::SeqCst) {
++                        let _ = token.cancel_query(NoTls);
++                    }
++                    break;
++                }
++            }
++            Seen { bytes, interrupt }
++        });
++        Watch { stop, handle: Some(handle) }
++    }
++
++    /// Stop watching and take what was read. Restores blocking reads.
++    fn finish(mut self, stream: &TcpStream) -> Seen {
++        let watched = self.handle.is_some();
++        self.stop.store(true, Ordering::SeqCst);
++        let seen = self
++            .handle
++            .take()
++            .and_then(|h| h.join().ok())
++            .unwrap_or(Seen { bytes: Vec::new(), interrupt: None });
++        // The mode was set through the clone, but it belongs to the socket.
++        if watched {
++            let _ = stream.set_nonblocking(false);
++        }
++        seen
++    }
++}
++
++/// Does this run of Bolt chunks hold a complete RESET message?
++fn holds_reset(buf: &[u8]) -> bool {
++    let mut i = 0;
++    let mut message_start = true;
++    while i + 2 <= buf.len() {
++        let n = u16::from_be_bytes([buf[i], buf[i + 1]]) as usize;
++        i += 2;
++        if n == 0 {
++            message_start = true;
++            continue;
++        }
++        if i + n > buf.len() {
++            return false;
++        }
++        // A message is one structure: its marker (0xB0 | field count), then
++        // its signature.
++        if message_start && n >= 2 && buf[i] & 0xF0 == 0xB0 && buf[i + 1] == RESET {
++            return true;
++        }
++        message_start = false;
++        i += n;
++    }
++    false
++}
++
+ // ----------------------------------------------------------------- failures
+ 
+ struct Failure {
+@@ -701,6 +929,35 @@ impl Failure {
+         Failure { code: code.to_string(), message, closed: false }
+     }
+ 
++    /// A query that did not finish because it was cancelled says why, under the
++    /// code a Neo4j driver expects for that reason: over its time limit, or
++    /// stopped (a RESET, or someone cancelling the backend). Anything else is
++    /// [`Failure::from_pg`].
++    fn from_query(e: &postgres::Error, interrupt: Option<Interrupt>, limit_ms: i64) -> Self {
++        if e.code() != Some(&SqlState::QUERY_CANCELED) {
++            return Failure::from_pg(e);
++        }
++        let message = pg_message(e);
++        let timed_out = message.contains("statement timeout") || interrupt == Some(Interrupt::Deadline);
++        if timed_out {
++            let limit = if limit_ms > 0 {
++                format!("its time limit ({} s, og.statement_timeout)", (limit_ms + 999) / 1000)
++            } else {
++                "its time limit (og.statement_timeout)".to_string()
++            };
++            return Failure::client(
++                "Neo.ClientError.Transaction.TransactionTimedOut",
++                format!(
++                    "the query ran past {limit} and was cancelled, here and at the source. \
++                     Narrow it — label every node, connect the patterns through relationships \
++                     (comma-separated patterns are a cartesian product), filter early, add LIMIT — \
++                     or give this transaction a longer timeout. ({message})"
++                ),
++            );
++        }
++        Failure::client("Neo.TransientError.Transaction.Terminated", message)
++    }
++
+     /// The compiler's message is the valuable part — it names the construct and
+     /// suggests the alternative (spec 003 FR-008), and an agent retries on it
+     /// (principle VIII). It is passed through verbatim; only the code is ours.
+@@ -804,3 +1061,42 @@ mod tx_metadata_tests {
+         assert!(tx_settings(&map(vec![("db", string("g"))])).is_empty());
+     }
+ }
++
++#[cfg(test)]
++mod watch_tests {
++    use super::*;
++
++    /// `msg` as one Bolt chunk plus the end marker.
++    fn chunked(msg: &[u8]) -> Vec<u8> {
++        let mut out = (msg.len() as u16).to_be_bytes().to_vec();
++        out.extend_from_slice(msg);
++        out.extend_from_slice(&[0, 0]);
++        out
++    }
++
++    #[test]
++    fn reset_is_found_behind_a_pipelined_pull() {
++        // PULL {n: -1}, then RESET.
++        let mut buf = chunked(&[0xB1, PULL, 0xA1, 0x81, b'n', 0xFF]);
++        assert!(!holds_reset(&buf));
++        buf.extend(chunked(&[0xB0, RESET]));
++        assert!(holds_reset(&buf));
++    }
++
++    #[test]
++    fn a_reset_byte_inside_another_message_is_not_a_reset() {
++        // A RUN whose query text happens to contain 0xB0 0x0F.
++        let buf = chunked(&[0xB3, RUN, 0x82, 0xB0, RESET, 0xA0, 0xA0]);
++        assert!(!holds_reset(&buf));
++        // An incomplete chunk is not a message yet.
++        assert!(!holds_reset(&[0x00, 0x02, 0xB0]));
++    }
++
++    #[test]
++    fn driver_timeout_is_milliseconds_and_zero_means_none() {
++        assert_eq!(tx_timeout(&map(vec![("tx_timeout", Value::Int(1500))])), Some(1500));
++        assert_eq!(tx_timeout(&map(vec![("tx_timeout", Value::Int(0))])), Some(0));
++        assert_eq!(tx_timeout(&map(vec![("tx_timeout", Value::Int(-1))])), None);
++        assert_eq!(tx_timeout(&map(vec![("db", string("g"))])), None);
++    }
++}
+diff --git a/docs/cypher.md b/docs/cypher.md
+index 4e81829..2fe4136 100644
+--- a/docs/cypher.md
++++ b/docs/cypher.md
+@@ -89,14 +89,41 @@ conditional   CASE … WHEN … THEN … ELSE … END
+ | graph | `id`, `labels`, `type`, `nodes`, `relationships`, `length`, `size` |
+ | string | `toUpper`, `toLower`, `trim`, `substring`, `replace`, `split` |
+ | numeric | `abs`, `ceil`, `floor`, `round`, `sqrt`, `rand` |
+-| conversion | `toString`, `toInteger`, `toFloat` |
+-| temporal | `timestamp`, `datetime` |
++| conversion | `toString`, `toInteger`, `toFloat` — a number truncates toward zero, a string that is not a number gives `null` |
++| temporal | `date()`, `date('2016-01-31')`, `date({year, month, day})`, `datetime()`, `datetime('…')`, `localdatetime(…)`, `duration('P30D')`, `duration({days: 30})`, `timestamp()`; fields `.year` `.quarter` `.month` `.week` `.day` `.ordinalDay` `.dayOfWeek` `.hour` `.minute` `.second` `.millisecond` `.epochSeconds` `.epochMillis` |
+ | other | `coalesce`, `keys`, `exists` |
+ | **vector** | `vector.similarity(a, b)`, `vector.distance(a, b)`, `vector.l2(a, b)`, `genai.vector.encode(text, provider, config)` |
+ 
+ `vector.similarity` compiles to `1 - (a <=> b)` on a pgvector column, so it uses
+ the HNSW index when the query is shaped for it.
+ 
++A date literal is converted when the statement is planned, so on a virtual node
++`o.placed >= date('2016-01-01')` reaches the source as `placed >= '2016-01-01'`.
++`date()` (today) and field access (`o.placed.year = 2016`) are evaluated here,
++after the rows arrive: postgres_fdw sends neither a non-immutable function nor
++`extract()`, whose field argument carries a collation. A date moved by a
++duration stays a date. `datetime` is a `timestamptz`, so its fields are read in
++the session's time zone.
++
++### Statement time limit
++
++Every Cypher statement — and every fabric statement — runs under
++`og.statement_timeout`, two minutes unless set. When it runs out the statement is
++cancelled the way PostgreSQL's `statement_timeout` cancels one (SQLSTATE 57014,
++"canceling statement due to statement timeout"), and on virtual nodes
++postgres_fdw cancels the source's half too. A stricter `statement_timeout` is
++not loosened.
++
++```sql
++SET og.statement_timeout = '30s';             -- 30000, '2min'; 0 = no limit
++ALTER DATABASE og SET og.statement_timeout = '5min';
++SELECT og_statement_timeout();                -- the limit now, in ms
++```
++
++Over Bolt a driver's transaction timeout (`Query(…, timeout=…)`,
++`begin_transaction(timeout=…)`) sets it for that transaction, and the error is
++`Neo.ClientError.Transaction.TransactionTimedOut`; see `bolt/README.md`.
++
+ ### Parameters
+ 
+ ```sql
+@@ -126,7 +153,7 @@ original names**, so an application moves by changing its URI.
+ | `CALL … YIELD …` | the procedures below; yielded columns bind like anything else |
+ | `[x IN xs WHERE p \| e]` | list comprehension, both halves optional |
+ | `any` / `all` / `none` / `single` `(x IN xs WHERE p)` | list predicates |
+-| multi-label patterns `(a:A:B)` | the most specific label decides; see "Differences" |
++| multi-label patterns `(a:A:B)` | the most specific label decides; see "Differences". Beside a single virtual type, a label naming a supertype it is not placed under (an umbrella such as `_Entity`) is set aside, with a note |
+ | `CREATE`/`DROP INDEX`, `CREATE`/`DROP CONSTRAINT` | see below |
+ 
+ ### Procedures
+diff --git a/engine/src/catalog/privileges.rs b/engine/src/catalog/privileges.rs
+index 55c805a..8f3cffa 100644
+--- a/engine/src/catalog/privileges.rs
++++ b/engine/src/catalog/privileges.rs
+@@ -66,6 +66,8 @@ const READ: &[&str] = &[
+     "og_schema_changes", "og_schema_snapshot",
+     // Releases and timelines: comparing, listing and reading history change nothing.
+     "og_schema_diff", "og_releases", "og_timeline",
++    // What the statement time limit is (`og.statement_timeout`): reads a setting.
++    "og_statement_timeout",
+ ];
+ 
+ /// Data manipulation. `og_genai_encode` is here rather than under `admin`
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index b585464..3b960aa 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -129,6 +129,8 @@ pub struct Compiler {
+     /// The type each node alias was bound to — a virtual relationship joins on
+     /// the endpoints' columns, so it has to know whose columns they are.
+     alias_tid: HashMap<String, Option<i32>>,
++    /// Node aliases whose label set can match nothing.
++    unmatchable: std::collections::HashSet<String>,
+ }
+ 
+ /// The joins and predicates of one OPTIONAL MATCH.
+@@ -184,6 +186,7 @@ impl Compiler {
+             optional: None,
+             reachability_only: false,
+             alias_tid: HashMap::new(),
++            unmatchable: std::collections::HashSet::new(),
+         }
+     }
+ 
+@@ -1071,8 +1074,65 @@ impl Compiler {
+         match types::resolve_label_set(self.gid, &self.graph, labels)? {
+             types::LabelMatch::Any => Ok((None, true)),
+             types::LabelMatch::Type(t) => Ok((Some(t), true)),
+-            types::LabelMatch::Nothing => Ok((None, false)),
++            types::LabelMatch::Nothing => match self.virtual_under_umbrella(labels) {
++                Some(t) => Ok((Some(t), true)),
++                None => Ok((None, false)),
++            },
++        }
++    }
++
++    /// `(:_Entity:Customer)` where `Customer` is a virtual type.
++    ///
++    /// A label set means "the most specific of these, which is a subtype of the
++    /// rest". A virtual type usually is not under the umbrella supertype an
++    /// application puts every class beneath (`_Entity` in Ontology Studio):
++    /// its rows live in the source, so the marker write that places a stored
++    /// type there cannot be made for it, and a type mapped before it was
++    /// published starts as a root. The set then resolved to nothing — an empty
++    /// MATCH, and over a virtual relationship an error about unlabelled ends —
++    /// although the application meant exactly the virtual type.
++    ///
++    /// So beside exactly one virtual type, a label that names a *supertype* —
++    /// a type others descend from, or an abstract one — is read as that
++    /// umbrella and set aside, with a note. A label that names nothing, or a
++    /// concrete type with no subtypes, still empties the match.
++    fn virtual_under_umbrella(&mut self, labels: &[String]) -> Option<i32> {
++        if labels.len() < 2 {
++            return None;
++        }
++        let ids: Vec<i32> =
++            labels.iter().map(|l| types::try_type_id(self.gid, l)).collect::<Option<_>>()?;
++        let virtuals: Vec<i32> = ids
++            .iter()
++            .copied()
++            .filter(|t| crate::fabric::virtual_source(*t).is_some())
++            .collect();
++        let [v] = virtuals.as_slice() else { return None };
++        let mut set_aside = Vec::new();
++        for (name, &t) in labels.iter().zip(&ids) {
++            if t == *v || crate::catalog::labeling::og_is_subtype(*v, t) {
++                continue;
++            }
++            let umbrella = crate::spiu::one::<bool>(
++                "SELECT t.is_abstract OR EXISTS (
++                     SELECT 1 FROM og_catalog.type_parent p WHERE p.parent_id = t.type_id)
++                   FROM og_catalog.type t WHERE t.type_id = $1",
++                &[t.into()],
++            )
++            .ok()
++            .flatten()
++            .unwrap_or(false);
++            if !umbrella {
++                return None;
++            }
++            set_aside.push(name.as_str());
+         }
++        let vname = types::try_type_name(*v).unwrap_or_default();
++        self.notes.push(format!(
++            "label(s) :{} set aside — virtual type {vname} is not placed under them",
++            set_aside.join(":")
++        ));
++        Some(*v)
+     }
+ 
+     fn resolve_label(&mut self, labels: &[String]) -> CResult<Option<i32>> {
+@@ -1177,6 +1237,9 @@ impl Compiler {
+         self.note_optional_join(&alias);
+ 
+         self.alias_tid.insert(alias.clone(), tid);
++        if !matchable {
++            self.unmatchable.insert(alias.clone());
++        }
+         if let Some(v) = &np.var {
+             self.binds.insert(v.clone(), Bind::Node { alias: alias.clone(), tid });
+         }
+@@ -1262,13 +1325,23 @@ impl Compiler {
+             (to_alias, tt, from_alias, ft)
+         };
+         if s_tid.is_none() || d_tid.is_none() {
++            // An end whose labels can match nothing (`(:Unrelated:Other)`) has
++            // already emptied the match; the hop then has nothing to join and
++            // is not the error worth reporting.
++            let unmatchable = |a: &str| self.unmatchable.contains(a);
++            if (s_tid.is_none() && unmatchable(s_alias)) || (d_tid.is_none() && unmatchable(d_alias)) {
++                self.constrain(never(s_alias, d_alias));
++                return Ok("NULL::jsonb".into());
++            }
+             return Err(format!(
+                 "virtual relationship '{rname}' needs both ends labelled — it is a join on their keys"
+             ));
+         }
+         if !is(s_tid, v.src_type) || !is(d_tid, v.dst_type) {
+             // Wrong endpoint types: the relationship cannot exist between them.
+-            self.constrain("false".into());
++            // Said about the hop's ends, so that under OPTIONAL MATCH it lands
++            // on the optional join (NULLs) rather than emptying the whole query.
++            self.constrain(never(s_alias, d_alias));
+         }
+         let (lhs, _) = self.prop_sql(s_alias, s_tid, &v.src_prop);
+         let (rhs, _) = self.prop_sql(d_alias, d_tid, &v.dst_prop);
+@@ -1600,6 +1673,9 @@ impl Compiler {
+     /// SQL type that `jsonb_build_object` renders faithfully.
+     fn expr_for_output(&mut self, e: &Expr) -> CResult<String> {
+         if let Expr::Prop(base, prop) = e {
++            if let Some(sql) = self.temporal_field(base, prop, true)? {
++                return Ok(sql);
++            }
+             if let Expr::Var(v) = &**base {
+                 match self.binds.get(v).cloned() {
+                     Some(Bind::Node { alias, tid }) => {
+@@ -1770,8 +1846,13 @@ impl Compiler {
+                 }
+             }
+             Expr::Prop(base, p) => {
++                if let Some(sql) = self.temporal_field(base, p, false)? {
++                    return Ok(sql);
++                }
+                 let Expr::Var(v) = &**base else {
+-                    return Err("property access is only supported on pattern variables".into());
++                    return Err("property access is only supported on pattern variables \
++                                and on dates and times (.year, .month, .day …)"
++                        .into());
+                 };
+                 match self.binds.get(v).cloned() {
+                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
+@@ -2088,6 +2169,18 @@ impl Compiler {
+             }
+         }
+ 
++        // A source that keeps dates as text, compared with a date or a time:
++        // read the text at that type rather than refuse `text >= date`.
++        const TEMPORAL: &[&str] = &["date", "timestamptz", "timestamp"];
++        if let (Some(lt), Some(rt)) = (&rhint, &lhint) {
++            if lt == "text" && TEMPORAL.contains(&rt.as_str()) && matches!(l, Expr::Prop(..)) {
++                ls = format!("({ls})::{rt}");
++            }
++            if rt == "text" && TEMPORAL.contains(&lt.as_str()) && matches!(r, Expr::Prop(..)) {
++                rs = format!("({rs})::{lt}");
++            }
++        }
++
+         // Against a constant, plain `=` is both Cypher's answer (null = 'x' is
+         // null, not false) and the form a source database can use an index for
+         // — `IS NOT DISTINCT FROM` reaches a foreign server intact but no
+@@ -2198,6 +2291,8 @@ impl Compiler {
+                 "datetime" | "datetime.truncate" => Some("timestamptz".into()),
+                 "localdatetime" => Some("timestamp".into()),
+                 "duration" => Some("interval".into()),
++                "tointeger" => Some("int8".into()),
++                "tofloat" => Some("float8".into()),
+                 "tostring" | "toupper" | "upper" | "tolower" | "lower" | "trim" | "substring" | "replace" => {
+                     Some("text".into())
+                 }
+@@ -2239,6 +2334,10 @@ impl Compiler {
+             ("date", []) => "CURRENT_DATE".into(),
+             ("datetime", []) => "now()".into(),
+             ("localdatetime", []) => "localtimestamp".into(),
++            // `date({year: 2024, month: 3, day: 5})` — a date or time made of its fields
++            ("date" | "datetime" | "localdatetime", [Expr::Map(m)]) if m.iter().any(|(k, _)| k.eq_ignore_ascii_case("year")) => {
++                self.temporal_of_fields(f, m)?
++            }
+             ("date", [Expr::Map(m)]) => match timezone(self, m)? {
+                 Some(tz) => format!("((now() AT TIME ZONE {tz})::date)"),
+                 None => "CURRENT_DATE".into(),
+@@ -2258,23 +2357,25 @@ impl Compiler {
+             ("duration", [Expr::Map(m)]) => {
+                 let mut parts = Vec::new();
+                 for (k, v) in m {
+-                    let unit = match k.as_str() {
+-                        "years" => "years",
+-                        "months" => "months",
+-                        "weeks" => "weeks",
+-                        "days" => "days",
+-                        "hours" => "hours",
+-                        "minutes" => "mins",
+-                        "seconds" => "secs",
++                    let (unit, scale) = match k.as_str() {
++                        "years" => ("years", ""),
++                        "months" => ("months", ""),
++                        "quarters" => ("months", " * 3"),
++                        "weeks" => ("weeks", ""),
++                        "days" => ("days", ""),
++                        "hours" => ("hours", ""),
++                        "minutes" => ("mins", ""),
++                        "seconds" => ("secs", ""),
++                        "milliseconds" => ("secs", " * 0.001"),
+                         other => {
+                             return Err(format!(
+-                                "duration({{{other}: …}}): use years, months, weeks, days, hours, minutes, seconds"
++                                "duration({{{other}: …}}): use years, quarters, months, weeks, days, hours, minutes, seconds, milliseconds"
+                             ))
+                         }
+                     };
+                     let val = text_or_value(self, v)?;
+                     let cast = if unit == "secs" { "float8" } else { "int" };
+-                    parts.push(format!("{unit} => ({val})::{cast}"));
++                    parts.push(format!("{unit} => ({val})::{cast}{scale}"));
+                 }
+                 format!("make_interval({})", parts.join(", "))
+             }
+@@ -2293,6 +2394,140 @@ impl Compiler {
+         })
+     }
+ 
++    /// A date or time made of its fields — `{year, month, day}` and, for the times, `hour`,
++    /// `minute`, `second`.
++    fn temporal_of_fields(&mut self, ctor: &str, kv: &[(String, Expr)]) -> CResult<String> {
++        let mut get = |k: &str, default: &str| -> CResult<String> {
++            match kv.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)) {
++                Some((_, v)) => Ok(format!("({})::int", self.expr(v, Some("int8"))?)),
++                None => Ok(default.into()),
++            }
++        };
++        let year = get("year", "")?;
++        let (month, day) = (get("month", "1")?, get("day", "1")?);
++        if ctor == "date" {
++            return Ok(format!("make_date({year}, {month}, {day})"));
++        }
++        let (hour, minute) = (get("hour", "0")?, get("minute", "0")?);
++        let second = match kv.iter().find(|(key, _)| key.eq_ignore_ascii_case("second")) {
++            Some((_, v)) => format!("({})::float8", self.expr(v, Some("float8"))?),
++            None => "0".into(),
++        };
++        let make = if ctor == "localdatetime" { "make_timestamp" } else { "make_timestamptz" };
++        Ok(format!("{make}({year}, {month}, {day}, {hour}, {minute}, {second})"))
++    }
++
++    /// `x.year`, `x.month` … on a temporal value. `None` when `base` is a
++    /// pattern variable — then `.year` is a property like any other — or when
++    /// `p` is not a temporal field.
++    fn temporal_field(&mut self, base: &Expr, p: &str, for_output: bool) -> CResult<Option<String>> {
++        let Some(field) = temporal_unit(p) else { return Ok(None) };
++        if let Expr::Var(v) = base {
++            match self.binds.get(v) {
++                Some(Bind::Scalar { .. }) => {}
++                _ => return Ok(None),
++            }
++        }
++        // A column whose type is known: plain `extract`, which a source can be
++        // sent when the column is a date.
++        if let Some(ty) = self.type_of(base) {
++            if matches!(ty.as_str(), "date" | "timestamptz" | "timestamp") {
++                let sql = self.expr(base, None)?;
++                if ty == "date" && matches!(field, "hour" | "minute" | "second" | "millisecond") {
++                    return Err(format!("a date has no .{p} — use datetime() for a point in time"));
++                }
++                let part = extract_sql(&sql, field);
++                return Ok(Some(if for_output { format!("to_jsonb({part})") } else { part }));
++            }
++        }
++        // Anything else is decided per row: a map keeps `.year` as a key lookup,
++        // a date or datetime string is read as one. Plain SQL, no helper
++        // function: a database whose extension was created before this release
++        // has no new catalog objects, and compiled Cypher must run there too.
++        let j = match base {
++            // The parameter as jsonb, so a map parameter is still a map.
++            Expr::Param(name) => format!("({PARAM} -> {})", sql_str(name)),
++            _ => format!("to_jsonb({})", self.expr(base, None)?),
++        };
++        let part = extract_sql(&format!("({j} #>> '{{}}')::timestamptz"), field);
++        let value = format!(
++            "(CASE jsonb_typeof({j}) WHEN 'object' THEN {j} -> {key} \
++             WHEN 'string' THEN to_jsonb({part}) END)",
++            key = sql_str(p)
++        );
++        Ok(Some(if for_output { value } else { format!("({value} #>> '{{}}')") }))
++    }
++
++    /// `toInteger(x)` / `toFloat(x)` as Cypher means them: a number is
++    /// truncated (toInteger(2.7) is 2), a string that is not a number gives
++    /// null, and what the value is decides that — not what SQL can cast.
++    ///
++    /// The SQL used to be a bare `::int8`, which rounds 2.5 to 3, fails the
++    /// whole query on one non-numeric string, and cannot read a jsonb value at
++    /// all ("cannot cast jsonb string to type bigint") — so `sum(toInteger(x))`
++    /// over anything read from a map, an UNWIND or an undeclared property failed.
++    fn to_number(&mut self, int: bool, args: &[Expr]) -> CResult<String> {
++        let [x] = args else {
++            return Err(format!("{}() takes one argument", if int { "toInteger" } else { "toFloat" }));
++        };
++        let target = if int { "int8" } else { "float8" };
++        if matches!(x, Expr::Lit(Lit::Null)) {
++            return Ok(format!("NULL::{target}"));
++        }
++        // A string is a number only if it reads as one; then toInteger truncates.
++        let from_text = |t: &str| {
++            let read = if int {
++                format!("trunc(btrim({t})::numeric)::int8")
++            } else {
++                format!("btrim({t})::float8")
++            };
++            format!("(CASE WHEN {t} ~ '{NUMERIC_TEXT}' THEN {read} END)")
++        };
++        let ty = self.type_of(x);
++        let sql = self.expr(x, None)?;
++        Ok(match ty.as_deref() {
++            Some("int2" | "int4" | "int8") => format!("({sql})::{target}"),
++            Some("numeric" | "float4" | "float8") if int => format!("trunc({sql})::int8"),
++            Some("numeric" | "float4" | "float8") => format!("({sql})::float8"),
++            Some("bool") if int => format!("({sql})::int::int8"),
++            Some("text") => from_text(&format!("({sql})::text")),
++            // jsonb, or a type known only at run time: let the value decide.
++            _ => {
++                let j = format!("to_jsonb({sql})");
++                let number = if int { format!("trunc(({j})::numeric)::int8") } else { format!("({j})::float8") };
++                let boolean = if int { format!("(({j})::bool)::int::int8") } else { "NULL::float8".into() };
++                format!(
++                    "(CASE jsonb_typeof({j}) WHEN 'number' THEN {number} WHEN 'string' THEN {} \
++                     WHEN 'boolean' THEN {boolean} END)",
++                    from_text(&format!("({j} #>> '{{}}')"))
++                )
++            }
++        })
++    }
++
++    /// `toString(x)`. A value carried through WITH or UNWIND is jsonb, and
++    /// `jsonb::text` spells a string with its JSON quotes — `"abc"` came back as
++    /// `"\"abc\""`. When the type is not known, the value decides.
++    fn to_text(&mut self, args: &[Expr]) -> CResult<String> {
++        let [x] = args else { return Err("toString() takes one argument".into()) };
++        if matches!(x, Expr::Lit(Lit::Null)) {
++            return Ok("NULL::text".into());
++        }
++        if self.is_jsonb_valued(x) {
++            let sql = self.expr(x, None)?;
++            return Ok(format!("(({sql}) #>> '{{}}')"));
++        }
++        let ty = self.type_of(x);
++        let sql = self.expr(x, None)?;
++        Ok(match ty {
++            Some(_) => format!("({sql})::text"),
++            None => {
++                let j = format!("to_jsonb({sql})");
++                format!("(CASE jsonb_typeof({j}) WHEN 'string' THEN {j} #>> '{{}}' WHEN 'null' THEN NULL ELSE ({j})::text END)")
++            }
++        })
++    }
++
+     fn func(&mut self, name: &str, args: &[Expr], distinct: bool) -> CResult<String> {
+         let lname = name.to_ascii_lowercase();
+         let d = if distinct { "DISTINCT " } else { "" };
+@@ -2367,6 +2602,9 @@ impl Compiler {
+             "date" | "datetime" | "localdatetime" | "duration" | "date.truncate" | "datetime.truncate" => {
+                 return self.temporal(&lname, args);
+             }
++            "tointeger" => return self.to_number(true, args),
++            "tofloat" => return self.to_number(false, args),
++            "tostring" => return self.to_text(args),
+             _ => {}
+         }
+ 
+@@ -2481,15 +2719,6 @@ impl Compiler {
+             // 내장으로 제공한다. 없으면 SET 안에서 조용히 null 이 되어
+             // "만들었는데 id 가 비어 있는" 노드가 생긴다.
+             "randomuuid" => "gen_random_uuid()::text".into(),
+-            // jsonb 로 실려 온 값에 `::text` 를 씌우면 JSON 표현이 나온다 —
+-            // 문자열이면 따옴표까지 붙어 `"2026-08-31T…"` 가 된다.
+-            // 스칼라를 꺼내는 `#>> '{}'` 이어야 Neo4j 와 같은 값이 된다.
+-            "tostring" if self.is_jsonb_valued(&args[0]) => {
+-                format!("(({}) #>> '{{}}')", a[0])
+-            }
+-            "tostring" => format!("({})::text", a[0]),
+-            "tointeger" => format!("({})::int8", a[0]),
+-            "tofloat" => format!("({})::float8", a[0]),
+             "timestamp" => "extract(epoch from now())::int8".into(),
+             "exists" => format!("({} IS NOT NULL)", a[0]),
+             "keys" => format!("to_jsonb(ARRAY(SELECT jsonb_object_keys({})))", a[0]),
+@@ -2545,6 +2774,49 @@ impl Compiler {
+     }
+ }
+ 
++/// A predicate that is always false but names both ends of a hop, so the
++/// OPTIONAL MATCH machinery places it on the hop's join (see `close_optional`).
++fn never(a: &str, b: &str) -> String {
++    format!("({a}.id IS NULL AND {b}.id IS NULL AND false)")
++}
++
++/// A string toInteger()/toFloat() reads as a number: optional sign, digits with
++/// an optional fraction, optional exponent, surrounding blanks.
++const NUMERIC_TEXT: &str = r"^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$";
++
++/// The Cypher temporal field `p` names, lower-cased, if it names one.
++fn temporal_unit(p: &str) -> Option<&'static str> {
++    Some(match p.to_ascii_lowercase().as_str() {
++        "year" => "year",
++        "quarter" => "quarter",
++        "month" => "month",
++        "week" => "week",
++        "day" => "day",
++        "ordinalday" => "ordinalday",
++        "dayofweek" | "weekday" => "dayofweek",
++        "hour" => "hour",
++        "minute" => "minute",
++        "second" => "second",
++        "millisecond" => "millisecond",
++        "epochseconds" => "epochseconds",
++        "epochmillis" => "epochmillis",
++        _ => return None,
++    })
++}
++
++/// `extract` for one temporal field, as the integer Cypher returns.
++fn extract_sql(sql: &str, field: &str) -> String {
++    match field {
++        "ordinalday" => format!("extract(doy FROM {sql})::int8"),
++        "dayofweek" => format!("extract(isodow FROM {sql})::int8"),
++        "second" => format!("floor(extract(second FROM {sql}))::int8"),
++        "millisecond" => format!("(floor(extract(milliseconds FROM {sql}))::int8 % 1000)"),
++        "epochseconds" => format!("floor(extract(epoch FROM {sql}))::int8"),
++        "epochmillis" => format!("floor(extract(epoch FROM {sql}) * 1000)::int8"),
++        f => format!("extract({f} FROM {sql})::int8"),
++    }
++}
++
+ /// Does this SQL mention the alias as a whole word?
+ ///
+ /// `n1` must not match inside `n10`, and aliases are always followed by `.` in
+diff --git a/engine/src/cypher/eval.rs b/engine/src/cypher/eval.rs
+index dc0ebcd..10291a6 100644
+--- a/engine/src/cypher/eval.rs
++++ b/engine/src/cypher/eval.rs
+@@ -312,6 +312,7 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
+         "randomuuid" => json!(random_uuid()),
+         // With an argument the value is that instant, not now — `CREATE (:T {at: datetime('…')})`
+         // used to store the time of the write.
++        "datetime" | "date" | "localdatetime" if a.first() == Some(&Value::Null) => Value::Null,
+         "datetime" | "date" | "localdatetime" if !a.is_empty() => {
+             let Some(text) = a[0].as_str() else {
+                 return Err(format!("{name}() in a write clause takes a string, e.g. {name}('2026-11-10')"));
+diff --git a/engine/src/cypher/mod.rs b/engine/src/cypher/mod.rs
+index b3fa9f4..aac56b3 100644
+--- a/engine/src/cypher/mod.rs
++++ b/engine/src/cypher/mod.rs
+@@ -11,6 +11,7 @@ pub mod compile;
+ pub mod eval;
+ pub mod lexer;
+ pub mod parser;
++pub mod timeout;
+ pub mod views;
+ 
+ use ast::*;
+@@ -132,6 +133,10 @@ fn og_cypher(
+ /// through here so that it is parsed, checked and audited the same way.
+ pub fn run_query(graph: &str, query: &str, params: &Value) -> Vec<Value> {
+     let started = std::time::Instant::now();
++    // Every statement gets a deadline (`og.statement_timeout`, two minutes
++    // unless set): a pattern over virtual nodes is a query on a source system,
++    // and a cartesian product of two of them otherwise runs for hours.
++    timeout::arm();
+     // Each call reports what *it* changed, so the count starts here rather than
+     // accumulating over the connection. See `crate::stats`.
+     crate::stats::reset();
+@@ -191,7 +196,16 @@ fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
+         let table = client
+             .select(sql, None, &[JsonB(params.clone()).into()])
+             .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
+-        table.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect()
++        // Reading the rows out is Rust's loop, not the executor's, so nothing in
++        // it looked at a pending cancel: a timeout or a cancel request that
++        // arrived after SPI finished waited until every row had been converted
++        // (seconds per million rows).
++        table
++            .filter_map(|r| {
++                pgrx::check_for_interrupts!();
++                r.get::<JsonB>(1).ok().flatten().map(|j| j.0)
++            })
++            .collect()
+     })
+ }
+ 
+@@ -353,6 +367,9 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
+ 
+     let mut out = Vec::new();
+     for env in envs.iter_mut() {
++        // One binding's writes are a handful of SPI calls; a MATCH that bound a
++        // million rows makes this loop long, and a cancel has to reach it.
++        pgrx::check_for_interrupts!();
+         for clause in &write_clauses {
+             if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
+                 if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
+diff --git a/engine/src/cypher/timeout.rs b/engine/src/cypher/timeout.rs
+new file mode 100644
+index 0000000..0b99132
+--- /dev/null
++++ b/engine/src/cypher/timeout.rs
+@@ -0,0 +1,134 @@
++//! `og.statement_timeout` — how long one Cypher statement may run.
++//!
++//! A pattern over virtual nodes is a query against a source system, and a
++//! cartesian product of two remote tables is one missing relationship away:
++//! `MATCH (a:Customer), (b:Shipment) RETURN count(*)`. Nothing stopped one.
++//! PostgreSQL's own `statement_timeout` is off by default and no caller set it,
++//! so such a statement ran until the source finished — hours — holding a
++//! backend and a source connection the whole time.
++//!
++//! The limit is PostgreSQL's statement timer, armed here when a Cypher
++//! statement starts. When it fires the backend cancels exactly as it does for
++//! `statement_timeout`: the executor stops at its next interrupt check,
++//! postgres_fdw sends the source a cancel request for the remote half, and the
++//! caller receives SQLSTATE 57014, "canceling statement due to statement
++//! timeout". Nothing here catches that error, so nothing can swallow it.
++//!
++//! The setting is a placeholder (`og.` settings are not GUCs this extension
++//! defines, see `og.graph`, `og.actor`), so it needs no preloading and any role
++//! may set it for its own session or transaction:
++//!
++//! ```sql
++//! SET og.statement_timeout = '30s';      -- or 30000 (milliseconds), '2min', 0 = no limit
++//! ALTER DATABASE og SET og.statement_timeout = '300s';
++//! ```
++//!
++//! Unset means [`DEFAULT_MS`]. A stricter `statement_timeout` already running
++//! for the statement is left alone: the earlier deadline wins.
++
++use pgrx::pg_sys;
++use pgrx::prelude::*;
++
++/// Two minutes: long enough for any honest question over a source table, short
++/// enough that an agent's turn gets its error while it can still act on it.
++pub const DEFAULT_MS: i64 = 120_000;
++
++/// `TimeoutId::STATEMENT_TIMEOUT` in `utils/timeout.h`. Fourth in the enum
++/// since PostgreSQL 9.3, and the bindings do not carry that header.
++const STATEMENT_TIMEOUT: core::ffi::c_int = 3;
++
++extern "C-unwind" {
++    fn enable_timeout_after(id: core::ffi::c_int, delay_ms: core::ffi::c_int);
++    fn get_timeout_active(id: core::ffi::c_int) -> bool;
++    fn get_timeout_finish_time(id: core::ffi::c_int) -> pg_sys::TimestampTz;
++}
++
++/// `og.statement_timeout` as milliseconds; 0 means no limit.
++pub fn configured_ms() -> i64 {
++    let raw = crate::spiu::one::<String>("SELECT current_setting('og.statement_timeout', true)", &[])
++        .ok()
++        .flatten()
++        .unwrap_or_default();
++    match parse_ms(&raw) {
++        Ok(Some(ms)) => ms,
++        Ok(None) => DEFAULT_MS,
++        Err(e) => error!("og.statement_timeout: {e}"),
++    }
++}
++
++/// Start the clock for the statement that is running now.
++///
++/// Called where a Cypher statement begins. Calling it again within the same
++/// top-level statement — a PL/pgSQL loop over `og_cypher()`, an action running
++/// several queries — does not extend the deadline: the timer is only ever
++/// moved earlier. PostgreSQL disarms it when the statement ends.
++pub fn arm() {
++    let ms = configured_ms();
++    if ms <= 0 {
++        return;
++    }
++    let ms = ms.min(i32::MAX as i64);
++    unsafe {
++        pg_sys::ffi::pg_guard_ffi_boundary(|| {
++            if get_timeout_active(STATEMENT_TIMEOUT) {
++                let mine = pg_sys::GetCurrentTimestamp() + ms * 1000;
++                if get_timeout_finish_time(STATEMENT_TIMEOUT) <= mine {
++                    return;
++                }
++            }
++            enable_timeout_after(STATEMENT_TIMEOUT, ms as core::ffi::c_int);
++        })
++    }
++}
++
++/// The limit a statement started now would get, in milliseconds (0 = none).
++/// For clients that want to say what the limit was when it is hit — the Bolt
++/// gateway reads it once per session.
++#[pg_extern(stable)]
++fn og_statement_timeout() -> i64 {
++    configured_ms()
++}
++
++/// `''` → None (use the default). A bare number is milliseconds, as for
++/// PostgreSQL's own `statement_timeout`; otherwise a number and one of the
++/// units PostgreSQL accepts for time settings.
++pub fn parse_ms(raw: &str) -> Result<Option<i64>, String> {
++    let s = raw.trim();
++    if s.is_empty() {
++        return Ok(None);
++    }
++    let split = s
++        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
++        .unwrap_or(s.len());
++    let (num, unit) = s.split_at(split);
++    let value: f64 = num
++        .parse()
++        .map_err(|_| format!("'{raw}' is not a duration — use e.g. 120000, '120s' or '2min'"))?;
++    let scale = match unit.trim().to_ascii_lowercase().as_str() {
++        "" | "ms" => 1.0,
++        "s" => 1_000.0,
++        "min" => 60_000.0,
++        "h" => 3_600_000.0,
++        "d" => 86_400_000.0,
++        other => return Err(format!("unknown unit '{other}' in '{raw}' — use ms, s, min, h or d")),
++    };
++    Ok(Some((value * scale).round() as i64))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::parse_ms;
++
++    #[test]
++    fn units() {
++        assert_eq!(parse_ms(""), Ok(None));
++        assert_eq!(parse_ms(" 0 "), Ok(Some(0)));
++        assert_eq!(parse_ms("1500"), Ok(Some(1500)));
++        assert_eq!(parse_ms("2s"), Ok(Some(2000)));
++        assert_eq!(parse_ms("2 min"), Ok(Some(120_000)));
++        assert_eq!(parse_ms("1.5s"), Ok(Some(1500)));
++        assert_eq!(parse_ms("250ms"), Ok(Some(250)));
++        assert!(parse_ms("soon").is_err());
++        assert!(parse_ms("5 parsecs").is_err());
++    }
++}
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index 81a47bf..0038f8b 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -472,9 +472,6 @@ fn login_opts(ds: &str, fdw: &str, user_key: &'static str, user: &str, login: &L
+         }
+     }
+ }
+-        }
+-    }
+-}
+ 
+ /// Register an external database. `engine` is `postgres` (`timescaledb`), `mysql` (or `mariadb`;
+ /// og_connectors' og_mysql_fdw, else mysql_fdw), `databricks`, `mindsdb` (MindsDB's MySQL wire
+@@ -742,14 +739,13 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
+ #[pg_extern]
+ fn og_alter_datasource_credentials(name: &str, params: JsonB) -> String {
+     let Value::Object(np) = params.0 else { error!("credentials must be a JSON object") };
+-    let (srv, engine, opts) = Spi::connect(|c| {
++    let (srv, _engine, opts) = Spi::connect(|c| {
+         c.select("SELECT server_name, engine, options FROM og_catalog.datasource WHERE name = $1", Some(1), &[name.into()])
+             .ok()?
+             .next()
+             .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<JsonB>(3).ok()??)))
+     })
+     .unwrap_or_else(|| error!("datasource '{name}' is not registered"));
+-    let engine = engine.to_ascii_lowercase();
+     let Value::Object(mut p) = opts.0 else { error!("datasource options are not an object") };
+     let fdw = one::<String>(
+         "SELECT w.fdwname::text FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw WHERE s.srvname = $1",
+@@ -1703,6 +1699,10 @@ fn og_fabric_explain(
+     ),
+ > {
+     let (sql, _) = crate::cypher::compile_cached(graph, query).unwrap_or_else(|e| error!("{e}"));
++    if analyze {
++        // ANALYZE runs the query: same deadline as running it through og_cypher.
++        crate::cypher::timeout::arm();
++    }
+     let opts = if analyze { "ANALYZE, VERBOSE, FORMAT JSON" } else { "VERBOSE, FORMAT JSON" };
+     // EXPLAIN's JSON format is `json`, not `jsonb`.
+     let plan = crate::spiu::one_mut::<pgrx::Json>(&format!("EXPLAIN ({opts}) {sql}"), &[params.into()])
+diff --git a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
+index 48668a9..e1b56e4 100644
+--- a/engine/src/fabric/sqlish.rs
++++ b/engine/src/fabric/sqlish.rs
+@@ -910,6 +910,9 @@ fn og_fabric(statement: &str, params: default!(JsonB, "'{}'")) -> SetOfIterator<
+ /// `og_fabric`. The statement is recorded with its parameter block blanked.
+ pub fn run(statement: &str, graph: Option<&str>, params: &Map<String, Value>) -> Vec<Value> {
+     let started = std::time::Instant::now();
++    // Profiling and previews read source tables; they get the same deadline as
++    // a Cypher statement (a no-op when `og_cypher` already armed it).
++    crate::cypher::timeout::arm();
+     let shown = format!("[{}] {}", graph.unwrap_or("-"), redacted(statement));
+     let audit = |rows: i64, err: Option<&str>| {
+         Spi::run_with_args(
+diff --git a/engine/tests/sql/18_statement_timeout.sql b/engine/tests/sql/18_statement_timeout.sql
+new file mode 100644
+index 0000000..bf5c113
+--- /dev/null
++++ b/engine/tests/sql/18_statement_timeout.sql
+@@ -0,0 +1,121 @@
++-- Statement time limit: og.statement_timeout.
++--
++-- A pattern over virtual nodes is a query on a source system, and a cartesian
++-- product of two source tables is one forgotten relationship away. Before the
++-- limit such a statement ran until the source finished — for the three-way
++-- product below, never — and only killing the backend stopped it. Now it is
++-- cancelled at its limit, here and at the source, and the session carries on.
++--
++-- The source is this database again, through a loopback (as in 13). Nothing
++-- here is an expected error (run.sh counts them): each cancellation is caught
++-- by name and checked, and any error fails the file.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src17;
++CREATE TABLE src17.item (item_id int PRIMARY KEY, name text);
++CREATE TABLE src17.line (line_id int PRIMARY KEY, item_id int, qty int);
++INSERT INTO src17.item SELECT g, 'item ' || g FROM generate_series(1, 2000) g;
++INSERT INTO src17.line SELECT g, 1 + g % 2000, g % 7 FROM generate_series(1, 5000) g;
++
++SELECT og_create_graph('lim');
++SELECT og_create_datasource('loop17', 'postgres', jsonb_build_object(
++    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++    'user', current_user, 'password', ''));
++SELECT og_map_virtual('lim', 'Item', 'loop17', 'src17.item', 'item_id');
++SELECT og_map_virtual('lim', 'Line', 'loop17', 'src17.line', 'line_id');
++SELECT og_create_virtual_rel('lim', 'OF_ITEM', 'Line', 'item_id', 'Item', 'item_id');
++
++-- Unset, the limit is two minutes. The setting reads PostgreSQL's time units;
++-- a bare number is milliseconds, 0 is no limit.
++SELECT 1 / (og_statement_timeout() = 120000)::int AS default_two_minutes;
++SET og.statement_timeout = '2min';
++SELECT 1 / (og_statement_timeout() = 120000)::int AS minutes;
++SET og.statement_timeout = 1500;
++SELECT 1 / (og_statement_timeout() = 1500)::int AS milliseconds;
++SET og.statement_timeout = 0;
++SELECT 1 / (og_statement_timeout() = 0)::int AS no_limit;
++
++SET og.statement_timeout = '1s';
++DO $$
++DECLARE
++    started timestamptz := clock_timestamp();
++    took interval;
++BEGIN
++    BEGIN
++        -- 2000 × 5000 × 5000 rows: the whole aggregate is sent to the source.
++        PERFORM og_cypher('lim', 'MATCH (a:Item), (b:Line), (c:Line) RETURN count(*) AS n');
++        RAISE EXCEPTION 'the cartesian product finished — it should have been cancelled';
++    EXCEPTION WHEN query_canceled THEN
++        IF SQLERRM NOT LIKE '%statement timeout%' THEN RAISE; END IF;
++    END;
++    took := clock_timestamp() - started;
++    IF took > interval '15 seconds' THEN
++        RAISE EXCEPTION 'a 1 s limit cancelled the statement only after %', took;
++    END IF;
++
++    -- Not pushed down as a whole: the product is formed here, row by row.
++    started := clock_timestamp();
++    BEGIN
++        PERFORM og_cypher('lim',
++            'MATCH (a:Item), (b:Line) WHERE a.name STARTS WITH ''item'' RETURN a.name, b.qty ORDER BY a.name');
++        RAISE EXCEPTION 'the row-returning product finished — it should have been cancelled';
++    EXCEPTION WHEN query_canceled THEN
++        IF SQLERRM NOT LIKE '%statement timeout%' THEN RAISE; END IF;
++    END;
++    IF clock_timestamp() - started > interval '15 seconds' THEN
++        RAISE EXCEPTION 'the second cancellation took %', clock_timestamp() - started;
++    END IF;
++END
++$$;
++
++-- Nothing is left working at the source: postgres_fdw cancelled the remote half.
++SELECT 1 / (count(*) = 0)::int AS source_query_gone
++  FROM pg_stat_activity
++ WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active';
++
++-- And the session goes on: the next statement has its own limit, and runs.
++SELECT 1 / ((og_cypher('lim', 'MATCH (l:Line)-[:OF_ITEM]->(i:Item) RETURN count(*) AS n') ->> 'n')::int = 5000)::int
++       AS next_statement_runs;
++
++-- A stricter statement_timeout of PostgreSQL's own is not loosened by a longer
++-- og.statement_timeout: the earlier deadline wins.
++SET og.statement_timeout = '10min';
++SET statement_timeout = '1s';
++DO $$
++DECLARE started timestamptz := clock_timestamp();
++BEGIN
++    BEGIN
++        PERFORM og_cypher('lim', 'MATCH (a:Item), (b:Line), (c:Line) RETURN count(*) AS n');
++        RAISE EXCEPTION 'statement_timeout was loosened by og.statement_timeout';
++    EXCEPTION WHEN query_canceled THEN
++        IF clock_timestamp() - started > interval '15 seconds' THEN RAISE; END IF;
++    END;
++END
++$$;
++RESET statement_timeout;
++
++-- Fabric statements read sources too, and are held to the same limit.
++SET og.statement_timeout = '1s';
++DO $$
++BEGIN
++    PERFORM og_fabric('SHOW COLUMN STATS FROM loop17.line');
++    BEGIN
++        PERFORM og_cypher('lim', 'MATCH (a:Item), (b:Line), (c:Line) RETURN count(*) AS n');
++        RAISE EXCEPTION 'not cancelled';
++    EXCEPTION WHEN query_canceled THEN NULL;
++    END;
++END
++$$;
++
++-- A value that is not a duration is refused, not silently replaced.
++SET og.statement_timeout = 'soon';
++DO $$
++BEGIN
++    PERFORM og_cypher('lim', 'MATCH (i:Item {item_id: 1}) RETURN i.name AS n');
++    RAISE EXCEPTION 'og.statement_timeout = soon was accepted';
++EXCEPTION WHEN others THEN
++    IF SQLERRM NOT LIKE '%og.statement_timeout%' THEN RAISE; END IF;
++END
++$$;
++RESET og.statement_timeout;
++SELECT 1 / (og_statement_timeout() = 120000)::int AS back_to_default;
+diff --git a/engine/tests/sql/19_cypher_temporal.sql b/engine/tests/sql/19_cypher_temporal.sql
+new file mode 100644
+index 0000000..4f0f06a
+--- /dev/null
++++ b/engine/tests/sql/19_cypher_temporal.sql
+@@ -0,0 +1,109 @@
++-- date(), datetime(), duration() and .year/.month/.day — and on virtual nodes
++-- a comparison with a source's date column is sent to the source.
++--
++-- Before: `date` was an unknown function, `datetime('…')` ignored its argument
++-- and returned now(), and `x.year` was "property access is only supported on
++-- pattern variables". No expected errors here: any error fails the file.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src18;
++CREATE TABLE src18.orders (order_id int PRIMARY KEY, placed date, due timestamptz, placed_text text);
++INSERT INTO src18.orders VALUES
++    (1, '2015-12-31', '2016-01-02 10:00+00', '2015-12-31'),
++    (2, '2016-01-01', '2016-01-05 10:00+00', '2016-01-01'),
++    (3, '2016-03-15', NULL,                  '2016-03-15'),
++    (4, '2017-07-04', '2017-07-10 00:00+00', '2017-07-04');
++
++SELECT og_create_graph('cal');
++SELECT og_create_datasource('loop18', 'postgres', jsonb_build_object(
++    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++    'user', current_user, 'password', ''));
++SELECT og_map_virtual('cal', 'Order', 'loop18', 'src18.orders', 'order_id');
++
++DO $$
++DECLARE got jsonb; n int;
++BEGIN
++    -- A string becomes a date, and compares with a date column.
++    SELECT count(*) INTO n FROM og_cypher('cal',
++        'MATCH (o:Order) WHERE o.placed >= date(''2016-01-01'') RETURN o.order_id');
++    IF n <> 3 THEN RAISE EXCEPTION 'placed >= date(''2016-01-01''): expected 3, got %', n; END IF;
++
++    -- … and that comparison is part of what the source is sent.
++    SELECT count(*) INTO n FROM og_fabric_explain('cal',
++        'MATCH (o:Order) WHERE o.placed >= date(''2016-01-01'') RETURN o.order_id')
++     WHERE place = 'remote:loop18' AND detail LIKE '%placed >= ''2016-01-01''%';
++    IF n <> 1 THEN RAISE EXCEPTION 'the date comparison should reach the source'; END IF;
++
++    -- Fields of a date column, in RETURN and in WHERE.
++    SELECT og_cypher('cal', 'MATCH (o:Order {order_id: 3})
++        RETURN o.placed.year AS y, o.placed.month AS m, o.placed.day AS d,
++               o.placed.quarter AS q, o.placed.dayOfWeek AS w') INTO got;
++    IF got <> '{"y": 2016, "m": 3, "d": 15, "q": 1, "w": 2}'::jsonb THEN
++        RAISE EXCEPTION 'date fields: %', got;
++    END IF;
++    SELECT count(*) INTO n FROM og_cypher('cal', 'MATCH (o:Order) WHERE o.placed.year = 2016 RETURN o.order_id');
++    IF n <> 2 THEN RAISE EXCEPTION '.year in WHERE: expected 2, got %', n; END IF;
++
++    -- date() is today; datetime() is now.
++    SELECT og_cypher('cal', 'RETURN date() AS d, date(datetime()) AS e') INTO got;
++    IF (got->>'d')::date <> current_date OR (got->>'e')::date <> current_date THEN
++        RAISE EXCEPTION 'date() / datetime(): %', got;
++    END IF;
++
++    -- datetime(string) is that instant, not now — compared with a timestamptz column.
++    SELECT count(*) INTO n FROM og_cypher('cal',
++        'MATCH (o:Order) WHERE o.due > datetime(''2016-01-03T00:00:00Z'') RETURN o.order_id');
++    IF n <> 2 THEN RAISE EXCEPTION 'due > datetime(…): expected 2, got %', n; END IF;
++
++    -- A map of fields, through WITH; the value keeps its type across the horizon.
++    SELECT og_cypher('cal', 'WITH date({year: 2024, month: 2, day: 29}) AS d
++        RETURN d.year AS y, d.dayOfWeek AS w, d.ordinalDay AS od, toString(d) AS s') INTO got;
++    IF got <> '{"y": 2024, "w": 4, "od": 60, "s": "2024-02-29"}'::jsonb THEN
++        RAISE EXCEPTION 'date({…}) through WITH: %', got;
++    END IF;
++
++    -- A date column carried through WITH (it is jsonb there) still has fields.
++    SELECT count(*) INTO n FROM og_cypher('cal', 'MATCH (o:Order) WITH o.placed AS p WHERE p.year = 2016 RETURN p');
++    IF n <> 2 THEN RAISE EXCEPTION 'field of a WITH value: expected 2, got %', n; END IF;
++
++    -- A map's `year` is still its key, not a date field.
++    SELECT og_cypher('cal', 'UNWIND [{year: 7}] AS r RETURN r.year AS y') INTO got;
++    IF got <> '{"y": 7}'::jsonb THEN RAISE EXCEPTION 'map key year: %', got; END IF;
++
++    -- A parameter and an unwound string become dates.
++    SELECT count(*) INTO n FROM og_cypher('cal',
++        'MATCH (o:Order) WHERE o.placed < date($cut) RETURN o.order_id', '{"cut": "2016-01-01"}');
++    IF n <> 1 THEN RAISE EXCEPTION 'date($cut): expected 1, got %', n; END IF;
++    SELECT og_cypher('cal', 'UNWIND [''2024-03-05''] AS s RETURN date(s).month AS m, s.day AS d') INTO got;
++    IF got <> '{"m": 3, "d": 5}'::jsonb THEN RAISE EXCEPTION 'unwound date string: %', got; END IF;
++
++    -- A source that keeps dates as text compares against a date.
++    SELECT count(*) INTO n FROM og_cypher('cal',
++        'MATCH (o:Order) WHERE o.placed_text < date(''2016-01-01'') RETURN o.order_id');
++    IF n <> 1 THEN RAISE EXCEPTION 'text column < date: expected 1, got %', n; END IF;
++
++    -- A date moved by a duration is a date.
++    SELECT og_cypher('cal', 'RETURN date(''2024-03-01'') - duration({days: 1}) AS a,
++                                   date(''2024-01-31'') + duration(''P1M'') AS b') INTO got;
++    IF got <> '{"a": "2024-02-29", "b": "2024-02-29"}'::jsonb THEN
++        RAISE EXCEPTION 'date ± duration: %', got;
++    END IF;
++    SELECT count(*) INTO n FROM og_cypher('cal',
++        'MATCH (o:Order) WHERE o.placed >= date(''2016-03-16'') - duration({days: 1}) RETURN o.order_id');
++    IF n <> 2 THEN RAISE EXCEPTION 'placed >= date - duration: expected 2, got %', n; END IF;
++
++    -- On the write path too: the stored value is the date, and it has fields.
++    PERFORM og_cypher('cal', 'CREATE (:Event {name: ''launch'', day: date(''2024-05-06'')})');
++    SELECT og_cypher('cal', 'MATCH (e:Event) RETURN e.day AS d, e.day.month AS m') INTO got;
++    IF got <> '{"d": "2024-05-06", "m": 5}'::jsonb THEN RAISE EXCEPTION 'written date: %', got; END IF;
++END
++$$;
++
++-- A string that is not a date is an error, not a silent null.
++DO $$
++BEGIN
++    PERFORM og_cypher('cal', 'RETURN date(''soon'') AS d');
++    RAISE EXCEPTION 'date(''soon'') was accepted';
++EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN NULL;
++END
++$$;
+diff --git a/engine/tests/sql/20_virtual_umbrella_labels.sql b/engine/tests/sql/20_virtual_umbrella_labels.sql
+new file mode 100644
+index 0000000..b5576dd
+--- /dev/null
++++ b/engine/tests/sql/20_virtual_umbrella_labels.sql
+@@ -0,0 +1,61 @@
++-- `(:_Entity:Customer)` over virtual types.
++--
++-- Applications put every class under one umbrella supertype (Ontology Studio's
++-- `_Entity`) and write it next to the class label. A virtual type usually is
++-- not under it — its rows live in the source, so it cannot be placed there by
++-- the marker write a stored type gets — and the label set resolved to nothing:
++-- an empty MATCH, and over a virtual relationship "needs both ends labelled".
++-- Beside exactly one virtual type, an umbrella label is now set aside.
++-- No expected errors here: any error fails the file.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src19;
++CREATE TABLE src19.customer (cust_id int PRIMARY KEY, name text);
++CREATE TABLE src19.orders (order_id int PRIMARY KEY, cust_id int, amount int);
++INSERT INTO src19.customer VALUES (1, 'Acme'), (2, 'Bolt'), (3, 'Core');
++INSERT INTO src19.orders VALUES (10, 1, 5), (11, 1, 7), (12, 2, 9);
++
++SELECT og_create_graph('umb');
++-- The umbrella, with a stored class under it, as an application publishes it.
++SELECT og_cypher('umb', 'CREATE (:_Entity:Note {text: ''x''})');
++SELECT og_cypher('umb', 'CREATE (:Plain {x: 1})');
++SELECT og_create_datasource('loop19', 'postgres', jsonb_build_object(
++    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++    'user', current_user, 'password', ''));
++SELECT og_map_virtual('umb', 'Customer', 'loop19', 'src19.customer', 'cust_id');
++SELECT og_map_virtual('umb', 'Order', 'loop19', 'src19.orders', 'order_id');
++SELECT og_create_virtual_rel('umb', 'PLACED_BY', 'Order', 'cust_id', 'Customer', 'cust_id');
++
++DO $$
++DECLARE got jsonb; n int;
++BEGIN
++    SELECT og_cypher('umb', 'MATCH (o:Order)-[:PLACED_BY]->(c:_Entity:Customer) RETURN count(*) AS n') INTO got;
++    IF (got->>'n')::int <> 3 THEN RAISE EXCEPTION 'umbrella on the far end: %', got; END IF;
++
++    SELECT og_cypher('umb', 'MATCH (o:_Entity:Order)-[:PLACED_BY]->(c:_Entity:Customer {name: ''Acme''})
++                             RETURN sum(o.amount) AS s') INTO got;
++    IF (got->>'s')::int <> 12 THEN RAISE EXCEPTION 'umbrella on both ends: %', got; END IF;
++
++    SELECT og_cypher('umb', 'MATCH (c:_Entity:Customer) RETURN count(c) AS n') INTO got;
++    IF (got->>'n')::int <> 3 THEN RAISE EXCEPTION 'umbrella on a plain node pattern: %', got; END IF;
++
++    -- The umbrella itself still means what it stores.
++    SELECT og_cypher('umb', 'MATCH (n:_Entity) RETURN count(n) AS n') INTO got;
++    IF (got->>'n')::int <> 1 THEN RAISE EXCEPTION ':_Entity alone: %', got; END IF;
++
++    -- Only an umbrella is set aside. A label naming nothing, a concrete type
++    -- with no subtypes, or a second virtual type still match nothing — and
++    -- over a virtual relationship that is an empty result, not an error.
++    SELECT count(*) INTO n FROM og_cypher('umb', 'MATCH (o:Order)-[:PLACED_BY]->(c:Nope:Customer) RETURN o');
++    IF n <> 0 THEN RAISE EXCEPTION 'unknown label beside a virtual type matched % rows', n; END IF;
++    SELECT count(*) INTO n FROM og_cypher('umb', 'MATCH (o:Order)-[:PLACED_BY]->(c:Plain:Customer) RETURN o');
++    IF n <> 0 THEN RAISE EXCEPTION 'unrelated concrete label matched % rows', n; END IF;
++    SELECT count(*) INTO n FROM og_cypher('umb', 'MATCH (o:Order)-[:PLACED_BY]->(c:Order:Customer) RETURN o');
++    IF n <> 0 THEN RAISE EXCEPTION 'two virtual types matched % rows', n; END IF;
++
++    -- Under OPTIONAL MATCH an impossible hop leaves NULLs, not an empty query.
++    SELECT count(*) INTO n FROM og_cypher('umb',
++        'MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Nope:Order) RETURN c.name, o');
++    IF n <> 3 THEN RAISE EXCEPTION 'OPTIONAL over an impossible hop: expected 3 rows, got %', n; END IF;
++END
++$$;
+diff --git a/engine/tests/sql/21_cypher_to_integer.sql b/engine/tests/sql/21_cypher_to_integer.sql
+new file mode 100644
+index 0000000..0ba5dda
+--- /dev/null
++++ b/engine/tests/sql/21_cypher_to_integer.sql
+@@ -0,0 +1,57 @@
++-- toInteger() / toFloat() / toString() as Cypher defines them, so sum(toInteger(x)) works.
++--
++-- Both compiled to a bare SQL cast: `::int8` rounds (toInteger(2.5) was 3, Cypher
++-- says 2), fails the whole query on one string that is not a number, and cannot
++-- read a jsonb value at all — "cannot cast jsonb string to type bigint" for any
++-- x that came from a map, an UNWIND, or a WITH over a property. Now a number is
++-- truncated toward zero, a numeric string is read, anything else is null.
++-- No expected errors here: any error fails the file.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src20;
++CREATE TABLE src20.line (line_id int PRIMARY KEY, qty_text text, price numeric, weight float8);
++INSERT INTO src20.line VALUES (1, '3', 2.5, 1.9), (2, ' 4 ', 2.9, -1.9), (3, 'n/a', -2.5, 0.5), (4, '5.8', 10, 2), (5, NULL, NULL, NULL);
++
++SELECT og_create_graph('num');
++SELECT og_create_datasource('loop20', 'postgres', jsonb_build_object(
++    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++    'user', current_user, 'password', ''));
++SELECT og_map_virtual('num', 'Line', 'loop20', 'src20.line', 'line_id');
++
++DO $$
++DECLARE got jsonb;
++BEGIN
++    -- A text column: numbers are read (5.8 → 5), 'n/a' is null.
++    SELECT og_cypher('num', 'MATCH (l:Line) RETURN sum(toInteger(l.qty_text)) AS s') INTO got;
++    IF (got->>'s')::int <> 12 THEN RAISE EXCEPTION 'sum over a text column: %', got; END IF;
++
++    -- Numbers truncate toward zero: 2.5 → 2, 2.9 → 2, -2.5 → -2.
++    SELECT og_cypher('num', 'MATCH (l:Line) RETURN sum(toInteger(l.price)) AS s, sum(toInteger(l.weight)) AS w') INTO got;
++    IF got <> '{"s": 12, "w": 2}'::jsonb THEN RAISE EXCEPTION 'truncation: %', got; END IF;
++
++    -- jsonb from a WITH over a property, and from UNWIND.
++    SELECT og_cypher('num', 'MATCH (l:Line) WITH l.qty_text AS q RETURN sum(toInteger(q)) AS s') INTO got;
++    IF (got->>'s')::int <> 12 THEN RAISE EXCEPTION 'sum through WITH: %', got; END IF;
++    SELECT og_cypher('num', 'UNWIND [''1'', ''2'', ''3'', ''x'', null, 2.9, -2.9, true] AS x
++                             RETURN sum(toInteger(x)) AS s, collect(toInteger(x)) AS xs') INTO got;
++    IF got <> '{"s": 7, "xs": [1, 2, 3, 2, -2, 1]}'::jsonb THEN RAISE EXCEPTION 'over UNWIND: %', got; END IF;
++
++    -- A parameter arrives as text either way.
++    SELECT og_cypher('num', 'RETURN toInteger($a) AS a, toInteger($b) AS b', '{"a": 41.9, "b": "7"}') INTO got;
++    IF got <> '{"a": 41, "b": 7}'::jsonb THEN RAISE EXCEPTION 'parameters: %', got; END IF;
++
++    -- toFloat follows the same rules.
++    SELECT og_cypher('num', 'UNWIND [''1.5'', ''1e3'', ''x'', 2] AS x RETURN sum(toFloat(x)) AS s, toFloat(''abc'') AS n') INTO got;
++    IF got <> '{"s": 1003.5, "n": null}'::jsonb THEN RAISE EXCEPTION 'toFloat: %', got; END IF;
++
++    -- toString of a carried value is the string, not its JSON spelling.
++    SELECT og_cypher('num', 'UNWIND [''abc'', 12, 2.5, true] AS x RETURN collect(toString(x)) AS xs') INTO got;
++    IF got <> '{"xs": ["abc", "12", "2.5", "true"]}'::jsonb THEN RAISE EXCEPTION 'toString over UNWIND: %', got; END IF;
++    SELECT og_cypher('num', 'MATCH (l:Line {line_id: 2}) WITH l.qty_text AS q RETURN toString(q) AS s') INTO got;
++    IF got <> '{"s": " 4 "}'::jsonb THEN RAISE EXCEPTION 'toString through WITH: %', got; END IF;
++
++    -- An integer column is still a plain cast — and a filter on it reaches the source.
++    SELECT og_cypher('num', 'MATCH (l:Line) WHERE toInteger(l.line_id) <= 2 RETURN count(*) AS n') INTO got;
++    IF (got->>'n')::int <> 2 THEN RAISE EXCEPTION 'integer column: %', got; END IF;
++END
++$$;
+diff --git a/tests/bolt-timeout/client.py b/tests/bolt-timeout/client.py
+new file mode 100644
+index 0000000..53c7469
+--- /dev/null
++++ b/tests/bolt-timeout/client.py
+@@ -0,0 +1,14 @@
++#!/usr/bin/env python3
++"""Runs one query and waits for it — the client `run.py` kills mid-query.
++
++    client.py <host:port> <user> <query> [timeout seconds]
++"""
++import sys
++
++from neo4j import GraphDatabase, Query
++
++listen, user, query = sys.argv[1:4]
++timeout = float(sys.argv[4]) if len(sys.argv) > 4 else 60
++driver = GraphDatabase.driver(f"bolt://{listen}", auth=(user, ""))
++with driver.session(database="fab") as s:
++    s.run(Query(query, timeout=timeout)).consume()
+diff --git a/tests/bolt-timeout/run.py b/tests/bolt-timeout/run.py
+new file mode 100644
+index 0000000..acfb67c
+--- /dev/null
++++ b/tests/bolt-timeout/run.py
+@@ -0,0 +1,278 @@
++#!/usr/bin/env python3
++"""Statement time limit and cancellation over Bolt.
++
++A pattern over virtual nodes is a query on a source system, and a cartesian
++product of two of them never finishes. This starts the gateway against a
++scratch database whose virtual nodes read a loopback datasource, and checks
++that such a query
++
++  * ends at its time limit with Neo.ClientError.Transaction.TransactionTimedOut,
++    and the same session runs the next query;
++  * honours the driver's own timeout and the gateway's OG_BOLT_STATEMENT_TIMEOUT;
++  * stops — here and at the source — when the client goes away, when the
++    gateway itself dies, and when the client sends RESET.
++
++    python3 tests/bolt-timeout/run.py      # needs psql, cargo, the neo4j driver
++
++OG_BOLT_BIN runs a gateway binary that is already built instead of `cargo run`.
++Exit status is non-zero on the first failed check.
++"""
++
++import os
++import signal
++import socket
++import struct
++import subprocess
++import sys
++import time
++
++from neo4j import GraphDatabase, Query
++from neo4j.exceptions import Neo4jError
++
++HOST = os.environ.get("PGHOST", "localhost")
++PORT = os.environ.get("PGPORT", "28816")
++USER = os.environ.get("PGUSER")
++DB = "og_bolt_timeout"
++LISTEN = os.environ.get("OG_BOLT_TEST_LISTEN", "127.0.0.1:27689")
++ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++HERE = os.path.dirname(os.path.abspath(__file__))
++
++ENDLESS = "MATCH (a:Item), (b:Line), (c:Line) RETURN count(*) AS n"
++JOINED = "MATCH (l:Line)-[:OF_ITEM]->(i:Item) RETURN count(*) AS n"
++
++
++def psql(sql, db=DB):
++    cmd = ["psql", "-h", HOST, "-p", PORT, "-d", db, "-tAqX", "-v", "ON_ERROR_STOP=1", "-c", sql]
++    if USER:
++        cmd[1:1] = ["-U", USER]
++    out = subprocess.run(cmd, capture_output=True, text=True)
++    if out.returncode != 0:
++        sys.exit(f"psql failed: {sql}\n{out.stderr}")
++    return out.stdout.strip()
++
++
++def check(what, ok, detail="", note=""):
++    if not ok:
++        sys.exit(f"FAIL {what} {detail}")
++    print(f"ok   {what}{f'  ({note})' if note else ''}")
++
++
++def running():
++    """Backends of this database still working on the cartesian product —
++    the gateway's own and the loopback source's."""
++    return int(psql(
++        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
++        "AND pid <> pg_backend_pid() AND state = 'active' "
++        "AND (query LIKE '%og_cypher%' OR application_name = 'postgres_fdw')"))
++
++
++def wait_until(cond, seconds):
++    end = time.time() + seconds
++    while time.time() < end:
++        if cond():
++            return True
++        time.sleep(0.2)
++    return cond()
++
++
++def gateway(env_extra=None):
++    env = dict(os.environ, OG_BOLT_LISTEN=LISTEN, OG_BOLT_PGHOST=HOST, OG_BOLT_PGPORT=PORT,
++               OG_BOLT_PGDATABASE=DB, OG_BOLT_GRAPH="fab", **(env_extra or {}))
++    cmd = [os.environ["OG_BOLT_BIN"]] if os.environ.get("OG_BOLT_BIN") else \
++        ["cargo", "run", "-q", "--manifest-path", os.path.join(ROOT, "bolt", "Cargo.toml")]
++    gw = subprocess.Popen(cmd, env=env)
++    host, port = LISTEN.split(":")
++    for _ in range(600):
++        try:
++            socket.create_connection((host, int(port)), 0.5).close()
++            return gw
++        except OSError:
++            time.sleep(0.5)
++    gw.kill()
++    sys.exit("the gateway did not start")
++
++
++def stop(gw):
++    gw.terminate()
++    try:
++        gw.wait(10)
++    except subprocess.TimeoutExpired:
++        gw.kill()
++        gw.wait()
++
++
++def setup():
++    psql(f"DROP DATABASE IF EXISTS {DB}", db="postgres")
++    psql(f"CREATE DATABASE {DB}", db="postgres")
++    psql("CREATE EXTENSION ontological CASCADE")
++    psql("CREATE SCHEMA src")
++    psql("CREATE TABLE src.item (item_id int PRIMARY KEY, name text)")
++    psql("CREATE TABLE src.line (line_id int PRIMARY KEY, item_id int, qty int)")
++    psql("INSERT INTO src.item SELECT g, 'item ' || g FROM generate_series(1, 2000) g")
++    psql("INSERT INTO src.line SELECT g, 1 + g % 2000, g % 7 FROM generate_series(1, 5000) g")
++    psql("SELECT og_create_graph('fab')")
++    psql("SELECT og_create_datasource('loop', 'postgres', jsonb_build_object("
++         "'host', 'localhost', 'port', current_setting('port'), 'database', current_database(), "
++         "'user', current_user, 'password', ''))")
++    psql("SELECT og_map_virtual('fab', 'Item', 'loop', 'src.item', 'item_id')")
++    psql("SELECT og_map_virtual('fab', 'Line', 'loop', 'src.line', 'line_id')")
++    psql("SELECT og_create_virtual_rel('fab', 'OF_ITEM', 'Line', 'item_id', 'Item', 'item_id')")
++    return psql("SELECT current_user")
++
++
++def timed_out(session, query):
++    started = time.time()
++    try:
++        session.run(query).consume()
++    except Neo4jError as e:
++        return e.code, time.time() - started, e.message
++    return None, time.time() - started, ""
++
++
++# ---------------------------------------------------------------- raw Bolt
++# Enough PackStream to send what the driver will not: a RESET while a query runs.
++
++def _ps(v):
++    if v is None:
++        return b"\xC0"
++    if isinstance(v, bool):
++        return b"\xC3" if v else b"\xC2"
++    if isinstance(v, int):
++        return b"\xCB" + struct.pack(">q", v)
++    if isinstance(v, str):
++        b = v.encode()
++        return (bytes([0x80 | len(b)]) if len(b) < 16 else b"\xD1" + struct.pack(">H", len(b))) + b
++    if isinstance(v, dict):
++        out = bytes([0xA0 | len(v)])
++        for k, x in v.items():
++            out += _ps(k) + _ps(x)
++        return out
++    raise TypeError(v)
++
++
++def _msg(sig, *fields):
++    body = bytes([0xB0 | len(fields), sig]) + b"".join(_ps(f) for f in fields)
++    return struct.pack(">H", len(body)) + body + b"\x00\x00"
++
++
++def _read_msg(sock):
++    data = b""
++    while True:
++        n = struct.unpack(">H", _recv(sock, 2))[0]
++        if n == 0:
++            return data
++        data += _recv(sock, n)
++
++
++def _recv(sock, n):
++    out = b""
++    while len(out) < n:
++        chunk = sock.recv(n - len(out))
++        if not chunk:
++            raise ConnectionError("closed")
++        out += chunk
++    return out
++
++
++def raw_reset(user):
++    host, port = LISTEN.split(":")
++    s = socket.create_connection((host, int(port)), 10)
++    s.sendall(b"\x60\x60\xB0\x17" + struct.pack(">IIII", 0x0404, 0, 0, 0))
++    _recv(s, 4)
++    s.sendall(_msg(0x01, {"user_agent": "test", "scheme": "basic", "principal": user, "credentials": ""}))
++    _read_msg(s)
++    started = time.time()
++    s.sendall(_msg(0x10, ENDLESS, {}, {}) + _msg(0x3F, {"n": -1}))
++    time.sleep(1.0)
++    s.sendall(_msg(0x0F))  # RESET
++    replies = [_read_msg(s)[1] for _ in range(3)]  # RUN, PULL, RESET
++    elapsed = time.time() - started
++    s.sendall(_msg(0x02))
++    s.close()
++    return replies, elapsed
++
++
++# ------------------------------------------------------------------- main
++
++def main():
++    user = setup()
++    check("engine reports the default limit", psql("SELECT og_statement_timeout()") == "120000")
++
++    gw = gateway()
++    try:
++        driver = GraphDatabase.driver(f"bolt://{LISTEN}", auth=(user, ""))
++        with driver.session(database="fab") as s:
++            code, took, msg = timed_out(s, Query(ENDLESS, timeout=2))
++            check("cartesian product ends at the driver's timeout",
++                  code == "Neo.ClientError.Transaction.TransactionTimedOut" and took < 10,
++                  f"code={code} after {took:.1f}s", f"{took:.1f}s, limit 2s")
++            check("the error says what to do", "og.statement_timeout" in msg and "cartesian" in msg, msg)
++            check("nothing is left running, here or at the source", wait_until(lambda: running() == 0, 5))
++            check("the same session answers the next query", s.run(JOINED).single()["n"] == 5000)
++
++            tx = s.begin_transaction(timeout=2)
++            try:
++                tx.run(ENDLESS).consume()
++                code = None
++            except Neo4jError as e:
++                code = e.code
++            check("an explicit transaction's timeout applies to its statements",
++                  code == "Neo.ClientError.Transaction.TransactionTimedOut", f"code={code}")
++            try:
++                tx.close()
++            except Exception:
++                pass
++            check("and the session goes on after it", s.run(JOINED).single()["n"] == 5000)
++        driver.close()
++
++        # The client goes away mid-query: Ctrl-C, a killed process, a driver timeout.
++        child = subprocess.Popen([sys.executable, os.path.join(HERE, "client.py"), LISTEN, user, ENDLESS],
++                                 stderr=subprocess.DEVNULL)
++        check("a long query is running", wait_until(lambda: running() > 0, 10))
++        time.sleep(1)
++        child.send_signal(signal.SIGKILL)
++        child.wait()
++        gone = time.time()
++        check("a client that disconnects takes its query with it (pg_stat_activity)",
++              wait_until(lambda: running() == 0, 5), f"still running after {time.time() - gone:.1f}s",
++              f"gone {time.time() - gone:.1f}s after the client")
++
++        # RESET is Bolt's interrupt.
++        replies, took = raw_reset(user)
++        check("RESET interrupts a running query (FAILURE, IGNORED, SUCCESS)",
++              replies == [0x7F, 0x7E, 0x70] and took < 10, f"{replies} after {took:.1f}s",
++              f"{took:.1f}s incl. 1s before RESET")
++        check("and leaves nothing running", wait_until(lambda: running() == 0, 5))
++    finally:
++        stop(gw)
++
++    # The gateway's own default, from its environment.
++    gw = gateway({"OG_BOLT_STATEMENT_TIMEOUT": "2s"})
++    try:
++        driver = GraphDatabase.driver(f"bolt://{LISTEN}", auth=(user, ""))
++        with driver.session(database="fab") as s:
++            code, took, msg = timed_out(s, ENDLESS)
++            check("OG_BOLT_STATEMENT_TIMEOUT sets the gateway's limit",
++                  code == "Neo.ClientError.Transaction.TransactionTimedOut" and took < 10 and "2 s" in msg,
++                  f"code={code} after {took:.1f}s: {msg}", f"{took:.1f}s")
++            check("a query inside the limit is unaffected", s.run(JOINED).single()["n"] == 5000)
++        driver.close()
++
++        # The gateway dies mid-query: PostgreSQL notices its client is gone.
++        child = subprocess.Popen([sys.executable, os.path.join(HERE, "client.py"), LISTEN, user, ENDLESS, "600"],
++                                 stderr=subprocess.DEVNULL)
++        check("a long query is running", wait_until(lambda: running() > 0, 10))
++    finally:
++        gw.kill()
++        gw.wait()
++    dead = time.time()
++    check("a gateway that dies takes its queries with it (pg_stat_activity)",
++          wait_until(lambda: running() == 0, 10), f"still running after {time.time() - dead:.1f}s",
++          f"gone {time.time() - dead:.1f}s after the gateway")
++    child.kill()
++    child.wait()
++    print("bolt timeout: all checks passed")
++
++
++if __name__ == "__main__":
++    main()

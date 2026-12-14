@@ -1,0 +1,64 @@
+{
+ "_about": "Aggregates only, as handed over by the evaluator (Fable) on 2026-11-16. No per-question answers, no expected answers, no NVIDIA answer text. NVIDIA values are the 11-14 measurements reused, not re-run. Eval values are questions answered correctly out of 21; rounds with several runs are averages.",
+ "rounds": ["before", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"],
+ "round_label": {"before": "11-14", "r1": "r1", "r2": "r2", "r3": "r3", "r4": "r4", "r5": "r5", "r6": "r6", "r7": "r7", "r8": "r8"},
+ "design_doc_tuning": {
+  "_note": "Design doc docs/design/nvidia-gap-closure.md numbers its sections by tuning round. The evaluation that follows each tuning is what this video calls r1..r8.",
+  "r1": "1회차(묶음 A~D)", "r2": "2회차", "r3": "3회차", "r4": "4회차", "r5": "5·6회차(통합)", "r6": "7회차", "r7": "8회차", "r8": "9회차"
+ },
+ "joins": {
+  "nvidia": {"precision": 82.5, "recall": 68.1},
+  "before": {"precision": 24.2, "recall": 20.3},
+  "r1": {"precision": 94.6, "recall": 76.8},
+  "r2": {"precision": 98.5, "recall": 92.8},
+  "r3": {"precision": 100, "recall": 92.8},
+  "r4": {"precision": 100, "recall": 92.8},
+  "r5": {"precision": 100, "recall": 92.8},
+  "r6": {"precision": 100, "recall": 92.8},
+  "r7": {"precision": 100, "recall": 92.8},
+  "r8": {"precision": 100, "recall": 92.8}
+ },
+ "eval": {
+  "n": 21,
+  "nvidia": 14,
+  "before": 12,
+  "r1": {"draft": 10, "review": 9},
+  "r2": {"draft": 13, "review": 13, "review_runs": [14, 12]},
+  "r3": {"draft": 15.3, "review": 15.7},
+  "r4": {"draft": 16.0, "review": 15.3},
+  "r5": {"draft": 16.3, "review": 15.0},
+  "r6": {"draft": 14.0, "review": 15.3},
+  "r7": {"draft": 15.0, "review": 15.3},
+  "r8": {"draft": 15.0, "review": 15.0}
+ },
+ "seconds": {
+  "_note": "Median seconds per question. A pair is draft / review; a range is as reported. r1 and r4 have no figure here.",
+  "nvidia_gpt41": 9,
+  "nvidia_other": 30,
+  "before": 41,
+  "r2": [21],
+  "r3": [16],
+  "r5": [12, 13.5],
+  "r6": [13.2, 12.6],
+  "r7": [13.2, 13.2],
+  "r8": [13.2, 14.3]
+ },
+ "tools_per_question": {"r1": 11.8, "late": 2},
+ "tutorial_questions": {"n": 4, "from_round": "r5", "draft": 4, "review": 4},
+ "fresh": {
+  "round": "r8",
+  "n": 15,
+  "draft": 15.0,
+  "review": 14.7,
+  "korean": 6,
+  "types": ["순위", "최상급", "기간", "단계별 측정값", "값 전체로 세는 빈도", "장소 순위", "저장된 측정값의 평균", "여러 번 건너는 조인"],
+  "overfit_signal": false,
+  "caveat": "새 문항은 대부분 기준·단계·장소 단위를 질문에 밝힌다 — 21문항보다 모호한 말은 덜 시험한다"
+ },
+ "remaining": {
+  "ambiguous_of_21": [5, 6],
+  "ambiguous_kinds": ["최상급이 쓰는 기준", "어느 단계인지", "장소의 단위", "낱말로 셀지 값 전체로 셀지", "측정값이 있는 클래스"],
+  "hint_risk": "새 판정 단서가 엉뚱한 질문에 걸린다 — 지금은 에이전트가 무시, 단서가 늘수록 위험",
+  "speed": "NVIDIA GPT-4.1 9 s 대 Studio 약 13 s — 속도는 더 밀지 않기로 함(사용자 결정)"
+ }
+}

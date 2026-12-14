@@ -1,0 +1,872 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0017 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_session/test_answer_shape_and_cli_missing.py b/backend/tests/modules/agent_session/test_answer_shape_and_cli_missing.py
+new file mode 100644
+index 0000000..cbab924
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_answer_shape_and_cli_missing.py
+@@ -0,0 +1,353 @@
++"""5회차(2026-11-15) — 답하는 턴: 답의 모양 확인, 질문의 언어로 답하기, 에이전트 CLI 실행 파일이 없을 때.
++
++- 판정의 `answer_shape.required`(단계마다·두 기준·날짜 쌍)가 마지막 답에 없으면 같은 대화를 이어 한 번만 고쳐 쓰게 한다.
++- 한국어 화면에서 영어로 물으면 답은 영어로(시스템 프롬프트 끝의 「답 언어」 단락) — 같은 언어면 덧붙이지 않는다.
++- 실행 파일이 없으면(자동 업데이트 중) 기다렸다 한 번 더, 그래도 없으면 `agent_cli_missing` 오류와 「실패」로 끝난다
++  — 예전에는 오류 이벤트 하나 뒤 빈 글의 「완료!」였다.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++
++import pytest
++
++from backend.src.modules.agent_session import answer_shape
++from backend.src.modules.agent_session import cliagents_backend as mod
++from backend.src.modules.agent_session import mcp_answer_tools as mat
++from backend.src.modules.agent_session import skill_registry
++from backend.src.shared.kernel import settings as settings_mod
++
++EACH = {"kind": "each_stage", "mention": "units", "stages": ["OrderPart.quantity", "InvoicePart.quantity"]}
++BASES = {"kind": "both_bases", "bases": ["amount", "quantity", "count"]}
++PAIR = {"kind": "date_pair", "pair": ["Order.promiseddeliverydate", "Consignment.deliveredat"]}
++
++
++def _verdict_result(*required) -> str:
++    return json.dumps({"answerability": {"status": "answerable", "reason": "…",
++                                         "answer_shape": {"lines": ["…"], "required": list(required)}},
++                       "classes": []}, ensure_ascii=False)
++
++
++# ---------------------------------------------------------------------------
++# 1. 답의 모양 — 무엇이 빠졌나
++# ---------------------------------------------------------------------------
++
++def test_requirements_come_from_the_verdict_tools_only() -> None:
++    assert answer_shape.requirements_from_tool_result("mcp__ontology-studio__ontology_graph_schema",
++                                                      _verdict_result(EACH)) == [EACH]
++    assert answer_shape.requirements_from_tool_result(
++        "ontology_check_answerable", json.dumps({"status": "answerable", "reason": "",
++                                                 "answer_shape": {"required": [BASES]}})) == [BASES]
++    assert answer_shape.requirements_from_tool_result("ontology_query_datasource_sql", _verdict_result(EACH)) == []
++    assert answer_shape.requirements_from_tool_result("ontology_graph_schema", "not json") == []
++
++
++@pytest.mark.parametrize("answer,gaps", [
++    ("**Ordered: Belt XS 60 · Invoiced: Belt XS 56**", []),
++    ("**주문 기준 60 · 송장 기준 56**", []),
++    ("**OrderPart 60 · InvoicePart 56**", []),
++    ("**Belt XS 60 units were ordered.**", ["each_stage"]),
++])
++def test_each_stage_must_be_named(answer, gaps) -> None:
++    assert [g["kind"] for g in answer_shape.missing(answer, [EACH])] == gaps
++
++
++@pytest.mark.parametrize("answer,gaps", [
++    ("**By amount: Bramble Tools (1,155) · by orders: Aster Foods (4)**", []),
++    ("**금액 기준 1위 Bramble Tools · 건수 기준 1위 Aster Foods(4건)**", []),
++    ("**Bramble Tools has the highest revenue (1,155).**", ["both_bases"]),
++])
++def test_both_ranking_bases_must_be_there(answer, gaps) -> None:
++    assert [g["kind"] for g in answer_shape.missing(answer, [BASES])] == gaps
++
++
++def test_the_date_pair_must_be_named() -> None:
++    assert answer_shape.missing("근거: Order.promiseddeliverydate → Consignment.deliveredat (orderid)", [PAIR]) == []
++    assert answer_shape.missing("근거: promised delivery date → delivered at", [PAIR]) == []
++    assert [g["kind"] for g in answer_shape.missing("4 orders were late.", [PAIR])] == ["date_pair"]
++
++
++def test_the_corrective_prompt_names_what_is_missing() -> None:
++    gaps = answer_shape.missing("**Bramble Tools**", [EACH, BASES])
++    ko = answer_shape.corrective_prompt(gaps)
++    assert "OrderPart.quantity, InvoicePart.quantity" in ko and "금액 기준 1위와 수량(또는 건수) 기준 1위" in ko
++    assert "each stage side by side" in answer_shape.corrective_prompt(gaps, english=True)
++
++
++# ---------------------------------------------------------------------------
++# 2. 질문의 언어
++# ---------------------------------------------------------------------------
++
++def test_question_language(monkeypatch) -> None:
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    assert skill_registry.question_language("Who is our biggest client?") == "en"
++    assert skill_registry.question_language("가장 큰 client 는 어디야?") == "ko"
++    assert skill_registry.question_language("SO-03?") is None
++    assert "영어로" in skill_registry.reply_language_note("Who is our biggest client?")
++    assert skill_registry.reply_language_note("가장 큰 고객은?") == ""
++    monkeypatch.setenv("STUDIO_LANG", "en")
++    assert skill_registry.reply_language_note("Who is our biggest client?") == ""
++    assert "in Korean" in skill_registry.reply_language_note("가장 큰 고객은?")
++
++
++# ---------------------------------------------------------------------------
++# 3. 어댑터 — 고쳐 쓰기, 답 언어, 실행 파일이 없을 때
++# ---------------------------------------------------------------------------
++
++class _Provider:
++    id = "claude-code"
++
++    class layout:
++        skill_path = ".claude/skills/{name}/SKILL.md"
++
++    def __init__(self, paths):
++        self.paths = list(paths)      # resolve_executable 이 차례로 돌려줄 값("" = 없음)
++
++    def resolve_executable(self, **_kw):
++        path = self.paths.pop(0) if len(self.paths) > 1 else self.paths[0]
++        if not path:
++            raise mod.AgentNotInstalledError("claude-code", "claude", "npm i -g @anthropic-ai/claude-code")
++        return path
++
++    def emit(self, bundle, _sink):
++        class _R:
++            paths: list[str] = []
++
++        return _R()
++
++    def launch_env(self, base=None):
++        return dict(base or {})
++
++
++def _adapter(monkeypatch, tmp_path, mode="act", paths=("/usr/bin/true",)):
++    monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++    monkeypatch.setenv("EXTERNAL_AGENT_ID", "claude-code")
++    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    settings_mod.get_settings.cache_clear()
++    provider = _Provider(paths)
++    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: provider)
++    adapter = mod.CliAgentAdapter(mode)
++    monkeypatch.setattr(adapter, "_system_prompt", lambda _ws: "SKILL")
++    monkeypatch.setattr(adapter, "_mcp_url", lambda: "http://127.0.0.1:1/mcp/")
++    monkeypatch.setattr(adapter, "_answer_options", lambda: {})
++    return adapter
++
++
++def _config(thread_id="s1:act"):
++    return {"configurable": {"thread_id": thread_id}}
++
++
++def _turns(*scripts):
++    """턴마다 정해진 이벤트를 내는 가짜 러너 — 받은 문맥을 남긴다."""
++
++    seen = []
++
++    def runner(ctx):
++        seen.append(ctx)
++        script = scripts[min(len(seen) - 1, len(scripts) - 1)]
++        if isinstance(script, BaseException):
++            raise script
++        yield from script
++
++    return runner, seen
++
++
++def test_an_answer_missing_a_stage_is_rewritten_once(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path)
++    runner, seen = _turns(
++        [mod.TurnEvent("session", {"session_id": "cli-1"}),
++         mod.TurnEvent("tool_result", {"tool_call_id": "t1", "name": "ontology_graph_schema",
++                                       "content": _verdict_result(EACH)}),
++         mod.TurnEvent("final", {"text": "**Belt XS 60 units.**"})],
++        [mod.TurnEvent("final", {"text": "**Ordered: Belt XS 60 · Invoiced: Belt XS 56**"})],
++    )
++    monkeypatch.setattr(adapter, "_runner", runner)
++    events = [p for _m, p in adapter.stream({"messages": [{"content": "How many units of each product were sold?"}]},
++                                            _config())]
++    assert len(seen) == 2
++    assert seen[1].session_id == "cli-1" and "OrderPart.quantity, InvoicePart.quantity" in seen[1].prompt
++    finals = [p["text"] for p in events if p.get("final")]
++    assert finals[-1].startswith("**Ordered:")
++    assert any(p["kind"] == "note" and "답 확인" in p["text"] for p in events)
++    assert adapter.get_state(_config()).values["messages"][0].content.startswith("**Ordered:")
++
++
++def test_a_rewrite_happens_at_most_once_and_not_when_the_shape_is_kept(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path)
++    bad = [mod.TurnEvent("tool_result", {"tool_call_id": "t1", "name": "ontology_graph_schema",
++                                         "content": _verdict_result(BASES)}),
++           mod.TurnEvent("final", {"text": "**Bramble Tools (1,155 revenue)**"})]
++    runner, seen = _turns(bad, bad)
++    monkeypatch.setattr(adapter, "_runner", runner)
++    list(adapter.stream({"messages": [{"content": "Who is our biggest client?"}]}, _config()))
++    assert len(seen) == 2                                    # 고친 답도 모자라면 그대로 둔다
++
++    adapter2 = _adapter(monkeypatch, tmp_path)
++    good = [bad[0], mod.TurnEvent("final", {"text": "**By amount: Bramble Tools · by orders: Aster Foods (4)**"})]
++    runner2, seen2 = _turns(good)
++    monkeypatch.setattr(adapter2, "_runner", runner2)
++    list(adapter2.stream({"messages": [{"content": "Who is our biggest client?"}]}, _config("s2:act")))
++    assert len(seen2) == 1
++
++
++def test_the_check_can_be_switched_off_and_is_not_used_for_build(monkeypatch, tmp_path) -> None:
++    monkeypatch.setenv(mod.ANSWER_SHAPE_CHECK_ENV, "0")
++    adapter = _adapter(monkeypatch, tmp_path)
++    script = [mod.TurnEvent("tool_result", {"tool_call_id": "t1", "name": "ontology_graph_schema",
++                                            "content": _verdict_result(BASES)}),
++              mod.TurnEvent("final", {"text": "**Bramble Tools**"})]
++    runner, seen = _turns(script)
++    monkeypatch.setattr(adapter, "_runner", runner)
++    list(adapter.stream({"messages": [{"content": "Who is our biggest client?"}]}, _config()))
++    assert len(seen) == 1
++    monkeypatch.delenv(mod.ANSWER_SHAPE_CHECK_ENV)
++    build = _adapter(monkeypatch, tmp_path, mode="build")
++    runner, seen = _turns(script)
++    monkeypatch.setattr(build, "_runner", runner)
++    list(build.stream({"messages": [{"content": "Who is our biggest client?"}]}, _config("s3:build")))
++    assert len(seen) == 1
++
++
++def test_an_english_question_in_a_korean_app_asks_for_an_english_answer(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path)
++    runner, seen = _turns([mod.TurnEvent("final", {"text": "ok"})])
++    monkeypatch.setattr(adapter, "_runner", runner)
++    list(adapter.stream({"messages": [{"content": "Has sales order SO-03 been shipped yet?"}]}, _config()))
++    list(adapter.stream({"messages": [{"content": "SO-03 은 출하됐어?"}]}, _config("s2:act")))
++    assert seen[0].system_prompt.startswith("SKILL") and "답 언어" in seen[0].system_prompt
++    assert seen[1].system_prompt == "SKILL"                    # 같은 언어 — 프롬프트(캐시)는 그대로
++
++
++def test_a_missing_binary_is_waited_for_and_the_turn_retried(monkeypatch, tmp_path) -> None:
++    monkeypatch.setenv(mod.CLI_MISSING_WAIT_ENV, "2")
++    adapter = _adapter(monkeypatch, tmp_path, paths=("/usr/bin/true",))
++    runner, seen = _turns(FileNotFoundError(2, "No such file or directory", "/usr/local/bin/claude"),
++                          [mod.TurnEvent("final", {"text": "답"})])
++    monkeypatch.setattr(adapter, "_runner", runner)
++    events = [p for _m, p in adapter.stream({"messages": [{"content": "질문"}]}, _config())]
++    assert len(seen) == 2 and [p["kind"] for p in events] == ["token"] and events[0]["text"] == "답"
++
++
++def test_a_binary_that_stays_missing_ends_the_turn_as_a_visible_failure(monkeypatch, tmp_path) -> None:
++    monkeypatch.setenv(mod.CLI_MISSING_WAIT_ENV, "0.3")
++    adapter = _adapter(monkeypatch, tmp_path, paths=("/usr/bin/true", ""))
++    runner, seen = _turns([mod.TurnEvent("error", {"message": "claude-code exited with 127: env: node: No such file "
++                                                              "or directory"})])
++    monkeypatch.setattr(adapter, "_runner", runner)
++    events = [p for _m, p in adapter.stream({"messages": [{"content": "질문"}]}, _config())]
++    assert len(seen) == 1
++    (error,) = [p for p in events if p["kind"] == "error"]
++    assert error["code"] == "agent_cli_missing" and "실행하지 못했습니다" in error["message"]
++    with pytest.raises(RuntimeError, match="실행하지 못했습니다"):
++        adapter.invoke({"messages": [{"content": "질문"}]}, _config("s9:act"))
++
++
++def test_a_binary_missing_at_start_does_not_break_the_adapter(monkeypatch, tmp_path) -> None:
++    monkeypatch.setenv(mod.CLI_MISSING_WAIT_ENV, "0.2")
++    adapter = _adapter(monkeypatch, tmp_path, paths=("",))
++    assert adapter.executable == ""
++    runner, seen = _turns([mod.TurnEvent("final", {"text": "x"})])
++    monkeypatch.setattr(adapter, "_runner", runner)
++    events = [p for _m, p in adapter.stream({"messages": [{"content": "질문"}]}, _config())]
++    assert seen == [] and events[-1]["code"] == "agent_cli_missing" and "npm i -g" in events[-1]["message"]
++
++
++def test_other_errors_are_not_taken_for_a_missing_binary(monkeypatch, tmp_path) -> None:
++    adapter = _adapter(monkeypatch, tmp_path)
++    runner, seen = _turns([mod.TurnEvent("error", {"message": "rate limited"})])
++    monkeypatch.setattr(adapter, "_runner", runner)
++    events = [p for _m, p in adapter.stream({"messages": [{"content": "질문"}]}, _config())]
++    assert len(seen) == 1 and events == [{"kind": "error", "message": "rate limited"}]
++
++
++def test_a_failed_help_lookup_is_not_remembered(monkeypatch, tmp_path) -> None:
++    missing = str(tmp_path / "no-such-claude")
++    assert mod.supported_flags(missing) == frozenset() and missing not in mod._flag_cache
++
++
++# ---------------------------------------------------------------------------
++# 4. 스트림 — 실패한 턴은 「완료」가 아니다
++# ---------------------------------------------------------------------------
++
++def _events(chunks):
++    out = []
++    for chunk in chunks:
++        name = next((ln[7:] for ln in chunk.splitlines() if ln.startswith("event: ")), "")
++        data = next((ln[6:] for ln in chunk.splitlines() if ln.startswith("data: ")), "{}")
++        out.append((name, json.loads(data)))
++    return out
++
++
++def test_a_failed_turn_ends_as_failed_not_done(monkeypatch) -> None:
++    from backend.src.modules.agent_session import service
++
++    class _Agent:
++        def stream(self, *_a, **_k):
++            yield "cli", {"kind": "error", "code": "agent_cli_missing", "message": "에이전트 CLI(claude)를 실행하지 못했습니다"}
++
++        def get_state(self, _config):
++            class _S:
++                values = {"messages": []}
++
++            return _S()
++
++    monkeypatch.delenv("STUDIO_LANG", raising=False)
++    monkeypatch.setattr(service, "get_agent", lambda mode="build": _Agent())
++    monkeypatch.setattr(service, "_has_existing_checkpoint", lambda *_a: False)
++    monkeypatch.setattr(service, "_db_ensure_session", lambda *_a, **_k: None)
++    monkeypatch.setattr(service, "list_output_filenames", lambda: [])
++
++    async def collect():
++        return [chunk async for chunk in service.generate_sse("질문", "s1", "act")]
++
++    events = _events(asyncio.run(collect()))
++    done = events[-1][1]
++    assert events[-1][0] == "done" and done["failed"] is True and done["status"] == "failed"
++    assert done["message"] == "실패" and done["text"].startswith("실패: 에이전트 CLI(claude)")
++    assert next(d for n, d in events if n == "error_event")["code"] == "agent_cli_missing"
++
++
++# ---------------------------------------------------------------------------
++# 5. 한 번에 받는 지도 — 단계 둘 다 focus 에, 기간 쌍의 조인 열
++# ---------------------------------------------------------------------------
++
++class _Client:
++    def __init__(self, compact, verdict, detail):
++        self.compact, self.verdict, self.detail = compact, verdict, detail
++        self.uris = []
++
++    async def read_resource(self, uri):
++        self.uris.append(uri)
++        return self.compact if uri == "graph://schema/compact" else self.detail
++
++    async def call(self, tool, **arguments):
++        return self.verdict
++
++
++def test_the_focus_starts_with_every_stage_and_the_pair_gets_its_join_columns(monkeypatch) -> None:
++    verdict = {
++        "status": "answerable", "path": ["Product", "Region", "Warehouse", "Carrier", "OrderPart"],
++        "mentions": [], "reason": "기간 쌍: Order.promiseddeliverydate → Consignment.deliveredat "
++                                  "(Consignment -CONSIGNMENT_ORDER-> Order)",
++        "measure_choices": [{"mention": "units", "answer_each": True, "preferred": None,
++                             "candidates": [], "stages": ["OrderPart.quantity", "InvoicePart.quantity"]}],
++        "durations": {"suggested_pair": ["Order.promiseddeliverydate", "Consignment.deliveredat"],
++                      "pair_join": "Consignment -CONSIGNMENT_ORDER-> Order",
++                      "evidence": "Order.promiseddeliverydate → Consignment.deliveredat (Consignment -CONSIGNMENT_ORDER-> Order)"},
++        "answer_shape": {"lines": ["근거 줄: 날짜 쌍 Order.promiseddeliverydate → Consignment.deliveredat "
++                                   "(Consignment -CONSIGNMENT_ORDER-> Order)"], "required": [PAIR]},
++    }
++    compact = {"format": "compact", "classes": ["Order | reads: sql", "Consignment | reads: sql"],
++               "relationships": ["Consignment -CONSIGNMENT_ORDER-> Order on orderid = orderid"]}
++    client = _Client(compact, verdict, {"classes": []})
++    monkeypatch.setattr(mat, "get_client", lambda: client)
++    out = json.loads(mat.ontology_graph_schema(question="q", mentions=["orders"]))
++    focus_uri = next(u for u in client.uris if u.startswith("graph://schema/classes/"))
++    assert focus_uri.split("/")[-1].split(",")[:2] == ["OrderPart", "InvoicePart"]
++    a = out["answerability"]
++    assert a["durations"]["pair_join"] == "Consignment -CONSIGNMENT_ORDER-> Order on orderid = orderid"
++    assert a["durations"]["evidence"].endswith("(Consignment -CONSIGNMENT_ORDER-> Order on orderid = orderid)")
++    assert a["answer_shape"]["lines"][0].endswith("on orderid = orderid)") and "on orderid = orderid" in a["reason"]
+diff --git a/backend/tests/modules/ontology/test_measures_and_vocabulary.py b/backend/tests/modules/ontology/test_measures_and_vocabulary.py
+index 1e7b8ea..b5a6377 100644
+--- a/backend/tests/modules/ontology/test_measures_and_vocabulary.py
++++ b/backend/tests/modules/ontology/test_measures_and_vocabulary.py
+@@ -54,21 +54,22 @@ VOCAB = naming.vocabulary((), general=True)
+ 
+ @pytest.mark.parametrize("columns,expected", [
+     (SOURCES["shop.orderitems"],
+-     "측정값(lineamount, linetotal, taxamount, quantity, unitprice, discountpct, taxrate): quantity × unitprice − "
+-     "discountpct → lineamount(세전으로 보임); linetotal ≈ lineamount + taxamount(세후로 보임); taxamount ≈ "
+-     "lineamount × taxrate · 이름으로 본 관계 — 값으로 확인하지 않음"),
++     "측정값(lineamount, linetotal, taxamount, quantity, unitprice, discountpct, taxrate): 관계는 값으로 확인하지 못함 — "
++     "이름으로 식을 짐작하지 말 것"),
+     ([("id", "int"), ("qty", "int"), ("unit_price", "numeric"), ("net_amount", "numeric"), ("vat_amount", "numeric"),
+       ("gross_amount", "numeric")],
+-     "측정값(net_amount, gross_amount, vat_amount, qty, unit_price): qty × unit_price → net_amount(세전으로 보임); "
+-     "gross_amount ≈ net_amount + vat_amount(세후로 보임) · 이름으로 본 관계 — 값으로 확인하지 않음"),
++     "측정값(net_amount, gross_amount, vat_amount, qty, unit_price): 관계는 값으로 확인하지 못함 — 이름으로 식을 짐작하지 말 것"),
+     ([("subtotal", "numeric"), ("total", "numeric"), ("tax", "numeric")],
+-     "측정값(subtotal, total, tax): total ≈ subtotal + tax(세후로 보임) · 이름으로 본 관계 — 값으로 확인하지 않음"),
++     "측정값(subtotal, total, tax): 관계는 값으로 확인하지 못함 — 이름으로 식을 짐작하지 말 것"),
+     ([("qty", "int"), ("price", "numeric"), ("amount", "numeric")],
+-     "측정값(amount, qty, price): qty × price → amount · 이름으로 본 관계 — 값으로 확인하지 않음"),
++     "측정값(amount, qty, price): 관계는 값으로 확인하지 못함 — 이름으로 식을 짐작하지 말 것"),
+     ([("budgetamount", "numeric"), ("spentamount", "numeric")],
+-     "측정값(budgetamount, spentamount): 금액 열이 여럿 — 어느 것이 그 금액인지 정의되지 않음"),
++     "측정값(budgetamount, spentamount): 관계는 값으로 확인하지 못함 — 이름으로 식을 짐작하지 말 것"),
+ ])
+-def test_measures_note_lists_amounts_and_relations_evident_from_names(columns, expected) -> None:
++def test_without_values_the_note_lists_the_measures_and_states_no_formula(columns, expected) -> None:
++    """5회차: 이름으로만 본 식("수량 × 단가 → 금액(세전으로 보임)")은 평가에서 값과 모든 행이 어긋났다 — 값으로
++    확인하지 못하면 식을 적지 않는다."""
++
+     assert naming.measures_note(columns, VOCAB) == expected
+     assert naming.measures_note(list(columns), VOCAB) == expected          # 같은 입력 → 같은 글
+ 
+@@ -84,7 +85,7 @@ def test_no_note_when_nothing_is_ambiguous(columns) -> None:
+ 
+ def test_measures_note_in_english_and_found_again_in_a_description() -> None:
+     en = naming.measures_note(SOURCES["shop.orderitems"], VOCAB, english=True)
+-    assert en.startswith("Measures (lineamount") and "(looks after tax)" in en
++    assert en.startswith("Measures (lineamount") and "not checked against values" in en and "×" not in en
+     assert naming.measures_in(f"order item — Automatic draft (…). {en}") == en
+     assert naming.measures_in("order item — 원천 표 shop.orderitems 의 한 행") == ""
+ 
+diff --git a/backend/tests/modules/ontology/test_measures_checked_by_values.py b/backend/tests/modules/ontology/test_measures_checked_by_values.py
+new file mode 100644
+index 0000000..39f00aa
+--- /dev/null
++++ b/backend/tests/modules/ontology/test_measures_checked_by_values.py
+@@ -0,0 +1,172 @@
++"""5회차(2026-11-15) — 초안의 측정값 메모는 값으로 확인한 식만 적는다.
++
++평가의 일반 실패 유형(집계와 유형만 받았다): 열 이름으로 짐작한 식("quantity × unitprice → linetotal(세전으로 보임)")이
++값과 **모든 행에서** 어긋났다. 또 그 메모가 클래스 설명 끝에 붙어 있어 지도의 설명 자르기에 잘려 보이지 않았다.
++
++- `naming.measures_note(..., sample=…)`: 표본 행으로 후보 식을 재어 맞는 것만("값으로 확인 n/n행"), 이름으로 짐작한
++  식이 어긋나면 그렇다고, 행을 못 읽으면 식 없이 "값으로 확인하지 못함".
++- `from_tables`: 새 클래스의 메모를 만들 때 그 표를 `QUERY FABRIC` 으로 몇 행(상한) 읽는다.
++- 지도 한 줄: 설명에서 메모를 떼어 `measures:` 칸으로.
++
++표·열 이름과 값은 이 시험을 위해 지어낸 것이다.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from backend.src.modules.ontology import from_tables, naming
++from backend.src.modules.ontology_runtime import schema_compact
++from backend.tests.modules.ontology.test_draft_vocabulary import BatchEngine
++from backend.tests.modules.ontology.test_draft_vocabulary import store  # noqa: F401 - 고정물
++from backend.tests.modules.ontology.test_from_tables import GRAPH
++
++VOCAB = naming.vocabulary((), general=True)
++LINES = [("dockline_id", "integer"), ("dockorderid", "integer"), ("quantity", "integer"), ("unitprice", "numeric(10,2)"),
++         ("taxamount", "numeric(12,2)"), ("linetotal", "numeric(12,2)")]
++#: linetotal 은 세금을 **포함**한 값이다(이름만 보면 세전 금액 같다).
++ROWS = [{"quantity": q, "unitprice": p, "taxamount": round(q * p * 0.1, 2), "linetotal": round(q * p * 1.1, 2)}
++        for q, p in ((10, 4.0), (20, 2.5), (5, 4.0), (2, 25.0), (4, 150.0), (6, 25.0))]
++
++
++def test_a_name_guess_the_values_contradict_is_not_stated_as_a_formula() -> None:
++    note = naming.measures_note(LINES, VOCAB, sample=lambda _cols: ROWS)
++    assert note.startswith("측정값(linetotal, taxamount, quantity, unitprice): ")
++    assert "linetotal = quantity × unitprice + taxamount (세금 포함 · 세전 = quantity × unitprice) — 값으로 확인 6/6행" in note
++    assert "이름으로 짐작한 quantity × unitprice → linetotal 은 값과 맞지 않음(0/6행)" in note
++    assert "세전으로 보임" not in note
++
++
++def test_reference_columns_are_not_amounts() -> None:
++    """`salesorderid` 에 "sales" 가 들었어도 금액이 아니다(4회차 판은 그것을 세전 금액으로 적었다)."""
++
++    roles, listed = naming.measure_columns([("salesorderid", "integer"), *LINES[2:]], VOCAB)
++    assert "salesorderid" not in listed and roles["amount"] == ["linetotal"]
++
++
++def test_a_formula_that_holds_is_stated_with_its_count_and_percent_rates_are_marked() -> None:
++    rows = [{"quantity": q, "unitprice": p, "taxrate": 8, "lineamount": q * p, "taxamount": round(q * p * 0.08, 2),
++             "linetotal": round(q * p * 1.08, 2)} for q, p in ((3, 10.0), (1, 99.5), (12, 2.25))]
++    cols = [("quantity", "int"), ("unitprice", "numeric"), ("taxrate", "numeric"), ("lineamount", "numeric"),
++            ("taxamount", "numeric"), ("linetotal", "numeric")]
++    note = naming.measures_note(cols, VOCAB, sample=lambda _cols: rows)
++    assert "lineamount = quantity × unitprice — 값으로 확인 3/3행" in note
++    assert "linetotal = lineamount + taxamount (세금 포함 · 세전 = lineamount) — 값으로 확인 3/3행" in note
++    assert "taxamount = lineamount × taxrate/100 — 값으로 확인 3/3행" in note
++
++
++@pytest.mark.parametrize("sample", [None, lambda _cols: None, lambda _cols: [], lambda _cols: 1 / 0])
++def test_without_rows_no_formula_is_stated(sample) -> None:
++    note = naming.measures_note(LINES, VOCAB, sample=sample)
++    assert note.endswith("관계는 값으로 확인하지 못함 — 이름으로 식을 짐작하지 말 것") and "×" not in note
++
++
++def test_no_formula_matches_says_so() -> None:
++    rows = [{"quantity": 1, "unitprice": 2.0, "taxamount": 9.0, "linetotal": 50.0 + i} for i in range(5)]
++    note = naming.measures_note(LINES, VOCAB, sample=lambda _cols: rows)
++    assert "값과 맞는 것이 없음(5행 읽음)" in note and "값으로 확인 " not in note
++
++
++def test_english_note() -> None:
++    note = naming.measures_note(LINES, VOCAB, english=True, sample=lambda _cols: ROWS)
++    assert "linetotal = quantity × unitprice + taxamount (tax included; pre-tax = quantity × unitprice) — checked " \
++           "against values 6/6 rows" in note
++    assert "the name guess quantity × unitprice → linetotal does not match the values (0/6 rows)" in note
++
++
++# ---------------------------------------------------------------------------
++# 지도 한 줄 — 설명을 잘라도 `measures:` 칸은 남는다
++# ---------------------------------------------------------------------------
++
++def _class(description: str) -> dict:
++    return {"class_name": "DockLine", "description": description, "binding_kind": "virtual",
++            "source": {"datasource": "depot", "table": "docklines"}, "key_columns": ["dockline_id"],
++            "property_defs": [{"name": c, "type": "float" if "numeric" in t else "integer"} for c, t in LINES]}
++
++
++def test_the_compact_line_carries_a_short_measures_field() -> None:
++    note = naming.measures_note(LINES, VOCAB, sample=lambda _cols: ROWS)
++    head = "dock line — 자동 초안(원천 표 depot.docklines · 키 dockline_id). 관련: DockOrder, Product, Warehouse, Carrier"
++    line = schema_compact.compact_schema([_class(f"{head}. {note}")], [], caps={"graph": {"virtual_nodes": True}})["classes"][0]
++    assert "| measures: linetotal = quantity × unitprice + taxamount (세금 포함 · 세전 = quantity × unitprice) (값 확인 6/6)" in line
++    assert "측정값(" not in line                     # 설명 칸에는 메모를 싣지 않는다(잘려 반쯤 보이던 것)
++
++
++def test_an_unchecked_or_old_note_shows_no_formula_on_the_line() -> None:
++    old = ("측정값(linetotal, taxamount, quantity, unitprice): quantity × unitprice → linetotal(세전으로 보임) · "
++           "이름으로 본 관계 — 값으로 확인하지 않음")
++    line = schema_compact.compact_schema([_class(f"dock line — 자동 초안. {old}")], [],
++                                         caps={"graph": {"virtual_nodes": True}})["classes"][0]
++    assert "| measures: linetotal, taxamount, quantity, unitprice — 관계 미확인" in line and "세전으로 보임" not in line
++
++
++# ---------------------------------------------------------------------------
++# from-tables — 새 클래스의 메모를 만들 때 표본 몇 행(QUERY FABRIC, 상한)
++# ---------------------------------------------------------------------------
++
++SOURCES = {"depot.docklines": LINES, "depot.dockorders": [("dockorderid", "integer"), ("orderedon", "date")]}
++
++
++class SamplingEngine(BatchEngine):
++    """`QUERY FABRIC` 에 행을 돌려주는 가짜 엔진 — 받은 문장·인자·시간 제한을 남긴다."""
++
++    def __init__(self, tables):
++        super().__init__(tables)
++        self.queries: list[tuple[str, dict, float | None]] = []
++
++    def run(self, query, params=None, **kw):
++        if str(query).startswith("QUERY FABRIC"):
++            self.queries.append((str(query), dict(params or {}), getattr(query, "timeout", None)))
++            cols = [c.strip().strip('"') for c in str(query).split("SELECT ", 1)[1].split(" FROM ", 1)[0].split(",")]
++            return [{"columns": cols, "rows": [[r.get(c) for c in cols] for r in ROWS], "row_count": len(ROWS),
++                     "truncated": False}]
++        return super().run(query, params, **kw)
++
++
++@pytest.fixture
++def engine(monkeypatch):
++    from backend.src.modules.kinetic import client
++    from backend.src.modules.ontology import publish, tools
++
++    eng = SamplingEngine(SOURCES)
++    for mod in (publish, from_tables, tools):
++        monkeypatch.setattr(mod, "get_driver", lambda: eng)
++    monkeypatch.setattr(publish, "_graph_name", lambda: GRAPH)
++    monkeypatch.setattr(client, "refresh_catalog_quietly", lambda: {"ok": True})
++    return eng
++
++
++def test_from_tables_checks_the_note_against_a_bounded_sample(store, engine) -> None:  # noqa: F811
++    schema = store.create_schema("부두", "")
++    out = from_tables.classes_from_tables_for_schema(
++        schema["id"], [{"datasource_table": t} for t in SOURCES],
++        [{"from_table": "depot.docklines", "from_column": "dockorderid", "to_table": "depot.dockorders",
++          "to_column": "dockorderid"}])
++    assert out["status"] == "ok", out
++    desc = {c["class_name"]: c for c in store.get_schema(schema["id"])["classes"]}["Dockline"]["description"]
++    assert "linetotal = quantity × unitprice + taxamount" in desc and "값으로 확인 6/6행" in desc
++    (stmt, params, timeout), = engine.queries          # 측정값이 있는 표 하나만, 한 번
++    assert stmt.startswith("QUERY FABRIC WITH {datasource: $datasource, max_rows: 200} SELECT ")
++    assert stmt.endswith("FROM depot.docklines LIMIT 200") and params == {"datasource": "depot"}
++    assert timeout == naming.SAMPLE_SECONDS
++    assert "dockorderid" not in stmt and "dockline_id" not in stmt     # 키·조인 열은 읽지 않는다
++
++
++def test_a_plan_reads_no_rows(store, engine) -> None:  # noqa: F811
++    schema = store.create_schema("부두 2", "")
++    out = from_tables.classes_from_tables_for_schema(schema["id"], [{"datasource_table": "depot.docklines"}], [],
++                                                     dry_run=True)
++    assert out["status"] == "ok" and engine.queries == []
++
++
++def test_the_sql_tool_path_is_used_when_the_source_is_not_the_fabric(monkeypatch) -> None:
++    from backend.src.modules.ontology import datasource_exec
++    from backend.src.shared.kernel import capabilities
++
++    seen = []
++    monkeypatch.setattr(capabilities, "effective", lambda: {"source": {"kind": "mindsdb"}})
++    monkeypatch.setattr(datasource_exec, "run_direct_sql",
++                        lambda sql, ds, max_seconds=0: seen.append((sql, ds, max_seconds)) or {"status": "ok", "rows": ROWS})
++    sampler = from_tables.measure_sampler(object(), "depot", "DockLines")
++    assert sampler(["quantity", "unitprice"]) == ROWS
++    assert seen == [('SELECT quantity, unitprice FROM depot."DockLines" LIMIT 200', "depot", 5)]
+diff --git a/backend/tests/modules/ontology_runtime/test_answer_choices.py b/backend/tests/modules/ontology_runtime/test_answer_choices.py
+index eed1dcb..a36774f 100644
+--- a/backend/tests/modules/ontology_runtime/test_answer_choices.py
++++ b/backend/tests/modules/ontology_runtime/test_answer_choices.py
+@@ -261,11 +261,26 @@ def test_a_small_map_is_never_trimmed(monkeypatch) -> None:
+ 
+ def test_focus_carries_the_drafts_measures_note(monkeypatch) -> None:
+     vocab = naming.vocabulary((), general=True)
+-    note = naming.measures_note(TABLES["OrderItem"][2], vocab)
++    rows = [{"quantity": q, "unitprice": p, "discountpct": 0, "taxrate": 10, "lineamount": q * p,
++             "taxamount": round(q * p * 0.1, 2), "linetotal": round(q * p * 1.1, 2)} for q, p in ((2, 5.0), (3, 7.5), (10, 1.25))]
++    note = naming.measures_note(TABLES["OrderItem"][2], vocab, sample=lambda _cols: rows)
+     detail = {"classes": [{"class_name": "OrderItem", "description": f"order item — 자동 초안(…). {note}",
+                            "properties": [{"name": "quantity", "type": "integer", "description": "quantity"}]}]}
+     verdict = {"status": "answerable", "path": ["OrderItem"], "mentions": []}
+     monkeypatch.setattr(mat, "get_client", lambda: _Client({"format": "compact", "classes": []}, verdict, detail))
+     out = json.loads(mat.ontology_graph_schema(question="q", mentions=["order amount"]))
+     measures = out["focus"]["OrderItem"]["measures"]
+-    assert measures.startswith("측정값(") and "linetotal ≈ lineamount + taxamount" in measures
++    assert measures.startswith("측정값(") and "linetotal = lineamount + taxamount" in measures and "값으로 확인 3/3행" in measures
++
++
++def test_focus_drops_the_formulas_of_a_note_nobody_checked(monkeypatch) -> None:
++    """4회차 판 초안의 메모(이름으로 본 식, 값 확인 없음)는 식을 빼고 "값으로 확인하지 못함"만 보인다."""
++
++    old = ("측정값(linetotal, taxamount, quantity, unitprice): quantity × unitprice → linetotal(세전으로 보임) · "
++           "이름으로 본 관계 — 값으로 확인하지 않음")
++    detail = {"classes": [{"class_name": "OrderItem", "description": f"order item — 자동 초안(…). {old}",
++                           "properties": []}]}
++    verdict = {"status": "answerable", "path": ["OrderItem"], "mentions": []}
++    monkeypatch.setattr(mat, "get_client", lambda: _Client({"format": "compact", "classes": []}, verdict, detail))
++    measures = json.loads(mat.ontology_graph_schema(question="q", mentions=["amount"]))["focus"]["OrderItem"]["measures"]
++    assert "×" not in measures and "값으로 확인하지 못함" in measures
+diff --git a/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py b/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py
+new file mode 100644
+index 0000000..1bcf39c
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_answer_shape_hints.py
+@@ -0,0 +1,250 @@
++"""5회차(2026-11-15) — 답을 고르는 단서를 "권하기"에서 "답의 모양"으로. 자동 초안 모양의 합성 온톨로지에서.
++
++평가에서 되풀이된 일반 실패 유형(집계와 유형만 받았다):
++
++    기간: 예정 날짜는 한 클래스, 실제 사건은 관계로 이은 다른 클래스인데 한 클래스 안의 쌍을 고름  → 쌍으로 고르기·이웃 전부·pair_join
++    같은 측정값의 두 단계: 단계 말이 없으면 둘 다 보여야 하는데 절반쯤 한쪽만                → stages · answer_shape(each_stage)
++    기준 말 없는 순위(biggest·top·가장 큰): 한 기준으로만                               → ranking · answer_shape(both_bases)
++    발행된 온톨로지가 여럿일 때 다른 온톨로지의 같은 이름 측정값이 단계 후보로 끼어듦      → 질문이 가리키는 온톨로지 안에서만
++
++표·열 이름은 이 시험을 위해 지어낸 것이다(붙여 쓴 소문자, 속성 = 열, 설명 = 띄어 쓴 열 이름 — 초안이 만드는 모양).
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from backend.src.modules.ontology import naming
++from backend.src.modules.ontology_runtime import answerability as A
++
++DRAFT = "depot draft"
++OTHER = "other ontology"
++
++#: 주문 클래스에 관계가 많다 — 실제 배송의 클래스(Consignment)는 그 이웃 중 열 번째다(예전에는 이웃 앞 8개만 봤다).
++TABLES = {
++    "Account": ("accounts", "accountid", [("accountid", "integer"), ("accountname", "string")]),
++    "Order": ("orders", "orderid", [("orderid", "integer"), ("accountid", "integer"), ("orderdate", "date"),
++                                    ("promiseddeliverydate", "date"), ("channel", "string")]),
++    **{f"Annex{i}": (f"annex{i}s", f"annex{i}id", [(f"annex{i}id", "integer"), ("orderid", "integer"),
++                                                     ("recordedon", "date")]) for i in range(9)},
++    "Consignment": ("consignments", "consignmentid", [
++        ("consignmentid", "integer"), ("orderid", "integer"), ("dispatchedon", "date"), ("deliveredat", "date"),
++        ("carrier", "string")]),
++    "OrderPart": ("orderparts", "orderpartid", [
++        ("orderpartid", "integer"), ("orderid", "integer"), ("productid", "integer"), ("quantity", "integer"),
++        ("unitprice", "float"), ("linetotal", "float")]),
++    "Bill": ("bills", "billid", [("billid", "integer"), ("orderid", "integer"), ("billedon", "date"),
++                                 ("dueon", "date")]),
++    "BillLine": ("billlines", "billlineid", [
++        ("billlineid", "integer"), ("billid", "integer"), ("productid", "integer"), ("quantity", "integer"),
++        ("unitprice", "float"), ("linetotal", "float")]),
++    "Settlement": ("settlements", "settlementid", [("settlementid", "integer"), ("billid", "integer"),
++                                                  ("paidon", "date"), ("paidamount", "float")]),
++    "Product": ("products", "productid", [("productid", "integer"), ("productname", "string")]),
++    "Fee": ("fees", "feeid", [("feeid", "integer"), ("orderid", "integer"), ("issuedon", "date"), ("dueon", "date")]),
++    "Payment": ("payments", "paymentid", [("paymentid", "integer"), ("feeid", "integer"), ("paymentdate", "date"),
++                                          ("paidamount", "float")]),
++}
++RELS = ([("Order", "accountid", "Account")] + [(f"Annex{i}", "orderid", "Order") for i in range(9)]
++        + [("Consignment", "orderid", "Order"), ("OrderPart", "orderid", "Order"), ("OrderPart", "productid", "Product"),
++           ("Bill", "orderid", "Order"), ("BillLine", "billid", "Bill"), ("BillLine", "productid", "Product"),
++           ("Settlement", "billid", "Bill"), ("Fee", "orderid", "Order"), ("Payment", "feeid", "Fee")])
++#: 다른 온톨로지 — 같은 이름 낱말(sales·quantity·delivered)을 가진 클래스.
++OTHER_TABLES = {
++    "SalesLedger": ("salesledger", "ledgerid", [("ledgerid", "integer"), ("quantity", "integer"),
++                                                ("deliveredon", "date"), ("bookedon", "date")]),
++}
++
++
++def _classes(schema: str, tables: dict) -> list[dict]:
++    vocab = naming.vocabulary([t for t, *_ in tables.values()] + [c for *_, cols in tables.values() for c, _ in cols],
++                              general=True)
++    out = []
++    for cls, (table, key, cols) in tables.items():
++        words = naming.name_words(table, None, vocab)
++        props = []
++        for col, typ in cols:
++            prop = {"name": col, "type": typ, "description": naming.column_spaced(col, vocab), "source_column": col}
++            if naming.property_synonyms(col, vocab, typ):
++                prop["synonyms"] = naming.property_synonyms(col, vocab, typ)
++            if col == key:
++                prop["key"] = True
++            props.append(prop)
++        out.append({"schema_name": schema, "class_name": cls,
++                    "description": naming.class_description(words, f"depot.{table}", key),
++                    "binding_kind": "virtual", "properties": props,
++                    "column_map": [{"column": c, "property": c, "type": t} for c, t in cols],
++                    "key_columns": [key], "label_property": "", "virtual_node": cls, "behaviors": [],
++                    "synonyms": naming.table_synonyms(table, words, cls)})
++    return out
++
++
++def _snapshot(with_other: bool) -> dict:
++    classes = _classes(DRAFT, TABLES) + (_classes(OTHER, OTHER_TABLES) if with_other else [])
++    rels = [{"schema_name": DRAFT, "name": f"{a.upper()}_{to.upper()}", "from_class": a, "to_class": to,
++             "description": ""} for a, _c, to in RELS]
++    return {"classes": classes, "relationships": rels}
++
++
++class Registry:
++    def __init__(self, with_other: bool = False):
++        self.with_other = with_other
++
++    def models(self):
++        out = [{"schema_id": "d1", "name": DRAFT, "golden_questions": [], "format_version": 1, "published_at": 1.0}]
++        if self.with_other:
++            out.append({"schema_id": "o1", "name": OTHER, "golden_questions": [], "format_version": 1,
++                        "published_at": 1.0})
++        return out
++
++    def snapshot(self, _schema):
++        return _snapshot(self.with_other)
++
++
++class NoEmbedding:
++    def available(self):
++        return False
++
++
++class NoProbe:
++    def probe(self, *_a, **_k):
++        return []
++
++    def literal(self, *_a, **_k):
++        return []
++
++    def distinct(self, *_a, **_k):
++        return []
++
++
++@pytest.fixture(autouse=True)
++def _fresh_index():
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++def check(question: str, mentions: list[str], with_other: bool = False) -> dict:
++    return A.check_answerable(question, mentions, registry=Registry(with_other), prober=NoProbe(),
++                              embedder=NoEmbedding())
++
++
++# ---------------------------------------------------------------------------
++# 1. 기간 — 예정은 한 클래스, 실제는 관계 한 번 건넌 클래스
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("question,mentions,pair", [
++    # 「늦었나」 + 한정어를 말하지 않음: 같은 사건(delivery)의 예정 날짜 → 이웃 클래스의 실제 날짜
++    ("How many days late were deliveries on average?", ["deliveries"],
++     ["Order.promiseddeliverydate", "Consignment.deliveredat"]),
++    # 한정어를 말함 — 같은 쌍, 순서는 예정 → 실제
++    ("Which orders were delivered after the promised delivery date, and by how many days?", ["orders"],
++     ["Order.promiseddeliverydate", "Consignment.deliveredat"]),
++    # 한정어뿐인 날짜(dueon) → 관계로 이은 클래스의 실제 날짜(paidon). 질문은 "due" 를 말하지 않는다.
++    ("Which bills were paid late, and by how many days?", ["bills"], ["Bill.dueon", "Settlement.paidon"]),
++    # 늦었나가 아니면 예정 날짜를 고르지 않는다: 주문일 → 실제 배송일(이웃의 열 번째 클래스여도)
++    ("How many days on average from order to delivery?", ["order", "delivery"],
++     ["Order.orderdate", "Consignment.deliveredat"]),
++    ("Average days from billing to payment", ["billing", "payment"], ["Bill.billedon", "Settlement.paidon"]),
++    # "paid" 은 동사다 — Payment 클래스가 덮였어도 주어 말이 아니다. 주어 말("fees")의 날짜와 짝짓지 않는다.
++    ("Which fees were paid after their due date, and how many days late?", ["fees", "due date", "paid"],
++     ["Fee.dueon", "Payment.paymentdate"]),
++])
++def test_the_pair_may_span_two_linked_classes(question, mentions, pair) -> None:
++    durations = check(question, mentions)["durations"]
++    assert durations["suggested_pair"] == pair, durations
++    a, b = (ref.split(".", 1)[0] for ref in pair)
++    if a != b:
++        join = durations["pair_join"]
++        assert a in join and b in join and "->" in join
++        assert durations["evidence"].startswith(f"{pair[0]} → {pair[1]} (") and join in durations["evidence"]
++
++
++def test_a_question_inside_one_class_keeps_its_class() -> None:
++    durations = check("How many days between billing and the due date?", ["billing", "due date"])["durations"]
++    assert durations["suggested_pair"] == ["Bill.billedon", "Bill.dueon"]
++    assert "pair_join" not in durations and durations["evidence"] == "Bill.billedon → Bill.dueon"
++
++
++def test_the_pair_and_its_join_go_into_the_answer_shape() -> None:
++    out = check("Which orders were delivered after the promised delivery date, and by how many days?", ["orders"])
++    shape = out["answer_shape"]
++    assert {"kind": "date_pair", "pair": ["Order.promiseddeliverydate", "Consignment.deliveredat"]} in shape["required"]
++    assert any(out["durations"]["evidence"] in line for line in shape["lines"])
++    assert out["durations"]["evidence"] in out["reason"]
++
++
++def test_dates_of_another_ontology_are_not_paired() -> None:
++    durations = check("How many days late were deliveries on average?", ["deliveries"], with_other=True)["durations"]
++    assert durations["suggested_pair"] == ["Order.promiseddeliverydate", "Consignment.deliveredat"]
++    assert all(r["class"] != "SalesLedger" for r in durations["date_properties"])
++
++
++# ---------------------------------------------------------------------------
++# 2. 같은 측정값의 두 단계 — 단계 말이 없으면 단계 목록과 답의 첫 줄
++# ---------------------------------------------------------------------------
++
++def test_without_a_stage_word_the_shape_requires_every_stage() -> None:
++    out = check("How many units of each product were sold?", ["units", "product"])
++    choice = out["measure_choices"][0]
++    assert choice["answer_each"] is True and choice["preferred"] is None
++    assert set(choice["stages"]) == {"OrderPart.quantity", "BillLine.quantity"}
++    req = next(r for r in out["answer_shape"]["required"] if r["kind"] == "each_stage")
++    assert set(req["stages"]) == {"OrderPart.quantity", "BillLine.quantity"}
++    assert "OrderPart.quantity" in out["answer_shape"]["lines"][0] and "BillLine.quantity" in out["answer_shape"]["lines"][0]
++
++
++def test_another_ontologys_measure_is_not_a_stage() -> None:
++    """"sold" 이 다른 온톨로지의 SalesLedger 를 단계 말로 골라 그쪽 하나로 답하게 하던 것."""
++
++    out = check("How many units of each product were sold?", ["units", "product"], with_other=True)
++    choice = out["measure_choices"][0]
++    assert {c["class"] for c in choice["candidates"]} == {"OrderPart", "BillLine"}
++    assert choice["preferred"] is None and choice["answer_each"] is True
++
++
++def test_a_stage_word_still_picks_one_stage_and_needs_no_shape() -> None:
++    out = check("Total billed quantity per product", ["billed quantity", "product"])
++    choice = out["measure_choices"][0]
++    assert choice["preferred"] == "BillLine" and "stages" not in choice
++    assert not any(r["kind"] == "each_stage" for r in (out.get("answer_shape") or {}).get("required", []))
++
++
++# ---------------------------------------------------------------------------
++# 3. 기준 말 없는 순위 — 금액과 수량(건수) 둘 다
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Who is our biggest account?", ["account"]),
++    ("Which product is our top seller?", ["product"]),
++    ("Which are the largest accounts?", ["accounts"]),
++    ("가장 큰 account 는 어디야?", ["account"]),
++    ("상위 product 를 알려 줘", ["product"]),
++])
++def test_an_ambiguous_ranking_asks_for_both_bases(question, mentions) -> None:
++    out = check(question, mentions)
++    ranking = out["ranking"]
++    assert ranking["ambiguous"] is True
++    bases = [b["basis"] for b in ranking["bases"]]
++    assert bases[0] == "amount" and bases[1] in ("quantity", "count")
++    assert any(r["kind"] == "both_bases" for r in out["answer_shape"]["required"])
++    assert "금액 기준" in out["answer_shape"]["lines"][-1] or any("금액 기준" in x for x in out["answer_shape"]["lines"])
++
++
++def test_ranking_bases_name_amount_and_quantity_columns() -> None:
++    ranking = check("Which product is our top seller?", ["product"])["ranking"]
++    amount = next(b for b in ranking["bases"] if b["basis"] == "amount")
++    quantity = next(b for b in ranking["bases"] if b["basis"] == "quantity")
++    assert "OrderPart.linetotal" in amount["columns"] and "OrderPart.quantity" in quantity["columns"]
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Which account has the highest total order amount?", ["account", "order amount"]),
++    ("Top 3 products by revenue", ["products", "revenue"]),
++    ("Which product sold the most units?", ["product", "units"]),
++    ("Which account placed the most orders?", ["account", "orders"]),
++    ("매출 기준 상위 고객", ["고객"]),
++    ("How many days on average from order to delivery?", ["order", "delivery"]),
++])
++def test_a_ranking_with_its_basis_is_not_ambiguous(question, mentions) -> None:
++    assert "ranking" not in check(question, mentions)

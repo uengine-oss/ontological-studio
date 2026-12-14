@@ -59,6 +59,13 @@ def test_launch_env_sets_terminal_defaults_without_clobbering_the_caller():
     assert env["PATH"] == "/bin"
 
 
+def test_exec_env_merges_overrides_without_dropping_auth(monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "secret")
+    env = CodexProvider().exec_env({"CODEX_HOME": "/run/codex"})
+    assert env["CODEX_API_KEY"] == "secret"
+    assert env["CODEX_HOME"] == "/run/codex"
+
+
 def test_non_runnable_agent_rejects_the_terminal_surface():
     from cliagents.provider import ArtifactLayout, ConventionProvider
 

@@ -1,0 +1,70 @@
+{
+  "schema_chips_offered": [
+    "northwind"
+  ],
+  "session": {
+    "id": "0bd02be1e858",
+    "title": "새 대화",
+    "mode": "build",
+    "schema_name": "노스윈드 영업 (보강 확인)",
+    "created_at": 1795886133.4639528,
+    "updated_at": 1795886133.4639528
+  },
+  "prompt": "업로드된 문서를 바탕으로 Golden Question에 답할 수 있는 온톨로지를 구축해줘.",
+  "build_context": {
+    "intent": "식품 도매회사 영업팀장이 거래처 주문·매출과 영업사원 실적, 제품 판매 현황을 챙기는 데 쓴다.",
+    "golden_questions": [
+      "1997년 매출 1위 영업사원 누구야?",
+      "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+      "연도별로 영업사원 매출 순위 보여줘",
+      "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+      "1997년 매출 상위 10개 거래처는 어디야?"
+    ],
+    "review_feedback": [],
+    "golden_question_meta": [
+      {
+        "question": "1997년 매출 1위 영업사원 누구야?",
+        "origin": "user"
+      },
+      {
+        "question": "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+        "origin": "user"
+      },
+      {
+        "question": "연도별로 영업사원 매출 순위 보여줘",
+        "origin": "suggestion",
+        "kind": "generalised"
+      },
+      {
+        "question": "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+        "origin": "suggestion",
+        "kind": "generalised"
+      },
+      {
+        "question": "1997년 매출 상위 10개 거래처는 어디야?",
+        "origin": "suggestion",
+        "kind": "neighbour"
+      }
+    ],
+    "datasources": [
+      {
+        "name": "northwind",
+        "schemas": [
+          "northwind"
+        ]
+      }
+    ],
+    "new_schema_name": "노스윈드 영업 (보강 확인)"
+  },
+  "accepted_ids": [
+    "S1",
+    "S2",
+    "S3"
+  ],
+  "declined_ids": [
+    "S4",
+    "S5",
+    "S6",
+    "S7"
+  ]
+}

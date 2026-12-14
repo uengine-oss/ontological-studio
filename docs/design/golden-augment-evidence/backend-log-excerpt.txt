@@ -1,0 +1,5 @@
+# backend structured log (logs/backend/app_flow.jsonl) of the ui+build run — categories brief_draft · brief_suggest · build_brief
+# build_brief would be _persist_brief filling a schema at turn end; absent = the schema already carried the brief from creation
+brief_draft | 브리프 초안 생성 | {"parsed": true, "questions": 5, "elapsed_sec": 29.5}
+brief_suggest | 골든 퀘스천 보강 제안 | {"parsed": true, "suggestions": 7, "catalog_chars": 2896, "elapsed_sec": 26.3}
+brief_suggest | 골든 퀘스천 보강 제안 | {"parsed": true, "suggestions": 7, "catalog_chars": 2896, "elapsed_sec": 26.6}

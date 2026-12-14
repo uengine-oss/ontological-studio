@@ -1,0 +1,396 @@
+version: 0.2.0.dev0
+name: 공급망 운영 (예제)
+description: 예제 업무 DB(ERP·WMS·CRM)의 협력사·발주·입고 선적·고객 주문·클레임. 예제 마이크로서비스로 액션을 실행한다.
+ai_context:
+  instructions: 공급망 운영 담당자가 늦어진 입고·품질 문제를 묻고, 긴급 처리·발주 보류·고객 안내를 시스템에 요청한다
+  examples:
+  - 3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?
+  - Shenzhen Goldline PCB 의 미결 발주는 무엇인가?
+  - PCB 납땜 불량 클레임은 어느 고객의 어떤 주문에서 나왔나?
+datasets:
+- name: claim
+  source: crm.crm.claim
+  description: 고객 클레임 (CRM)
+  ai_context:
+    synonyms:
+    - 컴플레인
+    - 불만
+    - 품질 이슈
+    - complaint
+  primary_key:
+  - ticket_no
+  fields:
+  - name: ticket_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: ticket_no
+    datatype: String
+    description: 클레임 번호
+  - name: so_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: so_no
+    datatype: String
+    description: 주문 번호
+  - name: severity
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: severity
+    datatype: String
+    description: 심각도
+  - name: opened_date
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: opened_date
+    datatype: Date
+    description: 접수일
+  - name: subject
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: subject
+    datatype: String
+    description: 내용
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true,"virtual_node":{"graph":"sample","node":"Claim"}}'
+- name: customer
+  source: crm.crm.customer
+  description: 고객 (CRM)
+  ai_context:
+    synonyms:
+    - 거래처
+    - 고객사
+    - 바이어
+    - buyer
+  primary_key:
+  - cust_no
+  fields:
+  - name: cust_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: cust_no
+    datatype: String
+    description: 고객 번호
+  - name: name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: name
+    datatype: String
+    description: 고객 이름
+  - name: country
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: country
+    datatype: String
+    description: 국가
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true,"virtual_node":{"graph":"sample","node":"Customer"}}'
+- name: item
+  source: erp.erp.item
+  description: 품목 (ERP)
+  ai_context:
+    synonyms:
+    - 부품
+    - 자재
+    - 품번
+    - SKU
+    - part
+  primary_key:
+  - item_id
+  fields:
+  - name: item_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: item_id
+    datatype: String
+    description: 품목 코드
+  - name: name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: name
+    datatype: String
+    description: 품목 이름
+  - name: safety_stock
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: safety_stock
+    datatype: Integer
+    description: 안전재고
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true,"virtual_node":{"graph":"sample","node":"Item"}}'
+- name: purchase_order
+  source: erp.erp.purchase_order
+  description: 구매 발주 (ERP)
+  ai_context:
+    synonyms:
+    - 구매 주문
+    - 발주서
+    - PO
+    - purchase order
+  primary_key:
+  - po_id
+  fields:
+  - name: po_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: po_id
+    datatype: String
+    description: 발주 번호
+  - name: supplier_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: supplier_id
+    datatype: String
+    description: 협력사 코드
+  - name: order_date
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_date
+    datatype: Date
+    description: 발주일
+  - name: amount_usd
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: amount_usd
+    datatype: Float
+    description: 발주 금액(USD)
+  - name: status
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: status
+    datatype: String
+    description: 상태 OPEN/CLOSED/ON_HOLD
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true,"virtual_node":{"graph":"sample","node":"PurchaseOrder"}}'
+- name: sales_order
+  source: crm.crm.sales_order
+  description: 판매 주문 (CRM)
+  ai_context:
+    synonyms:
+    - 수주
+    - 판매 주문
+    - 고객 주문
+    - sales order
+  primary_key:
+  - so_no
+  fields:
+  - name: so_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: so_no
+    datatype: String
+    description: 주문 번호
+  - name: cust_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: cust_no
+    datatype: String
+    description: 고객 번호
+  - name: sku_code
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: sku_code
+    datatype: String
+    description: 품목 코드
+  - name: qty
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: qty
+    datatype: Integer
+    description: 수량
+  - name: status
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: status
+    datatype: String
+    description: 상태
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true,"virtual_node":{"graph":"sample","node":"SalesOrder"}}'
+- name: shipment
+  source: wms.wms.shipment
+  description: 입고 선적 (WMS)
+  ai_context:
+    synonyms:
+    - 입고
+    - 배송
+    - inbound shipment
+  primary_key:
+  - shipment_no
+  fields:
+  - name: shipment_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: shipment_no
+    datatype: String
+    description: 선적 번호
+  - name: ref_po_no
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: ref_po_no
+    datatype: String
+    description: 발주 번호
+  - name: vendor_code
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: vendor_code
+    datatype: String
+    description: 협력사 코드
+  - name: ship_status
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: ship_status
+    datatype: String
+    description: 선적 상태
+  - name: delay_days
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: delay_days
+    datatype: Integer
+    description: 지연 일수
+  - name: eta
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: eta
+    datatype: Date
+    description: 도착 예정일
+  - name: priority
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: priority
+    datatype: String
+    description: 처리 우선순위 NORMAL/HIGH/URGENT
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"behaviors":[{"behavior_name":"late_inbound_shipments","behavior_type":"cypher","certified":true,"cypher_template":"MATCH
+      (sh:Shipment)-[:SHIPS]->(po:PurchaseOrder)-[:ORDERED_FROM]->(s:Supplier) WHERE sh.delay_days > $min_days
+      RETURN sh.shipment_no AS shipment, sh.delay_days AS delay_days, po.po_id AS po, s.name AS supplier
+      ORDER BY sh.delay_days DESC","description":"지연 일수가 기준을 넘는 입고 선적과 그 발주 · 협력사","golden_question":"3일
+      넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?","max_rows":200,"parameters":[{"default":3,"description":"지연
+      일수 기준","name":"min_days","type":"integer"}],"result_kind":"rows"}],"certified":true,"virtual_node":{"graph":"sample","node":"Shipment"}}'
+- name: supplier
+  source: erp.erp.supplier
+  description: 협력사 (ERP)
+  ai_context:
+    synonyms:
+    - 공급사
+    - 공급업체
+    - 벤더
+    - 업체
+    - vendor
+  primary_key:
+  - supplier_id
+  fields:
+  - name: supplier_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: supplier_id
+    datatype: String
+    description: 협력사 코드
+  - name: name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: name
+    datatype: String
+    description: 협력사 이름
+  - name: country
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: country
+    datatype: String
+    description: 국가
+  - name: tier
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: tier
+    datatype: Integer
+    description: 협력사 차수
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true,"virtual_node":{"graph":"sample","node":"Supplier"}}'
+relationships:
+- name: ABOUT
+  from: claim
+  to: sales_order
+  from_columns:
+  - so_no
+  to_columns:
+  - so_no
+  ai_context:
+    instructions: 클레임이 걸린 주문
+- name: FOR_ITEM
+  from: sales_order
+  to: item
+  from_columns:
+  - sku_code
+  to_columns:
+  - item_id
+  ai_context:
+    instructions: 주문 품목
+- name: ORDERED_FROM
+  from: purchase_order
+  to: supplier
+  from_columns:
+  - supplier_id
+  to_columns:
+  - supplier_id
+  ai_context:
+    instructions: 발주한 협력사
+- name: PLACED_BY
+  from: sales_order
+  to: customer
+  from_columns:
+  - cust_no
+  to_columns:
+  - cust_no
+  ai_context:
+    instructions: 주문한 고객
+- name: SHIPS
+  from: shipment
+  to: purchase_order
+  from_columns:
+  - ref_po_no
+  to_columns:
+  - po_id
+  ai_context:
+    instructions: 선적이 싣고 오는 발주
+custom_extensions:
+- vendor_name: x-ontological
+  data: '{"golden_commands":["3일 넘게 늦어진 입고 선적을 긴급 처리해 줘 (사유: 생산 차질 우려)","Shenzhen Goldline PCB 의 미결 발주를
+    모두 보류해 줘 (사유: PCB 납땜 불량 조사)","PCB 납땜 불량 클레임을 낸 고객에게 조치 안내를 보내 줘","방금 한 처리를 취소해 줘"],"published_at":"2026-11-15T14:54:20+00:00","relationships":[{"description":"선적을
+    보낸 협력사","from":"Shipment","name":"SHIPPED_BY","to":"Supplier"}]}'

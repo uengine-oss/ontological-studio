@@ -1,0 +1,1365 @@
+# 0.1.5: feat/golden-augment's studio-backend 0014, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/agent_session/api.py b/backend/src/modules/agent_session/api.py
+index 39427d3..11aab7a 100644
+--- a/backend/src/modules/agent_session/api.py
++++ b/backend/src/modules/agent_session/api.py
+@@ -138,24 +138,27 @@ async def stop_agent(session_id: str = "default", mode: _Mode = "build"):
+ 
+ 
+ @router.post("/api/agent/steer")
+-async def steer_agent(
++def steer_agent(
+     session_id: str = "default",
+     mode: Literal["build", "answer", "act"] = "build",
+     text: str = Body("", embed=True),
++    client_id: str = Body("", embed=True),
++    interrupt: bool = Body(False, embed=True),
+ ):
+     """Hand a message to the agent turn already running on this session.
+ 
+-    Only the external-CLI backend can take input mid-run — the in-process graph
+-    has no way to accept one — so `delivered: false` tells the UI to wait and
+-    send it as an ordinary follow-up instead of dropping it.
++    Answers with a delivery state for every agent kind (`steering.py`):
++    `delivered` (in the running agent's input now), `queued` (goes in at its
++    next step), `unsupported`, `no_active_turn` (send it after the turn) —
++    plus `directive_id`. Whether it was then applied arrives on the turn's
++    stream as a `steer` event, matched by `client_id`. `delivered` stays a
++    boolean for older callers. A plain `def`: waiting for a turn that is just
++    starting must not hold the event loop.
+     """
+ 
+-    if not text.strip():
+-        return {"delivered": False, "reason": "empty"}
+-    return {
+-        "delivered": steer_running_agent(session_id, mode, text.strip()),
+-        "reason": "",
+-    }
++    return steer_running_agent(
++        session_id, mode, text.strip(), client_id=client_id or None, interrupt=interrupt,
++    )
+ 
+ 
+ @router.get("/api/agent/running")
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index b96273c..9390b37 100644
+--- a/backend/src/modules/agent_session/cliagents_backend.py
++++ b/backend/src/modules/agent_session/cliagents_backend.py
+@@ -9,27 +9,39 @@ This module deliberately imports **no** langchain / langgraph / deepagents. The
+ `cliagents` backend has to work on a machine where those packages are absent —
+ the external agent brings its own model, so nothing in this path needs them.
+ 
+-`cliagents` handles what differs between agents that is *not* about running them
+-headlessly: detection, where each agent reads its skill files from, and process
+-ownership (`ManagedProcess` — one child, in its own process group, cleaned up
+-however the turn ends). What stays here is what differs per agent: the argv and
+-the output parsing, in `_RUNNERS`.
++`cliagents` handles what differs between agents that is *not* about the studio:
++detection, where each agent reads its skill files from, and running a turn
++(`open_turn` — the CLI in its own process group, its output read into one event
++vocabulary, and messages typed while it works delivered the way that agent can
++take them). What stays here is what is the studio's: the argv each agent is
++started with (`_RUNNERS`) and how its events become the studio's.
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
+ import os
+-import queue
+ import threading
+ import uuid
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+-from cliagents import ArtifactBundle, DirectorySink, ManagedProcess, Surface, registry
++from cliagents import (
++    ArtifactBundle,
++    DirectorySink,
++    ExecEventKind,
++    ExecRequest,
++    SteerInbox,
++    SteerReason,
++    SteerResult,
++    Surface,
++    open_turn,
++    registry,
++)
+ 
+ from ...shared.kernel.settings import get_settings
+ from ...shared.logging import SmartLogger
++from . import steering as _steering
+ from .deadlines import turn_timeout_message, turn_timeout_seconds
+ from .skill_registry import environment_binding_block, load_skill
+ 
+@@ -46,7 +58,7 @@ TURN_TIMEOUT_SECONDS = 1800
+ #:
+ #: Measured: Claude Code does **not** offer this tool in headless `-p` mode, so
+ #: today the branch never fires — an agent that wants a decision asks for it in
+-#: prose instead, and the user answers through the steering channel. The
++#: prose instead, and the user answers by steering the turn. The
+ #: handling stays because it costs almost nothing and the structured form is
+ #: strictly better UI whenever an agent does emit it.
+ ASK_USER_TOOL = "AskUserQuestion"
+@@ -277,13 +289,16 @@ class TurnEvent:
+ def _tool_display_name(raw: str) -> str:
+     """Strip the MCP namespace prefix agents add to served tool names.
+ 
+-    Claude Code reports `mcp__ontology-studio__schema_get`; the UI and the
+-    logging in `generate_sse` expect the bare `schema_get` that the studio's own
+-    tool list uses.
++    Claude Code reports `mcp__ontology-studio__schema_get`, Codex (through
++    cliagents) `ontology_studio/schema_get`; the UI and the logging in
++    `generate_sse` expect the bare `schema_get` that the studio's own tool list
++    uses.
+     """
+ 
+     if raw.startswith("mcp__"):
+         return raw.rsplit("__", 1)[-1]
++    if raw.startswith(f"{_CODEX_SERVER_KEY}/"):
++        return raw.split("/", 1)[1]
+     return raw
+ 
+ 
+@@ -354,25 +369,40 @@ def _as_text(value) -> str:
+ # Per-agent headless execution
+ # ---------------------------------------------------------------------------
+ 
+-def _run(argv: list[str], cwd: str, env: dict) -> ManagedProcess:
+-    """Start a CLI turn, streaming its stdout lines.
++#: How a turn is started: `cliagents.open_turn` runs it as a steerable turn —
++#: the CLI in its own process group (it and whatever it started go when the
++#: turn goes), its output read into cliagents' event vocabulary, and a message
++#: typed while it works delivered the way the agent can take it: Claude Code on
++#: stdin at once, Codex by resuming the session once its run ends. A module
++#: attribute so tests can stand a scripted turn in for it.
++_open_turn = open_turn
++
++#: How long a stopped CLI gets to save its session before it is killed.
++_STOP_GRACE_SECONDS = 5.0
++
++
++class _StudioLaunch:
++    """The agent's cliagents provider, started with the argv this module builds.
+ 
+-    `ManagedProcess` rather than a bare `Popen` for the lifecycle: its own
+-    process group (so the agent's MCP servers and shells go when it goes), a
+-    continuously drained stderr (an undrained pipe fills at ~64 KB and wedges
+-    the turn), and cleanup that still happens when nobody calls `close`.
++    The flags a studio turn needs — the MCP server inline, confinement, the
++    skill as the system prompt, the session id — are the studio's, so they stay
++    here (`_claude_code_turn`, `_codex_turn`). Everything else is asked of the
++    provider: how to write to the running CLI, how to read it, and how it can be
++    steered (`steering`: live / resume / none).
+     """
+ 
+-    return ManagedProcess.spawn(argv, cwd=cwd, env=env)
++    def __init__(self, provider, argv_for) -> None:
++        self._provider = provider
++        self._argv_for = argv_for
+ 
++    def __getattr__(self, name):
++        return getattr(self._provider, name)
+ 
+-def _user_message(text: str) -> str:
+-    """One line of Claude Code's `stream-json` input format."""
++    def live_argv(self, request: ExecRequest) -> list[str]:
++        return list(self._argv_for(request))
+ 
+-    return json.dumps({
+-        "type": "user",
+-        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+-    }, ensure_ascii=False) + "\n"
++    def exec_argv(self, request: ExecRequest) -> list[str]:
++        return list(self._argv_for(request))
+ 
+ 
+ 
+@@ -491,8 +521,8 @@ def _claude_code_turn(ctx: "_TurnContext"):
+ 
+     Input is streamed rather than passed as an argv prompt so the turn stays
+     open to further user messages while the agent works — that is what makes
+-    mid-run steering possible. The process ends when we close stdin, which we
+-    do once the agent reports a result and nothing more is queued.
++    mid-run steering possible. cliagents writes the prompt and each steer to
++    stdin, and closes it once the agent has answered everything it was sent.
+ 
+     MCP is passed inline with `--mcp-config` plus `--strict-mcp-config` so the
+     turn cannot inherit unrelated servers from the user's machine, and the
+@@ -540,159 +570,22 @@ def _claude_code_turn(ctx: "_TurnContext"):
+ 
+     # Token use so far in this conversation (its earlier turns), then live per message.
+     meter = _UsageMeter(_session_usage(ctx.session_id, ctx.env))
+-    proc = _run(argv, ctx.workspace, env)
+-    ctx.stop.attach(proc)
+-    try:
+-        _send(proc, ctx.prompt)
+-        #: Messages pushed in that the agent has not answered yet.
+-        outstanding = 1
+-        #: True while we are waiting for the abort we asked for to come back.
+-        interrupted = False
+-
+-        final_text = ""
+-        # Results carry only the call id, so remember which calls we reported.
+-        reported_calls: set[str] = set()
+-        # Text is held until we know what follows it: text followed by a tool call is a working
+-        # note ("note"), text that ends the turn is the answer ("token"). Streaming every text block
+-        # as answer text glued notes such as "Now let me run the query." in front of the reply.
+-        pending: list[str] = []
+-
+-        def flush(kind: str):
+-            if pending:
+-                text = "".join(pending)
+-                pending.clear()
+-                yield TurnEvent(kind, {"text": text})
+-
+-        for line in proc.lines():
+-            event = _parse_json_line(line)
+-            if event is None:
+-                continue
+-            kind = event.get("type")
+-            if kind == "assistant":
+-                if meter.add(event.get("message") or {}):
+-                    yield meter.event()
+-                for block in event.get("message", {}).get("content", []) or []:
+-                    if not isinstance(block, dict):
+-                        continue
+-                    if block.get("type") == "text" and block.get("text"):
+-                        if ctx.notes_apart:
+-                            pending.append(block["text"])
+-                        else:
+-                            yield TurnEvent("token", {"text": block["text"]})
+-                    elif block.get("type") == "tool_use":
+-                        yield from flush("note")
+-                        name = block.get("name", "")
+-                        if name == ASK_USER_TOOL:
+-                            # The agent wants a decision. Surface it as its own
+-                            # event so the UI can render the choices, and let the
+-                            # answer come back through the steering channel.
+-                            yield TurnEvent("ask_user", {
+-                                "tool_call_id": block.get("id", ""),
+-                                "questions": (block.get("input") or {}).get("questions", []),
+-                            })
+-                            continue
+-                        if not _is_reportable_tool(name):
+-                            continue
+-                        reported_calls.add(block.get("id", ""))
+-                        yield TurnEvent("tool_start", {
+-                            "tool_call_id": block.get("id", ""),
+-                            "name": _tool_display_name(name),
+-                            "args": block.get("input") or {},
+-                        })
+-            elif kind == "user":
+-                yield from flush("note")
+-                for block in event.get("message", {}).get("content", []) or []:
+-                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+-                        continue
+-                    if block.get("tool_use_id") not in reported_calls:
+-                        continue
+-                    yield TurnEvent("tool_result", {
+-                        "tool_call_id": block.get("tool_use_id", ""),
+-                        "content": _as_text(block.get("content")),
+-                    })
+-            elif kind == "result":
+-                # Claude Code's own price of the whole session so far (it carries over on --resume).
+-                if isinstance(event.get("total_cost_usd"), (int, float)):
+-                    meter.cost_usd = float(event["total_cost_usd"])
+-                yield meter.event(final=True)
+-                if event.get("is_error"):
+-                    if interrupted:
+-                        # An interrupt we asked for reports as an error result.
+-                        # That is the steering working, not a failure.
+-                        interrupted = False
+-                        outstanding -= 1
+-                        yield from flush("note")
+-                        continue
+-                    yield from flush("note")
+-                    yield TurnEvent("error", {
+-                        "message": _as_text(event.get("result")) or "agent run failed",
+-                    })
+-                    break
+-                # The text after the last tool call is the answer.
+-                yield from flush("token")
+-                final_text = _as_text(event.get("result"))
+-                # Every message we pushed in gets its own result. Closing stdin
+-                # at the first one would cut off the steering we just sent, so
+-                # keep reading until the agent has answered all of them.
+-                outstanding -= 1
+-                if outstanding <= 0 and not ctx.has_steering():
+-                    break
+-
+-            # Deliver anything the user typed mid-run as soon as we notice it.
+-            for text in ctx.drain_steering():
+-                yield from flush("note")
+-                yield TurnEvent("steered", {"text": text})
+-                # Stop the work in flight first, or the new instruction is only
+-                # read after the agent finishes what the user just cancelled.
+-                _interrupt(proc)
+-                _send(proc, text)
+-                outstanding += 1
+-                interrupted = True
+-                final_text = ""
+-
+-        yield from flush("token")
+-        _close_stdin(proc)
+-        yield from _finish(proc, final_text, ctx)
+-    finally:
+-        # However this turn ended — a normal finish, an exception, or the host
+-        # abandoning the generator because its client disconnected — the CLI and
+-        # everything it started go with it. Claude Code reading `stream-json`
+-        # off an open stdin has no reason to ever exit by itself, so without
+-        # this a dropped turn stays resident for the life of the backend.
+-        proc.close()
+-
+-
+-def _send(proc: ManagedProcess, text: str) -> None:
+-    """Push a user message into a running turn."""
+-
+-    proc.write(_user_message(text))
+-
+-
+-def _interrupt(proc: ManagedProcess) -> None:
+-    """Ask the agent to stop what it is doing, right now.
+-
+-    Without this a steering message only lands once the agent finishes the task
+-    it is already on — which for a long build is far too late to be steering.
+-    The control channel is the same one the SDK's `interrupt()` uses.
+-    """
+-
+-    proc.write(json.dumps({
+-        "type": "control_request",
+-        "request_id": f"steer-{uuid.uuid4().hex[:8]}",
+-        "request": {"subtype": "interrupt"},
+-    }) + "\n")
+-
+-
+-def _close_stdin(proc: ManagedProcess) -> None:
+-    proc.close_stdin()
++    # Text as it is written: cliagents reads the answer from these deltas (the
++    # whole `assistant` lines only recap them) and the user and tool messages
++    # tell it when each steer was taken in.
++    argv += ["--include-partial-messages"]
++    request = ExecRequest(prompt=ctx.prompt, workdir=ctx.workspace)
++    yield from _run_turn(ctx, lambda _request: argv, env, request, meter=meter)
+ 
+ 
+ def _codex_turn(ctx: "_TurnContext"):
+     """Codex: `exec --json` events, with the final answer read from a file.
+ 
+-    The `--json` event schema has changed across Codex releases, so progress
+-    events are parsed best-effort while the answer itself comes from
+-    `--output-last-message`, which is stable.
++    The answer itself comes from `--output-last-message`, which is stable
++    across releases. `codex exec` reads its prompt once, so a steer waits for
++    the run to end and cliagents continues the same session with it
++    (`codex exec resume <session> <steer>`); the file then holds the answer
++    the resumed run wrote.
+     """
+ 
+     last_message_file = Path(ctx.workspace) / ".ontology-studio-last-message.txt"
+@@ -712,154 +605,175 @@ def _codex_turn(ctx: "_TurnContext"):
+         "-c", f'mcp_servers.{_CODEX_SERVER_KEY}.url="{ctx.mcp_url}"',
+         "-c", f'mcp_servers.{_CODEX_SERVER_KEY}.tool_timeout_sec=180',
+     ]
+-    prompt = f"{ctx.system_prompt}\n\n---\n\n{ctx.prompt}"
+-    # Codex assigns its own session ids, so a follow-up turn resumes the id its
+-    # previous turn reported. `--last` is not usable here: it picks the newest
+-    # session on the machine, which under concurrent studio sessions is somebody
+-    # else's conversation.
+-    if ctx.session_id:
+-        argv = [ctx.executable, "exec", "resume", *options, ctx.session_id, prompt]
+-    else:
+-        argv = [ctx.executable, "exec", *options, prompt]
+-
+-    proc = _run(argv, ctx.workspace, ctx.env)
+-    ctx.stop.attach(proc)
+-    try:
+-        # The prompt is an argv argument here, but Codex still treats an open
+-        # pipe as more input to come and blocks until it closes. It has no
+-        # streaming input mode, so close it straight away.
+-        _close_stdin(proc)
+-        for line in proc.lines():
+-            event = _parse_json_line(line)
+-            if event is None:
+-                continue
+-            session_id = _codex_session_id(event)
+-            if session_id:
+-                yield TurnEvent("session", {"session_id": session_id})
+-            for turn_event in _codex_events(event):
+-                yield turn_event
+ 
+-        final_text = ""
+-        if last_message_file.exists():
+-            final_text = last_message_file.read_text(encoding="utf-8", errors="replace").strip()
+-        yield from _finish(proc, final_text, ctx)
+-    finally:
+-        proc.close()
++    def argv_for(request: ExecRequest) -> list[str]:
++        # Codex assigns its own session ids, so a follow-up turn — and a steer —
++        # resumes the id the run reported. `--last` is not usable here: it picks
++        # the newest session on the machine, which under concurrent studio
++        # sessions is somebody else's conversation. Positionals go behind `--`,
++        # or a steer that starts with a dash is read as a flag.
++        if request.resume_session:
++            return [ctx.executable, "exec", "resume", *options, "--",
++                    request.resume_session, request.prompt]
++        return [ctx.executable, "exec", *options, "--", request.prompt]
++
++    request = ExecRequest(
++        prompt=f"{ctx.system_prompt}\n\n---\n\n{ctx.prompt}",
++        workdir=ctx.workspace,
++        resume_session=ctx.session_id or None,
++    )
++    yield from _run_turn(ctx, argv_for, ctx.env, request, answer_file=last_message_file)
+ 
+ 
+-def _codex_session_id(event: dict) -> str:
+-    """Pull Codex's own session id out of whichever event announces it."""
++def _run_turn(ctx: "_TurnContext", argv_for, env: dict, request: ExecRequest, *, answer_file=None, meter=None):
++    """Run one turn through cliagents and report it as studio TurnEvents.
+ 
+-    for container in (event, event.get("msg"), event.get("item"), event.get("thread")):
+-        if not isinstance(container, dict):
+-            continue
+-        for key in ("session_id", "conversation_id", "thread_id"):
+-            value = container.get(key)
+-            if isinstance(value, str) and value:
+-                return value
+-    return ""
++    Text written before a tool call is a working note ("note"), text that ends
++    the turn is the answer ("token"); an answer a steer then carried on from
++    (`partial_result`) is a working note too. Steers come out as "steer"
++    events — accepted, applied, rejected — so the screen can say what became
++    of each message the user typed.
++    """
+ 
++    turn = _open_turn(
++        _StudioLaunch(ctx.provider, argv_for), request,
++        env=env, inbox=ctx.inbox, interrupt_grace=_STOP_GRACE_SECONDS,
++    )
++    ctx.live.attach(turn)
++    ctx.stop.attach(turn)
++    try:
++        session = ctx.session_id
++        final_text = ""
++        failed = False
++        # Results carry only the call id, so remember which calls we reported.
++        reported_calls: set[str] = set()
++        # Text is held until we know what follows it: text followed by a tool call is a working
++        # note ("note"), text that ends the turn is the answer ("token"). Streaming every text block
++        # as answer text glued notes such as "Now let me run the query." in front of the reply.
++        # The build mode keeps its commentary as answer text, but still one block at a time: Claude
++        # Code now reports text as small deltas, and the stream's merge (`_merge_stream_text`) drops
++        # an incoming piece that repeats the end of what it has — fine for blocks, lossy for deltas.
++        pending: list[str] = []
++        before_tool = "note" if ctx.notes_apart else "token"
+ 
+-def _codex_events(event: dict):
+-    """Best-effort mapping of one Codex JSONL event onto TurnEvents.
++        def flush(kind: str):
++            if pending:
++                text = "".join(pending)
++                pending.clear()
++                yield TurnEvent(kind, {"text": text})
+ 
+-    Current Codex emits `{"type": "item.started"|"item.completed", "item": {...}}`;
+-    older builds used a flat `{"msg": {...}}`. Both are accepted, and anything
+-    unrecognized is skipped rather than guessed at.
+-    """
++        for event in turn.events():
++            kind = event.kind
++            if event.session_id and event.session_id != session:
++                # Codex reports the id it assigned; Claude Code echoes ours.
++                session = event.session_id
++                yield TurnEvent("session", {"session_id": session})
++            if kind is ExecEventKind.ASSISTANT_TEXT:
++                if event.text:
++                    pending.append(event.text)
++            elif kind is ExecEventKind.TOOL_START:
++                yield from flush(before_tool)
++                name = event.tool or ""
++                args = event.tool_input if isinstance(event.tool_input, dict) else {}
++                if name == ASK_USER_TOOL:
++                    # The agent wants a decision. Surface it as its own event so
++                    # the UI can render the choices; the answer is a steer.
++                    yield TurnEvent("ask_user", {
++                        "tool_call_id": event.tool_use_id or "",
++                        "questions": args.get("questions", []),
++                    })
++                    continue
++                if not _is_reportable_tool(name):
++                    continue
++                reported_calls.add(event.tool_use_id or "")
++                yield TurnEvent("tool_start", {
++                    "tool_call_id": event.tool_use_id or "",
++                    "name": _tool_display_name(name),
++                    "args": args,
++                })
++            elif kind in (ExecEventKind.TOOL_END, ExecEventKind.PERMISSION_REQUEST):
++                yield from flush(before_tool)
++                if (event.tool_use_id or "") not in reported_calls:
++                    continue
++                yield TurnEvent("tool_result", {
++                    "tool_call_id": event.tool_use_id or "",
++                    "name": _tool_display_name(event.tool or ""),
++                    "content": event.text or _as_text(event.tool_output),
++                })
++            elif kind in (ExecEventKind.PARTIAL_RESULT, ExecEventKind.INTERRUPTED):
++                # An answer to the work as it stood before a steer — the turn goes
++                # on with the steer, so that answer is a working note now.
++                yield from flush(before_tool)
++            elif kind is ExecEventKind.RESULT:
++                if event.is_error:
++                    yield from flush(before_tool)
++                    yield TurnEvent("error", {"message": event.text or "agent run failed"})
++                    failed = True
++                    continue
++                # The text after the last tool call is the answer.
++                yield from flush("token")
++                final_text = event.text
++            elif kind is ExecEventKind.ERROR:
++                yield from flush(before_tool)
++                yield TurnEvent("error", {"message": event.text or f"{ctx.agent_id} reported an error"})
++            elif kind is ExecEventKind.USAGE:
++                # live token use (Claude Code): per assistant message, then the session's own
++                # price on its result line (`total_cost_usd`, carried over on --resume)
++                if meter is None:
++                    continue
++                raw = event.raw if isinstance(event.raw, dict) else {}
++                if isinstance(raw.get("message"), dict):
++                    if meter.add(raw["message"]):
++                        yield meter.event()
++                else:
++                    cost = (event.usage or {}).get("total_cost_usd")
++                    if isinstance(cost, (int, float)):
++                        meter.cost_usd = float(cost)
++                    yield meter.event(final=True)
++            elif kind is ExecEventKind.STEER_ACCEPTED:
++                yield TurnEvent("steer", _steering.event_payload(
++                    "accepted", text=event.text, directive_id=event.directive_id or "",
++                    client_id=event.raw.get("client_id"),
++                ))
++            elif kind is ExecEventKind.STEER_APPLIED:
++                yield from flush(before_tool)
++                yield TurnEvent("steer", _steering.event_payload(
++                    "applied", text=event.text, directive_id=event.directive_id or "",
++                    client_id=event.raw.get("client_id"),
++                ))
++            elif kind is ExecEventKind.STEER_REJECTED:
++                yield TurnEvent("steer", _steering.event_payload(
++                    "rejected", text=event.text, directive_id=event.directive_id or "",
++                    client_id=event.raw.get("client_id"), reason=event.raw.get("reason", ""),
++                    detail=event.raw.get("detail", ""),
++                ))
+ 
+-    envelope = event.get("type") or ""
+-    body = event.get("item") or event.get("msg") or event
+-    if not isinstance(body, dict):
+-        return
+-    kind = body.get("type") or ""
+-    call_id = str(body.get("id") or body.get("call_id") or "")
+-
+-    if kind in ("agent_message", "agent_message_delta", "assistant_message"):
+-        # `item.started` for a message carries no text yet; only report the
+-        # completed one or the same sentence appears twice.
+-        if envelope == "item.started":
++        yield from flush("token")
++        try:
++            outcome = turn.result(timeout=TURN_TIMEOUT_SECONDS)
++        except TimeoutError:
++            yield TurnEvent("error", {"message": f"agent turn exceeded {TURN_TIMEOUT_SECONDS}s"})
+             return
+-        text = body.get("text") or body.get("message") or body.get("delta") or ""
+-        if text:
+-            yield TurnEvent("token", {"text": text})
+-
+-    elif kind in ("mcp_tool_call", "command_execution", "function_call"):
+-        name = body.get("tool") or body.get("command") or body.get("name") or ""
+-        if not name:
++        if failed:
+             return
+-        if envelope == "item.completed":
+-            error = body.get("error") or {}
+-            yield TurnEvent("tool_result", {
+-                "tool_call_id": call_id,
+-                "name": _tool_display_name(str(name)),
+-                "content": _as_text(error.get("message")) if error
+-                           else _as_text(body.get("result") or body.get("output")),
+-            })
+-        else:
+-            yield TurnEvent("tool_start", {
+-                "tool_call_id": call_id,
+-                "name": _tool_display_name(str(name)),
+-                "args": body.get("arguments") or {},
++        if outcome.returncode != 0 and not outcome.interrupted:
++            stderr = (outcome.stderr or "").strip()
++            yield TurnEvent("error", {
++                "message": f"{ctx.agent_id} exited with {outcome.returncode}: {stderr[:2000]}"
+             })
+-
+-    elif kind in ("mcp_tool_call_begin",):
+-        invocation = body.get("invocation") or {}
+-        name = invocation.get("tool") or body.get("name") or ""
+-        if name:
+-            yield TurnEvent("tool_start", {
+-                "tool_call_id": call_id,
+-                "name": _tool_display_name(str(name)),
+-                "args": invocation.get("arguments") or {},
+-            })
+-
+-    elif kind in ("mcp_tool_call_end", "function_call_output"):
+-        yield TurnEvent("tool_result", {
+-            "tool_call_id": call_id,
+-            "content": _as_text(body.get("result") or body.get("output")),
+-        })
+-
+-    elif kind == "error":
+-        yield TurnEvent("error", {"message": _as_text(body.get("message")) or "codex reported an error"})
+-
+-
+-def _finish(proc: ManagedProcess, final_text: str, ctx: "_TurnContext"):
+-    """Wait for the process to end and emit the closing token / error event.
+-
+-    Killing a timed-out or failed process is the caller's `finally` — this only
+-    decides what to report. `wait` returns None on timeout rather than raising,
+-    because a turn that ran too long is a message to the user, not an exception.
+-    """
+-
+-    returncode = proc.wait(timeout=TURN_TIMEOUT_SECONDS)
+-    if returncode is None:
+-        yield TurnEvent("error", {"message": f"agent turn exceeded {TURN_TIMEOUT_SECONDS}s"})
+-        return
+-
+-    if returncode != 0:
+-        # Read from the buffer the process drained all along: reading the pipe
+-        # only at the end is what lets a chatty CLI fill it and hang the turn.
+-        stderr = proc.stderr_text().strip()
+-        yield TurnEvent("error", {
+-            "message": f"{ctx.agent_id} exited with {returncode}: {stderr[:2000]}"
+-        })
+-        return
+-
+-    # Emitted last so `generate_sse` has the complete answer even when the CLI
+-    # reported no incremental text.
+-    if final_text:
+-        yield TurnEvent("final", {"text": final_text})
+-
+-
+-def _parse_json_line(line: str) -> dict | None:
+-    line = line.strip()
+-    if not line or line[0] != "{":
+-        return None
+-    try:
+-        parsed = json.loads(line)
+-    except json.JSONDecodeError:
+-        return None
+-    return parsed if isinstance(parsed, dict) else None
++            return
++        if answer_file is not None and answer_file.exists():
++            final_text = answer_file.read_text(encoding="utf-8", errors="replace").strip() or final_text
++        # Emitted last so `generate_sse` has the complete answer even when the CLI
++        # reported no incremental text.
++        if final_text:
++            yield TurnEvent("final", {"text": final_text})
++    finally:
++        # However this turn ended — a normal finish, an exception, or the host
++        # abandoning the generator because its client disconnected — the CLI and
++        # everything it started go with it, and a steer still queued is reported
++        # as not applied rather than dropped.
++        turn.close()
+ 
+ 
+ _RUNNERS = {
+@@ -871,11 +785,24 @@ _RUNNERS = {
+ #: hyphen the way it does for Claude Code's JSON config.
+ _CODEX_SERVER_KEY = MCP_SERVER_NAME.replace("-", "_")
+ 
+-#: Agents whose headless mode accepts input while a turn is running.
+-#: `codex exec` takes its prompt once and streams only outwards, so a steering
+-#: message has nowhere to go — better to tell the caller than to queue something
+-#: no one will read.
+-_STEERABLE = frozenset({"claude-code"})
++#: How long a steer waits for a turn that is still starting (its CLI launching).
++_STEER_WAIT_SECONDS = 5.0
++
++
++class _Live:
++    """The cliagents turn behind a running studio turn, once it has started."""
++
++    def __init__(self) -> None:
++        self._turn = None
++        self._ready = threading.Event()
++
++    def attach(self, turn) -> None:
++        self._turn = turn
++        self._ready.set()
++
++    def turn(self, wait: float = 0.0):
++        self._ready.wait(wait)
++        return self._turn
+ 
+ 
+ class _Stop:
+@@ -929,8 +856,13 @@ class _TurnContext:
+     #: runner reports the id it ended up with via a "session" TurnEvent.
+     session_id: str
+     env: dict
+-    #: Messages the user sent while this turn was already running.
+-    steering: "queue.Queue[str]" = field(default_factory=lambda: queue.Queue())
++    #: The conversation's steer inbox, kept across its turns; each cliagents
++    #: turn opens it with its own token. None = a private one for this turn.
++    inbox: SteerInbox | None = None
++    #: The agent's cliagents provider (how to write to, read and steer the CLI).
++    provider: object = None
++    #: The cliagents turn, once started — what `CliAgentAdapter.steer` talks to.
++    live: _Live = field(default_factory=_Live)
+     #: How the CLI is kept to the workspace and the studio's tools (Claude Code).
+     #: None = unconfined, every permission bypassed.
+     confinement: Confinement | None = None
+@@ -943,19 +875,6 @@ class _TurnContext:
+     cli_args: tuple[str, ...] = ()
+     cli_env: dict = field(default_factory=dict)
+ 
+-    def drain_steering(self) -> list[str]:
+-        """Take everything queued right now, without blocking."""
+-
+-        pending: list[str] = []
+-        while True:
+-            try:
+-                pending.append(self.steering.get_nowait())
+-            except queue.Empty:
+-                return pending
+-
+-    def has_steering(self) -> bool:
+-        return not self.steering.empty()
+-
+ 
+ # ---------------------------------------------------------------------------
+ # The adapter itself
+@@ -986,8 +905,8 @@ class CliAgentAdapter:
+         #: thread → the agent's own session id. Kept on disk too, so a restarted
+         #: backend resumes the conversation (`--resume`) instead of starting over.
+         self._cli_sessions: dict[str, str] = _load_cli_sessions()
+-        #: Per-thread inbox for messages typed while a turn is running.
+-        self._steering: dict[str, queue.Queue] = {}
++        #: Per-thread cliagents inbox for messages typed while a turn is running.
++        self._inboxes: dict[str, SteerInbox] = {}
+         #: Threads with a turn in flight — a steering message only has somewhere
+         #: to go while one is.
+         self._running: set[str] = set()
+@@ -1144,7 +1063,8 @@ class CliAgentAdapter:
+             mcp_url=self._mcp_url(),
+             session_id=self._cli_sessions.get(thread_id, ""),
+             env=self.provider.launch_env(dict(os.environ)),
+-            steering=self._steering_for(thread_id),
++            inbox=self._inboxes.setdefault(thread_id, SteerInbox()),
++            provider=self.provider,
+             # Confinement is Claude Code's flags; Codex keeps its own runner.
+             confinement=confinement_from_env() if self.agent_id == "claude-code" else None,
+             # 답변 모드에서만 도구 앞의 글을 작업 메모로 뗀다 — 구축은 진행 설명이 곧 기록이다.
+@@ -1200,9 +1120,8 @@ class CliAgentAdapter:
+             self._running.discard(thread_id)
+             if self._turns.get(thread_id) is ctx:
+                 del self._turns[thread_id]
+-            # Anything still queued was never delivered; drop it rather than
+-            # letting it surface in an unrelated later turn.
+-            ctx.drain_steering()
++            # A steer still queued was closed out by the cliagents turn — reported
++            # as rejected, not dropped, and never carried into a later turn.
+ 
+         answer = final if self.mode in ANSWER_MODES and final else "".join(collected)
+         self._last_text[thread_id] = answer.strip()
+@@ -1227,29 +1146,47 @@ class CliAgentAdapter:
+ 
+     # -- human in the loop ------------------------------------------------
+ 
+-    def _steering_for(self, thread_id: str) -> "queue.Queue[str]":
+-        return self._steering.setdefault(thread_id, queue.Queue())
+-
+-    def steer(self, session_id: str, mode: str, text: str) -> bool:
+-        """Deliver `text` into the turn already running on this thread.
+-
+-        Returns False when no turn is running, so the caller can fall back to
+-        starting a normal one rather than silently dropping the message.
++    def steer(
++        self,
++        session_id: str,
++        mode: str,
++        text: str,
++        *,
++        client_id: str | None = None,
++        interrupt: bool = False,
++    ) -> dict:
++        """Hand `text` to the turn running on this conversation, through cliagents.
++
++        Claude Code gets it on stdin at once (`delivered`); Codex when its run
++        ends and the session resumes (`queued`). With no turn running — or one
++        already wrapping up — it is refused as `no_active_turn`, so the caller
++        sends it as a follow-up instead of it being taken and never read.
++        `interrupt=True` stops the step in flight instead of waiting for it.
+         """
+ 
+-        if self.agent_id not in _STEERABLE:
+-            return False
++        how = getattr(getattr(self.provider, "steering", None), "value", "none")
+         thread_id = f"{session_id}:{mode}"
+-        if thread_id not in self._running:
+-            return False
+-        self._steering_for(thread_id).put(text)
++        ctx = self._turns.get(thread_id) or next(
++            (c for k, c in list(self._turns.items()) if k.startswith(thread_id + ":")), None,
++        )
++        turn = ctx.live.turn(wait=_STEER_WAIT_SECONDS) if ctx is not None and text.strip() else None
++        if not text.strip():
++            result = SteerResult.reject(SteerReason.EMPTY_MESSAGE)
++        elif turn is None:
++            result = SteerResult.reject(SteerReason.NO_ACTIVE_TURN, "no turn is running on this conversation")
++        else:
++            result = turn.steer(text, client_id=client_id, interrupt=interrupt)
++            how = getattr(getattr(turn, "steering", None), "value", how)
++        answer = _steering.delivery(result, how=how, agent=self.agent_id)
+         SmartLogger.log(
+             "INFO",
+-            "Steering message delivered to a running CLI agent turn",
++            "Steering message for a running CLI agent turn",
+             category="agent_backend",
+-            params={"agent_id": self.agent_id, "thread_id": thread_id, "chars": len(text)},
++            params={"agent_id": self.agent_id, "thread_id": thread_id, "chars": len(text),
++                    "state": answer["state"], "reason": answer["reason"],
++                    "directive_id": answer.get("directive_id", "")},
+         )
+-        return True
++        return answer
+ 
+     def is_running(self, session_id: str, mode: str) -> bool:
+         return f"{session_id}:{mode}" in self._running
+@@ -1294,6 +1231,9 @@ class CliAgentAdapter:
+         # (`draft_build_brief`)가 매번 새 thread_id 를 만들기 때문에 지우지 않으면
+         # 이 집합이 계속 자란다.
+         self._prepared -= {k for k in self._prepared if k.startswith(prefix)}
++        # Same for the steer inboxes — but not one a running turn still holds.
++        for thread_id in [k for k in self._inboxes if k.startswith(prefix) and k not in self._running]:
++            self._inboxes.pop(thread_id, None)
+ 
+     def get_state(self, config: dict) -> _State:
+         """Return the last turn's answer in LangGraph's state shape."""
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index e414008..3de8d80 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -75,6 +75,7 @@ from ...shared.kernel.settings import get_session_db_path, get_settings
+ from ...shared.sandbox import get_sandbox_backend
+ from . import skill_registry as _skill_registry
+ from . import skill_sync
++from . import steering as _steering
+ from .deadlines import turn_timeout_message, turn_timeout_seconds
+ from .sandbox_tools import (
+     ensure_sandbox_ready,
+@@ -1282,13 +1283,14 @@ def _create_build_agent():
+     from langchain.agents import create_agent
+     from .tool_call_parser import ToolCallParserMiddleware
+     from .history_compression import HistoryCompressionMiddleware
++    from .steering_middleware import SteeringMiddleware
+ 
+     return create_agent(
+         model=_init_model("build"),
+         tools=_BUILD_MODE_TOOLS,
+         system_prompt=_prepared_system_prompt("ontology-build"),
+         checkpointer=_get_shared_checkpointer(),
+-        middleware=[HistoryCompressionMiddleware(), ToolCallParserMiddleware()],
++        middleware=[SteeringMiddleware(), HistoryCompressionMiddleware(), ToolCallParserMiddleware()],
+     )
+ 
+ 
+@@ -1340,13 +1342,14 @@ def _create_act_agent():
+     from langchain.agents import create_agent
+     from .tool_call_parser import ToolCallParserMiddleware
+     from .history_compression import HistoryCompressionMiddleware
++    from .steering_middleware import SteeringMiddleware
+ 
+     return create_agent(
+         model=_init_model("act"),
+         tools=act_mode_tools(),
+         system_prompt=_prepared_system_prompt("ontology-act"),
+         checkpointer=_get_shared_checkpointer(),
+-        middleware=[HistoryCompressionMiddleware(), ToolCallParserMiddleware()],
++        middleware=[SteeringMiddleware(), HistoryCompressionMiddleware(), ToolCallParserMiddleware()],
+     )
+ 
+ 
+@@ -1356,13 +1359,14 @@ def _create_answer_agent(include_datasource_tools: bool = True):
+     from langchain.agents import create_agent
+     from .tool_call_parser import ToolCallParserMiddleware
+     from .history_compression import HistoryCompressionMiddleware
++    from .steering_middleware import SteeringMiddleware
+ 
+     return create_agent(
+         model=_init_model("answer"),
+         tools=answer_mode_tools(include_datasource_tools),
+         system_prompt=_prepared_system_prompt(answer_skill_name()),
+         checkpointer=_get_shared_checkpointer(),
+-        middleware=[HistoryCompressionMiddleware(), ToolCallParserMiddleware()],
++        middleware=[SteeringMiddleware(), HistoryCompressionMiddleware(), ToolCallParserMiddleware()],
+     )
+ 
+ 
+@@ -1415,19 +1419,29 @@ def get_agent(mode: AgentMode = "build"):
+     return _agents[mode]
+ 
+ 
+-def steer_running_agent(session_id: str, mode: AgentMode, text: str) -> bool:
+-    """Deliver `text` into a turn that is already running, if one can take it.
+-
+-    Only the external-CLI backend keeps a turn open to further input; the
+-    in-process graph runs a turn to completion. Returns whether it landed so
+-    the caller can fall back to a normal follow-up turn.
++def steer_running_agent(
++    session_id: str,
++    mode: AgentMode,
++    text: str,
++    *,
++    client_id: str | None = None,
++    interrupt: bool = False,
++) -> dict:
++    """Hand `text` to the turn already running on this conversation.
++
++    Every agent kind goes through the cliagents steering API (`steering`): the
++    external CLI agents through their running `AgentTurn`, the in-process agent
++    through its conversation's `SteerInbox`. The answer says what happened —
++    delivered / queued / unsupported / no_active_turn — never a bare false.
+     """
+ 
+     agent = _agents.get(mode)
+     steer = getattr(agent, "steer", None)
+-    if steer is None:
+-        return False
+-    return bool(steer(session_id, mode, text))
++    if steer is not None:
++        return steer(session_id, mode, text, client_id=client_id, interrupt=interrupt)
++    # In-process: taken before the next model call; a tool in flight is never cut.
++    result = _steering.steer(_session_key(session_id, mode), text, client_id=client_id)
++    return _steering.delivery(result, how=_steering.IN_PROCESS, agent=get_settings().agent_backend)
+ 
+ 
+ def cancel_running_agent(session_id: str, mode: AgentMode) -> bool:
+@@ -1449,7 +1463,9 @@ def is_agent_running(session_id: str, mode: AgentMode) -> bool:
+ 
+     agent = _agents.get(mode)
+     probe = getattr(agent, "is_running", None)
+-    return bool(probe(session_id, mode)) if probe is not None else False
++    if probe is not None:
++        return bool(probe(session_id, mode))
++    return _steering.running(_session_key(session_id, mode))
+ 
+ 
+ def stop_running_agent(session_id: str, mode: AgentMode, reason: str = "cancelled") -> bool:
+@@ -2095,6 +2111,7 @@ def _run_agent_in_thread(
+     `cancel_running_agent`, which ends its stream at once.
+     """
+ 
++    steer_key = steer_token = None
+     try:
+         agent = get_agent(mode)
+         # Ensure session exists in the metadata DB
+@@ -2126,6 +2143,14 @@ def _run_agent_in_thread(
+             thread_id = f"{thread_id}:{uuid.uuid4().hex[:8]}"
+ 
+         config = {"configurable": {"thread_id": thread_id}}
++        if getattr(agent, "steer", None) is None:
++            # In-process agent: from here a steer is taken, and SteeringMiddleware
++            # puts it in before the next model call. (CLI agents: cliagents_backend.)
++            steer_key = _session_key(session_id, mode)
++            steer_token = _steering.begin(
++                steer_key, thread_id,
++                lambda payload: loop.call_soon_threadsafe(queue.put_nowait, ("steer", payload)),
++            )
+         input_msg = {"messages": [HumanMessage(content=prompt)]}
+         max_raw_retries = 10  # prevent infinite loops
+ 
+@@ -2219,6 +2244,9 @@ def _run_agent_in_thread(
+         )
+         loop.call_soon_threadsafe(queue.put_nowait, ("__error__", str(exc)))
+     finally:
++        if steer_token is not None:
++            # Refuses later steers and reports any never applied — before the end marker.
++            _steering.end(steer_key, steer_token)
+         log_agent_event(
+             "INFO",
+             "agent_stream_thread_finished",
+@@ -2311,6 +2339,8 @@ async def generate_sse(
+     assistant_text = ""
+     #: 바깥 CLI 에이전트가 끝에 낸 메시지(그 턴의 답). 있으면 이것이 `done.text` 다.
+     cli_final_text = ""
++    #: 작업 중 지시가 반영된 시점의 `assistant_text` 길이 — 답변 모드의 답은 그 뒤에 쓴 글이다.
++    steer_mark: int | None = None
+     mode_label = {"build": "온톨로지 구축", "act": "질의·액션"}.get(mode, "질문 응답")
+     if mode == "build":
+         if is_continuation:
+@@ -2496,6 +2526,14 @@ async def generate_sse(
+             yield _format_sse("error_event", {"message": str(payload)})
+             break
+ 
++        if event_mode == "steer":
++            # In-process agent: a steer was taken, applied before a model call, or
++            # could not be applied (steering.py). The screen updates that message.
++            if payload.get("state") == "applied":
++                steer_mark = len(assistant_text)
++            yield _format_sse("steer", payload)
++            continue
++
+         if event_mode == "messages":
+             stream_event_counts["messages"] += 1
+             msg_chunk, metadata = payload
+@@ -2613,10 +2651,13 @@ async def generate_sse(
+                         },
+                     )
+ 
+-            elif kind == "steered":
+-                # The user typed while the agent was working and it was handed
+-                # over mid-run; show it so the transcript explains the pivot.
+-                yield _format_sse("steered", {"text": payload.get("text", "")})
++            elif kind == "steer":
++                # A message typed while the agent works: taken, applied to its next
++                # decision, or not applied (cliagents_backend). The screen shows which.
++                data = {k: v for k, v in payload.items() if k != "kind"}
++                if data.get("state") == "applied":
++                    steer_mark = len(assistant_text)
++                yield _format_sse("steer", data)
+ 
+             elif kind == "usage":
+                 # Token use of this turn and of the whole conversation, live (Claude Code only).
+@@ -2719,6 +2760,10 @@ async def generate_sse(
+ 
+     all_files = list_output_filenames() or generated_files
+     final_text = (cli_final_text or assistant_text).strip()
++    if steer_mark is not None and not cli_final_text and mode in ("answer", "answer_nods", "act"):
++        # The answer is what the agent wrote after the instruction changed — the
++        # text before it was written for the request as it stood until then.
++        final_text = assistant_text[steer_mark:].strip() or final_text
+ 
+     # If streaming filters removed all text (e.g. <|start|> tokens),
+     # recover from the last AIMessage in the checkpoint
+diff --git a/backend/src/modules/agent_session/steering.py b/backend/src/modules/agent_session/steering.py
+new file mode 100644
+index 0000000..712ddda
+--- /dev/null
++++ b/backend/src/modules/agent_session/steering.py
+@@ -0,0 +1,241 @@
++"""Steering: a message typed while the agent works, for every agent kind.
++
++In the build and question/action chats the user can keep typing while a turn
++runs ("not that table, the archived one"). Where that message goes depends on
++the agent, and the user has to be told which — a bare "not delivered" left the
++message on screen as if it had been read.
++
++* External CLI agents (`cliagents_backend`) run each turn as a cliagents
++  `AgentTurn`; `AgentTurn.steer` delivers it. Claude Code takes it on stdin at
++  once and folds it in at its next tool boundary (`live`); Codex takes it when
++  its run ends, by resuming the same session with it (`resume`).
++* The in-process agent (`AGENT_BACKEND=deepagents`, the LangChain graph) keeps
++  a cliagents `SteerInbox` per conversation here, and `SteeringMiddleware`
++  (`steering_middleware`) puts what is queued in front of the model at its next
++  call — after the tool in flight — or sends the model back once more when it
++  was about to end the turn (`next_step`).
++
++Every steer is answered with a delivery state (`delivery`):
++
++  delivered        in the running agent's input now (`live`)
++  queued           taken; it goes in at the agent's next step
++  unsupported      this agent cannot take a message while it works
++  no_active_turn   no turn is running, or it is wrapping up — send it after
++  empty / failed / awaiting_human_input
++
++and later, on the turn's event stream, `applied` (it reached the agent's next
++decision) or `rejected` (it was taken but cannot be applied, with the reason).
++Received is not applied, and nothing taken is dropped without a `rejected`.
++
++This module imports no langchain: the cliagents path must run without it.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import threading
++from typing import Callable
++
++from cliagents import SteerDirective, SteerInbox, SteerReason, SteerResult
++
++logger = logging.getLogger(__name__)
++
++#: How the in-process agent takes a steer: before its next model call.
++IN_PROCESS = "next_step"
++
++_STATE_BY_REASON = {
++    SteerReason.EMPTY_MESSAGE: "empty",
++    SteerReason.UNSUPPORTED: "unsupported",
++    SteerReason.NO_ACTIVE_TURN: "no_active_turn",
++    SteerReason.AWAITING_HUMAN_INPUT: "awaiting_human_input",
++    SteerReason.STEER_FAILED: "failed",
++}
++
++
++def delivery(result: SteerResult, *, how: str, agent: str) -> dict:
++    """The answer to one steer, for the HTTP response.
++
++    `delivered` stays a boolean for older callers (true = taken, do not resend);
++    `state` is what the screen shows.
++    """
++
++    if result.accepted:
++        state = "delivered" if how == "live" else "queued"
++    else:
++        state = _STATE_BY_REASON.get(result.reason, "failed")
++    return {
++        "delivered": result.accepted,
++        "state": state,
++        "agent": agent,
++        "steering": how,
++        "reason": result.reason.value if result.reason is not None else "",
++        **{k: v for k, v in result.payload().items() if k not in ("accepted", "reason")},
++    }
++
++
++def event_payload(state: str, directive: SteerDirective | None = None, *, text: str = "",
++                  directive_id: str = "", client_id: str | None = None,
++                  reason: str = "", detail: str = "") -> dict:
++    """One `steer` event on the turn's stream: accepted · applied · rejected."""
++
++    out = {
++        "state": state,
++        "directive_id": directive.directive_id if directive is not None else directive_id,
++        "client_id": (directive.client_id if directive is not None else client_id) or "",
++        "text": directive.text if directive is not None else text,
++    }
++    if reason:
++        out["reason"] = reason
++    if detail:
++        out["detail"] = detail
++    return out
++
++
++# ---------------------------------------------------------------------------
++# The in-process agent: one inbox per conversation, a turn at a time
++# ---------------------------------------------------------------------------
++
++class _Turn:
++    __slots__ = ("key", "token", "emit")
++
++    def __init__(self, key: str, token: str, emit: Callable[[dict], None]) -> None:
++        self.key = key
++        self.token = token
++        self.emit = emit
++
++
++_lock = threading.Lock()
++#: Conversation (`<session>:<mode>`) → its inbox, kept across turns; each turn
++#: opens it with its own token, so a late close cannot shut the next turn.
++_inboxes: dict[str, SteerInbox] = {}
++#: Conversation → the turn running on it.
++_turns: dict[str, _Turn] = {}
++#: The graph's thread id (a continuation adds a suffix) → conversation.
++_threads: dict[str, str] = {}
++
++
++def begin(key: str, thread_id: str, emit: Callable[[dict], None]) -> str:
++    """A turn starts on conversation `key`; from now on steers are taken.
++
++    `emit` puts a `steer` event on that turn's stream. Returns the turn token.
++    """
++
++    with _lock:
++        inbox = _inboxes.setdefault(key, SteerInbox())
++        token = inbox.open()
++        _turns[key] = _Turn(key, token, emit)
++        _threads[thread_id] = key
++    return token
++
++
++def end(key: str, token: str) -> None:
++    """The turn is over: refuse further steers, report what was never applied."""
++
++    with _lock:
++        turn = _turns.get(key)
++        if turn is None or turn.token != token:
++            return
++        del _turns[key]
++        for thread_id in [t for t, k in _threads.items() if k == key]:
++            del _threads[thread_id]
++        leftovers = _inboxes[key].close(token)
++    for directive in leftovers:
++        _emit(turn, event_payload(
++            "rejected", directive, reason=SteerReason.STEER_FAILED.value,
++            detail="the turn ended before it could be delivered",
++        ))
++
++
++def steer(key: str, text: str, *, client_id: str | None = None) -> SteerResult:
++    """Queue a steer for the in-process turn running on `key`, or say why not."""
++
++    if not (text or "").strip():
++        return SteerResult.reject(SteerReason.EMPTY_MESSAGE)
++    with _lock:
++        turn = _turns.get(key)
++        inbox = _inboxes.get(key)
++    if turn is None or inbox is None:
++        return SteerResult.reject(SteerReason.NO_ACTIVE_TURN, "no turn is running on this conversation")
++    result = inbox.accept(text, client_id=client_id, token=turn.token)
++    if result.accepted and not result.duplicate and result.directive is not None:
++        _emit(turn, event_payload("accepted", result.directive))
++    return result
++
++
++def running(key: str) -> bool:
++    with _lock:
++        return key in _turns
++
++
++def take(thread_id: str, *, closing: bool = False) -> list[SteerDirective]:
++    """What is queued for the turn on this graph thread, oldest first.
++
++    Before a model call (`closing=False`) the inbox is reopened first — a turn
++    that looked finished and went on after all takes steers again. When the
++    model is about to end the turn (`closing=True`) and nothing is queued, the
++    inbox closes under its own lock, so a steer that comes later is refused as
++    `no_active_turn` rather than taken and never read; one that slipped in just
++    before the close is handed back here and applied.
++    """
++
++    with _lock:
++        key = _threads.get(thread_id)
++        turn = _turns.get(key) if key else None
++        inbox = _inboxes.get(key) if key else None
++    if turn is None or inbox is None:
++        return []
++    if not closing:
++        inbox.reopen(turn.token)
++        return inbox.take(turn.token)
++    taken = inbox.take(turn.token)
++    if taken:
++        return taken
++    taken = inbox.close(turn.token)
++    if taken:
++        inbox.reopen(turn.token)
++    return taken
++
++
++def applied(thread_id: str, directives: list[SteerDirective]) -> None:
++    """The directives are now in front of the model."""
++
++    with _lock:
++        key = _threads.get(thread_id)
++        turn = _turns.get(key) if key else None
++    for directive in directives:
++        if turn is None:
++            logger.warning("steering: applied %s with no stream to report it on", directive.directive_id)
++            continue
++        _emit(turn, event_payload("applied", directive))
++
++
++def _emit(turn: _Turn, payload: dict) -> None:
++    try:
++        turn.emit(payload)
++    except Exception:  # noqa: BLE001 - reporting must not break the turn
++        logger.warning("steering: could not report %s on %s", payload.get("state"), turn.key, exc_info=True)
++
++
++def steering_message(directives: list[SteerDirective]) -> str:
++    """The steers, as one message the model reads before its next decision.
++
++    The last sentence matters: without it a model tends to answer "noted" and
++    stop, when the user wanted the work redone their way.
++    """
++
++    body = "\n\n".join(d.text.strip() for d in directives if d.text.strip())
++    if os.environ.get("STUDIO_LANG", "").lower().startswith("en"):
++        return (
++            "[Instruction the user sent while you were working]\n"
++            f"{body}\n\n"
++            "Keep the work and context so far and follow this instruction from here on. Where it "
++            "conflicts with the earlier request, it wins. Redo anything already produced that no "
++            "longer fits. Do not just acknowledge it — act on it."
++        )
++    return (
++        "[작업 중에 사용자가 보낸 지시]\n"
++        f"{body}\n\n"
++        "지금까지 한 작업과 맥락은 그대로 두고 지금부터 이 지시를 따르세요. 앞의 요청과 어긋나면 이 "
++        "지시가 우선합니다. 이미 만든 결과가 맞지 않으면 고쳐서 내세요. 받았다는 말만 하고 끝내지 마세요."
++    )
+diff --git a/backend/src/modules/agent_session/steering_middleware.py b/backend/src/modules/agent_session/steering_middleware.py
+new file mode 100644
+index 0000000..1473cc1
+--- /dev/null
++++ b/backend/src/modules/agent_session/steering_middleware.py
+@@ -0,0 +1,71 @@
++"""Steering for the in-process agent: queued steers go in before the next model call.
++
++The external CLI agents are steered by cliagents (`cliagents_backend`). The
++in-process LangChain agent has no input channel of its own, so this middleware
++reads the conversation's `SteerInbox` (`steering`) inside the running turn:
++
++* `before_model` — runs only between steps, never while a tool runs, so a tool
++  is not cut and no tool call is left without its result. A steer waits at most
++  for the tool in flight.
++* `after_model` — when the model answers without calling a tool the turn is
++  about to end and `before_model` will not run again. Anything queued then is
++  put in and the model is sent back once more (`jump_to`); with nothing queued
++  the inbox closes, so a later steer is refused instead of taken and lost.
++
++It goes first in the middleware list: `after_model` hooks run in reverse, so
++this one sees the model's message after the tool-call parser fixed it up.
++After process-gpt's deepagents `SteeringMiddleware`.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from langchain.agents.middleware import AgentMiddleware
++from langchain.agents.middleware.types import hook_config
++from langchain_core.messages import AIMessage, HumanMessage
++
++from . import steering
++
++
++def _thread_id() -> str:
++    try:
++        from langgraph.config import get_config
++
++        return str(((get_config() or {}).get("configurable") or {}).get("thread_id") or "")
++    except Exception:  # noqa: BLE001 - outside a graph run there is no turn to steer
++        return ""
++
++
++def _ending_turn(state: Any) -> bool:
++    messages = list((state or {}).get("messages") or [])
++    if not messages:
++        return False
++    last = messages[-1]
++    return isinstance(last, AIMessage) and not getattr(last, "tool_calls", None)
++
++
++class SteeringMiddleware(AgentMiddleware):
++    """Puts steers queued for this conversation in front of the model."""
++
++    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
++        thread_id = _thread_id()
++        taken = steering.take(thread_id) if thread_id else []
++        if not taken:
++            return None
++        steering.applied(thread_id, taken)
++        return {"messages": [HumanMessage(content=steering.steering_message(taken))]}
++
++    @hook_config(can_jump_to=["model"])
++    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
++        thread_id = _thread_id()
++        if not thread_id or not _ending_turn(state):
++            return None
++        taken = steering.take(thread_id, closing=True)
++        if not taken:
++            return None
++        steering.applied(thread_id, taken)
++        return {
++            "messages": [HumanMessage(content=steering.steering_message(taken))],
++            "jump_to": "model",
++        }

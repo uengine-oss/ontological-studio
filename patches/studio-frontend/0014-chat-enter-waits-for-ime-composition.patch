@@ -1,6 +1,8 @@
---- a/src/features/chat/ChatPanel.vue	2026-11-13 07:12:23.087513671 +0000
-+++ b/src/features/chat/ChatPanel.vue	2026-11-13 07:12:23.089667541 +0000
-@@ -585,6 +585,8 @@
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 7bdee84..19fe4e4 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -585,6 +585,8 @@ function getToolSummaryLabel(msg) {
  }
  
  function onEnter(event) {

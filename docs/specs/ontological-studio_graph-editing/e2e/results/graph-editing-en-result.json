@@ -1,0 +1,26 @@
+{
+  "mode": "dev",
+  "lang": "en",
+  "checks": [
+    {
+      "name": "en: the class detail and its behaviors have no Korean",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "en: the edit form, the Cypher editor and its message have no Korean",
+      "ok": true,
+      "detail": {
+        "left": [],
+        "message": "Saved — it passed a test run. Queries use it from the next publish."
+      }
+    },
+    {
+      "name": "en: an action summary has no Korean",
+      "ok": true,
+      "detail": []
+    }
+  ],
+  "totalMs": 11105,
+  "ok": true
+}

@@ -1,0 +1,45 @@
+# 0.1.5: feat/golden-augment's studio-frontend 0011, rebased onto the 0.1.4 series.
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 9e0982f..31b1817 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -755,6 +755,14 @@ function isRailRunning(id) {
+ // Ontology Studio Lite: a tab can start on a view or a conversation (?view=…, ?session=…),
+ // which is how the desktop home opens things. The conversation is opened once the session
+ // list has arrived, so it is not raced by the first load of the default session.
++//
++// A 질의·액션 tab opened without ?session= (the home card) is a new conversation of its own.
++// Every tab used to open the shared `default` session, so a second tab showed the first one's
++// conversation and its questions were appended to it. Calling setMode with the mode already
++// in effect starts a blank local conversation (`pending_…`); it becomes a server session on
++// the first message. Only ?session= (a conversation picked from the home's recent list) opens
++// an existing one.
++const FRESH_CONVERSATION_VIEWS = ['act']
+ const startAt = new URLSearchParams(window.location.search)
+ onMounted(() => {
+   // 새로 고침이면 브라우저 기록에 남은 화면이 우선이다.
+@@ -762,6 +770,7 @@ onMounted(() => {
+   if (v && navItems.some((item) => item.id === v)) setView(v)
+   pushNav({ view: view.value }, { replace: true })
+   const s = startAt.get('session')
++  if (!s && FRESH_CONVERSATION_VIEWS.includes(v) && mode.value === v) setMode(v)
+   if (!s) return
+   const has = () => [buildSessions.value, actSessions.value, answerSessions.value].some((list) => (list || []).some((x) => x.id === s))
+   if (has()) return openSession(s)
+@@ -769,6 +778,16 @@ onMounted(() => {
+     if (has()) { stop(); openSession(s) }
+   })
+ })
++// The tab's address names its conversation once there is one, so reloading the tab (or the
++// desktop reopening it) comes back to the same conversation rather than a new blank one.
++watch(sessionId, (id) => {
++  if (!startAt.has('view') && !startAt.has('session')) return // not opened as a desktop tab
++  if (!id || id === 'default' || id.startsWith('pending_')) return
++  const q = new URLSearchParams(window.location.search)
++  if (q.get('session') === id) return
++  q.set('session', id)
++  window.history.replaceState(window.history.state, '', `${window.location.pathname}?${q}`)
++})
+ //: 대화 모드인 뷰 — 레일에서 고르면 세션 모드도 함께 바뀐다.
+ const CONVERSATIONAL_VIEWS = ['build', 'answer', 'act']
+ 

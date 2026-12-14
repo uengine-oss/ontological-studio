@@ -27,6 +27,8 @@ use crate::catalog::types;
 use crate::spiu::{ident, lit, one};
 use pgrx::prelude::*;
 
+pub mod profile;
+pub mod query;
 pub mod sqlish;
 use pgrx::JsonB;
 use serde_json::{json, Map, Value};
@@ -50,8 +52,16 @@ fn sanitize(s: &str) -> String {
 /// The server options are read back from the catalog as `k=v` (sorted); the mapping's are
 /// given in the same form, so `og_fabric_share_servers` — which reads both from the catalog —
 /// arrives at the same name for servers made before this.
+///
+/// A credentials file's path is not part of the connection (`login_opts`): postgres_fdw's
+/// `passfile` is left out here, a mapping's `password_file` counts as `*`.
 const SRV_OPTS_SQL: &str =
-    "coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM unnest(s.srvoptions) o), '')";
+    "coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM unnest(s.srvoptions) o WHERE o NOT LIKE 'passfile=%'), '')";
+/// The PUBLIC user mapping's part of the connection key, from the catalog (as `mapping_key`).
+const MAPPING_OPTS_SQL: &str =
+    "coalesce((SELECT string_agg(x, ',' ORDER BY x COLLATE \"C\") FROM pg_user_mapping m,
+                LATERAL (SELECT CASE WHEN o LIKE 'password\\_file=%' THEN 'password_file=*' ELSE o END AS x FROM unnest(m.umoptions) o) u
+               WHERE m.umserver = s.oid AND m.umuser = 0), '')";
 
 fn attach_server(ds: &str, fdw: &str, server_opts: &str, mapping_opts: &str, mapping_key: &str) -> String {
     let tmp = format!("og_new_{}", sanitize(ds));
@@ -179,9 +189,7 @@ fn og_fabric_share_servers() -> JsonB {
     let rows: Vec<(String, String)> = Spi::connect(|c| {
         c.select(
             &format!(
-                "SELECT s.srvname::text, 'og_src_' || left(md5(s.srvfdw::text || '|' || {SRV_OPTS_SQL} || '|' ||
-                        coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM pg_user_mapping m, unnest(m.umoptions) o
-                                   WHERE m.umserver = s.oid AND m.umuser = 0), '')), 12)
+                "SELECT s.srvname::text, 'og_src_' || left(md5(s.srvfdw::text || '|' || {SRV_OPTS_SQL} || '|' || {MAPPING_OPTS_SQL}), 12)
                    FROM pg_foreign_server s
                   WHERE s.srvname IN (SELECT server_name FROM og_catalog.datasource)
                   ORDER BY 1"
@@ -312,6 +320,385 @@ fn push_opts(opts: &mut Vec<String>, p: &Map<String, Value>, keys: &[&str]) {
     }
 }
 
+/// A parameter whose value is a secret, under any of its usual names: never
+/// written to the catalog.
+fn is_secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    ["password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "private_key"]
+        .iter()
+        .any(|s| k.contains(s))
+}
+
+/// What the catalog may keep of a datasource's parameters.
+fn shown_params(p: &Map<String, Value>) -> Map<String, Value> {
+    p.iter().filter(|(k, _)| !is_secret_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// How a datasource logs in to its source.
+enum Login {
+    /// The password itself, in the user mapping — so in the catalog and the WAL, in clear.
+    Inline(String),
+    /// A reference to a secret the application keeps (`PARAMETERS = {…, credentials:
+    /// 'keychain:ds/erp'}`, or `'vault:kv/ontological/erp#password'`): the connector reads it
+    /// from a file that application writes outside the database (`credentials_file`); the
+    /// catalog holds only the reference and the file's path.
+    Reference,
+}
+
+/// `ontological.fabric_credentials_dir`: where credential files are written, set
+/// by whoever starts the server (it is a placeholder setting, not a GUC this
+/// extension defines, so it needs no preloading).
+fn credentials_dir() -> String {
+    let dir = one::<String>("SELECT current_setting('ontological.fabric_credentials_dir', true)", &[])
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let dir = dir.trim().trim_end_matches(|c| c == '/' || c == '\\').to_string();
+    if dir.is_empty() {
+        error!(
+            "a credentials reference needs ontological.fabric_credentials_dir: the directory where \
+             the application that keeps the secrets writes them for the connectors"
+        );
+    }
+    if !(dir.starts_with('/') || dir.as_bytes().get(1) == Some(&b':')) {
+        error!("ontological.fabric_credentials_dir must be an absolute path");
+    }
+    dir
+}
+
+/// The file a datasource's connector reads its secret from: `og_ds_<datasource>.<kind>` under
+/// `ontological.fabric_credentials_dir`. Named after the datasource, not its server — a server is
+/// shared by every datasource with the same connection (`attach_server`) — and its kind follows
+/// the connector: `pgpass` (a libpq passfile, postgres_fdw), `cnf` (a MySQL option file,
+/// mysql_fdw) or `pw` (the secret alone: oracle_fdw and tds_fdw `password_file`, og_connectors'
+/// wrappers, databricks_fdw).
+fn credentials_file(ds: &str, kind: &str) -> String {
+    format!("{}/og_ds_{}.{kind}", credentials_dir(), sanitize(ds))
+}
+
+/// The kind of credentials file a connector reads (see `credentials_file`).
+fn file_kind(fdw: &str) -> &'static str {
+    match fdw {
+        "postgres_fdw" => "pgpass",
+        "mysql_fdw" => "cnf",
+        _ => "pw",
+    }
+}
+
+/// The server option that names the credentials file, for connectors that take it there
+/// (the others take `password_file` in the user mapping).
+fn file_server_option(fdw: &str) -> Option<&'static str> {
+    match fdw {
+        "postgres_fdw" => Some("passfile"),
+        "mysql_fdw" => Some("mysql_default_file"),
+        _ => None,
+    }
+}
+
+fn record_login(shown: &mut Map<String, Value>, login: &Login, file: Option<&str>) {
+    match (login, file) {
+        (Login::Reference, Some(f)) => {
+            shown.insert("credentials_file".into(), Value::String(f.to_string()));
+        }
+        _ => {
+            shown.insert("credentials".into(), Value::String("inline".into()));
+            shown.remove("credentials_file");
+        }
+    }
+}
+
+/// The login a parameter block asks for.
+fn login_of(p: &Map<String, Value>) -> Option<Login> {
+    match (param(p, "credentials"), param(p, "password")) {
+        (Some(_), Some(_)) => error!("give either a password or a credentials reference, not both"),
+        (Some(r), None) if r == "inline" => error!("'inline' is not a credentials reference"),
+        (Some(_), None) => Some(Login::Reference),
+        (None, Some(pw)) => Some(Login::Inline(pw)),
+        (None, None) => None,
+    }
+}
+
+/// One datasource's login, as a connector takes it: the server options to add (postgres_fdw's
+/// `passfile`, mysql_fdw's `mysql_default_file`), the user mapping's `k v` pairs, the part of
+/// the connection key the mapping stands for (`attach_server`), and the credentials file.
+///
+/// The key leaves the file's path out (a `password_file` counts as `*`): two datasources that log
+/// in to the same source as the same user share a server whichever datasource's file it names,
+/// as they share it when the password is given inline. mysql_fdw's file holds the user too, so
+/// there the path stays in the server options and such servers are not shared.
+struct LoginOpts {
+    server: Vec<String>,
+    mapping: Vec<(&'static str, String)>,
+    key: String,
+    file: Option<String>,
+}
+
+fn login_opts(ds: &str, fdw: &str, user_key: &'static str, user: &str, login: &Login) -> LoginOpts {
+    let pairs = |ps: &[(&'static str, String)]| ps.to_vec();
+    match (login, fdw) {
+        // a file and no secret
+        (_, "og_sqlite_fdw") => {
+            let m = pairs(&[(user_key, user.to_string())]);
+            let key = mapping_key(&m.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+            LoginOpts { server: vec![], mapping: m, key, file: None }
+        }
+        (Login::Inline(pw), _) => {
+            let m = pairs(&[(user_key, user.to_string()), ("password", pw.clone())]);
+            let key = mapping_key(&m.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+            LoginOpts { server: vec![], mapping: m, key, file: None }
+        }
+        (Login::Reference, "postgres_fdw") => {
+            // libpq reads the password from the passfile; a mapping without one needs
+            // password_required off, which only a superuser may set
+            let f = credentials_file(ds, "pgpass");
+            let m = pairs(&[("user", user.to_string()), ("password_required", "false".into())]);
+            let key = mapping_key(&m.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+            LoginOpts { server: vec![format!("passfile {}", lit(&f))], mapping: m, key, file: Some(f) }
+        }
+        (Login::Reference, "mysql_fdw") => {
+            // mysql_fdw then takes host, port, user and password from the file's [client] group
+            let f = credentials_file(ds, "cnf");
+            LoginOpts {
+                server: vec![format!("mysql_default_file {}", lit(&f))],
+                mapping: vec![],
+                key: mapping_key(&[("username", user)]),
+                file: Some(f),
+            }
+        }
+        (Login::Reference, other) => {
+            let f = credentials_file(ds, file_kind(other));
+            let m = pairs(&[(user_key, user.to_string()), ("password_file", f.clone())]);
+            let key = mapping_key(&[(user_key, user), ("password_file", "*")]);
+            LoginOpts { server: vec![], mapping: m, key, file: Some(f) }
+        }
+    }
+}
+
+/// What the source itself says about the tables a datasource imported: whether
+/// each is a table, a view, a materialized view or a foreign table, and its
+/// primary key. The connector's `IMPORT FOREIGN SCHEMA` keeps neither (a view
+/// and a table import alike, and no key comes across), so it is read here, from
+/// the source's own catalog, when the datasource is created or refreshed, and
+/// kept in the datasource's options as
+/// `source_catalog = {"schema": …, "relations": {"item": {"kind": "table", "pk": ["id"]}}}`.
+///
+/// PostgreSQL sources from `pg_catalog`; MySQL and MariaDB from
+/// `information_schema` (TABLES.TABLE_TYPE, KEY_COLUMN_USAGE of the constraint
+/// named PRIMARY), through the same server. Any other engine, a source whose
+/// catalog cannot be read, and a datasource made before this existed have none,
+/// and `SHOW TABLES` / `SHOW COLUMNS` answer null for what they do not know
+/// (`REFRESH DATASOURCE` reads it again).
+fn probe_source_catalog(srv: &str, engine: &str, remote_schema: &str) -> Option<Value> {
+    if family(engine) == "mysql" {
+        return probe_mysql_catalog(srv, remote_schema);
+    }
+    if family(engine) != "postgres" {
+        return None;
+    }
+    // Four foreign tables over the source's catalogs, in a throwaway schema inside a
+    // subtransaction that is always rolled back: nothing of the probe outlives it, and
+    // a source that refuses a catalog read costs the answer, not the datasource.
+    let probe = || -> Option<Value> {
+        let s = ident(srv);
+        let ddl = [
+            "CREATE SCHEMA og_probe".to_string(),
+            format!("CREATE FOREIGN TABLE og_probe.cls (oid oid, relname name, relnamespace oid, relkind \"char\") SERVER {s} OPTIONS (schema_name 'pg_catalog', table_name 'pg_class')"),
+            format!("CREATE FOREIGN TABLE og_probe.ns (oid oid, nspname name) SERVER {s} OPTIONS (schema_name 'pg_catalog', table_name 'pg_namespace')"),
+            format!("CREATE FOREIGN TABLE og_probe.tc (constraint_schema text, constraint_name text, table_schema text, table_name text, constraint_type text) SERVER {s} OPTIONS (schema_name 'information_schema', table_name 'table_constraints')"),
+            format!("CREATE FOREIGN TABLE og_probe.kcu (constraint_schema text, constraint_name text, table_schema text, table_name text, column_name text, ordinal_position int) SERVER {s} OPTIONS (schema_name 'information_schema', table_name 'key_column_usage')"),
+        ];
+        for d in &ddl {
+            Spi::run(d).ok()?;
+        }
+        let q = format!(
+            "WITH pks AS (
+                 SELECT tc.table_name::text AS t, jsonb_agg(k.column_name::text ORDER BY k.ordinal_position) AS pk
+                   FROM og_probe.tc tc JOIN og_probe.kcu k
+                     ON k.constraint_schema = tc.constraint_schema AND k.constraint_name = tc.constraint_name
+                    AND k.table_schema = tc.table_schema AND k.table_name = tc.table_name
+                  WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = {rs}
+                  GROUP BY 1)
+             SELECT jsonb_build_object('schema', {rs}, 'relations', coalesce(jsonb_object_agg(c.relname::text,
+                        jsonb_build_object('kind', CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized'
+                                                                  WHEN 'f' THEN 'foreign' ELSE 'table' END,
+                                                  'pk', coalesce(p.pk, '[]'::jsonb))), '{{}}'::jsonb))
+               FROM og_probe.cls c JOIN og_probe.ns n ON n.oid = c.relnamespace
+               LEFT JOIN pks p ON p.t = c.relname::text
+              WHERE n.nspname = {rs} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+            rs = lit(remote_schema)
+        );
+        one::<JsonB>(&q, &[]).ok().flatten().map(|j| j.0)
+    };
+    in_rolled_back_subtransaction(probe).flatten()
+}
+
+/// `probe_source_catalog` for a MySQL or MariaDB database: two foreign tables
+/// over its `information_schema`, in the same throwaway schema and rolled-back
+/// subtransaction. A MySQL database has tables and views; no materialized or
+/// foreign ones.
+fn probe_mysql_catalog(srv: &str, database: &str) -> Option<Value> {
+    let probe = || -> Option<Value> {
+        let s = ident(srv);
+        // the table options of the connector the server uses: og_mysql_fdw names the remote
+        // table whole (quoted), mysql_fdw by database and table
+        let og = one::<bool>(
+            "SELECT w.fdwname = 'og_mysql_fdw' FROM pg_foreign_server fs JOIN pg_foreign_data_wrapper w ON w.oid = fs.srvfdw WHERE fs.srvname = $1",
+            &[srv.into()],
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        let at = |t: &str| {
+            if og {
+                format!("table '`information_schema`.`{t}`'")
+            } else {
+                format!("dbname 'information_schema', table_name '{t}'")
+            }
+        };
+        let ddl = [
+            "CREATE SCHEMA og_probe".to_string(),
+            format!("CREATE FOREIGN TABLE og_probe.mt (table_schema text, table_name text, table_type text) SERVER {s} OPTIONS ({})", at("TABLES")),
+            format!("CREATE FOREIGN TABLE og_probe.mk (constraint_name text, table_schema text, table_name text, column_name text, ordinal_position int8) SERVER {s} OPTIONS ({})", at("KEY_COLUMN_USAGE")),
+        ];
+        for d in &ddl {
+            Spi::run(d).ok()?;
+        }
+        let q = format!(
+            "WITH pks AS (
+                 SELECT k.table_name AS t, jsonb_agg(k.column_name ORDER BY k.ordinal_position) AS pk
+                   FROM og_probe.mk k
+                  WHERE k.constraint_name = 'PRIMARY' AND k.table_schema = {db}
+                  GROUP BY 1)
+             SELECT jsonb_build_object('schema', {db}, 'relations', coalesce(jsonb_object_agg(t.table_name,
+                        jsonb_build_object('kind', CASE WHEN t.table_type IN ('VIEW', 'SYSTEM VIEW') THEN 'view' ELSE 'table' END,
+                                           'pk', coalesce(p.pk, '[]'::jsonb))), '{{}}'::jsonb))
+               FROM og_probe.mt t LEFT JOIN pks p ON p.t = t.table_name
+              WHERE t.table_schema = {db}",
+            db = lit(database)
+        );
+        one::<JsonB>(&q, &[]).ok().flatten().map(|j| j.0)
+    };
+    in_rolled_back_subtransaction(probe).flatten()
+}
+
+/// `ontological.fabric_inline_passwords`: whether `CREATE DATASOURCE` and
+/// `ALTER DATASOURCE … SET CREDENTIALS` may store a password given inline
+/// (`password: …` rather than `credentials: '<reference>'`), which the user
+/// mapping then holds in clear.
+///
+/// * `allow` (the default) — store it, with the warning in the result and a
+///   PostgreSQL WARNING;
+/// * `refuse` — fail the statement and ask for a credentials reference. This is
+///   what a host that keeps the secrets itself (the desktop app's keychain, a
+///   Vault agent) passes at server start: `-c ontological.fabric_inline_passwords=refuse`,
+///   beside `-c ontological.fabric_credentials_dir=…`.
+///
+/// An empty password, or none, stores no secret and is never refused.
+///
+/// Unlike `ontological.fabric_credentials_dir` this is a defined setting —
+/// defined the first time a datasource statement reads it — so that it can be
+/// superuser-only (`PGC_SUSET`): the host's `-c`, `postgresql.conf`, `ALTER
+/// SYSTEM` / `ALTER DATABASE`, or a superuser's `SET`. Another role cannot turn
+/// the refusal off with a `SET` of its own.
+#[derive(pgrx::guc::PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InlinePasswords {
+    #[name = c"allow"]
+    Allow,
+    #[name = c"refuse"]
+    Refuse,
+}
+
+static INLINE_PASSWORDS: pgrx::guc::GucSetting<InlinePasswords> =
+    pgrx::guc::GucSetting::<InlinePasswords>::new(InlinePasswords::Allow);
+static INLINE_PASSWORDS_DEFINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn inline_passwords() -> InlinePasswords {
+    use std::sync::atomic::Ordering;
+    if !INLINE_PASSWORDS_DEFINED.swap(true, Ordering::Relaxed) {
+        pgrx::guc::GucRegistry::define_enum_guc(
+            c"ontological.fabric_inline_passwords",
+            c"Whether CREATE DATASOURCE may store a password given inline: allow or refuse.",
+            c"An inline password is stored in clear in pg_user_mapping. refuse requires a credentials reference \
+              (PARAMETERS = {credentials: 'keychain:…'}) whose secret the host writes under \
+              ontological.fabric_credentials_dir.",
+            &INLINE_PASSWORDS,
+            pgrx::guc::GucContext::Suset,
+            pgrx::guc::GucFlags::default(),
+        );
+    }
+    INLINE_PASSWORDS.get()
+}
+
+/// Refuse an inline password when `ontological.fabric_inline_passwords = refuse`.
+/// Called before anything is created or changed.
+fn check_inline_password(name: &str, login: &Login) {
+    if !matches!(login, Login::Inline(pw) if !pw.is_empty()) {
+        return;
+    }
+    if inline_passwords() == InlinePasswords::Refuse {
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+            format!(
+                "datasource {name}: a password given inline is refused here (ontological.fabric_inline_passwords = refuse) — \
+                 pass a credentials reference instead: PARAMETERS = {{…, credentials: 'keychain:ds/{name}'}} or \
+                 'vault:<mount>/<path>#<field>', whose secret the application that keeps it writes under \
+                 ontological.fabric_credentials_dir (SHOW CREDENTIALS says which file)"
+            )
+        );
+    }
+}
+
+/// Run `f` in a subtransaction that is rolled back whatever happens; an error
+/// inside it is `None` instead of a failed statement.
+fn in_rolled_back_subtransaction<T>(f: impl FnOnce() -> T) -> Option<T> {
+    use pgrx::pg_sys;
+    let (memory, owner) = unsafe { (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner) };
+    unsafe {
+        pg_sys::BeginInternalSubTransaction(std::ptr::null());
+        pg_sys::MemoryContextSwitchTo(memory);
+    }
+    let out = PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Some(f())))
+        .catch_others(|_| {
+            unsafe { pg_sys::FlushErrorState() };
+            None
+        })
+        .execute();
+    unsafe {
+        pg_sys::RollbackAndReleaseCurrentSubTransaction();
+        pg_sys::MemoryContextSwitchTo(memory);
+        pg_sys::CurrentResourceOwner = owner;
+    }
+    out
+}
+
+/// Keep what `probe_source_catalog` found (or drop the stale answer when it found nothing).
+fn store_source_catalog(name: &str, catalog: Option<Value>) {
+    match catalog {
+        Some(c) => Spi::run_with_args(
+            "UPDATE og_catalog.datasource SET options = options || jsonb_build_object('source_catalog', $2::jsonb) WHERE name = $1",
+            &[name.into(), JsonB(c).into()],
+        ),
+        None => Spi::run_with_args(
+            "UPDATE og_catalog.datasource SET options = options - 'source_catalog' WHERE name = $1",
+            &[name.into()],
+        ),
+    }
+    .ok();
+}
+
+/// The SQL that reads a source table's entry of `source_catalog` (`d` the
+/// datasource row, `ft` its foreign table, `c` the relation): `{"kind":…, "pk":[…]}`,
+/// or null where nothing is known. One place for SHOW TABLES, SHOW COLUMNS and
+/// the column statistics.
+pub(crate) const SOURCE_ENTRY_SQL: &str = "d.options->'source_catalog'->'relations'->\
+    coalesce((SELECT o.option_value FROM pg_options_to_table(ft.ftoptions) o WHERE o.option_name = 'table_name'), c.relname::text)";
+
+/// What the inline-password warning says.
+const INLINE_PASSWORD_WARNING: &str = "WARNING: the password is stored inline: in the user mapping, so in the catalog, \
+    backups and the write-ahead log, in clear. Prefer credentials: '<reference>' (keychain:…, vault:…), where the \
+    application that keeps the secrets writes the file and the database never holds the password";
+
 /// Register an external database. `engine` is `postgres` (`timescaledb`), `mysql` (or `mariadb`;
 /// og_connectors' og_mysql_fdw, else mysql_fdw), `databricks`, `mindsdb` (MindsDB's MySQL wire
 /// endpoint, so that MindsDB itself can be the thing a virtual type points at), `oracle`
@@ -323,7 +710,10 @@ fn push_opts(opts: &mut Vec<String>, p: &Map<String, Value>, keys: &[&str]) {
 /// `schema` (postgres, sqlserver), `database` (mysql), `service` + `schema` (oracle),
 /// `database` (sqlite: the file; mongodb, influxdb, clickhouse), `account` + `warehouse` +
 /// `database` + `schema` (snowflake), `project` + `dataset` (bigquery), `index` (elasticsearch).
-/// The password goes into a user mapping and nowhere else.
+/// The secret is given either as `password` — which goes into a user mapping, in clear — or as
+/// `credentials`, a reference to a secret the application keeps (`keychain:ds/erp`,
+/// `vault:kv/ontological/erp#password`): the connector then reads it from a file under
+/// `ontological.fabric_credentials_dir` (`credentials_file`), and the database never holds it.
 #[pg_extern]
 fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
     let Value::Object(p) = params.0 else { error!("params must be a JSON object") };
@@ -345,7 +735,9 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         "postgres" | "mysql" | "oracle" | "sqlserver" | "databricks" => need(&p, "user"),
         _ => param(&p, "user").unwrap_or_default(),
     };
-    let password = param(&p, "password").unwrap_or_default();
+    // sqlite reads a file and takes no secret
+    let login = if fam == "sqlite" { Login::Inline(String::new()) } else { login_of(&p).unwrap_or(Login::Inline(String::new())) };
+    check_inline_password(name, &login);
     // The zone the source's zone-less date-times (MySQL DATETIME, PostgreSQL timestamp) are in;
     // without it they are read in this server's zone (UTC here), hours off from the source's clock.
     if let Some(tz) = param(&p, "timezone") {
@@ -358,7 +750,8 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         }
     }
 
-    let (fdw, server_opts, mapping_pairs): (&str, String, Vec<(&str, String)>) = match fam {
+    // (fdw, server options, the user mapping's user key — `user` or `username`)
+    let (fdw, server_opts, user_key): (&str, String, &'static str) = match fam {
         "postgres" => {
             let port = param(&p, "port").unwrap_or_else(|| "5432".into());
             let db = need(&p, "database");
@@ -368,7 +761,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                     "host {}, port {}, dbname {}, use_remote_estimate 'true', fetch_size '1000'",
                     lit(&host), lit(&port), lit(&db)
                 ),
-                vec![("user", user.clone()), ("password", password.clone())],
+                "user",
             )
         }
         // `mariadb` 는 MySQL 과 같은 통신 규약이고 `mysql_fdw` 가 그대로 붙는다.
@@ -383,7 +776,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             if engine == "mindsdb" && param(&p, "port").is_none() {
                 opts.push("port '47335'".into());
             }
-            ("og_mysql_fdw", opts.join(", "), vec![("username", user.clone()), ("password", password.clone())])
+            ("og_mysql_fdw", opts.join(", "), "username")
         }
         "mysql" => {
             let port = param(&p, "port")
@@ -393,7 +786,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 // the connection's character set; mysql_fdw's default ("auto") follows the server
                 // process locale, which is C here — Korean text would come back as '?'
                 format!("host {}, port {}, character_set 'utf8mb4'", lit(&host), lit(&port)),
-                vec![("username", user.clone()), ("password", password.clone())],
+                "username",
             )
         }
         // Oracle: an Easy Connect string. The schema is the owner, in Oracle's own case (usually upper).
@@ -405,7 +798,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             (
                 "oracle_fdw",
                 format!("dbserver {}", lit(&format!("//{host}:{port}/{service}"))),
-                vec![("user", user.clone()), ("password", password.clone())],
+                "user",
             )
         }
         // SQL Server (and Azure SQL) over TDS 7.2. With 7.3+ the server sends DATE/TIME/DATETIME2 as
@@ -417,7 +810,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             let db = need(&p, "database");
             let mut opts = vec![format!("servername {}", lit(&host)), format!("database {}", lit(&db))];
             push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
-            ("og_sqlserver_fdw", opts.join(", "), vec![("username", user.clone()), ("password", password.clone())])
+            ("og_sqlserver_fdw", opts.join(", "), "username")
         }
         "sqlserver" => {
             let port = param(&p, "port").unwrap_or_else(|| "1433".into());
@@ -429,7 +822,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                     "servername {}, port {}, database {}, tds_version '7.2', character_set 'UTF-8'",
                     lit(&host), lit(&port), lit(&db)
                 ),
-                vec![("username", user.clone()), ("password", password.clone())],
+                "username",
             )
         }
         // Databricks SQL warehouse over its Statement Execution API (databricks_fdw, HTTPS + token).
@@ -448,29 +841,29 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             if let Some(c) = param(&p, "catalog") {
                 opts.push(format!("catalog {}", lit(&c)));
             }
-            ("databricks_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            ("databricks_fdw", opts.join(", "), "user")
         }
         // og_connectors: one extension, a wrapper per source (no client library needed)
         "sqlite" => {
             let file = param(&p, "database")
                 .or_else(|| param(&p, "file"))
                 .unwrap_or_else(|| error!("datasource parameter 'database' (the SQLite file) is required"));
-            ("og_sqlite_fdw", format!("database {}", lit(&file)), vec![("user", user.clone())])
+            ("og_sqlite_fdw", format!("database {}", lit(&file)), "user")
         }
         "mongodb" => {
             let mut opts = vec![format!("host {}", lit(&host))];
             push_opts(&mut opts, &p, &["port", "database", "auth_source", "tls", "sample"]);
-            ("og_mongodb_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            ("og_mongodb_fdw", opts.join(", "), "user")
         }
         "influxdb" => {
             let mut opts = vec![format!("host {}", lit(&host))];
             push_opts(&mut opts, &p, &["port", "database", "ssl", "tls_verify"]);
-            ("og_influxdb_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            ("og_influxdb_fdw", opts.join(", "), "user")
         }
         "clickhouse" => {
             let mut opts = vec![format!("host {}", lit(&host))];
             push_opts(&mut opts, &p, &["port", "database", "ssl", "tls_verify"]);
-            ("og_clickhouse_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            ("og_clickhouse_fdw", opts.join(", "), "user")
         }
         // Snowflake SQL API: `account` (or `host`), `warehouse`, `database`, `role`; `password` is a
         // programmatic access token or a PKCS#8 private key (key-pair JWT)
@@ -483,7 +876,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 opts.push(format!("host {}", lit(&host)));
             }
             push_opts(&mut opts, &p, &["account", "port", "warehouse", "database", "role", "auth", "ssl", "tls_verify"]);
-            ("og_snowflake_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            ("og_snowflake_fdw", opts.join(", "), "user")
         }
         // BigQuery REST API: `project`, `location`; `password` is a service account key (JSON) or an
         // access token; `host` only for an emulator
@@ -493,14 +886,14 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 opts.push(format!("host {}", lit(&host)));
             }
             push_opts(&mut opts, &p, &["project", "location", "billing_project", "port", "ssl"]);
-            ("og_bigquery_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            ("og_bigquery_fdw", opts.join(", "), "user")
         }
         // Elasticsearch SQL / OpenSearch SQL (each its own wrapper: their SQL quotes names differently)
         "elasticsearch" => {
             let mut opts = vec![format!("host {}", lit(&host))];
             push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
             let fdw = if engine == "opensearch" { "og_opensearch_fdw" } else { "og_elastic_fdw" };
-            (fdw, opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+            (fdw, opts.join(", "), "user")
         }
         _ => error!(
             "unsupported datasource engine '{engine}': postgres, timescaledb, mysql, mariadb, mindsdb, oracle, sqlserver, \
@@ -515,13 +908,13 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
     // registered again: its old tables go (as they went with its own server before), the
     // server stays for whoever else shares it
     drop_owned_tables(name);
-    let mapping_opts =
-        mapping_pairs.iter().map(|(k, v)| format!("{k} {}", lit(v))).collect::<Vec<_>>().join(", ");
-    let key = mapping_key(&mapping_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
-    let srv = attach_server(name, fdw, &server_opts, &mapping_opts, &key);
+    let lo = login_opts(name, fdw, user_key, &user, &login);
+    let server_opts = std::iter::once(server_opts).chain(lo.server.iter().cloned()).filter(|o| !o.is_empty()).collect::<Vec<_>>().join(", ");
+    let mapping_opts = lo.mapping.iter().map(|(k, v)| format!("{k} {}", lit(v))).collect::<Vec<_>>().join(", ");
+    let srv = attach_server(name, fdw, &server_opts, &mapping_opts, &lo.key);
 
-    let mut shown = p.clone();
-    shown.remove("password");
+    let mut shown = shown_params(&p);
+    record_login(&mut shown, &login, lo.file.as_deref());
     Spi::run_with_args(
         "INSERT INTO og_catalog.datasource (name, engine, server_name, options)
          VALUES ($1, $2, $3, $4)
@@ -553,13 +946,177 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             import_schema(&engine, &srv, &remote, "", name)
                 .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
             protect_tables(name);
+            query::after_import();
+            store_source_catalog(name, probe_source_catalog(&srv, &engine, &remote));
             Some(foreign_table_count(name))
         }
         None => None,
     };
-    match imported {
+    let mut result = match imported {
         Some(n) => format!("datasource {name} ({engine}): {n} tables as {name}.*"),
         None => format!("datasource {name} ({engine}): no schema named, import tables with og_import_foreign"),
+    };
+    if matches!(&login, Login::Inline(pw) if !pw.is_empty()) {
+        warning!("datasource '{name}': {}", INLINE_PASSWORD_WARNING.trim_start_matches("WARNING: "));
+        result.push_str(&format!(" — {INLINE_PASSWORD_WARNING}"));
+    }
+    result
+}
+
+/// Change how a datasource logs in, without touching what it backs: the server
+/// and its foreign tables stay, so virtual nodes over them keep working. Takes
+/// `user` and either `password` or `credentials` (see `og_create_datasource`).
+///
+/// The server may be shared with other datasources of the same connection (`attach_server`):
+/// the new login is then theirs too — the same account's new password — and a different user
+/// is refused (register the datasource again for that).
+#[pg_extern]
+fn og_alter_datasource_credentials(name: &str, params: JsonB) -> String {
+    let Value::Object(np) = params.0 else { error!("credentials must be a JSON object") };
+    let (srv, _engine, opts) = Spi::connect(|c| {
+        c.select("SELECT server_name, engine, options FROM og_catalog.datasource WHERE name = $1", Some(1), &[name.into()])
+            .ok()?
+            .next()
+            .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<JsonB>(3).ok()??)))
+    })
+    .unwrap_or_else(|| error!("datasource '{name}' is not registered"));
+    let Value::Object(mut p) = opts.0 else { error!("datasource options are not an object") };
+    let fdw = one::<String>(
+        "SELECT w.fdwname::text FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw WHERE s.srvname = $1",
+        &[srv.as_str().into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| error!("the server of datasource '{name}' is missing"));
+    let old_user = param(&p, "user").unwrap_or_default();
+    let user = param(&np, "user").unwrap_or_else(|| old_user.clone());
+    let others: Vec<String> = Spi::connect(|c| {
+        c.select("SELECT name FROM og_catalog.datasource WHERE server_name = $1 AND name <> $2 ORDER BY 1", None, &[srv.as_str().into(), name.into()])
+            .expect("datasource scan")
+            .filter_map(|r| r.get::<String>(1).ok().flatten())
+            .collect()
+    });
+    if !others.is_empty() && user != old_user {
+        error!(
+            "datasource '{name}' shares its connection with {}: a new password applies to all of them, \
+             another user does not — register '{name}' again to log in as '{user}'",
+            others.join(", ")
+        );
+    }
+    let login = login_of(&np).unwrap_or_else(|| error!("SET CREDENTIALS needs a password or a credentials reference"));
+    check_inline_password(name, &login);
+    p.remove("credentials");
+    if let Some(r) = param(&np, "credentials") {
+        p.insert("credentials".into(), Value::String(r));
+    }
+    p.insert("user".into(), Value::String(user.clone()));
+    // the mapping keeps the user option name it has (user / username)
+    let user_key: &'static str = if one::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_user_mapping m JOIN pg_foreign_server s ON s.oid = m.umserver, unnest(m.umoptions) o
+                         WHERE s.srvname = $1 AND m.umuser = 0 AND o LIKE 'username=%')",
+        &[srv.as_str().into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+    {
+        "username"
+    } else {
+        "user"
+    };
+    let lo = login_opts(name, &fdw, user_key, &user, &login);
+
+    if let Some(key) = file_server_option(&fdw) {
+        let has = one::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_foreign_server s, unnest(s.srvoptions) o
+                             WHERE s.srvname = $1 AND o LIKE $2)",
+            &[srv.as_str().into(), format!("{key}=%").as_str().into()],
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        let change = match (&lo.file, has) {
+            (Some(f), true) => Some(format!("SET {key} {}", lit(f))),
+            (Some(f), false) => Some(format!("ADD {key} {}", lit(f))),
+            (None, true) => Some(format!("DROP {key}")),
+            (None, false) => None,
+        };
+        if let Some(c) = change {
+            Spi::run(&format!("ALTER SERVER {} OPTIONS ({c})", ident(&srv)))
+                .unwrap_or_else(|e| error!("failed to change the credentials of '{name}': {e}"));
+        }
+    }
+    let mapping_opts = lo.mapping.iter().map(|(k, v)| format!("{k} {}", lit(v))).collect::<Vec<_>>().join(", ");
+    Spi::run(&format!("DROP USER MAPPING IF EXISTS FOR PUBLIC SERVER {}", ident(&srv))).ok();
+    create_mapping(name, &srv, &mapping_opts);
+
+    let mut shown = shown_params(&p);
+    record_login(&mut shown, &login, lo.file.as_deref());
+    Spi::run_with_args(
+        "UPDATE og_catalog.datasource SET options = $2 WHERE name = $1",
+        &[name.into(), JsonB(Value::Object(shown.clone())).into()],
+    )
+    .expect("datasource update failed");
+    disconnect(&fdw);
+    let how = shown.get("credentials").and_then(Value::as_str).unwrap_or("inline").to_string();
+    let shared = if others.is_empty() { String::new() } else { format!(" (and of {}, which share its connection)", others.join(", ")) };
+    let mut result = format!("datasource {name}: credentials now {how}{shared}; its tables and virtual nodes are unchanged");
+    if matches!(&login, Login::Inline(pw) if !pw.is_empty()) {
+        warning!("datasource '{name}': {}", INLINE_PASSWORD_WARNING.trim_start_matches("WARNING: "));
+        result.push_str(&format!(" — {INLINE_PASSWORD_WARNING}"));
+    }
+    result
+}
+
+fn create_mapping(name: &str, srv: &str, mapping_opts: &str) {
+    let opts = if mapping_opts.is_empty() { String::new() } else { format!(" OPTIONS ({mapping_opts})") };
+    Spi::run(&format!("CREATE USER MAPPING FOR PUBLIC SERVER {}{opts}", ident(srv)))
+        .unwrap_or_else(|e| error!("failed to create user mapping for '{name}': {e}"));
+}
+
+/// Close the connector's cached connections, so the next query logs in again.
+fn disconnect(fdw: &str) {
+    let f = match fdw {
+        "postgres_fdw" => "postgres_fdw_disconnect_all()",
+        "oracle_fdw" => "oracle_close_connections()",
+        _ => return,
+    };
+    let exists = one::<bool>("SELECT to_regprocedure($1) IS NOT NULL", &[f.into()]).ok().flatten().unwrap_or(false);
+    if exists {
+        Spi::run(&format!("SELECT {f}")).ok();
+    }
+}
+
+/// A datasource left a server others still use: if the server read the secret from that
+/// datasource's credentials file (which goes with it), point it at a remaining one's.
+fn repoint_credentials(srv: &str, gone_file: &str) {
+    let next = one::<String>(
+        "SELECT options->>'credentials_file' FROM og_catalog.datasource
+          WHERE server_name = $1 AND options->>'credentials_file' IS NOT NULL ORDER BY name LIMIT 1",
+        &[srv.into()],
+    )
+    .ok()
+    .flatten();
+    let Some(next) = next else { return };
+    let opt = format!("%={gone_file}");
+    let in_server = one::<String>(
+        "SELECT split_part(o, '=', 1) FROM pg_foreign_server s, unnest(s.srvoptions) o WHERE s.srvname = $1 AND o LIKE $2",
+        &[srv.into(), opt.as_str().into()],
+    )
+    .ok()
+    .flatten();
+    if let Some(k) = in_server {
+        Spi::run(&format!("ALTER SERVER {} OPTIONS (SET {k} {})", ident(srv), lit(&next))).ok();
+    }
+    let in_mapping = one::<String>(
+        "SELECT split_part(o, '=', 1) FROM pg_user_mapping m JOIN pg_foreign_server s ON s.oid = m.umserver, unnest(m.umoptions) o
+          WHERE s.srvname = $1 AND m.umuser = 0 AND o LIKE $2",
+        &[srv.into(), opt.as_str().into()],
+    )
+    .ok()
+    .flatten();
+    if let Some(k) = in_mapping {
+        Spi::run(&format!("ALTER USER MAPPING FOR PUBLIC SERVER {} OPTIONS (SET {k} {})", ident(srv), lit(&next))).ok();
     }
 }
 
@@ -821,10 +1378,13 @@ fn dependent_types(ds: &str) -> Option<String> {
 /// Refused while virtual types still read from it.
 #[pg_extern]
 fn og_drop_datasource(name: &str) -> String {
-    one::<String>("SELECT server_name FROM og_catalog.datasource WHERE name = $1", &[name.into()])
+    let srv = one::<String>("SELECT server_name FROM og_catalog.datasource WHERE name = $1", &[name.into()])
         .ok()
         .flatten()
         .unwrap_or_else(|| error!("datasource '{name}' is not registered"));
+    let file = one::<String>("SELECT options->>'credentials_file' FROM og_catalog.datasource WHERE name = $1", &[name.into()])
+        .ok()
+        .flatten();
     if let Some(types) = dependent_types(name) {
         error!("datasource '{name}' still backs virtual types ({types}); drop or materialize them first");
     }
@@ -862,7 +1422,11 @@ fn og_drop_datasource(name: &str) -> String {
     }
     Spi::run_with_args("DELETE FROM og_catalog.datasource WHERE name = $1", &[name.into()])
         .expect("datasource removal failed");
-    // the server goes with the last datasource on it
+    // the server goes with the last datasource on it; until then it must not read the file of
+    // the one that left (the application removes that file with it)
+    if let Some(f) = file {
+        repoint_credentials(&srv, &f);
+    }
     drop_unused_servers();
     format!("datasource {name} dropped")
 }
@@ -899,6 +1463,8 @@ fn og_refresh_datasource(name: &str) -> String {
     import_schema(&engine, &srv, &remote, &except, name)
         .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
     protect_tables(name);
+    query::after_import();
+    store_source_catalog(name, probe_source_catalog(&srv, &engine, &remote));
     let now = foreign_table_count(name);
     format!("datasource {name}: {} new tables, {now} in all", now - have.len() as i64)
 }
@@ -999,6 +1565,7 @@ fn import_foreign(datasource: &str, remote: &str) -> (String, String) {
     import_schema(&engine, &srv, rschema, &format!(" LIMIT TO ({})", ident(rtable)), &lschema)
         .unwrap_or_else(|e| error!("failed to import {remote} from '{datasource}': {e}"));
     protect_tables(datasource);
+    query::after_import();
     (lschema, rtable.to_string())
 }
 
@@ -1240,6 +1807,7 @@ fn og_create_virtual_rel(
 }
 
 /// A virtual relationship's definition, if `rel_tid` is one.
+#[derive(Clone)]
 pub struct VirtualRel {
     pub src_type: i32,
     pub src_prop: String,
@@ -1266,6 +1834,38 @@ pub fn virtual_rel(rel_tid: i32) -> Option<VirtualRel> {
                     dst_prop: r.get::<String>(4).ok()??,
                 })
             })
+    })
+}
+
+/// Every virtual relationship of a graph: its type id, its name and its
+/// definition, in the order they were declared. A hop that names no type may
+/// be any of them.
+pub fn virtual_rels(gid: i32) -> Vec<(i32, String, VirtualRel)> {
+    Spi::connect(|client| {
+        client
+            .select(
+                "SELECT v.type_id, t.name, v.src_type, v.src_prop, v.dst_type, v.dst_prop
+                   FROM og_catalog.virtual_rel v JOIN og_catalog.type t ON t.type_id = v.type_id
+                  WHERE t.graph_id = $1 ORDER BY v.type_id",
+                None,
+                &[gid.into()],
+            )
+            .map(|rows| {
+                rows.filter_map(|r| {
+                    Some((
+                        r.get::<i32>(1).ok()??,
+                        r.get::<String>(2).ok()??,
+                        VirtualRel {
+                            src_type: r.get::<i32>(3).ok()??,
+                            src_prop: r.get::<String>(4).ok()??,
+                            dst_type: r.get::<i32>(5).ok()??,
+                            dst_prop: r.get::<String>(6).ok()??,
+                        },
+                    ))
+                })
+                .collect()
+            })
+            .unwrap_or_default()
     })
 }
 
@@ -1375,6 +1975,10 @@ fn og_fabric_explain(
     ),
 > {
     let (sql, _) = crate::cypher::compile_cached(graph, query).unwrap_or_else(|e| error!("{e}"));
+    if analyze {
+        // ANALYZE runs the query: same deadline as running it through og_cypher.
+        crate::cypher::timeout::arm();
+    }
     let opts = if analyze { "ANALYZE, VERBOSE, FORMAT JSON" } else { "VERBOSE, FORMAT JSON" };
     // EXPLAIN's JSON format is `json`, not `jsonb`.
     let plan = crate::spiu::one_mut::<pgrx::Json>(&format!("EXPLAIN ({opts}) {sql}"), &[params.into()])

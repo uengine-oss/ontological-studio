@@ -1,6 +1,7 @@
-diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
---- a/src/features/board/BoardPanel.vue	2026-10-26 09:41:36
-+++ b/src/features/board/BoardPanel.vue	2026-10-26 09:52:56
+diff --git a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+index dbf14d2..fdca4d0 100644
+--- a/src/features/board/BoardPanel.vue
++++ b/src/features/board/BoardPanel.vue
 @@ -80,6 +80,9 @@
                <span class="widget-kind">{{ w.widget_kind }}</span>
                <button class="widget-at" title="AI 입력창에 이 위젯을 멘션" :data-testid="'mention-' + w.class_name"
@@ -29,7 +30,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
      <div v-if="exportResult" class="diff-modal" data-testid="export-modal">
        <div class="diff-card">
          <h4>Superset 내보내기</h4>
-@@ -163,6 +177,7 @@
+@@ -163,6 +177,7 @@ import WidgetChart from './WidgetChart.vue'
  import { displayName } from './label.js'
  import { useBoard } from './useBoard.js'
  import CodeAppView from '../../lite/board/CodeAppView.vue'
@@ -37,7 +38,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  import { createApp as createCodeApp, startTurn as startCodeTurn } from '../../lite/board/codeapps.js'
  import { candidatesFor, classesToAdd, nodeFromDrop, parseRef, resourceBlock, widgetNode, withoutMentions } from '../../lite/board/mentions.js'
  
-@@ -201,7 +216,37 @@
+@@ -201,6 +216,36 @@ const making = ref(false)
  const codeAppId = ref('')
  const codeRefresh = ref(0)
  let grid = null
@@ -45,7 +46,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
 +const classActions = ref({})
 +const actionDialog = ref(null)
 +const actionsOf = (cls) => classActions.value[cls] || []
- 
++
 +async function loadActions() {
 +  try {
 +    const res = await fetch(`${props.apiBase || ''}/api/act/actions`)
@@ -71,11 +72,10 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
 +  actionDialog.value = null
 +  if (planned) await runAll()
 +}
-+
+ 
  /** 필터로 쓸 만한 속성 — 기간(temporal)과 범주. 고유값이 너무 많으면 뺀다. */
  const filterCandidates = computed(() => {
-   const out = []
-@@ -305,6 +350,7 @@
+@@ -305,6 +350,7 @@ function say(text) {
  async function reload() {
    await board.loadHealth()
    await board.loadClasses()
@@ -83,7 +83,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  }
  
  onMounted(async () => {
-@@ -906,6 +952,9 @@
+@@ -906,6 +952,9 @@ defineExpose({ addClass, widgets })
  .widget-at { font-size: 11px; line-height: 1; padding: 1px 5px; border-radius: 4px; cursor: pointer;
    border: 1px solid var(--bd-line-2); background: transparent; color: var(--bd-fg-mute); }
  .widget-at:hover { color: var(--og-accent); border-color: var(--accent-line); }
@@ -93,9 +93,10 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  .widget-badge { margin-left: auto; font-size: 9px; padding: 1px 6px; border-radius: 3px;
    background: rgba(246,189,22,0.18); color: var(--bd-warn); }
  .widget-badge.ctx { margin-left: 4px; background: rgba(90,216,166,0.16); color: var(--bd-ok); }
-diff -ruN a/src/features/board/WidgetChart.vue b/src/features/board/WidgetChart.vue
---- a/src/features/board/WidgetChart.vue	2026-10-26 09:48:38
-+++ b/src/features/board/WidgetChart.vue	2026-10-26 09:48:38
+diff --git a/src/features/board/WidgetChart.vue b/src/features/board/WidgetChart.vue
+index 741a44f..af58283 100644
+--- a/src/features/board/WidgetChart.vue
++++ b/src/features/board/WidgetChart.vue
 @@ -20,7 +20,9 @@
            <tr><th v-for="c in outcome.columns" :key="c">{{ c }}</th></tr>
          </thead>
@@ -107,7 +108,7 @@ diff -ruN a/src/features/board/WidgetChart.vue b/src/features/board/WidgetChart.
              <td v-for="c in outcome.columns" :key="c">{{ cell(row[c]) }}</td>
            </tr>
          </tbody>
-@@ -128,4 +130,6 @@
+@@ -128,4 +130,6 @@ defineExpose({ resize: onResize })
    text-align: left; padding: 6px 8px; font-weight: 500; }
  .widget-table td { padding: 5px 8px; color: var(--bd-fg-2);
    border-top: 1px solid var(--bd-line-faint); white-space: nowrap; }

@@ -18,4 +18,7 @@ fi
 for p in "$ROOT"/patches/ontological/*.patch; do
   ( cd "$ROOT/vendor/ontological" && patch -p1 --forward --quiet < "$p" )
 done
+# They are kept applying exactly: a *.orig means one needed an offset or fuzz — regenerate it.
+left=$(find "$ROOT/vendor/ontological" \( -name '*.orig' -o -name '*.rej' \) | sed "s|$ROOT/||")
+[ -z "$left" ] || { echo "patches/ontological applied inexactly:" >&2; echo "$left" >&2; exit 1; }
 echo "vendor/ontological <- $(cd "$FABRIC" && git rev-parse --short HEAD) + $(ls "$ROOT"/patches/ontological | wc -l | tr -d ' ') local patch(es)"

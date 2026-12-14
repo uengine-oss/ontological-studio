@@ -1,276 +1,6 @@
---- a/backend/src/modules/ontology_mcp/server.py
-+++ b/backend/src/modules/ontology_mcp/server.py
-@@ -3,9 +3,12 @@
- from __future__ import annotations
- 
- import json
-+from typing import Annotated
-+
-+from pydantic import Field
- 
- from ...shared.kernel.settings import get_settings
--from . import adapters, runtime_adapters
-+from . import adapters, projects, runtime_adapters
- 
- try:  # mcp SDK is optional at import time (only required to actually serve)
-     from mcp.server.fastmcp import Context
-@@ -19,6 +22,7 @@
-     "ontology_list_entities",
-     "ontology_list_schemas",
-     "ontology_get_schema",
-+    "ontology_list_projects",
- )
- 
- # Hybrid graph+datasource tools. Also strictly read-only — the boundary above
-@@ -58,6 +62,33 @@
-     return ", ".join(parts)
- 
- 
-+#: The optional `project` argument every project-scoped tool takes (projects.py).
-+ProjectArg = Annotated[str, Field(description=(
-+    "Project to answer for — its id (e.g. `p-b830c2`) or name (e.g. `한우식당`); "
-+    "see `ontology_list_projects`. Empty: the connection's default (`?project=` on the MCP URL "
-+    "or the `X-OG-Project` header), else this server's own project. Each project has its own "
-+    "graph, ontologies and data sources; nothing is shared between them."
-+))]
-+
-+
-+async def _scoped(project: str, tool: str, arguments: dict, local, ctx=None):
-+    """Run a tool for the project the call is for: here, or forwarded to that project's MCP.
-+
-+    ``local`` is a zero-argument callable (sync or async) running the tool in this process.
-+    Without any project asked for, this is exactly the call as before projects.
-+    """
-+
-+    rt = projects.route(project)
-+    if rt.error:
-+        return rt.error
-+    if not rt.local:
-+        return await projects.forward_tool(rt, tool, arguments, ctx)
-+    result = local()
-+    if hasattr(result, "__await__"):
-+        result = await result
-+    return rt.annotate(result)
-+
-+
- def build_server():
-     """Construct and return a FastMCP server with the four read-only tools."""
- 
-@@ -82,7 +113,9 @@
-     mcp = FastMCP("ontology-studio-search", transport_security=security)
- 
-     @mcp.tool()
--    async def ontology_query(question: str, schema_hint: str = "", ctx: Context = None) -> dict:
-+    async def ontology_query(
-+        question: str, schema_hint: str = "", project: ProjectArg = "", ctx: Context = None
-+    ) -> dict:
-         """Answer a natural-language question over the built ontology.
- 
-         Streams the Deep Agent's search progress (status, tool calls, referenced
-@@ -122,15 +155,20 @@
-             except Exception:
-                 pass  # notifications are best-effort; never fail the tool on them
- 
--        return await adapters.ontology_query_stream(question, schema_hint, emit)
-+        return await _scoped(
-+            project, "ontology_query", {"question": question, "schema_hint": schema_hint},
-+            lambda: adapters.ontology_query_stream(question, schema_hint, emit), ctx,
-+        )
- 
-     @mcp.tool()
--    def ontology_list_entities(
-+    async def ontology_list_entities(
-         class_name: str = "",
-         schema_name: str = "",
-         criteria: str = "",
-         semantic_query: str = "",
-         limit: int = 0,
-+        project: ProjectArg = "",
-+        ctx: Context = None,
-     ) -> dict:
-         """Retrieve a bundle (list) of entity nodes.
- 
-@@ -140,25 +178,48 @@
-         properties including ``_source_id`` provenance.
-         """
- 
--        return adapters.ontology_list_entities(
--            class_name=class_name or None,
--            schema_name=schema_name or None,
--            criteria=criteria or None,
--            semantic_query=semantic_query or None,
--            limit=limit or None,
-+        return await _scoped(
-+            project, "ontology_list_entities",
-+            {"class_name": class_name, "schema_name": schema_name, "criteria": criteria,
-+             "semantic_query": semantic_query, "limit": limit},
-+            lambda: adapters.ontology_list_entities(
-+                class_name=class_name or None,
-+                schema_name=schema_name or None,
-+                criteria=criteria or None,
-+                semantic_query=semantic_query or None,
-+                limit=limit or None,
-+            ),
-+            ctx,
-         )
- 
-     @mcp.tool()
--    def ontology_list_schemas() -> dict:
-+    async def ontology_list_schemas(project: ProjectArg = "", ctx: Context = None) -> dict:
-         """List all schema groups with their classes and entity counts."""
- 
--        return adapters.ontology_list_schemas()
-+        return await _scoped(project, "ontology_list_schemas", {}, adapters.ontology_list_schemas, ctx)
- 
-     @mcp.tool()
--    def ontology_get_schema(schema_name: str = "") -> dict:
-+    async def ontology_get_schema(schema_name: str = "", project: ProjectArg = "", ctx: Context = None) -> dict:
-         """Read the aggregated schema, or one schema group's full definition."""
- 
--        return adapters.ontology_get_schema(schema_name or None)
-+        return await _scoped(
-+            project, "ontology_get_schema", {"schema_name": schema_name},
-+            lambda: adapters.ontology_get_schema(schema_name or None), ctx,
-+        )
-+
-+    @mcp.tool()
-+    def ontology_list_projects() -> dict:
-+        """List the projects this server can answer for.
-+
-+        Each project is a separate workspace — its own graph, ontologies, data sources and
-+        dashboards. Returns every project's `id`, `name`, `description`, whether it is
-+        `running` (a stopped one is started on first use — see `auto_start`), and which one this
-+        server serves itself (`current`, used when no `project` is given). Pass a project's
-+        `id` or `name` as the `project` argument of any other tool, or put `?project=<id>` on
-+        the MCP URL to make it the connection's default.
-+        """
-+
-+        return projects.list_projects()
- 
-     # The published-ontology map is a *resource*, not a tool: it is context the
-     # client reads once to orient itself, not an action. It deliberately omits
-@@ -173,15 +234,37 @@
-         title="Published ontology map",
-         mime_type="application/json",
-     )
--    def graph_schema() -> dict:
-+    async def graph_schema() -> dict:
-         """The published ontology: classes, relationships, and which classes are
-         backed by a datasource.
- 
-         Read this first to orient yourself. Columns and SQL are deliberately
-         absent — fetch one class's columns with `ontology_get_datasource_schema`
--        at the moment you need them."""
-+        at the moment you need them. Follows the connection's default project
-+        (`?project=`); `graph://projects/{project}/schema` names one explicitly."""
- 
--        return runtime_adapters.graph_schema_resource()
-+        rt = projects.route("")
-+        if rt.error:
-+            return rt.error
-+        if not rt.local:
-+            return await projects.forward_resource(rt, "graph://schema")
-+        return rt.annotate(runtime_adapters.graph_schema_resource())
-+
-+    @mcp.resource(
-+        "graph://projects/{project}/schema",
-+        name="project_ontology_map",
-+        title="Published ontology map of one project",
-+        mime_type="application/json",
-+    )
-+    async def project_graph_schema(project: str) -> dict:
-+        """`graph://schema` of the named project (id or name — see `ontology_list_projects`)."""
-+
-+        rt = projects.route(project)
-+        if rt.error:
-+            return rt.error
-+        if not rt.local:
-+            return await projects.forward_resource(rt, "graph://schema")
-+        return rt.annotate(runtime_adapters.graph_schema_resource())
- 
-     # The 2-step reasoning guide. Its text is NOT assembled here — it comes from
-     # `skills/ontologic-agentic-rag/SKILL.md`, the single source both agent
-@@ -201,8 +284,9 @@
-         return mcp
- 
-     @mcp.tool()
--    def ontology_resolve_entity(
--        text: str, class_name: str = "", limit: int = 5, context: str = ""
-+    async def ontology_resolve_entity(
-+        text: str, class_name: str = "", limit: int = 5, context: str = "",
-+        project: ProjectArg = "", ctx: Context = None,
-     ) -> dict:
-         """Resolve a human name to real instances and their canonical keys.
- 
-@@ -224,10 +308,17 @@
-         `retrieved_by` (lexical / vector / sql). Narrow with `class_name` when known.
-         """
- 
--        return runtime_adapters.resolve_entity(text, class_name, limit, context)
-+        return await _scoped(
-+            project, "ontology_resolve_entity",
-+            {"text": text, "class_name": class_name, "limit": limit, "context": context},
-+            lambda: runtime_adapters.resolve_entity(text, class_name, limit, context), ctx,
-+        )
- 
-     @mcp.tool()
--    def ontology_graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str = "") -> dict:
-+    async def ontology_graph_cypher(
-+        query: str, params: str = "{}", as_of: str = "", known_at: str = "",
-+        project: ProjectArg = "", ctx: Context = None,
-+    ) -> dict:
-         """Traverse the ontology graph with read-only Cypher.
- 
-         Point in time: pass `as_of` (YYYY-MM-DD) to answer with what was valid
-@@ -248,10 +339,16 @@
-         not queryable here.
-         """
- 
--        return runtime_adapters.graph_cypher(query, params, as_of, known_at)
-+        return await _scoped(
-+            project, "ontology_graph_cypher",
-+            {"query": query, "params": params, "as_of": as_of, "known_at": known_at},
-+            lambda: runtime_adapters.graph_cypher(query, params, as_of, known_at), ctx,
-+        )
- 
-     @mcp.tool()
--    def ontology_get_datasource_schema(class_name: str, schema_name: str = "") -> dict:
-+    async def ontology_get_datasource_schema(
-+        class_name: str, schema_name: str = "", project: ProjectArg = "", ctx: Context = None
-+    ) -> dict:
-         """Get the datasource schema for ONE class, at the moment you need it.
- 
-         Returns that class's columns, key columns, always-applied base
-@@ -266,10 +363,16 @@
-         to pick one rather than guessing.
-         """
- 
--        return runtime_adapters.get_datasource_schema(class_name, schema_name)
-+        return await _scoped(
-+            project, "ontology_get_datasource_schema",
-+            {"class_name": class_name, "schema_name": schema_name},
-+            lambda: runtime_adapters.get_datasource_schema(class_name, schema_name), ctx,
-+        )
- 
-     @mcp.tool()
--    def ontology_query_datasource_sql(sql: str, limit: int = 0) -> dict:
-+    async def ontology_query_datasource_sql(
-+        sql: str, limit: int = 0, project: ProjectArg = "", ctx: Context = None
-+    ) -> dict:
-         """Run a read-only SELECT for aggregation, ranking, and grouping.
- 
-         Write the SQL against the `column` values from
-@@ -284,6 +387,9 @@
-         yourself.
-         """
- 
--        return runtime_adapters.query_datasource_sql(sql, limit)
-+        return await _scoped(
-+            project, "ontology_query_datasource_sql", {"sql": sql, "limit": limit},
-+            lambda: runtime_adapters.query_datasource_sql(sql, limit), ctx,
-+        )
- 
-     return mcp
+diff --git a/backend/src/modules/ontology_mcp/projects.py b/backend/src/modules/ontology_mcp/projects.py
+new file mode 100644
+index 0000000..8244fc5
 --- /dev/null
 +++ b/backend/src/modules/ontology_mcp/projects.py
 @@ -0,0 +1,529 @@
@@ -803,3 +533,278 @@
 +                 "?project=<id> (또는 X-OG-Project 헤더) 를 붙여 연결 기본값으로 정하세요. "
 +                 "우선순위: 도구 인자 > 연결 기본값 > 이 MCP 의 프로젝트(current).",
 +    }
+diff --git a/backend/src/modules/ontology_mcp/server.py b/backend/src/modules/ontology_mcp/server.py
+index 819cb99..d94c528 100644
+--- a/backend/src/modules/ontology_mcp/server.py
++++ b/backend/src/modules/ontology_mcp/server.py
+@@ -3,9 +3,12 @@
+ from __future__ import annotations
+ 
+ import json
++from typing import Annotated
++
++from pydantic import Field
+ 
+ from ...shared.kernel.settings import get_settings
+-from . import adapters, runtime_adapters
++from . import adapters, projects, runtime_adapters
+ 
+ try:  # mcp SDK is optional at import time (only required to actually serve)
+     from mcp.server.fastmcp import Context
+@@ -19,6 +22,7 @@ TOOL_NAMES = (
+     "ontology_list_entities",
+     "ontology_list_schemas",
+     "ontology_get_schema",
++    "ontology_list_projects",
+ )
+ 
+ # Hybrid graph+datasource tools. Also strictly read-only — the boundary above
+@@ -58,6 +62,33 @@ def _describe_args(args) -> str:
+     return ", ".join(parts)
+ 
+ 
++#: The optional `project` argument every project-scoped tool takes (projects.py).
++ProjectArg = Annotated[str, Field(description=(
++    "Project to answer for — its id (e.g. `p-b830c2`) or name (e.g. `한우식당`); "
++    "see `ontology_list_projects`. Empty: the connection's default (`?project=` on the MCP URL "
++    "or the `X-OG-Project` header), else this server's own project. Each project has its own "
++    "graph, ontologies and data sources; nothing is shared between them."
++))]
++
++
++async def _scoped(project: str, tool: str, arguments: dict, local, ctx=None):
++    """Run a tool for the project the call is for: here, or forwarded to that project's MCP.
++
++    ``local`` is a zero-argument callable (sync or async) running the tool in this process.
++    Without any project asked for, this is exactly the call as before projects.
++    """
++
++    rt = projects.route(project)
++    if rt.error:
++        return rt.error
++    if not rt.local:
++        return await projects.forward_tool(rt, tool, arguments, ctx)
++    result = local()
++    if hasattr(result, "__await__"):
++        result = await result
++    return rt.annotate(result)
++
++
+ def build_server():
+     """Construct and return a FastMCP server with the four read-only tools."""
+ 
+@@ -82,7 +113,9 @@ def build_server():
+     mcp = FastMCP("ontology-studio-search", transport_security=security)
+ 
+     @mcp.tool()
+-    async def ontology_query(question: str, schema_hint: str = "", ctx: Context = None) -> dict:
++    async def ontology_query(
++        question: str, schema_hint: str = "", project: ProjectArg = "", ctx: Context = None
++    ) -> dict:
+         """Answer a natural-language question over the built ontology.
+ 
+         Streams the Deep Agent's search progress (status, tool calls, referenced
+@@ -122,15 +155,20 @@ def build_server():
+             except Exception:
+                 pass  # notifications are best-effort; never fail the tool on them
+ 
+-        return await adapters.ontology_query_stream(question, schema_hint, emit)
++        return await _scoped(
++            project, "ontology_query", {"question": question, "schema_hint": schema_hint},
++            lambda: adapters.ontology_query_stream(question, schema_hint, emit), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_list_entities(
++    async def ontology_list_entities(
+         class_name: str = "",
+         schema_name: str = "",
+         criteria: str = "",
+         semantic_query: str = "",
+         limit: int = 0,
++        project: ProjectArg = "",
++        ctx: Context = None,
+     ) -> dict:
+         """Retrieve a bundle (list) of entity nodes.
+ 
+@@ -140,25 +178,48 @@ def build_server():
+         properties including ``_source_id`` provenance.
+         """
+ 
+-        return adapters.ontology_list_entities(
+-            class_name=class_name or None,
+-            schema_name=schema_name or None,
+-            criteria=criteria or None,
+-            semantic_query=semantic_query or None,
+-            limit=limit or None,
++        return await _scoped(
++            project, "ontology_list_entities",
++            {"class_name": class_name, "schema_name": schema_name, "criteria": criteria,
++             "semantic_query": semantic_query, "limit": limit},
++            lambda: adapters.ontology_list_entities(
++                class_name=class_name or None,
++                schema_name=schema_name or None,
++                criteria=criteria or None,
++                semantic_query=semantic_query or None,
++                limit=limit or None,
++            ),
++            ctx,
+         )
+ 
+     @mcp.tool()
+-    def ontology_list_schemas() -> dict:
++    async def ontology_list_schemas(project: ProjectArg = "", ctx: Context = None) -> dict:
+         """List all schema groups with their classes and entity counts."""
+ 
+-        return adapters.ontology_list_schemas()
++        return await _scoped(project, "ontology_list_schemas", {}, adapters.ontology_list_schemas, ctx)
+ 
+     @mcp.tool()
+-    def ontology_get_schema(schema_name: str = "") -> dict:
++    async def ontology_get_schema(schema_name: str = "", project: ProjectArg = "", ctx: Context = None) -> dict:
+         """Read the aggregated schema, or one schema group's full definition."""
+ 
+-        return adapters.ontology_get_schema(schema_name or None)
++        return await _scoped(
++            project, "ontology_get_schema", {"schema_name": schema_name},
++            lambda: adapters.ontology_get_schema(schema_name or None), ctx,
++        )
++
++    @mcp.tool()
++    def ontology_list_projects() -> dict:
++        """List the projects this server can answer for.
++
++        Each project is a separate workspace — its own graph, ontologies, data sources and
++        dashboards. Returns every project's `id`, `name`, `description`, whether it is
++        `running` (a stopped one is started on first use — see `auto_start`), and which one this
++        server serves itself (`current`, used when no `project` is given). Pass a project's
++        `id` or `name` as the `project` argument of any other tool, or put `?project=<id>` on
++        the MCP URL to make it the connection's default.
++        """
++
++        return projects.list_projects()
+ 
+     # The published-ontology map is a *resource*, not a tool: it is context the
+     # client reads once to orient itself, not an action. It deliberately omits
+@@ -173,15 +234,37 @@ def build_server():
+         title="Published ontology map",
+         mime_type="application/json",
+     )
+-    def graph_schema() -> dict:
++    async def graph_schema() -> dict:
+         """The published ontology: classes, relationships, and which classes are
+         backed by a datasource.
+ 
+         Read this first to orient yourself. Columns and SQL are deliberately
+         absent — fetch one class's columns with `ontology_get_datasource_schema`
+-        at the moment you need them."""
++        at the moment you need them. Follows the connection's default project
++        (`?project=`); `graph://projects/{project}/schema` names one explicitly."""
+ 
+-        return runtime_adapters.graph_schema_resource()
++        rt = projects.route("")
++        if rt.error:
++            return rt.error
++        if not rt.local:
++            return await projects.forward_resource(rt, "graph://schema")
++        return rt.annotate(runtime_adapters.graph_schema_resource())
++
++    @mcp.resource(
++        "graph://projects/{project}/schema",
++        name="project_ontology_map",
++        title="Published ontology map of one project",
++        mime_type="application/json",
++    )
++    async def project_graph_schema(project: str) -> dict:
++        """`graph://schema` of the named project (id or name — see `ontology_list_projects`)."""
++
++        rt = projects.route(project)
++        if rt.error:
++            return rt.error
++        if not rt.local:
++            return await projects.forward_resource(rt, "graph://schema")
++        return rt.annotate(runtime_adapters.graph_schema_resource())
+ 
+     # The 2-step reasoning guide. Its text is NOT assembled here — it comes from
+     # `skills/ontologic-agentic-rag/SKILL.md`, the single source both agent
+@@ -201,8 +284,9 @@ def build_server():
+         return mcp
+ 
+     @mcp.tool()
+-    def ontology_resolve_entity(
+-        text: str, class_name: str = "", limit: int = 5, context: str = ""
++    async def ontology_resolve_entity(
++        text: str, class_name: str = "", limit: int = 5, context: str = "",
++        project: ProjectArg = "", ctx: Context = None,
+     ) -> dict:
+         """Resolve a human name to real instances and their canonical keys.
+ 
+@@ -224,10 +308,17 @@ def build_server():
+         `retrieved_by` (lexical / vector / sql). Narrow with `class_name` when known.
+         """
+ 
+-        return runtime_adapters.resolve_entity(text, class_name, limit, context)
++        return await _scoped(
++            project, "ontology_resolve_entity",
++            {"text": text, "class_name": class_name, "limit": limit, "context": context},
++            lambda: runtime_adapters.resolve_entity(text, class_name, limit, context), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str = "") -> dict:
++    async def ontology_graph_cypher(
++        query: str, params: str = "{}", as_of: str = "", known_at: str = "",
++        project: ProjectArg = "", ctx: Context = None,
++    ) -> dict:
+         """Traverse the ontology graph with read-only Cypher.
+ 
+         Point in time: pass `as_of` (YYYY-MM-DD) to answer with what was valid
+@@ -248,10 +339,16 @@ def build_server():
+         not queryable here.
+         """
+ 
+-        return runtime_adapters.graph_cypher(query, params, as_of, known_at)
++        return await _scoped(
++            project, "ontology_graph_cypher",
++            {"query": query, "params": params, "as_of": as_of, "known_at": known_at},
++            lambda: runtime_adapters.graph_cypher(query, params, as_of, known_at), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_get_datasource_schema(class_name: str, schema_name: str = "") -> dict:
++    async def ontology_get_datasource_schema(
++        class_name: str, schema_name: str = "", project: ProjectArg = "", ctx: Context = None
++    ) -> dict:
+         """Get the datasource schema for ONE class, at the moment you need it.
+ 
+         Returns that class's columns, key columns, always-applied base
+@@ -266,10 +363,16 @@ def build_server():
+         to pick one rather than guessing.
+         """
+ 
+-        return runtime_adapters.get_datasource_schema(class_name, schema_name)
++        return await _scoped(
++            project, "ontology_get_datasource_schema",
++            {"class_name": class_name, "schema_name": schema_name},
++            lambda: runtime_adapters.get_datasource_schema(class_name, schema_name), ctx,
++        )
+ 
+     @mcp.tool()
+-    def ontology_query_datasource_sql(sql: str, limit: int = 0) -> dict:
++    async def ontology_query_datasource_sql(
++        sql: str, limit: int = 0, project: ProjectArg = "", ctx: Context = None
++    ) -> dict:
+         """Run a read-only SELECT for aggregation, ranking, and grouping.
+ 
+         Write the SQL against the `column` values from
+@@ -284,6 +387,9 @@ def build_server():
+         yourself.
+         """
+ 
+-        return runtime_adapters.query_datasource_sql(sql, limit)
++        return await _scoped(
++            project, "ontology_query_datasource_sql", {"sql": sql, "limit": limit},
++            lambda: runtime_adapters.query_datasource_sql(sql, limit), ctx,
++        )
+ 
+     return mcp

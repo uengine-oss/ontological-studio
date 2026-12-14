@@ -22,6 +22,8 @@ W() { cygpath -m "$1"; }                               # C:/… form, which ever
 CACHE="$ROOT/.cache"; DL="$CACHE/dl"; SRC="$ROOT/sources"; RT="$ROOT/runtime"
 PG_VERSION="${PG_VERSION:-16.15}"; PGVECTOR_VERSION="${PGVECTOR_VERSION:-0.8.7}"; PGRX_VERSION="${PGRX_VERSION:-0.19.2}"
 mkdir -p "$DL" "$RT/bin"
+# resources/relinfer must be the robo-data-catalog commit it says it is (no catalog checkout here: hashes only)
+node "$ROOT/scripts/check-relinfer.js"
 # Git Bash's /usr/bin/link (coreutils) would shadow MSVC's link.exe for cargo: MSVC's tools first
 if [ -n "${VCToolsInstallDir:-}" ]; then export PATH="$(cygpath -u "$VCToolsInstallDir")bin/HostX64/x64:$PATH"; fi
 command -v link | grep -qi msvc || { echo "MSVC link.exe is not first on PATH ($(command -v link))" >&2; exit 1; }
@@ -116,7 +118,7 @@ PYHOME="$(dirname "$(cygpath -u "$(uv python find --managed-python 3.12)")")"
 rm -rf "$RT/studio"; mkdir -p "$RT/studio/app"
 cp -R "$PYHOME" "$RT/studio/python"
 PY="$(W "$RT/studio/python/python.exe")"
-uv export --locked --no-dev --no-emit-project --project "$(W "$SRC/ontology-studio")" -o "$(W "$CACHE/studio-req.txt")" >/dev/null
+uv export --frozen --no-dev --no-emit-project --project "$(W "$SRC/ontology-studio")" -o "$(W "$CACHE/studio-req.txt")" >/dev/null
 grep -v '^-e ' "$CACHE/studio-req.txt" > "$CACHE/studio-req2.txt"
 uv pip install --python "$PY" -r "$(W "$CACHE/studio-req2.txt")" --break-system-packages --link-mode copy
 cp -R "$SRC/ontology-studio/backend" "$SRC/ontology-studio/skills" "$RT/studio/app/"

@@ -1,7 +1,8 @@
-diff -ruN a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
---- a/src/features/ontology/OntologyGraphPanel.vue	2026-11-02 08:07:22.056823924 +0000
-+++ b/src/features/ontology/OntologyGraphPanel.vue	2026-11-02 08:22:39.779959947 +0000
-@@ -1151,7 +1151,11 @@
+diff --git a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
+index 065838d..da48806 100644
+--- a/src/features/ontology/OntologyGraphPanel.vue
++++ b/src/features/ontology/OntologyGraphPanel.vue
+@@ -1151,7 +1151,11 @@ function getLayoutConfig(name) {
    const base = { animate: true, animationDuration: 300, padding: 30 }
    switch (name) {
      case 'cose':
@@ -14,7 +15,7 @@ diff -ruN a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology
      case 'circle':
        return { ...base, name: 'circle', padding: 40 }
      case 'concentric':
-@@ -1367,13 +1371,24 @@
+@@ -1367,13 +1371,24 @@ function getCytoscapeStyle() {
    ]
  }
  
@@ -43,7 +44,7 @@ diff -ruN a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology
  
    const elements = viewMode.value === 'schema'
      ? buildSchemaElements()
-@@ -1762,10 +1777,5 @@
+@@ -1762,10 +1777,5 @@ onMounted(() => {
    nextTick(() => initCytoscape())
  })
  

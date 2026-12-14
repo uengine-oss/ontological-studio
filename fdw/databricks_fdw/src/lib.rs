@@ -404,6 +404,18 @@ fn user_mapping(server_oid: pg_sys::Oid) -> HashMap<String, String> {
             }
         });
     }
+    // `password_file` stands for `password` (the token): the file's content without its final line
+    // break — what the data fabric writes for a datasource whose secret is a reference
+    if !out.contains_key("password") {
+        if let Some(path) = out.get("password_file").cloned() {
+            match std::fs::read_to_string(&path) {
+                Ok(s) => {
+                    out.insert("password".into(), s.trim_end_matches(['\r', '\n']).to_string());
+                }
+                Err(e) => pgrx::error!("could not read password file \"{path}\": {e}"),
+            }
+        }
+    }
     out
 }
 

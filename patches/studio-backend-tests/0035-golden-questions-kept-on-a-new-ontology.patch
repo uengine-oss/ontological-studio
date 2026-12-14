@@ -1,0 +1,266 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0022 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_session/test_golden_questions_kept.py b/backend/tests/modules/agent_session/test_golden_questions_kept.py
+new file mode 100644
+index 0000000..4e414ba
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_golden_questions_kept.py
+@@ -0,0 +1,259 @@
++"""새 온톨로지의 골든 퀘스천이 남는다 — 저장소에도, 발행물에도 (Ontological Studio 패치 0022).
++
++결함: 구축 화면에서 새 스키마를 만들며 구축하면 `GET /api/schemas` 의 `golden_questions` 도, 발행된 모델의
++`golden_questions` 도 빈 배열이었다. 화면은 스키마가 아직 없어 브리프를 저장하지 못했고(`saveSchemaBrief`
++가 돌아섰다), 에이전트가 만드는 `schema_group_create` 는 브리프를 몰랐고, 구축 뒤 저장은 골든 커맨드만 했다.
++
++지키는 것:
++1. 구축 턴의 브리프가 지정한 이름으로 스키마가 만들어지면 그 순간 의도·골든 퀘스천·출처·커맨드를 갖는다.
++2. 다른 이름으로 만들어졌으면 턴이 끝날 때 세션·도구 호출의 이름으로 찾아 빈 칸만 채운다.
++3. 사람이 적은 값은 덮지 않는다. 출처는 문장에 붙고, 질문 목록은 문자열 배열 그대로다.
++4. 발행물의 모델 노드에 출처가 따로 실린다(문자열 목록을 읽는 리더는 그대로).
++"""
++
++from __future__ import annotations
++
++import json
++import time
++from pathlib import Path
++
++import pytest
++
++from backend.src.modules.agent_session import service
++from backend.src.modules.ontology import publish
++
++
++@pytest.fixture
++def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
++    from backend.src.modules.agent_session import session_store as mod
++
++    monkeypatch.setattr(mod, "_DB_PATH", tmp_path / "sessions.db")
++    monkeypatch.setattr(mod, "_local", type(mod._local)())
++    mod.init_db()
++    yield mod
++    conn = getattr(mod._local, "conn", None)
++    if conn is not None:
++        conn.close()
++
++
++QUESTIONS = ["지난해 매출 1위 영업 담당자는?", "거래처 A 가 주문한 해산물 제품은?", "영업 담당자별 연간 매출 순위는?"]
++META = [
++    {"question": QUESTIONS[0], "origin": "user"},
++    {"question": QUESTIONS[1], "origin": "user"},
++    {"question": QUESTIONS[2], "origin": "suggestion", "kind": "generalised"},
++]
++
++
++def _start_build(store, session_id: str, **context) -> dict:
++    """화면이 보내는 build_context 를 서비스가 정리해 세션에 저장하는 그대로."""
++
++    raw = {
++        "intent": "영업팀장이 거래처 주문과 영업 실적을 챙긴다.",
++        "golden_questions": QUESTIONS,
++        "golden_question_meta": META,
++        "golden_commands": ["지연 주문을 보류로 바꿔 줘"],
++        "new_schema_name": "영업 분석",
++        **context,
++    }
++    parsed = service._parse_build_context(json.dumps(raw, ensure_ascii=False))
++    store.ensure_session(session_id, title="구축", mode="build")
++    store.save_build_context(session_id, json.dumps(parsed, ensure_ascii=False))
++    return parsed
++
++
++# -- 1. 만들어지는 순간 브리프를 갖는다 ------------------------------------------
++
++def test_schema_created_under_the_brief_name_carries_the_brief(store) -> None:
++    _start_build(store, "s1")
++
++    schema = store.create_schema("영업 분석")  # 에이전트의 schema_group_create 가 하는 일
++
++    assert schema["golden_questions"] == QUESTIONS
++    assert schema["intent"].startswith("영업팀장이")
++    assert schema["golden_commands"] == ["지연 주문을 보류로 바꿔 줘"]
++    assert [m["origin"] for m in schema["golden_question_meta"]] == ["user", "user", "suggestion"]
++    assert schema["golden_question_meta"][2]["kind"] == "generalised"
++    listed = next(s for s in store.list_schemas() if s["name"] == "영업 분석")
++    assert listed["golden_questions"] == QUESTIONS
++
++
++def test_other_names_and_old_briefs_are_not_used(store) -> None:
++    _start_build(store, "s1")
++    assert store.create_schema("다른 이름")["golden_questions"] == []
++
++    _start_build(store, "s2", new_schema_name="오래된 것")
++    conn = store._get_conn()
++    conn.execute("UPDATE build_context SET updated_at = ? WHERE session_id = 's2'",
++                 (time.time() - store.PENDING_BRIEF_MAX_AGE_SECONDS - 60,))
++    conn.commit()
++    assert store.create_schema("오래된 것")["golden_questions"] == []
++
++
++def test_explicit_values_at_creation_are_kept(store) -> None:
++    _start_build(store, "s1")
++    schema = store.create_schema("영업 분석", "", "직접 준 의도", json.dumps(["직접 준 질문"], ensure_ascii=False))
++    assert schema["golden_questions"] == ["직접 준 질문"]
++    assert schema["intent"] == "직접 준 의도"
++
++
++def test_an_existing_schema_is_returned_unchanged(store) -> None:
++    existing = store.create_schema("영업 분석")
++    store.update_schema_brief(existing["id"], "사람이 쓴 의도", json.dumps(["사람 질문"], ensure_ascii=False))
++    _start_build(store, "s1")
++    again = store.create_schema("영업 분석")
++    assert again["golden_questions"] == ["사람 질문"] and again["intent"] == "사람이 쓴 의도"
++
++
++# -- 2. 턴이 끝날 때 — 다른 이름으로 만들어졌어도 ------------------------------
++
++def test_turn_end_fills_a_schema_found_through_tool_runs(store, monkeypatch) -> None:
++    context = _start_build(store, "s1")
++    store.create_schema("에이전트가 붙인 이름")
++    published = []
++    monkeypatch.setattr(publish, "fill_model_brief", lambda sid: published.append(sid) or ["golden_questions"])
++
++    filled = service._persist_brief(context, "s1", [{"name": "schema_publish", "schema_name": "에이전트가 붙인 이름"}])
++
++    schema = store.get_schema_by_name("에이전트가 붙인 이름", exact=True)
++    assert set(filled) == {"intent", "golden_questions", "golden_commands"}
++    assert schema["golden_questions"] == QUESTIONS
++    assert published == [schema["id"]]  # 이미 발행된 모델의 빈 칸도 채우러 간다
++
++
++def test_turn_end_finds_the_session_schema_name(store, monkeypatch) -> None:
++    context = _start_build(store, "s1", new_schema_name="")
++    store.create_schema("세션 이름")
++    store.update_session_schema_name("s1", "세션 이름")
++    monkeypatch.setattr(publish, "fill_model_brief", lambda sid: [])
++    assert "golden_questions" in service._persist_brief(context, "s1", [])
++
++
++def test_turn_end_never_overwrites_what_a_person_wrote(store, monkeypatch) -> None:
++    context = _start_build(store, "s1")
++    schema = store.create_schema("영업 분석")
++    store.update_schema_brief(schema["id"], "고친 의도", json.dumps(["고친 질문"], ensure_ascii=False), "[]")
++    monkeypatch.setattr(publish, "fill_model_brief", lambda sid: [])
++
++    filled = service._persist_brief(context, "s1", [])
++
++    after = store.get_schema(schema["id"])
++    assert after["intent"] == "고친 의도" and after["golden_questions"] == ["고친 질문"]
++    assert filled == ["golden_commands"]  # 비어 있던 칸만
++
++
++def test_nothing_to_persist_and_unknown_schema_are_quiet(store) -> None:
++    assert service._persist_brief(service._parse_build_context(""), "s1", []) == []
++    context = _start_build(store, "s1", new_schema_name="없는 스키마")
++    assert service._persist_brief(context, "s1", []) == []
++
++
++# -- 3. 출처는 문장에 붙는다 -----------------------------------------------------
++
++def test_build_context_keeps_only_valid_origin_records() -> None:
++    parsed = service._parse_build_context(json.dumps({
++        "golden_questions": ["Q1", "Q2", "Q3"],
++        "golden_question_meta": [
++            {"question": "Q1", "origin": "suggestion", "kind": "neighbour", "reason": "화면용"},
++            {"question": "Q2", "origin": "모름"},
++            {"question": "없는 질문", "origin": "user"},
++            {"question": "Q3", "origin": "suggestion", "kind": "paraphrase", "edited": True},
++        ],
++    }, ensure_ascii=False))
++    assert parsed["golden_question_meta"] == [
++        {"question": "Q1", "origin": "suggestion", "kind": "neighbour"},
++        {"question": "Q3", "origin": "suggestion", "edited": True},
++    ]
++    assert parsed["golden_questions"] == ["Q1", "Q2", "Q3"]  # 질문 목록은 문자열 그대로
++
++
++def test_brief_update_without_meta_keeps_records_and_edited_text_loses_its_origin(store) -> None:
++    schema = store.create_schema("출처")
++    store.update_schema_brief(schema["id"], "의도", json.dumps(QUESTIONS, ensure_ascii=False), None,
++                              json.dumps(META, ensure_ascii=False))
++    # 출처를 모르는 옛 화면이 셋째 질문만 고쳐 저장한다
++    edited = [*QUESTIONS[:2], "영업 담당자별 분기 매출 순위는?"]
++    store.update_schema_brief(schema["id"], "의도", json.dumps(edited, ensure_ascii=False))
++    meta = store.get_schema(schema["id"])["golden_question_meta"]
++    assert [m["origin"] for m in meta] == ["user", "user", "unrecorded"]
++    assert [m["question"] for m in meta] == edited
++
++
++def test_schemas_without_records_read_as_unrecorded(store) -> None:
++    schema = store.create_schema("예전 스키마")
++    store.update_schema_brief(schema["id"], "", json.dumps(["Q"], ensure_ascii=False))
++    assert store.get_schema(schema["id"])["golden_question_meta"] == [{"question": "Q", "origin": "unrecorded"}]
++
++
++def test_the_meta_column_migration_is_additive_and_idempotent(store) -> None:
++    store._ensure_schema_tables()
++    store._ensure_schema_tables()
++    columns = [r[1] for r in store._get_conn().execute("PRAGMA table_info(ontology_schemas)")]
++    assert columns.count("golden_question_meta") == 1
++    assert "golden_questions" in columns
++
++
++# -- 4. 발행물 ------------------------------------------------------------------
++
++class _Result:
++    def __init__(self, record=None):
++        self._record = record
++
++    def single(self):
++        return self._record
++
++
++class _Session:
++    def __init__(self, model=None):
++        self.model = model
++        self.calls: list[tuple[str, dict]] = []
++
++    def run(self, query, params=None):
++        self.calls.append((query, dict(params or {})))
++        return _Result(self.model if query.lstrip().startswith("MATCH") and "RETURN" in query else None)
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++
++class _Driver:
++    def __init__(self, session):
++        self._session = session
++
++    def session(self, **kwargs):
++        return self._session
++
++
++def test_published_model_carries_questions_and_their_origins() -> None:
++    session = _Session()
++    schema = {"id": "s1", "name": "영업 분석", "intent": "의도", "golden_questions": QUESTIONS,
++              "golden_question_meta": META, "golden_commands": [], "classes": [], "relationships": []}
++    publish._write_registry(session, schema, {}, {}, {})
++    _, params = next((q, p) for q, p in session.calls if "MERGE" in q and "golden_questions" in q)
++    assert json.loads(params["golden_questions"]) == QUESTIONS
++    assert [m["origin"] for m in json.loads(params["golden_question_meta"])] == ["user", "user", "suggestion"]
++
++
++def test_fill_model_brief_sets_only_empty_model_fields(store, monkeypatch) -> None:
++    _start_build(store, "s1")
++    schema = store.create_schema("영업 분석")
++    session = _Session(model={"intent": "발행된 의도", "golden_questions": "[]", "golden_commands": None})
++    monkeypatch.setattr(publish, "get_driver", lambda: _Driver(session))
++
++    filled = publish.fill_model_brief(schema["id"])
++
++    assert filled == ["golden_questions", "golden_question_meta", "golden_commands"]
++    query, params = session.calls[-1]
++    assert "m.intent" not in query  # 발행된 의도는 그대로
++    assert json.loads(params["golden_questions"]) == QUESTIONS
++
++
++def test_fill_model_brief_does_nothing_before_the_first_publish(store, monkeypatch) -> None:
++    _start_build(store, "s1")
++    schema = store.create_schema("영업 분석")
++    session = _Session(model=None)
++    monkeypatch.setattr(publish, "get_driver", lambda: _Driver(session))
++    assert publish.fill_model_brief(schema["id"]) == []
++    assert len(session.calls) == 1

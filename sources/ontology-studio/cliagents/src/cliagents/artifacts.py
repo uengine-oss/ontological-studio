@@ -60,6 +60,10 @@ class Artifact:
     #: Ignored by layouts that put the artifact at a bare path with no folder
     #: of its own.
     files: dict[str, str] = field(default_factory=dict)
+    #: Provider-neutral capability data used when rendering native subagents.
+    #: Hosts may attach ``skills`` and ``mcp_servers``; ordinary artifacts keep
+    #: this empty and preserve the original rendering contract.
+    metadata: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,7 @@ class ArtifactBundle:
         content: str,
         description: str = "",
         files: dict[str, str] | None = None,
+        metadata: dict[str, object] | None = None,
     ) -> "ArtifactBundle":
         self.artifacts.append(
             Artifact(
@@ -99,6 +104,7 @@ class ArtifactBundle:
                 content=content,
                 description=description,
                 files=dict(files or {}),
+                metadata=dict(metadata or {}),
             )
         )
         return self
@@ -118,8 +124,20 @@ class ArtifactBundle:
     def add_command(self, name: str, content: str, description: str = "") -> "ArtifactBundle":
         return self.add(ArtifactKind.COMMAND, name, content, description)
 
-    def add_role_agent(self, name: str, content: str, description: str = "") -> "ArtifactBundle":
-        return self.add(ArtifactKind.ROLE_AGENT, name, content, description)
+    def add_role_agent(
+        self,
+        name: str,
+        content: str,
+        description: str = "",
+        metadata: dict[str, object] | None = None,
+    ) -> "ArtifactBundle":
+        return self.add(
+            ArtifactKind.ROLE_AGENT,
+            name,
+            content,
+            description,
+            metadata=metadata,
+        )
 
     def add_doc(self, path: str, content: str) -> "ArtifactBundle":
         return self.add(ArtifactKind.DOC, path, content)

@@ -1,0 +1,788 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0009 (tests only, not used by the build).
+diff --git a/backend/tests/modules/agent_session/test_cli_confinement.py b/backend/tests/modules/agent_session/test_cli_confinement.py
+new file mode 100644
+index 0000000..11d495d
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_cli_confinement.py
+@@ -0,0 +1,332 @@
++"""The external CLI agent is kept to its workspace and the studio's tools.
++
++A build agent run unconfined (`--permission-mode bypassPermissions`, no tool
++lists) read the desktop app's source, searched the web and wrote into the user's
++Claude memory. What a turn may do is decided by the flags it is started with, so
++these tests read the argv and environment the turn is spawned with — no CLI runs.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from backend.src.modules.agent_session import cliagents_backend as mod
++from backend.src.shared.kernel import settings as settings_mod
++
++CONFINE_VARS = (
++    mod.CONFINE_ENV,
++    mod.SETTING_SOURCES_ENV,
++    mod.ADD_DIRS_ENV,
++    "AGENT_TURN_TIMEOUT_SECONDS",
++)
++
++
++@pytest.fixture
++def adapter(monkeypatch: pytest.MonkeyPatch, tmp_path):
++    monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++    monkeypatch.setenv("EXTERNAL_AGENT_ID", "claude-code")
++    monkeypatch.setenv("SANDBOX_BACKEND", "local")
++    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
++    for name in CONFINE_VARS:
++        monkeypatch.delenv(name, raising=False)
++    settings_mod.get_settings.cache_clear()
++
++    class _Layout:
++        skill_path = ".claude/skills/{name}/SKILL.md"
++
++    class _Provider:
++        id = "claude-code"
++        layout = _Layout()
++
++        def resolve_executable(self, **_kw):
++            return "/usr/bin/true"
++
++        def emit(self, bundle, _sink):
++            class _Result:
++                paths: list[str] = []
++
++            return _Result()
++
++        def launch_env(self, base=None):
++            return dict(base or {})
++
++    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: _Provider())
++    instance = mod.CliAgentAdapter("build")
++    yield instance
++    settings_mod.get_settings.cache_clear()
++
++
++class _Proc:
++    """Duck-types `cliagents.ManagedProcess`. `block=True` keeps stdout open until closed."""
++
++    def __init__(self, lines=(), block: bool = False) -> None:
++        self._lines = [f"{line}\n" for line in lines]
++        self._block = block
++        self._gone = threading.Event()
++        self.writes: list[str] = []
++        self.closed = False
++
++    def lines(self):
++        yield from self._lines
++        if self._block:
++            self._gone.wait(10)
++
++    def write(self, text: str) -> None:
++        self.writes.append(text)
++
++    def close_stdin(self) -> None:
++        pass
++
++    def stderr_text(self) -> str:
++        return ""
++
++    def wait(self, timeout=None):
++        return -15 if self.closed else 0
++
++    def close(self, timeout=None):
++        self.closed = True
++        self._gone.set()
++        return -15
++
++
++_DONE = json.dumps({"type": "result", "subtype": "success", "result": "끝"})
++
++
++def _spawned(monkeypatch, proc=None) -> dict:
++    """Capture what `_run` is asked to start."""
++
++    seen: dict = {}
++
++    def run(argv, cwd, env):
++        seen.update(argv=list(argv), cwd=cwd, env=dict(env))
++        seen["proc"] = proc or _Proc([_DONE])
++        return seen["proc"]
++
++    monkeypatch.setattr(mod, "_run", run)
++    return seen
++
++
++def _turn(adapter, thread_id: str = "s1:build") -> list:
++    return list(adapter.stream({"messages": [{"content": "구축해 줘"}]},
++                               {"configurable": {"thread_id": thread_id}}))
++
++
++def _flag(argv: list[str], name: str) -> str:
++    return argv[argv.index(name) + 1]
++
++
++def _flags(argv: list[str], name: str) -> list[str]:
++    return [argv[i + 1] for i, a in enumerate(argv) if a == name]
++
++
++# -- what the request carries ------------------------------------------------
++
++def test_a_turn_is_confined_by_default(adapter, monkeypatch) -> None:
++    seen = _spawned(monkeypatch)
++    _turn(adapter)
++    argv = seen["argv"]
++
++    assert "bypassPermissions" not in argv
++    assert _flag(argv, "--permission-mode") == "acceptEdits"
++    # Only the studio's MCP server, and its tools pre-approved.
++    assert "--strict-mcp-config" in argv
++    servers = json.loads(_flag(argv, "--mcp-config"))["mcpServers"]
++    assert list(servers) == [mod.MCP_SERVER_NAME]
++    assert _flag(argv, "--allowedTools").split(",") == [f"mcp__{mod.MCP_SERVER_NAME}"]
++
++
++def test_commands_the_web_and_the_users_memory_are_denied(adapter, monkeypatch) -> None:
++    seen = _spawned(monkeypatch)
++    _turn(adapter)
++    denied = _flag(seen["argv"], "--disallowedTools").split(",")
++
++    for tool in ("Bash", "WebSearch", "WebFetch", "PowerShell"):
++        assert tool in denied
++    assert "Edit(~/.claude/projects/*/memory/**)" in denied
++    assert "Read(~/.claude/projects/*/memory/**)" in denied
++    assert "Edit(~/.claude/**)" in denied
++    # The workspace's .claude/ is the `project` settings source: no writing a wider next turn.
++    assert "Edit(./.claude/**)" in denied
++    # Never the reads Claude Code itself needs: large tool results are saved under ~/.claude
++    # and read back with Read — denying all of ~/.claude would break big query results.
++    assert "Read(~/.claude/**)" not in denied
++    # The file tools stay: the workspace is where the agent reads uploads and writes parsers.
++    for kept in ("Read", "Write", "Edit", "Glob", "Grep"):
++        assert kept not in denied
++
++
++def test_the_users_settings_and_auto_memory_do_not_load(adapter, monkeypatch) -> None:
++    seen = _spawned(monkeypatch)
++    _turn(adapter)
++    argv = seen["argv"]
++
++    # project = the workspace's own .claude/ — where the skill folder is emitted.
++    assert _flag(argv, "--setting-sources") == "project"
++    assert json.loads(_flag(argv, "--settings")) == {"autoMemoryEnabled": False}
++    assert seen["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
++
++
++def test_the_workspace_is_the_working_directory_and_holds_what_the_build_reads(adapter, monkeypatch) -> None:
++    """Confined to the working directory, the agent must still reach uploads and its skill."""
++
++    seen = _spawned(monkeypatch)
++    _turn(adapter, "s7:build")
++    workspace = Path(seen["cwd"])
++
++    assert (workspace / "uploads").is_dir() and (workspace / "output").is_dir()
++    prompt = _flag(seen["argv"], "--append-system-prompt")
++    bound = [line for line in prompt.splitlines() if line.startswith(("스킬 폴더:", "업로드:", "출력:"))]
++    assert len(bound) == 3
++    for line in bound:
++        path = Path(line.split(":", 1)[1].strip())
++        assert path == workspace or workspace in path.parents, line
++    # No extra folders unless asked for.
++    assert "--add-dir" not in seen["argv"]
++
++
++def test_extra_folders_and_setting_sources_can_be_given(adapter, monkeypatch, tmp_path) -> None:
++    extra = [tmp_path / "ref-a", tmp_path / "ref-b"]
++    monkeypatch.setenv(mod.ADD_DIRS_ENV, os.pathsep.join(str(p) for p in extra))
++    monkeypatch.setenv(mod.SETTING_SOURCES_ENV, "user,project")
++    seen = _spawned(monkeypatch)
++    _turn(adapter)
++
++    assert _flags(seen["argv"], "--add-dir") == [str(p) for p in extra]
++    assert _flag(seen["argv"], "--setting-sources") == "user,project"
++    # Still confined: the deny list does not depend on which settings load.
++    assert "Bash" in _flag(seen["argv"], "--disallowedTools").split(",")
++
++
++@pytest.mark.parametrize("off", ["0", "false", "off"])
++def test_confinement_can_be_switched_off_for_diagnosis(adapter, monkeypatch, off) -> None:
++    monkeypatch.setenv(mod.CONFINE_ENV, off)
++    seen = _spawned(monkeypatch)
++    _turn(adapter)
++    argv = seen["argv"]
++
++    assert _flag(argv, "--permission-mode") == "bypassPermissions"
++    assert "--allowedTools" not in argv and "--disallowedTools" not in argv
++    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in seen["env"]
++
++
++def test_confined_flags_come_before_the_prompt_and_resume_still_works(monkeypatch) -> None:
++    seen = _spawned(monkeypatch)
++    ctx = mod._TurnContext(
++        agent_id="claude-code", executable="claude", workspace="/tmp/w", prompt="p",
++        system_prompt="s", mcp_url="http://127.0.0.1:1/mcp/agent-bridge/act/",
++        session_id="prev", env={}, confinement=mod.confinement_from_env(),
++    )
++    list(mod._claude_code_turn(ctx))
++    argv = seen["argv"]
++
++    assert argv.index("--disallowedTools") < argv.index("--append-system-prompt")
++    assert _flag(argv, "--resume") == "prev"
++
++
++def test_codex_turns_are_not_given_claude_flags(monkeypatch, tmp_path) -> None:
++    monkeypatch.setenv("AGENT_BACKEND", "cliagents")
++    monkeypatch.setenv("EXTERNAL_AGENT_ID", "codex")
++    monkeypatch.setenv("LOCAL_SANDBOX_ROOT", str(tmp_path))
++    settings_mod.get_settings.cache_clear()
++
++    class _Layout:
++        skill_path = ".agents/skills/{name}/SKILL.md"
++
++    class _Provider:
++        layout = _Layout()
++
++        def resolve_executable(self, **_kw):
++            return "/usr/bin/true"
++
++        def emit(self, bundle, _sink):
++            class _R:
++                paths: list[str] = []
++
++            return _R()
++
++        def launch_env(self, base=None):
++            return dict(base or {})
++
++    monkeypatch.setattr(mod.registry, "resolve", lambda *_a, **_k: _Provider())
++    seen = {}
++
++    def runner(ctx):
++        seen["confinement"] = ctx.confinement
++        return iter(())
++
++    codex = mod.CliAgentAdapter("build")
++    monkeypatch.setattr(codex, "_runner", runner)
++    list(codex.stream({"messages": []}, {"configurable": {"thread_id": "c:build"}}))
++    settings_mod.get_settings.cache_clear()
++
++    assert seen["confinement"] is None
++
++
++# -- the turn deadline ---------------------------------------------------------
++
++def test_a_turn_past_its_deadline_is_stopped_and_says_so(adapter, monkeypatch) -> None:
++    monkeypatch.setenv("AGENT_TURN_TIMEOUT_SECONDS", "0.3")
++    proc = _Proc([json.dumps({"type": "assistant", "message": {"content": [
++        {"type": "text", "text": "조회 중"}]}})], block=True)
++    _spawned(monkeypatch, proc)
++
++    started = time.monotonic()
++    events = [payload for _, payload in _turn(adapter)]
++    elapsed = time.monotonic() - started
++
++    assert elapsed < 5
++    assert proc.closed is True
++    assert events[0] == {"kind": "token", "text": "조회 중"}
++    last = events[-1]
++    assert last["kind"] == "error" and last["code"] == "turn_timeout"
++    # "exited with -15" is how the stop looks from inside; it is not reported.
++    assert not any("exited with" in e.get("message", "") for e in events)
++    assert not adapter.is_running("s1", "build")
++
++
++def test_invoke_raises_when_the_turn_runs_out_of_time(adapter, monkeypatch) -> None:
++    monkeypatch.setenv("AGENT_TURN_TIMEOUT_SECONDS", "0.2")
++    _spawned(monkeypatch, _Proc(block=True))
++
++    with pytest.raises(RuntimeError):
++        adapter.invoke({"messages": []}, {"configurable": {"thread_id": "s1:build"}})
++
++
++def test_cancel_stops_the_running_turn(adapter, monkeypatch) -> None:
++    proc = _Proc(block=True)
++    seen = _spawned(monkeypatch, proc)
++    events: list = []
++    worker = threading.Thread(target=lambda: events.extend(p for _, p in _turn(adapter, "s2:build")))
++    worker.start()
++    for _ in range(250):
++        if adapter.is_running("s2", "build") and "argv" in seen:
++            break
++        time.sleep(0.02)
++
++    assert adapter.cancel("s2", "build", "turn_timeout") is True
++    worker.join(5)
++
++    assert not worker.is_alive()
++    assert proc.closed is True
++    assert events[-1]["code"] == "turn_timeout"
++
++
++def test_cancel_without_a_running_turn_is_a_no_op(adapter) -> None:
++    assert adapter.cancel("nobody", "build") is False
++
++
++def test_a_stop_before_the_process_starts_still_closes_it() -> None:
++    stop = mod._Stop()
++    stop("cancelled")
++    proc = _Proc()
++    stop.attach(proc)
++
++    assert proc.closed is True
++    assert stop("again") is False  # the first reason stands
++    assert stop.reason == "cancelled"
+diff --git a/backend/tests/modules/agent_session/test_deadlines.py b/backend/tests/modules/agent_session/test_deadlines.py
+new file mode 100644
+index 0000000..f5899ee
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_deadlines.py
+@@ -0,0 +1,380 @@
++"""Tool and turn deadlines.
++
++A Cypher over virtual nodes ran past ten minutes and held the agent turn with it
++(SIGINT did not stop it; only killing the backend did). Past the tool deadline a
++Cypher tool now *returns* "timed out, narrow it" and the turn goes on; past the
++turn deadline the turn is stopped and the stream says so.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import inspect
++import json
++import threading
++import time
++
++import pytest
++
++from backend.src.modules.agent_session import deadlines
++
++
++@pytest.fixture(autouse=True)
++def _clean_env(monkeypatch):
++    for name in (deadlines.TOOL_TIMEOUT_ENV, deadlines.TURN_TIMEOUT_ENV, "STUDIO_LANG"):
++        monkeypatch.delenv(name, raising=False)
++
++
++def _slow(seconds: float, result="late"):
++    def run(*_a, **_k):
++        time.sleep(seconds)
++        return result
++
++    return run
++
++
++# -- settings ----------------------------------------------------------------
++
++def test_defaults_are_a_little_over_the_engine_limit_and_fifteen_minutes() -> None:
++    assert deadlines.tool_timeout_seconds() == 150
++    assert deadlines.turn_timeout_seconds() == 900
++
++
++def test_deadlines_are_read_from_the_environment(monkeypatch) -> None:
++    monkeypatch.setenv(deadlines.TOOL_TIMEOUT_ENV, "12.5")
++    monkeypatch.setenv(deadlines.TURN_TIMEOUT_ENV, "60")
++    assert deadlines.tool_timeout_seconds() == 12.5
++    assert deadlines.turn_timeout_seconds() == 60
++    monkeypatch.setenv(deadlines.TOOL_TIMEOUT_ENV, "not a number")
++    assert deadlines.tool_timeout_seconds() == 150
++
++
++# -- run_with_deadline ---------------------------------------------------------
++
++def test_a_call_inside_its_deadline_returns_its_own_result() -> None:
++    assert deadlines.run_with_deadline("t", lambda a, b=0: a + b, (1,), {"b": 2}, seconds=5) == 3
++
++
++def test_a_call_past_its_deadline_returns_a_timeout_result_and_does_not_wait() -> None:
++    started = time.monotonic()
++    out = deadlines.run_with_deadline("neo4j_cypher", _slow(3), seconds=0.2)
++    elapsed = time.monotonic() - started
++
++    assert elapsed < 1.5
++    payload = json.loads(out)
++    assert payload["timeout"] is True and payload["timeout_seconds"] == 0.2
++    assert payload["tool"] == "neo4j_cypher"
++    assert "시간 초과" in payload["error"]
++    assert "범위를 좁혀" in payload["hint"]
++
++
++def test_the_timeout_result_is_in_english_in_english_mode(monkeypatch) -> None:
++    monkeypatch.setenv("STUDIO_LANG", "en")
++    payload = json.loads(deadlines.tool_timeout_result("neo4j_cypher", 150))
++    assert payload["error"].startswith("Timed out")
++    assert "Narrow the query" in payload["hint"]
++
++
++def test_errors_from_the_call_reach_the_caller() -> None:
++    def boom():
++        raise ValueError("bad cypher")
++
++    with pytest.raises(ValueError, match="bad cypher"):
++        deadlines.run_with_deadline("t", boom, seconds=5)
++
++
++def test_a_timed_out_call_runs_what_it_registered_to_stop_its_work() -> None:
++    stopped = threading.Event()
++
++    def query():
++        deadlines.on_deadline(stopped.set)
++        stopped.wait(5)  # "blocked on the socket" until the canceller closes it
++        return "unblocked"
++
++    deadlines.run_with_deadline("t", query, seconds=0.2)
++
++    assert stopped.wait(2)
++
++
++def test_registering_a_canceller_outside_a_deadline_does_nothing() -> None:
++    deadlines.on_deadline(lambda: (_ for _ in ()).throw(AssertionError("must not run")))
++
++
++def test_the_call_keeps_the_callers_context() -> None:
++    import contextvars
++
++    var = contextvars.ContextVar("workspace_session", default="")
++    var.set("s-42")
++    assert deadlines.run_with_deadline("t", var.get, seconds=5) == "s-42"
++
++
++def test_zero_switches_the_deadline_off_and_runs_inline(monkeypatch) -> None:
++    monkeypatch.setenv(deadlines.TOOL_TIMEOUT_ENV, "0")
++    here = threading.current_thread()
++    assert deadlines.run_with_deadline("t", threading.current_thread) is here
++
++
++def test_the_decorator_keeps_the_tool_schema() -> None:
++    def neo4j_cypher(query: str, params: str = "{}") -> str:
++        """Execute an arbitrary Cypher query."""
++        return query
++
++    wrapped = deadlines.tool_deadline(neo4j_cypher)
++
++    assert wrapped.__name__ == "neo4j_cypher"
++    assert wrapped.__doc__ == "Execute an arbitrary Cypher query."
++    assert str(inspect.signature(wrapped)) == str(inspect.signature(neo4j_cypher))
++    assert wrapped("MATCH (n) RETURN n") == "MATCH (n) RETURN n"
++
++
++def test_abort_bolt_session_shuts_the_socket_and_kills_the_connection() -> None:
++    calls = []
++
++    class _Sock:
++        def shutdown(self, how):
++            calls.append(("shutdown", how))
++
++    class _Conn:
++        socket = type("BoltSocket", (), {"_socket": _Sock()})()
++
++        def kill(self):
++            calls.append(("kill",))
++
++    class _Session:
++        _connection = _Conn()
++
++    deadlines.abort_bolt_session(_Session())
++    assert [c[0] for c in calls] == ["shutdown", "kill"]
++    # Driver internals missing → nothing happens, nothing raises.
++    deadlines.abort_bolt_session(object())
++
++
++# -- the agent's Cypher tools ---------------------------------------------------
++
++def test_cypher_tools_answer_within_the_deadline(monkeypatch) -> None:
++    from backend.src.modules.ontology import tools
++
++    monkeypatch.setenv(deadlines.TOOL_TIMEOUT_ENV, "0.3")
++    monkeypatch.setattr(tools, "_run_query", _slow(3, []))
++    monkeypatch.setattr(tools, "_run_readonly_query", _slow(3, []))
++
++    for tool in (tools.neo4j_cypher, tools.neo4j_cypher_readonly):
++        started = time.monotonic()
++        payload = json.loads(tool("MATCH (a:Order), (b:Customer) RETURN count(*)"))
++        assert time.monotonic() - started < 2
++        assert payload["timeout"] is True and payload["tool"] == tool.__name__
++
++
++def test_a_fast_cypher_tool_is_unchanged(monkeypatch) -> None:
++    from backend.src.modules.ontology import tools
++
++    monkeypatch.setattr(tools, "_run_readonly_query", lambda q, p=None: [{"n": 1}])
++    assert json.loads(tools.neo4j_cypher_readonly("MATCH (n) RETURN 1 AS n")) == [{"n": 1}]
++
++
++def test_the_query_helper_closes_its_bolt_connection_when_the_deadline_passes(monkeypatch) -> None:
++    """The worker blocked on the socket gets an error; the server sees the client go."""
++
++    from backend.src.modules.ontology import tools
++
++    killed = threading.Event()
++
++    class _Conn:
++        socket = None
++
++        def kill(self):
++            killed.set()
++
++    class _Session:
++        _connection = _Conn()
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *_a):
++            return False
++
++        def run(self, *_a, **_k):
++            if not killed.wait(5):
++                raise AssertionError("never cancelled")
++            raise OSError("connection closed")
++
++    class _Driver:
++        def session(self, **_k):
++            return _Session()
++
++    monkeypatch.setattr(tools, "get_driver", lambda: _Driver())
++    monkeypatch.setenv(deadlines.TOOL_TIMEOUT_ENV, "0.2")
++
++    payload = json.loads(tools.neo4j_cypher("MATCH (a), (b) RETURN count(*)"))
++
++    assert payload["timeout"] is True
++    assert killed.wait(2)
++
++
++def test_mcp_answer_tools_answer_within_the_deadline(monkeypatch) -> None:
++    from backend.src.modules.agent_session import mcp_answer_tools as mat
++
++    class _Slow:
++        async def call(self, tool, **arguments):
++            await asyncio.sleep(3)
++            return {"rows": []}
++
++    monkeypatch.setattr(mat, "get_client", lambda: _Slow())
++    monkeypatch.setenv(deadlines.TOOL_TIMEOUT_ENV, "0.3")
++
++    started = time.monotonic()
++    payload = json.loads(mat.ontology_graph_cypher("MATCH (a), (b) RETURN count(*)"))
++
++    assert time.monotonic() - started < 2
++    assert payload["timeout"] is True and payload["tool"] == "ontology_graph_cypher"
++
++
++# -- the agent bridge does not run tools on the event loop -------------------------
++
++def test_bridge_serves_blocking_tools_from_a_worker_thread() -> None:
++    from backend.src.modules.agent_bridge_mcp.server import _off_the_loop
++
++    def neo4j_cypher(query: str, params: str = "{}") -> str:
++        """Cypher."""
++        return threading.current_thread().name
++
++    served = _off_the_loop(neo4j_cypher)
++
++    assert inspect.iscoroutinefunction(served)
++    assert served.__name__ == "neo4j_cypher" and served.__doc__ == "Cypher."
++    assert str(inspect.signature(served)) == str(inspect.signature(neo4j_cypher))
++
++    async def main():
++        loop_thread = threading.current_thread().name
++        ticks = 0
++
++        async def ticker():
++            nonlocal ticks
++            while True:
++                ticks += 1
++                await asyncio.sleep(0.01)
++
++        tick = asyncio.create_task(ticker())
++
++        def slow(query: str) -> str:
++            time.sleep(0.3)
++            return threading.current_thread().name
++
++        ran_on = await _off_the_loop(slow)(query="x")
++        tick.cancel()
++        return loop_thread, ran_on, ticks
++
++    loop_thread, ran_on, ticks = asyncio.run(main())
++    assert ran_on != loop_thread
++    assert ticks > 5  # the loop kept running while the tool worked
++
++
++def test_bridge_tool_schemas_are_unchanged() -> None:
++    from backend.src.modules.agent_bridge_mcp.server import build_server
++
++    server = build_server("build")
++    tools = {t.name: t for t in asyncio.run(server.list_tools())}
++
++    assert set(tools["neo4j_cypher"].inputSchema["properties"]) == {"query", "params"}
++    assert tools["neo4j_cypher"].inputSchema.get("required") == ["query"]
++
++
++def test_bridge_still_passes_async_tools_through() -> None:
++    from backend.src.modules.agent_bridge_mcp.server import _off_the_loop
++
++    async def already_async() -> str:
++        return "ok"
++
++    assert _off_the_loop(already_async) is already_async
++
++
++# -- the turn deadline on the studio's stream --------------------------------------
++
++def _events(chunks: list[str]) -> list[tuple[str, dict]]:
++    out = []
++    for chunk in chunks:
++        head, _, body = chunk.partition("\n")
++        out.append((head.removeprefix("event: "), json.loads(body.removeprefix("data: "))))
++    return out
++
++
++def test_a_turn_past_its_deadline_ends_the_stream_with_a_timeout_event(monkeypatch, tmp_path) -> None:
++    from backend.src.modules.agent_session import service
++
++    monkeypatch.setenv(deadlines.TURN_TIMEOUT_ENV, "0.4")
++    release = threading.Event()
++    stopped = []
++
++    class _Agent:
++        def stream(self, *_a, **_k):
++            yield "cli", {"kind": "token", "text": "조회 중"}
++            release.wait(5)  # a query that does not come back
++
++        def cancel(self, session_id, mode, reason):
++            stopped.append((session_id, mode, reason))
++            release.set()
++            return True
++
++        def get_state(self, _config):
++            class _S:
++                values = {"messages": []}
++
++            return _S()
++
++    agent = _Agent()
++    monkeypatch.setattr(service, "get_agent", lambda mode="build": agent)
++    monkeypatch.setitem(service._agents, "act", agent)
++    monkeypatch.setattr(service, "_has_existing_checkpoint", lambda *_a: False)
++    monkeypatch.setattr(service, "_db_ensure_session", lambda *_a, **_k: None)
++    monkeypatch.setattr(service, "_db_touch_session", lambda *_a, **_k: None)
++    monkeypatch.setattr(service, "list_output_filenames", lambda: [])
++
++    async def collect():
++        return [chunk async for chunk in service.generate_sse("질문", "s1", "act")]
++
++    started = time.monotonic()
++    events = _events(asyncio.run(collect()))
++    elapsed = time.monotonic() - started
++
++    assert elapsed < 4
++    names = [name for name, _ in events]
++    assert "token" in names
++    timeout = next(data for name, data in events if name == "error_event")
++    assert timeout["code"] == "turn_timeout" and timeout["timeout_seconds"] == 0.4
++    assert "시간 제한" in timeout["message"]
++    assert names[-1] == "done"
++    assert stopped == [("s1", "act", "turn_timeout")]
++
++
++def test_a_cli_reported_turn_timeout_keeps_its_code_on_the_stream(monkeypatch) -> None:
++    from backend.src.modules.agent_session import service
++
++    class _Agent:
++        def stream(self, *_a, **_k):
++            yield "cli", {"kind": "error", "code": "turn_timeout", "message": "멈췄습니다"}
++
++        def get_state(self, _config):
++            class _S:
++                values = {"messages": []}
++
++            return _S()
++
++    monkeypatch.setattr(service, "get_agent", lambda mode="build": _Agent())
++    monkeypatch.setattr(service, "_has_existing_checkpoint", lambda *_a: False)
++    monkeypatch.setattr(service, "_db_ensure_session", lambda *_a, **_k: None)
++    monkeypatch.setattr(service, "list_output_filenames", lambda: [])
++
++    async def collect():
++        return [chunk async for chunk in service.generate_sse("질문", "s1", "act")]
++
++    events = _events(asyncio.run(collect()))
++    error = next(data for name, data in events if name == "error_event")
++    assert error == {"message": "멈췄습니다", "code": "turn_timeout"}
++
++
++def test_stop_running_agent_is_a_no_op_for_backends_that_cannot_stop(monkeypatch) -> None:
++    from backend.src.modules.agent_session import service
++
++    monkeypatch.setitem(service._agents, "build", object())
++    assert service.stop_running_agent("s1", "build") is False
+diff --git a/backend/tests/modules/agent_session/test_sandbox_read.py b/backend/tests/modules/agent_session/test_sandbox_read.py
+new file mode 100644
+index 0000000..56ba5c3
+--- /dev/null
++++ b/backend/tests/modules/agent_session/test_sandbox_read.py
+@@ -0,0 +1,57 @@
++"""`sandbox_read` answers text, whatever shape the sandbox backend gives.
++
++A confined CLI agent (patch 0009) cannot read an upload outside its own
++workspace, so the brief draft reads documents through this tool. It used to
++hand back the backend's `file_data` dict, which the MCP layer refused as not
++being the declared `str` — the draft then said it could not read the document.
++"""
++
++from __future__ import annotations
++
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from backend.src.modules.agent_session import sandbox_tools
++
++
++class _Backend:
++    def __init__(self, file_data=None, error=None):
++        self.file_data, self.error = file_data, error
++        self.calls = []
++
++    def read(self, path, offset=0, limit=200):
++        self.calls.append((path, offset, limit))
++        return SimpleNamespace(file_data=self.file_data, error=self.error)
++
++
++@pytest.mark.parametrize(
++    "file_data, expected",
++    [
++        ({"content": "# 문서\n본문", "created_at": "x"}, "# 문서\n본문"),
++        ({"content": ["첫 줄", "둘째 줄"]}, "첫 줄\n둘째 줄"),
++        ("그냥 글", "그냥 글"),
++        (None, ""),
++        ({}, ""),
++    ],
++)
++def test_returns_text_for_every_shape(monkeypatch, file_data, expected) -> None:
++    backend = _Backend(file_data)
++    monkeypatch.setattr(sandbox_tools, "_get_backend", lambda: backend)
++    out = sandbox_tools.sandbox_read("/workspace/uploads/a.md", offset=3, limit=7)
++    assert isinstance(out, str)
++    assert out == expected
++    assert backend.calls == [("/workspace/uploads/a.md", 3, 7)]
++
++
++def test_long_text_is_cut(monkeypatch) -> None:
++    monkeypatch.setattr(sandbox_tools, "_get_backend", lambda: _Backend({"content": "가" * 5000}))
++    out = sandbox_tools.sandbox_read("/workspace/uploads/big.md")
++    assert out.startswith("가" * 3000) and out.endswith("[truncated]")
++
++
++def test_backend_error_is_reported(monkeypatch) -> None:
++    monkeypatch.setattr(sandbox_tools, "_get_backend", lambda: _Backend(None, error="file not found"))
++    out = json.loads(sandbox_tools.sandbox_read("/workspace/uploads/none.md"))
++    assert out == {"error": "file not found"}

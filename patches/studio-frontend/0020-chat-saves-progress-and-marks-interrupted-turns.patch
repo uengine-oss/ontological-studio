@@ -1,6 +1,35 @@
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index b3dde41..3cdc6a9 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -171,6 +171,14 @@
+               </button>
+             </div>
+ 
++            <!-- 진행 중에 저장된 답(partial)이 끝나지 못하고 남은 경우 (프로세스 재시작 등). -->
++            <div
++              v-if="msg.partial && !(isStreaming && index === messages.length - 1)"
++              class="msg-interrupted"
++            >
++              작업이 중간에 끊겼습니다 — 여기까지가 저장된 진행 내역입니다. 「이어서 진행해」로 계속할 수 있습니다.
++            </div>
++
+             <!-- 토큰 사용량 — 응답이 오는 동안 실시간으로 늘어난다 (Claude Code 에이전트). -->
+             <div
+               v-if="msg.usage?.turn"
+@@ -804,6 +812,7 @@ async function onSendWithFiles() {
+ .build-commands-note { font-size: 0.7rem; color: var(--text-muted); }
+ .build-commands-ok { color: var(--green); white-space: nowrap; }
+ .build-commands-no { color: var(--yellow); white-space: nowrap; }
++.msg-interrupted { margin-top: 8px; padding: 6px 10px; border: 1px solid var(--yellow, #d4a72c); border-radius: 8px; font-size: 12.5px; color: var(--text); }
+ .msg-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; cursor: default; }
+ .msg-usage strong { color: var(--text); font-weight: 600; }
+ .msg-usage-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); opacity: .6; }
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index c73ef0e..f098cba 100644
 --- a/src/shared/hooks/useOntologyStudio.js
 +++ b/src/shared/hooks/useOntologyStudio.js
-@@ -1098,19 +1098,21 @@
+@@ -1098,19 +1098,21 @@ export function useOntologyStudio() {
      return incorrectItems.length > 0 && incorrectItems.every((item) => item.feedback)
    }
  
@@ -30,7 +59,7 @@
    }
  
    async function loadSessionMessages(targetSessionId) {
-@@ -1172,6 +1174,8 @@
+@@ -1172,6 +1174,8 @@ export function useOntologyStudio() {
        if (!MODE_KEYS.includes(run.mode) || liveStreams[run.mode]) continue
        if (sessionId.value !== targetSessionId) return
        const state = getModeState(run.mode)
@@ -39,7 +68,7 @@
        const last = state.messages[state.messages.length - 1]
        if (last?.role === 'assistant' && !run.running) {
          // 다른 창이 이미 결과를 저장했다.
-@@ -1593,11 +1597,26 @@
+@@ -1620,11 +1624,26 @@ export function useOntologyStudio() {
      const es = new EventSource(url)
      const live = { es, cursor: 0, retrying: false, detached: false }
      liveStreams[currentMode] = live
@@ -66,28 +95,3 @@
        getModeState(currentMode).streaming = false
        if (liveStreams[currentMode] === live) delete liveStreams[currentMode]
        es.close()
---- a/src/features/chat/ChatPanel.vue
-+++ b/src/features/chat/ChatPanel.vue
-@@ -171,6 +171,14 @@
-               </button>
-             </div>
- 
-+            <!-- 진행 중에 저장된 답(partial)이 끝나지 못하고 남은 경우 (프로세스 재시작 등). -->
-+            <div
-+              v-if="msg.partial && !(isStreaming && index === messages.length - 1)"
-+              class="msg-interrupted"
-+            >
-+              작업이 중간에 끊겼습니다 — 여기까지가 저장된 진행 내역입니다. 「이어서 진행해」로 계속할 수 있습니다.
-+            </div>
-+
-             <!-- 토큰 사용량 — 응답이 오는 동안 실시간으로 늘어난다 (Claude Code 에이전트). -->
-             <div
-               v-if="msg.usage?.turn"
-@@ -804,6 +812,7 @@
- .build-commands-note { font-size: 0.7rem; color: var(--text-muted); }
- .build-commands-ok { color: var(--green); white-space: nowrap; }
- .build-commands-no { color: var(--yellow); white-space: nowrap; }
-+.msg-interrupted { margin-top: 8px; padding: 6px 10px; border: 1px solid var(--yellow, #d4a72c); border-radius: 8px; font-size: 12.5px; color: var(--text); }
- .msg-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; cursor: default; }
- .msg-usage strong { color: var(--text); font-weight: 600; }
- .msg-usage-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); opacity: .6; }

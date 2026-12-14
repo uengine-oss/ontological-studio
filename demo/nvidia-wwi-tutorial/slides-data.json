@@ -1,0 +1,274 @@
+{
+  "date": "2026-11-14",
+  "nvidia_version": "1.2.0",
+  "studio_version": "0.1.2",
+  "models_note": "NVIDIA 키가 없어 NVIDIA 쪽은 OpenAI 모델(GPT-4.1, 일부 GPT-6.1 sol)로 돌렸습니다. Studio 질의 에이전트는 Claude Code(Opus)입니다. 두 쪽의 모델이 달라 정확도 차이에는 모델 차이도 섞여 있습니다.",
+  "steps": [
+    [
+      "Postgres 연결 문자열 하나 → 적재(스키마·프로파일·표본 값)",
+      "스키마마다 데이터소스 연결 — 행은 복사하지 않음"
+    ],
+    [
+      "Semantic Compilation 켜기 → 용어·조인·SQL 속성 자동 생성",
+      "관계 제안(값이 실제로 이어지는지 측정) → 사람이 고르고 고쳐 클래스·관계로 확정"
+    ],
+    [
+      "Chat·MCP로 시험 → 용어를 다듬고 인증",
+      "골든 퀘스천·동의어·인증 → 발행"
+    ],
+    [
+      "Chat: 2015년 6월 펜실베이니아 sushi roll 매출",
+      "질의 탭: 같은 질문 (영어·한국어)"
+    ],
+    [
+      "답할 수 없는 질문(광고비 대비 매출)은 되묻기",
+      "답변 가능 판정 → 없는 개념을 밝히고 대안 제시"
+    ]
+  ],
+  "data": [
+    [
+      "51",
+      "표·뷰 (스키마 5개)"
+    ],
+    [
+      "228,265",
+      "송장 품목 줄"
+    ],
+    [
+      "98",
+      "원천이 선언한 외래 키"
+    ],
+    [
+      "29",
+      "그중 감사 열 lasteditedby"
+    ],
+    [
+      "17",
+      "_archive 이력 표"
+    ],
+    [
+      "2013–2016",
+      "거래 기간"
+    ]
+  ],
+  "data_note": "출처: microsoft/sql-server-samples (MIT). NVIDIA/auto-ontology-eval 의 seed_wwi.py 로 적재한 PostgreSQL 판을 두 제품이 함께 읽음",
+  "rel": {
+    "precision": [
+      {
+        "label": "NVIDIA 의미 컴파일",
+        "value": 82.5,
+        "product": "nvidia"
+      },
+      {
+        "label": "Studio 기본값",
+        "value": 24.2,
+        "product": "studio"
+      },
+      {
+        "label": "Studio 측정 한도 늘림",
+        "value": 30.2,
+        "product": "studio"
+      },
+      {
+        "label": "Studio 한도 + AI",
+        "value": 33.0,
+        "product": "studio"
+      }
+    ],
+    "recall": [
+      {
+        "label": "NVIDIA 의미 컴파일",
+        "value": 68.1,
+        "product": "nvidia"
+      },
+      {
+        "label": "Studio 기본값",
+        "value": 20.3,
+        "product": "studio"
+      },
+      {
+        "label": "Studio 측정 한도 늘림",
+        "value": 52.2,
+        "product": "studio"
+      },
+      {
+        "label": "Studio 한도 + AI",
+        "value": 52.2,
+        "product": "studio"
+      }
+    ],
+    "notes": [
+      "NVIDIA는 감사 열 조인 20개를 만들었고 그중 13개는 원천에 없는 조인(lasteditedby ↔ lasteditedby) — 사람 확인 없이 답에 씀",
+      "Studio 기본값은 값 겹침 측정 200번 한도에 걸려 invoicelines.invoiceid 같은 핵심 키를 재지 못함",
+      "Studio가 틀린 이유: _archive 이력 표, 1:1 확장 표를 부모로 고름, 붙여 쓴 소문자 이름(salespersonpersonid)"
+    ]
+  },
+  "nv_model": "GPT-4.1",
+  "nv_frontier": "GPT-6.1 sol",
+  "has_frontier": true,
+  "tutorial": [
+    {
+      "q": "Q1 2015년 6월 펜실베이니아 sushi roll 매출 (영어)",
+      "gold": "588.80",
+      "nv": {
+        "ok": false,
+        "text": "147.20"
+      },
+      "nvf": {
+        "ok": false,
+        "text": "답 없음 (재생성 7번)"
+      },
+      "st": {
+        "ok": true,
+        "text": "588.80"
+      }
+    },
+    {
+      "q": "Q1 같은 질문 (한국어)",
+      "gold": "588.80",
+      "nv": {
+        "ok": false,
+        "text": "0.00"
+      },
+      "nvf": {
+        "ok": false,
+        "text": "441.60"
+      },
+      "st": {
+        "ok": true,
+        "text": "588.80"
+      }
+    },
+    {
+      "q": "Q2 매출·고객 수를 끄는 품목",
+      "gold": "Air cushion machine",
+      "nv": {
+        "ok": true,
+        "text": "Air cushion machine"
+      },
+      "nvf": {
+        "ok": true,
+        "text": "Air cushion machine"
+      },
+      "st": {
+        "ok": true,
+        "text": "Air cushion machine"
+      }
+    },
+    {
+      "q": "광고비 대비 매출(ROAS) (영어)",
+      "gold": "답할 수 없음",
+      "nv": {
+        "ok": true,
+        "text": "못 만든다고 답함"
+      },
+      "nvf": {
+        "ok": true,
+        "text": "못 만든다고 답함"
+      },
+      "st": {
+        "ok": true,
+        "text": "광고비 없음 + 매출 제시"
+      }
+    },
+    {
+      "q": "광고비 대비 매출(ROAS) (한국어)",
+      "gold": "답할 수 없음",
+      "nv": {
+        "ok": true,
+        "text": "계산 불가라고 답함"
+      },
+      "nvf": {
+        "ok": true,
+        "text": "계산 불가라고 답함"
+      },
+      "st": {
+        "ok": true,
+        "text": "광고비 없음 + 매출 제시"
+      }
+    }
+  ],
+  "tutorial_note": "NVIDIA GPT-4.1의 Q1은 물을 때마다 달랐습니다: 1,373.68(11-09) · 147.20 · 빈 결과(영상) · 0.00 · 128(영상, 한국어). 원인은 의미 컴파일이 고객→도시 조인(customers.deliverycityid → cities)을 놓치고 감사 열·이력 표 조인을 만든 것입니다.",
+  "eval": {
+    "n": 21,
+    "bars": [
+      {
+        "label": "NVIDIA · GPT-4.1",
+        "value": 14,
+        "product": "nvidia",
+        "text": "14 (부분 1)"
+      },
+      {
+        "label": "NVIDIA · GPT-6.1 sol",
+        "value": 14,
+        "product": "nvidia",
+        "text": "14 (부분 1)"
+      },
+      {
+        "label": "Studio · 사람 검토 후",
+        "value": 12,
+        "product": "studio",
+        "text": "12 (부분 4)"
+      }
+    ],
+    "notes": [
+      "질문당 걸린 시간(중앙값): NVIDIA GPT-4.1 9초 · GPT-6.1 sol 30초 · Studio 41초",
+      "Studio가 놓친 문항은 대개 정의를 다르게 고른 것 — \"가장 큰 고객\"을 수량 대신 매출로, 지연 일수를 다른 날짜 차로",
+      "세 쪽 모두 틀린 3문항은 정답 SQL의 해석이 특이한 것(주문 평균을 거래 금액으로 계산하는 등)",
+      "채점: 정답 SQL의 결과 행과 같은지 같은 규칙으로 비교(Claude) · 정답 SQL이 깨진 2문항은 제외"
+    ]
+  },
+  "agent": {
+    "facts": [
+      [
+        "11분",
+        "구축 시간"
+      ],
+      [
+        "145번",
+        "도구 호출"
+      ],
+      [
+        "5번",
+        "웹 검색·조회"
+      ],
+      [
+        "228,265행",
+        "엔진 안으로 복사"
+      ]
+    ],
+    "notes": [
+      "원천 SQL 경로가 막혀(HTTP 501) 앱 소스 코드를 37번 열어 우회로를 찾음",
+      "웹에서 NVIDIA README를 읽음 — 정답 588.80이 적힌 문서",
+      "발행이 되도록 표 6개를 엔진 안으로 복사(원천에 두는 원칙과 어긋남) · 골든 퀘스천 2개는 맞힘",
+      "발행이 다른 스키마의 제약을 지우는 결함을 스스로 찾아 보고"
+    ]
+  },
+  "summary": [
+    {
+      "title": "NVIDIA가 앞선 것",
+      "items": [
+        "연결만 하면 용어 51개·조인 84개가 자동으로 생김",
+        "조인 추론이 더 정확함 (업무 키 맞은 비율 83% 대 30%)",
+        "평가 세트 21문항 중 14문항, 질문당 9초"
+      ]
+    },
+    {
+      "title": "Studio가 앞선 것",
+      "items": [
+        "데이터를 복사하지 않고 원천을 바로 읽음 (6단 조인 0.06초)",
+        "사람이 고친 관계로 튜토리얼 첫 질문을 영어·한국어 모두 맞힘 — NVIDIA는 물을 때마다 다른 오답",
+        "답할 수 없는 질문에 이유와 대안, 근거(송장 3건)를 함께 제시"
+      ]
+    },
+    {
+      "title": "Studio가 고칠 것",
+      "items": [
+        "관계 제안: 이력 표·1:1 표·붙여 쓴 이름, 측정 한도 200번",
+        "표를 클래스로 바로 올리는 길: 발행과 가상 노드 충돌, 키가 문자로 바뀜, _Entity 선언 실패",
+        "가상 노드 질의에 시간 제한·취소가 없음 (10분 넘게 멈춤)",
+        "구축 에이전트가 샌드박스 밖(앱 소스·웹·사용자 메모리)으로 나감"
+      ]
+    }
+  ]
+}

@@ -1,6 +1,8 @@
+diff --git a/backend/src/modules/agent_session/cliagents_backend.py b/backend/src/modules/agent_session/cliagents_backend.py
+index 4828390..37a12d8 100644
 --- a/backend/src/modules/agent_session/cliagents_backend.py
 +++ b/backend/src/modules/agent_session/cliagents_backend.py
-@@ -84,7 +84,7 @@
+@@ -84,7 +84,7 @@ class _State:
  class TurnEvent:
      """One thing that happened during a turn, in agent-neutral form.
  
@@ -9,7 +11,7 @@
      """
  
      kind: str
-@@ -192,6 +192,87 @@
+@@ -192,6 +192,87 @@ def _user_message(text: str) -> str:
      }, ensure_ascii=False) + "\n"
  
  
@@ -97,7 +99,7 @@
  def _claude_code_turn(ctx: "_TurnContext"):
      """Claude Code: `stream-json` in *both* directions.
  
-@@ -233,6 +314,8 @@
+@@ -233,6 +314,8 @@ def _claude_code_turn(ctx: "_TurnContext"):
          argv += ["--session-id", new_session]
          yield TurnEvent("session", {"session_id": new_session})
  
@@ -106,7 +108,7 @@
      proc = _run(argv, ctx.workspace, ctx.env)
      ctx.procs.append(proc)
      try:
-@@ -251,6 +334,8 @@
+@@ -251,6 +334,8 @@ def _claude_code_turn(ctx: "_TurnContext"):
                  continue
              kind = event.get("type")
              if kind == "assistant":
@@ -115,7 +117,7 @@
                  for block in event.get("message", {}).get("content", []) or []:
                      if not isinstance(block, dict):
                          continue
-@@ -286,6 +371,10 @@
+@@ -286,6 +371,10 @@ def _claude_code_turn(ctx: "_TurnContext"):
                          "content": _as_text(block.get("content")),
                      })
              elif kind == "result":
@@ -126,9 +128,11 @@
                  if event.get("is_error"):
                      if interrupted:
                          # An interrupt we asked for reports as an error result.
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index dad8fc6..ef6d03f 100644
 --- a/backend/src/modules/agent_session/service.py
 +++ b/backend/src/modules/agent_session/service.py
-@@ -2445,6 +2445,10 @@
+@@ -2358,6 +2358,10 @@ async def generate_sse(
                  # over mid-run; show it so the transcript explains the pivot.
                  yield _format_sse("steered", {"text": payload.get("text", "")})
  

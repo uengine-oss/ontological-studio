@@ -1,0 +1,11 @@
+[
+  {
+    "schema_id": "10b2444c7624",
+    "name": "노스윈드 영업 (보강 확인)",
+    "intent": "식품 도매회사 영업팀장이 거래처 주문·매출과 영업사원 실적, 제품 판매 현황을 챙기는 데 쓴다.",
+    "golden_questions": "[\"1997년 매출 1위 영업사원 누구야?\", \"Around the Horn이 주문한 해산물 제품 뭐뭐 있어?\", \"연도별로 영업사원 매출 순위 보여줘\", \"Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?\", \"1997년 매출 상위 10개 거래처는 어디야?\"]",
+    "golden_question_meta": "[{\"question\": \"1997년 매출 1위 영업사원 누구야?\", \"origin\": \"user\"}, {\"question\": \"Around the Horn이 주문한 해산물 제품 뭐뭐 있어?\", \"origin\": \"user\"}, {\"question\": \"연도별로 영업사원 매출 순위 보여줘\", \"origin\": \"suggestion\", \"kind\": \"generalised\"}, {\"question\": \"Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?\", \"origin\": \"suggestion\", \"kind\": \"generalised\"}, {\"question\": \"1997년 매출 상위 10개 거래처는 어디야?\", \"origin\": \"suggestion\", \"kind\": \"neighbour\"}]",
+    "golden_commands": "[]",
+    "published_at": 1795886333.372996
+  }
+]

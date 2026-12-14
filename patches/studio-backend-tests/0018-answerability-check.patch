@@ -1,0 +1,877 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0005 (tests only, not used by the build).
+diff --git a/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py b/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py
+new file mode 100644
+index 0000000..2806233
+--- /dev/null
++++ b/backend/tests/modules/ontology_mcp/test_check_answerable_surface.py
+@@ -0,0 +1,135 @@
++"""`ontology_check_answerable` 이 세 경로(MCP 서버·MCP 경유 답변 도구·내장 도구)에 같은 구현으로 붙었다.
++
++판정 자체는 `ontology_runtime/test_answerability.py` 가 본다. 여기서는 배선만 — 도구가 등록됐는지,
++인자가 그대로 넘어가는지, 초안 공급자가 서버 쪽에서만 붙는지, 실패가 읽을 수 있는 값인지.
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from backend.src.modules.agent_session import mcp_answer_tools as mat
++from backend.src.modules.ontology_mcp import adapters, runtime_adapters, server
++from backend.src.shared.kernel import settings as settings_mod
++
++
++@pytest.fixture
++def settings_reset():
++    settings_mod.get_settings.cache_clear()
++    yield
++    settings_mod.get_settings.cache_clear()
++
++
++def test_tool_is_in_the_base_surface_not_behind_the_datasource_flag() -> None:
++    assert "ontology_check_answerable" in server.TOOL_NAMES
++    assert "ontology_check_answerable" not in server.DATASOURCE_TOOL_NAMES
++    assert "ontology_check_answerable" not in mat.DATASOURCE_TOOL_NAMES
++
++
++def test_server_tool_passes_mentions_and_the_draft_provider(monkeypatch, settings_reset) -> None:
++    pytest.importorskip("mcp")
++    monkeypatch.delenv("MCP_ALLOW_DATASOURCE_EXPANSION", raising=False)
++    seen = {}
++
++    def fake(question, mentions=None, schema_name="", drafts=None):
++        seen.update(question=question, mentions=mentions, schema_name=schema_name, drafts=drafts)
++        return {"status": "answerable"}
++
++    monkeypatch.setattr(runtime_adapters, "check_answerable", fake)
++    built = server.build_server()
++    tool = built._tool_manager.get_tool("ontology_check_answerable")
++    assert tool is not None
++    assert tool.fn("협력사 목록", ["협력사"], "") == {"status": "answerable"}
++    assert seen == {"question": "협력사 목록", "mentions": ["협력사"], "schema_name": "",
++                    "drafts": adapters.draft_schemas}
++    # 스키마: mentions 는 문자열 배열이다 — 에이전트가 쉼표 문자열로 보내지 않게.
++    props = tool.parameters["properties"]
++    assert "question" in tool.parameters.get("required", [])
++    assert "mentions" in props
++
++
++def test_runtime_adapter_turns_failures_into_a_value(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import answerability
++
++    def boom(*a, **kw):
++        raise RuntimeError("registry exploded")
++
++    monkeypatch.setattr(answerability, "check_answerable", boom)
++    result = runtime_adapters.check_answerable("협력사", ["협력사"])
++    assert "registry exploded" in result["error"]
++
++
++def test_draft_schemas_never_raises(monkeypatch) -> None:
++    from backend.src.modules.agent_session import session_store
++
++    monkeypatch.setattr(session_store, "list_schemas", lambda: (_ for _ in ()).throw(OSError("no db")))
++    assert adapters.draft_schemas() == []
++
++
++def test_mcp_answer_wrapper_calls_the_server_tool(monkeypatch) -> None:
++    calls = []
++
++    class Client:
++        async def call(self, tool, **arguments):
++            calls.append((tool, arguments))
++            return {"status": "not_published"}
++
++    monkeypatch.setattr(mat, "get_client", lambda: Client())
++    payload = json.loads(mat.ontology_check_answerable("발주는?", ["발주"]))
++    assert payload == {"status": "not_published"}
++    assert calls == [("ontology_check_answerable",
++                      {"question": "발주는?", "mentions": ["발주"], "schema_name": ""})]
++    assert mat.ontology_check_answerable in mat.ALL_TOOLS
++    # 순서는 SKILL.md 의 단계 순서 — 지도 다음이 검사다.
++    names = [t.__name__ for t in mat.ALL_TOOLS]
++    assert names.index("ontology_check_answerable") == names.index("ontology_graph_schema") + 1
++
++
++def test_both_answer_paths_hold_the_tool(monkeypatch, settings_reset) -> None:
++    from backend.src.modules.agent_session import service
++
++    monkeypatch.setenv("ANSWER_TOOLS_VIA_MCP", "true")
++    monkeypatch.setattr(mat, "server_tool_names", lambda: list(server.TOOL_NAMES))
++    via_mcp = {t.__name__ for t in service.answer_mode_tools(include_datasource=False)}
++    assert "ontology_check_answerable" in via_mcp
++
++    settings_mod.get_settings.cache_clear()
++    monkeypatch.setenv("ANSWER_TOOLS_VIA_MCP", "false")
++    builtin = service.answer_mode_tools(include_datasource=False)
++    tool = next(t for t in builtin if t.__name__ == "ontology_check_answerable")
++    from backend.src.modules.ontology import tools as ontology_tools
++
++    assert tool is ontology_tools.ontology_check_answerable
++
++
++def test_builtin_tool_returns_json_and_wires_drafts(monkeypatch) -> None:
++    from backend.src.modules.agent_session import session_store
++    from backend.src.modules.ontology import tools as ontology_tools
++    from backend.src.modules.ontology_runtime import answerability
++
++    seen = {}
++
++    def fake(question, mentions=None, schema_name="", **kw):
++        seen["drafts"] = kw.get("drafts")()
++        return {"status": "not_yet_answerable", "mentions": mentions}
++
++    monkeypatch.setattr(answerability, "check_answerable", fake)
++    monkeypatch.setattr(session_store, "list_schemas", lambda: [{"name": "초안"}])
++    payload = json.loads(ontology_tools.ontology_check_answerable("직원 급여", ["직원", "급여"]))
++    assert payload == {"status": "not_yet_answerable", "mentions": ["직원", "급여"]}
++    assert seen["drafts"] == [{"name": "초안"}]
++
++
++def test_both_skills_tell_the_agent_to_call_it() -> None:
++    from backend.src.modules.agent_session.skill_registry import load_skill
++
++    for name in ("ontologic-agentic-rag", "ontology-answer"):
++        body = load_skill(name).body
++        assert "ontology_check_answerable" in body, name
++        for status in ("answerable", "partially_answerable", "not_yet_answerable",
++                       "needs_clarification", "not_published"):
++            assert f"`{status}`" in body, (name, status)
++        assert "발행해 줘" in body
++        assert "mentions 뽑는 법" in body
+diff --git a/backend/tests/modules/ontology_mcp/test_ontology_mcp.py b/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
+index 479453b..c62a048 100644
+--- a/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
++++ b/backend/tests/modules/ontology_mcp/test_ontology_mcp.py
+@@ -40,12 +40,14 @@ def mcp_env(monkeypatch: pytest.MonkeyPatch):
+ # 8.1 Read-only tool surface
+ # ---------------------------------------------------------------------------
+ 
+-def test_tool_names_are_exactly_the_four_readonly_tools() -> None:
++def test_tool_names_are_exactly_the_readonly_tools() -> None:
+     assert set(TOOL_NAMES) == {
+         "ontology_query",
+         "ontology_list_entities",
+         "ontology_list_schemas",
+         "ontology_get_schema",
++        # 답하기 전 검사 — 발행 레지스트리만 읽고, 이름 상수는 읽기 전용 Cypher(LIMIT 20)로 본다.
++        "ontology_check_answerable",
+     }
+ 
+ 
+@@ -347,6 +349,7 @@ def test_tool_names_unchanged_after_datasource_feature() -> None:
+         "ontology_list_entities",
+         "ontology_list_schemas",
+         "ontology_get_schema",
++        "ontology_check_answerable",
+     )
+     for forbidden in {
+         "class_bind_datasource",
+@@ -535,6 +538,7 @@ def test_tool_names_unchanged_after_build_strategies_feature() -> None:
+         "ontology_list_entities",
+         "ontology_list_schemas",
+         "ontology_get_schema",
++        "ontology_check_answerable",
+     )
+     for forbidden in {
+         "build_strategy_recommend",
+diff --git a/backend/tests/modules/ontology_mcp/test_runtime_adapters.py b/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
+index 17d683b..adc0fce 100644
+--- a/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
++++ b/backend/tests/modules/ontology_mcp/test_runtime_adapters.py
+@@ -59,13 +59,15 @@ BINDINGS = [
+ 
+ def test_datasource_tools_absent_by_default(expansion_off) -> None:
+     assert server.tool_names(False) == server.TOOL_NAMES
+-    assert len(server.TOOL_NAMES) == 4
++    # 기존 4개 + 답변 가능성 검사(발행 레지스트리만 읽는다). 데이터소스 도구는 여전히 없다.
++    assert len(server.TOOL_NAMES) == 5
++    assert not set(server.DATASOURCE_TOOL_NAMES) & set(server.TOOL_NAMES)
+ 
+ 
+ def test_datasource_tools_present_when_enabled() -> None:
+     names = server.tool_names(True)
+     assert set(server.DATASOURCE_TOOL_NAMES) <= set(names)
+-    # 기존 4개는 그대로 남는다 — 추가지 교체가 아니다.
++    # 기본 표면은 그대로 남는다 — 추가지 교체가 아니다.
+     assert set(server.TOOL_NAMES) <= set(names)
+ 
+ 
+diff --git a/backend/tests/modules/ontology_runtime/test_answerability.py b/backend/tests/modules/ontology_runtime/test_answerability.py
+new file mode 100644
+index 0000000..8e4795c
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_answerability.py
+@@ -0,0 +1,671 @@
++"""답변 가능성 검사(`ontology_check_answerable`) — 그래프·임베딩 없이 가짜로 돈다.
++
++지키는 것:
++
++1. 다섯 판정이 각자의 조건에서 나온다 (not_published / answerable / partially_answerable /
++   not_yet_answerable / needs_clarification).
++2. 골든 퀘스천과 같은 질문은 바로 answerable 이고, 그 골든 퀘스천에 behavior 가 있으면 route 가
++   behavior 다. 문턱은 발행된 골든 퀘스천끼리의 유사도로 정한다.
++3. 용어는 다 있어도 클래스들이 관계로 이어지지 않으면 partially_answerable, path 는 null.
++4. 조사가 붙은 한국어 mention 이 한국어 설명을 가진 영어 클래스에 닿는다.
++5. 임베딩이 실패해도(예외·0 벡터·시간 초과) 어휘 점수만으로 같은 판정을 낸다.
++6. 인스턴스 확인은 조회 10번·2초 예산 안에서만 돌고, 확인 못 한 것은 '없다'가 아니다.
++
++예제 온톨로지는 데스크톱의 「공급망 운영 (예제)」(resources/sample/seed_ontology.py)와 같은 클래스
++7개에 창고·운송사·가상 클래스 하나를 더한 10개다.
++"""
++
++from __future__ import annotations
++
++import json
++import time
++
++import pytest
++
++from backend.src.modules.ontology_runtime import answerability as A
++
++SCHEMA = "공급망 운영 (예제)"
++
++CLASSES = {
++    "Supplier": ("협력사 (ERP)", "supplier_id", [
++        ("supplier_id", "string", "협력사 코드"), ("name", "string", "협력사 이름"),
++        ("country", "string", "국가"), ("tier", "integer", "협력사 차수")]),
++    "Item": ("품목 (ERP)", "item_id", [
++        ("item_id", "string", "품목 코드"), ("name", "string", "품목 이름"),
++        ("safety_stock", "integer", "안전재고")]),
++    "PurchaseOrder": ("구매 발주 (ERP)", "po_id", [
++        ("po_id", "string", "발주 번호"), ("supplier_id", "string", "협력사 코드"),
++        ("order_date", "date", "발주일"), ("amount_usd", "float", "발주 금액(USD)"),
++        ("status", "string", "상태 OPEN/CLOSED/ON_HOLD")]),
++    "Shipment": ("입고 선적 (WMS)", "shipment_no", [
++        ("shipment_no", "string", "선적 번호"), ("ref_po_no", "string", "발주 번호"),
++        ("vendor_code", "string", "협력사 코드"), ("ship_status", "string", "선적 상태"),
++        ("delay_days", "integer", "지연 일수"), ("eta", "date", "도착 예정일"),
++        ("priority", "string", "처리 우선순위 NORMAL/HIGH/URGENT")]),
++    "Customer": ("고객 (CRM)", "cust_no", [
++        ("cust_no", "string", "고객 번호"), ("name", "string", "고객 이름"),
++        ("country", "string", "국가")]),
++    "SalesOrder": ("판매 주문 (CRM)", "so_no", [
++        ("so_no", "string", "주문 번호"), ("cust_no", "string", "고객 번호"),
++        ("sku_code", "string", "품목 코드"), ("qty", "integer", "수량"),
++        ("status", "string", "상태")]),
++    "Claim": ("고객 클레임 (CRM)", "ticket_no", [
++        ("ticket_no", "string", "클레임 번호"), ("so_no", "string", "주문 번호"),
++        ("severity", "string", "심각도"), ("opened_date", "date", "접수일"),
++        ("subject", "string", "내용")]),
++    "Warehouse": ("창고 (WMS)", "wh_code", [
++        ("wh_code", "string", "창고 코드"), ("name", "string", "창고 이름"),
++        ("capacity", "integer", "보관 용량")]),
++    # 관계가 하나도 없다 — "경로 없음" 시험용.
++    "Carrier": ("운송사 — 선적을 실어 나르는 회사", "carrier_id", [
++        ("carrier_id", "string", "운송사 코드"), ("name", "string", "운송사 이름")]),
++}
++
++RELATIONSHIPS = [
++    ("ORDERED_FROM", "PurchaseOrder", "Supplier", "발주한 협력사"),
++    ("SHIPS", "Shipment", "PurchaseOrder", "선적이 싣고 오는 발주"),
++    ("SHIPPED_BY", "Shipment", "Supplier", "선적을 보낸 협력사"),
++    ("PLACED_BY", "SalesOrder", "Customer", "주문한 고객"),
++    ("FOR_ITEM", "SalesOrder", "Item", "주문 품목"),
++    ("ABOUT", "Claim", "SalesOrder", "클레임이 걸린 주문"),
++    ("STORED_IN", "Item", "Warehouse", "품목을 보관하는 창고"),
++    ("LEVEL_OF", "InventoryLevel", "Item", "품목의 재고"),
++]
++
++GOLDEN_QUESTIONS = [
++    "3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?",
++    "Shenzhen Goldline PCB 의 미결 발주는 무엇인가?",
++    "PCB 납땜 불량 클레임은 어느 고객의 어떤 주문에서 나왔나?",
++]
++
++VIRTUAL = {
++    "schema_name": SCHEMA, "class_name": "InventoryLevel", "description": "재고 수준 (WMS 실시간)",
++    "binding_kind": "virtual", "properties": [],
++    "column_map": [
++        {"property": "item_id", "column": "sku", "description": "품목 코드"},
++        {"property": "on_hand", "column": "qty_on_hand", "description": "현재 재고 수량"},
++        {"property": "holder_ssn", "column": "ssn", "description": "주민번호", "pii": True},
++    ],
++    "key_columns": ["sku"], "label_property": "",
++    "behaviors": [{"name": "lowStockItems", "description": "안전재고 아래로 떨어진 품목",
++                   "golden_question": "안전재고보다 재고가 적은 품목은 무엇인가?"}],
++}
++
++
++def _models(published_at: float = 1.0) -> list[dict]:
++    return [{"schema_id": "s1", "name": SCHEMA, "golden_questions": list(GOLDEN_QUESTIONS),
++             "format_version": 1, "published_at": published_at}]
++
++
++def _snapshot() -> dict:
++    classes = []
++    for name, (desc, key, props) in CLASSES.items():
++        classes.append({
++            "schema_name": SCHEMA, "class_name": name, "description": desc,
++            "binding_kind": "materialized",
++            "properties": [{"name": p, "type": t, "description": d, **({"key": True} if p == key else {})}
++                           for p, t, d in props],
++            "column_map": [], "key_columns": [], "label_property": "", "behaviors": [],
++        })
++    classes.append(dict(VIRTUAL))
++    return {
++        "classes": classes,
++        "relationships": [{"schema_name": SCHEMA, "name": n, "from_class": a, "to_class": b,
++                           "description": d} for n, a, b, d in RELATIONSHIPS],
++    }
++
++
++class FakeRegistry:
++    def __init__(self, models=None, snapshot=None):
++        self._models = _models() if models is None else models
++        self._snapshot = _snapshot() if snapshot is None else snapshot
++        self.snapshot_calls = 0
++
++    def models(self):
++        return [dict(m) for m in self._models]
++
++    def snapshot(self, schema_name):
++        self.snapshot_calls += 1
++        return self._snapshot
++
++
++ROWS = {
++    "Supplier": [{"supplier_id": "SUP-01", "name": "Shenzhen Goldline PCB", "country": "CN"},
++                 {"supplier_id": "SUP-02", "name": "Hanbit", "country": "KR"}],
++    "PurchaseOrder": [{"po_id": "PO-008", "supplier_id": "SUP-01", "status": "OPEN"}],
++    # 발주 번호를 참조로 갖는다 — 'PO-008' 이 여기서도 맞지만 식별 속성이 아니다.
++    "Shipment": [{"shipment_no": "SHP-03", "ref_po_no": "PO-008", "vendor_code": "SUP-01"}],
++    "Customer": [{"cust_no": "C-7", "name": "Hanbit", "country": "KR"}],
++}
++
++
++class FakeProber:
++    """`graph_schema.probe_instances` 와 같은 규칙 — 같은 값, 또는 소문자·공백 정리 후 같은 값."""
++
++    def __init__(self, rows=None, delay: float = 0.0, fail: bool = False):
++        self.rows = ROWS if rows is None else rows
++        self.delay = delay
++        self.fail = fail
++        self.calls: list[tuple[str, str]] = []
++
++    def probe(self, label, properties, value, limit):
++        self.calls.append((label, value))
++        if self.delay:
++            time.sleep(self.delay)
++        if self.fail:
++            raise RuntimeError("bolt connection refused")
++        out = []
++        for row in self.rows.get(label, []):
++            for prop in properties:
++                raw = row.get(prop)
++                if raw is not None and (str(raw) == value or str(raw).strip().lower() == value.strip().lower()):
++                    out.append(dict(row))
++                    break
++        return out[:limit]
++
++
++class NoEmbedding:
++    def available(self):
++        return False
++
++
++@pytest.fixture(autouse=True)
++def _fresh(monkeypatch: pytest.MonkeyPatch):
++    for name in ("ANSWERABILITY_COVER", "ANSWERABILITY_PROBE_MAX", "ANSWERABILITY_PROBE_BUDGET_SEC",
++                 "ANSWERABILITY_GOLDEN_MIN", "ANSWERABILITY_EMBEDDINGS"):
++        monkeypatch.delenv(name, raising=False)
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++def check(question, mentions=None, **kw):
++    kw.setdefault("registry", FakeRegistry())
++    kw.setdefault("prober", FakeProber())
++    kw.setdefault("embedder", NoEmbedding())
++    return A.check_answerable(question, mentions, **kw)
++
++
++def _mention(result, text):
++    return next(m for m in result["mentions"] if m["text"] == text)
++
++
++# ---------------------------------------------------------------------------
++# 1. 다섯 판정
++# ---------------------------------------------------------------------------
++
++def test_not_published_when_registry_is_empty() -> None:
++    drafts = lambda: [{"name": "초안", "classes": [  # noqa: E731
++        {"class_name": "Supplier", "description": "협력사", "properties": []}], "relationships": []}]
++    result = check("협력사 목록", ["협력사"], registry=FakeRegistry(models=[]), drafts=drafts)
++    assert result["status"] == "not_published"
++    assert result["route"] is None and result["path"] is None
++    assert "발행해 줘" in result["reason"]
++    # 초안에는 있다 — 발행만 하면 된다는 근거.
++    assert result["draft_only"] and result["draft_only"][0]["class"] == "Supplier"
++    assert result["draft_only"][0]["schema"] == "초안"
++
++
++def test_not_published_for_an_unknown_schema_name() -> None:
++    result = check("협력사 목록", ["협력사"], schema_name="다른 스키마")
++    assert result["status"] == "not_published"
++
++
++def test_answerable_with_a_resolved_constant_and_a_path() -> None:
++    result = check("PO-008 발주는 어느 협력사 건이야?", ["PO-008", "협력사"])
++    assert result["status"] == "answerable"
++    assert result["route"] == "graph"
++    assert result["coverage"] == 1.0
++    assert result["path"] == ["PurchaseOrder", "Supplier"]
++    assert {"from": "PurchaseOrder", "name": "ORDERED_FROM", "to": "Supplier"} in result["path_relationships"]
++    po = _mention(result, "PO-008")
++    # 'PO' 가 po_id 에 닿는 것은 우연이다 — 코드 꼴 상수는 인스턴스로만 덮인다.
++    assert po["matches"] == []
++    # Shipment.ref_po_no 도 같은 값이지만 식별 속성이 아니므로 모호하지 않다.
++    assert po["instance"]["status"] == "resolved"
++    assert po["instance"]["class"] == "PurchaseOrder"
++    assert po["instance"]["key"] == {"po_id": "PO-008"}
++
++
++def test_partially_answerable_names_the_missing_term() -> None:
++    result = check("협력사별 탄소 배출량은?", ["협력사", "탄소 배출량"])
++    assert result["status"] == "partially_answerable"
++    assert result["coverage"] == 0.5
++    assert [u["text"] for u in result["uncovered"]] == ["탄소 배출량"]
++    assert result["path"] == ["Supplier"]
++    assert "탄소 배출량" in result["reason"]
++
++
++def test_not_yet_answerable_when_nothing_is_covered() -> None:
++    result = check("직원들의 급여 평균은?", ["직원", "급여"])
++    assert result["status"] == "not_yet_answerable"
++    assert result["coverage"] == 0.0
++    assert result["route"] is None and result["path"] is None
++    assert {u["text"] for u in result["uncovered"]} == {"직원", "급여"}
++
++
++def test_needs_clarification_when_a_constant_names_instances_of_two_classes() -> None:
++    result = check("Hanbit 의 주문 현황", ["Hanbit", "주문"])
++    assert result["status"] == "needs_clarification"
++    instance = _mention(result, "Hanbit")["instance"]
++    assert instance["status"] == "ambiguous"
++    assert {c["class"] for c in instance["candidates"]} == {"Customer", "Supplier"}
++    # 모호한 것은 '없는 말'이 아니다.
++    assert all(u["text"] != "Hanbit" for u in result["uncovered"])
++
++
++def test_statuses_are_the_documented_five() -> None:
++    assert set(A.STATUSES) == {"answerable", "partially_answerable", "not_yet_answerable",
++                               "needs_clarification", "not_published"}
++
++
++# ---------------------------------------------------------------------------
++# 2. 골든 퀘스천
++# ---------------------------------------------------------------------------
++
++def test_behavior_golden_question_short_circuits_to_route_behavior() -> None:
++    result = check("안전재고보다 재고가 적은 품목은 무엇인가?")
++    assert result["status"] == "answerable"
++    assert result["route"] == "behavior"
++    assert result["golden_match"]["behavior"] == "lowStockItems"
++    assert result["golden_match"]["class"] == "InventoryLevel"
++    assert result["golden_match"]["score"] >= result["scorer"]["thresholds"]["golden"]
++
++
++def test_model_level_golden_question_paraphrase_is_answerable_via_graph() -> None:
++    result = check("5일 넘게 늦어진 입고 선적은 어떤 것이고 어느 협력사의 어느 발주 건인가",
++                   ["입고 선적", "협력사", "발주"])
++    assert result["status"] == "answerable"
++    assert result["golden_match"]["question"] == GOLDEN_QUESTIONS[0]
++    # 모델 수준 골든 퀘스천에는 behavior 가 없다 — 그래프로 간다.
++    assert result["route"] == "graph"
++    assert result["path"] == ["Shipment", "Supplier", "PurchaseOrder"]
++
++
++def test_golden_threshold_is_calibrated_on_the_published_golden_questions() -> None:
++    index = A.build_index(_models(), _snapshot())
++    assert index.golden_threshold >= index.golden_cross_max + 0.15 - 1e-9
++    assert 0.55 <= index.golden_threshold <= 0.85
++    # 같은 고유명사가 들어 있을 뿐 다른 질문 — 골든 퀘스천으로 잡히면 안 된다.
++    result = check("Shenzhen Goldline PCB 의 국가는?", ["Shenzhen Goldline PCB", "국가"])
++    assert result["golden_match"] is None
++    assert result["status"] == "answerable"  # 용어와 인스턴스로는 답할 수 있다
++    assert _mention(result, "Shenzhen Goldline PCB")["instance"]["key"] == {"supplier_id": "SUP-01"}
++
++
++def test_golden_paraphrase_with_an_unknown_constant_is_only_partial() -> None:
++    # 가상 클래스를 빼야 '없다'가 확정된다 — 가상 클래스의 0건은 결론이 아니다(아래 시험).
++    snapshot = _snapshot()
++    snapshot["classes"] = [c for c in snapshot["classes"] if c["binding_kind"] != "virtual"]
++    registry = FakeRegistry(models=_models(published_at=7.0), snapshot=snapshot)
++    result = check("Acme Corp 의 미결 발주는 무엇인가?", ["Acme Corp", "미결 발주"], registry=registry)
++    assert result["golden_match"] is not None  # 질문의 모양은 골든 퀘스천과 같다
++    assert _mention(result, "Acme Corp")["instance"]["status"] == "not_found"
++    assert result["status"] == "partially_answerable"
++    assert [u["text"] for u in result["uncovered"]] == ["Acme Corp"]
++
++
++# ---------------------------------------------------------------------------
++# 3. 경로
++# ---------------------------------------------------------------------------
++
++def test_terms_covered_but_not_connected_is_partial_without_path() -> None:
++    result = check("운송사별 선적 건수", ["운송사", "선적"])
++    assert result["coverage"] == 1.0
++    assert result["status"] == "partially_answerable"
++    assert result["path"] is None
++    assert "이어지지 않습니다" in result["reason"]
++
++
++def test_path_prefers_the_class_match_over_an_equal_property_elsewhere() -> None:
++    # "발주" 는 PurchaseOrder 클래스에도, Shipment.ref_po_no("발주 번호")에도 닿는다. 홉이 적다고
++    # Shipment 쪽을 고르면 경로에서 발주가 빠진다.
++    result = check("늦어진 입고 선적의 협력사와 발주", ["늦어진 입고 선적", "협력사", "발주"])
++    assert result["status"] == "answerable"
++    assert set(result["path"]) == {"Shipment", "Supplier", "PurchaseOrder"}
++
++
++def test_three_hops_connect_and_four_do_not() -> None:
++    # 예제: Claim → SalesOrder → Item → Warehouse 는 3홉이다.
++    near = check("클레임과 창고", ["클레임", "창고"])
++    assert near["status"] == "answerable"
++    assert near["path"] == ["Claim", "SalesOrder", "Item", "Warehouse"]
++    # 구매 쪽(협력사)과 판매 쪽(품목)은 발행된 관계로 이어지지 않는다.
++    assert check("협력사와 품목", ["협력사", "품목"])["path"] is None
++
++    chain = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
++    snapshot = {
++        "classes": [{"schema_name": SCHEMA, "class_name": c, "description": "", "properties": []}
++                    for c in chain],
++        "relationships": [{"schema_name": SCHEMA, "name": f"R{i}", "from_class": a, "to_class": b}
++                          for i, (a, b) in enumerate(zip(chain, chain[1:]))],
++    }
++    registry = FakeRegistry(models=_models(published_at=5.0), snapshot=snapshot)
++    three = check("alpha and delta", ["alpha", "delta"], registry=registry)
++    assert three["status"] == "answerable" and three["path"] == ["Alpha", "Bravo", "Charlie", "Delta"]
++    four = check("alpha and echo", ["alpha", "echo"], registry=registry)
++    assert four["status"] == "partially_answerable" and four["path"] is None
++
++
++# ---------------------------------------------------------------------------
++# 4. 한국어
++# ---------------------------------------------------------------------------
++
++def test_korean_mentions_with_particles_match_english_classes_by_korean_description() -> None:
++    result = check("협력사들의 입고 선적은?", ["협력사들의", "입고 선적은"])
++    assert result["status"] == "answerable"
++    top = {m["text"]: m["matches"][0] for m in result["mentions"]}
++    assert (top["협력사들의"]["type"], top["협력사들의"]["class"]) == ("class", "Supplier")
++    assert (top["입고 선적은"]["type"], top["입고 선적은"]["class"]) == ("class", "Shipment")
++    assert top["입고 선적은"]["signal"] == "lexical"
++
++
++def test_compound_without_space_matches_the_spaced_description() -> None:
++    result = check("선적의 지연일수", ["지연일수"])
++    match = _mention(result, "지연일수")["matches"][0]
++    assert (match["class"], match["name"], match["score"]) == ("Shipment", "delay_days", 1.0)
++
++
++def test_mentions_fall_back_to_the_question_itself() -> None:
++    result = check("3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?")
++    assert result["mentions_source"] == "question"
++    texts = [m["text"] for m in result["mentions"]]
++    # 숫자·의문사·서술어가 빠지고, 붙어 있던 "입고"+"선적" 은 한 용어로 합쳐진다.
++    assert texts == ["입고 선적", "협력사", "발주"]
++    assert result["status"] == "answerable"
++
++
++@pytest.mark.parametrize("mention,expected", [
++    ("협력사", ("Supplier", "Supplier")), ("협력사명", ("Supplier", "name")),
++    ("협력사 코드", ("Supplier", "supplier_id")), ("품목명", ("Item", "name")),
++    ("안전 재고", ("Item", "safety_stock")), ("발주", ("PurchaseOrder", "PurchaseOrder")),
++    ("발주일", ("PurchaseOrder", "order_date")), ("발주 금액", ("PurchaseOrder", "amount_usd")),
++    ("발주 상태", ("PurchaseOrder", "status")), ("미결 발주", ("PurchaseOrder", "PurchaseOrder")),
++    ("OPEN", ("PurchaseOrder", "status")), ("입고 선적", ("Shipment", "Shipment")),
++    ("늦어진 입고 선적", ("Shipment", "Shipment")), ("지연 일수", ("Shipment", "delay_days")),
++    ("도착 예정일", ("Shipment", "eta")), ("URGENT", ("Shipment", "priority")),
++    ("고객명", ("Customer", "name")), ("주문 번호", ("SalesOrder", "so_no")),
++    ("고객 클레임", ("Claim", "Claim")), ("심각도", ("Claim", "severity")),
++    ("보관 용량", ("Warehouse", "capacity")), ("재고 수량", ("InventoryLevel", "on_hand")),
++    ("suppliers", ("Supplier", "Supplier")), ("open purchase orders", ("PurchaseOrder", "PurchaseOrder")),
++    ("shipments", ("Shipment", "Shipment")), ("delay days", ("Shipment", "delay_days")),
++    ("safety stock", ("Item", "safety_stock")), ("ship status", ("Shipment", "ship_status")),
++])
++def test_calibration_positives_clear_the_cover_threshold(mention, expected) -> None:
++    """보정 표(양성). 예제 온톨로지에서 이 말들은 모두 문턱(0.60) 위로, 기대한 용어가 1위로 닿는다."""
++
++    index = A.build_index(_models(), _snapshot())
++    cfg = A.config()
++    scored = A._score_terms(A._make_mention(mention, True, cfg["head_factor"]), index.terms,
++                            None, None, cfg)
++    top = next(m for m in scored if m["type"] != "golden_question")
++    assert (top["class"], top["name"]) == expected
++    assert top["score"] >= cfg["cover"]
++
++
++@pytest.mark.parametrize("mention", [
++    "탄소 배출량", "직원", "급여", "환율", "설비", "가동률", "불량률", "매출", "예산", "공장",
++    "계약서", "회계 전표", "결재", "부서", "인보이스",
++    "employee", "salary", "temperature", "exchange rate", "revenue", "profit", "budget", "department",
++])
++def test_calibration_negatives_stay_below_the_cover_threshold(mention) -> None:
++    """보정 표(음성). 영어 음성은 글자 바이그램으로 0.40 까지 올라온다 — 문턱 0.60 과의 간격."""
++
++    index = A.build_index(_models(), _snapshot())
++    cfg = A.config()
++    scored = A._score_terms(A._make_mention(mention, True, cfg["head_factor"]), index.terms,
++                            None, None, cfg)
++    assert not scored or scored[0]["score"] < cfg["cover"]
++
++
++def test_pii_columns_are_not_indexed() -> None:
++    index = A.build_index(_models(), _snapshot())
++    assert not any(t.name == "holder_ssn" for t in index.terms)
++
++
++# ---------------------------------------------------------------------------
++# 5. 임베딩 실패
++# ---------------------------------------------------------------------------
++
++class RaisingEmbedder:
++    def available(self):
++        return True
++
++    def embed(self, texts):
++        raise RuntimeError("401 invalid api key")
++
++
++class ZeroEmbedder:
++    """`embedding.embed_texts` 가 실패할 때 돌려주는 모양 — 0 벡터."""
++
++    def available(self):
++        return True
++
++    def embed(self, texts):
++        return [[0.0] * 8 for _ in texts]
++
++
++class SlowEmbedder:
++    def available(self):
++        return True
++
++    def embed(self, texts):
++        time.sleep(3)
++        return [[1.0] * 8 for _ in texts]
++
++
++@pytest.mark.parametrize("embedder", [RaisingEmbedder(), ZeroEmbedder(), SlowEmbedder()],
++                         ids=["raises", "zero-vectors", "slow"])
++def test_embedding_failure_falls_back_to_lexical(embedder) -> None:
++    question, mentions = "협력사별 탄소 배출량은?", ["협력사", "탄소 배출량"]
++    lexical = check(question, mentions)
++    started = time.perf_counter()
++    result = check(question, mentions, embedder=embedder)
++    assert time.perf_counter() - started < 2.0  # 느린 임베딩을 기다리지 않는다(1초 상한)
++    assert result["scorer"]["embedding"] is False
++    assert result["status"] == lexical["status"] == "partially_answerable"
++    assert result["coverage"] == lexical["coverage"]
++
++
++def test_default_embedder_reads_zero_vectors_as_failure(monkeypatch: pytest.MonkeyPatch) -> None:
++    from backend.src.modules.ontology import embedding
++
++    monkeypatch.setattr(embedding, "embed_texts", lambda texts: [[0.0] * 4 for _ in texts])
++    emb = A.DefaultEmbedder()
++    assert emb.available()
++    assert emb.embed(["협력사"]) is None
++    assert not emb.available()  # 한동안 다시 시도하지 않는다
++    monkeypatch.setenv("ANSWERABILITY_EMBEDDINGS", "off")
++    A.reset_cache()
++    assert not A.DefaultEmbedder().available()
++
++
++class SynonymEmbedder:
++    """'공급업체' 와 Supplier 를 같은 방향에 둔다 — 어휘로는 닿지 않는 동의어."""
++
++    def available(self):
++        return True
++
++    def embed(self, texts):
++        out = []
++        for text in texts:
++            if text.startswith("Supplier:") or text == "공급업체":
++                out.append([1.0, 0.0, 0.0])
++            else:
++                out.append([0.0, 1.0, 0.1])
++        return out
++
++
++def test_embeddings_cover_a_synonym_lexical_scoring_misses() -> None:
++    lexical = check("공급업체 목록", ["공급업체"])
++    assert lexical["status"] == "not_yet_answerable"
++    registry = FakeRegistry()
++    embedder = SynonymEmbedder()
++    result = check("공급업체 목록", ["공급업체"], registry=registry, embedder=embedder)
++    assert result["scorer"]["embedding"] is True
++    match = _mention(result, "공급업체")["matches"][0]
++    assert (match["class"], match["signal"]) == ("Supplier", "embedding")
++    assert result["status"] == "answerable"
++
++
++# ---------------------------------------------------------------------------
++# 6. 인스턴스 확인 예산
++# ---------------------------------------------------------------------------
++
++def test_probe_budget_caps_the_number_of_queries() -> None:
++    prober = FakeProber(rows={})
++    result = check("ZX-1 과 ZX-2 와 ZX-3 의 상태", ["ZX-1", "ZX-2", "ZX-3"], prober=prober)
++    assert len(prober.calls) <= 10
++    assert result["scorer"]["probes"] == len(prober.calls)
++    # 클래스 10개 중 프로브할 수 있는 것은 10개 — 첫 상수에서 예산이 끝난다. 나머지는 확인 못 함.
++    assert set(result["unchecked"]) >= {"ZX-2", "ZX-3"}
++    for text in result["unchecked"]:
++        mention = _mention(result, text)
++        assert mention.get("checked") is False and "instance" not in mention
++
++
++def test_probe_time_budget_is_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("ANSWERABILITY_PROBE_BUDGET_SEC", "0.5")
++    prober = FakeProber(rows={}, delay=0.2)
++    started = time.perf_counter()
++    result = check("ZX-9 는 어디 있나", ["ZX-9"], prober=prober)
++    elapsed = time.perf_counter() - started
++    assert elapsed < 1.0
++    assert len(prober.calls) <= 4
++    assert result["unchecked"] == ["ZX-9"]
++
++
++def test_probe_errors_mean_not_checked_never_not_found() -> None:
++    result = check("PO-008 발주는 어느 협력사 건이야?", ["PO-008", "협력사"],
++                   prober=FakeProber(fail=True))
++    po = _mention(result, "PO-008")
++    assert "instance" not in po and po["checked"] is False
++    assert result["unchecked"] == ["PO-008"]
++    # 확인 못 한 상수는 판정에서 빠진다 — 남은 용어로는 답할 수 있다.
++    assert result["status"] == "answerable"
++
++
++def test_a_miss_on_a_virtual_class_is_not_conclusive() -> None:
++    # 가상 클래스만 남기면, 0건이어도 그래프에 노드가 없을 뿐일 수 있다.
++    snapshot = {"classes": [dict(VIRTUAL)], "relationships": []}
++    result = check("SKU-77 의 재고", ["SKU-77", "재고"],
++                   registry=FakeRegistry(models=_models(published_at=6.0), snapshot=snapshot),
++                   prober=FakeProber(rows={}))
++    assert result["unchecked"] == ["SKU-77"]
++
++
++def test_constant_found_by_case_insensitive_match() -> None:
++    result = check("shenzhen goldline pcb 발주", ["shenzhen goldline pcb ", "발주"])
++    instance = _mention(result, "shenzhen goldline pcb")["instance"]
++    assert instance["status"] == "resolved" and instance["class"] == "Supplier"
++
++
++# ---------------------------------------------------------------------------
++# 7. 캐시·시간·표면
++# ---------------------------------------------------------------------------
++
++def test_index_is_cached_per_published_version() -> None:
++    registry = FakeRegistry()
++    check("협력사", ["협력사"], registry=registry)
++    check("발주", ["발주"], registry=registry)
++    assert registry.snapshot_calls == 1
++    registry._models = _models(published_at=2.0)  # 다시 발행했다
++    check("발주", ["발주"], registry=registry)
++    assert registry.snapshot_calls == 2
++
++
++def test_elapsed_ms_on_a_ten_class_registry() -> None:
++    registry = FakeRegistry()
++    check("협력사", ["협력사"], registry=registry)  # 색인을 만든다
++    worst = 0
++    for question, mentions in [
++        ("PO-008 발주는 어느 협력사 건이야?", ["PO-008", "협력사"]),
++        ("3일 넘게 늦어진 입고 선적은 어떤 것이고, 어느 협력사의 어느 발주 건인가?", None),
++        ("직원들의 급여 평균은?", ["직원", "급여"]),
++    ]:
++        result = check(question, mentions, registry=registry)
++        assert isinstance(result["elapsed_ms"], int)
++        worst = max(worst, result["elapsed_ms"])
++    assert worst < 250
++
++
++def test_result_is_json_serializable_and_has_the_documented_keys() -> None:
++    result = check("PO-008 발주는 어느 협력사 건이야?", ["PO-008", "협력사"])
++    json.dumps(result, ensure_ascii=False)
++    for key in ("status", "coverage", "route", "mentions", "uncovered", "golden_match", "path",
++                "draft_only", "scorer", "elapsed_ms"):
++        assert key in result
++    assert set(result["scorer"]) >= {"embedding", "thresholds"}
++    for match in _mention(result, "협력사")["matches"]:
++        assert set(match) >= {"type", "class", "name", "score", "signal"}
++
++
++def test_draft_only_lists_an_uncovered_term_that_exists_only_in_a_draft() -> None:
++    drafts = lambda: [{"name": SCHEMA, "classes": [  # noqa: E731
++        {"class_name": "Supplier", "description": "협력사 (ERP)", "properties": []},
++        {"class_name": "CarbonEmission", "description": "탄소 배출량", "properties": []},
++    ], "relationships": []}]
++    result = check("협력사별 탄소 배출량은?", ["협력사", "탄소 배출량"], drafts=drafts)
++    assert result["draft_only"] == [{"schema": SCHEMA, "class": "CarbonEmission", "mention": "탄소 배출량",
++                                     "type": "class", "name": "CarbonEmission", "score": 1.0}]
++
++
++def test_empty_question_is_an_error_value() -> None:
++    assert "error" in check("   ")
++
++
++def test_registry_failure_is_an_error_value() -> None:
++    class Broken(FakeRegistry):
++        def models(self):
++            raise RuntimeError("bolt down")
++
++    result = check("협력사", ["협력사"], registry=Broken())
++    assert "error" in result and "bolt down" in result["error"]
++
++
++# ---------------------------------------------------------------------------
++# 8. 그래프 조회 두 개 — 문장 모양
++# ---------------------------------------------------------------------------
++
++def test_probe_instances_uses_static_properties_and_rejects_unsafe_names(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import graph_schema
++
++    seen = []
++    monkeypatch.setattr(graph_schema, "_read",
++                        lambda cypher, params=None: seen.append((cypher, params)) or [
++                            {"n": {"po_id": "PO-008", "embedding": [0.1]}}])
++    rows = graph_schema.probe_instances("PurchaseOrder", ["po_id", "bad name`", "status"], " PO-008 ", 50)
++    assert rows == [{"po_id": "PO-008"}]
++    cypher, params = seen[0]
++    assert "MATCH (n:`PurchaseOrder`)" in cypher
++    assert "toString(n.`po_id`) = $v" in cypher and "toLower(trim(toString(n.`status`))) = $lv" in cypher
++    assert "bad name" not in cypher and "n[" not in cypher and "properties(" not in cypher
++    assert params == {"v": " PO-008 ", "lv": "po-008", "limit": 20}
++    assert graph_schema.probe_instances("Bad`Label", ["po_id"], "x") == []
++    # 카탈로그·레지스트리 라벨은 읽지 않는다 — :DataSource 는 평문 password 를 갖는다.
++    assert graph_schema.probe_instances("DataSource", ["name"], "x") == []
++    assert graph_schema.probe_instances("_OntologyBinding", ["class_name"], "x") == []
++    assert len(seen) == 1
++
++
++def test_published_terms_groups_behaviors_by_class(monkeypatch) -> None:
++    from backend.src.modules.ontology_runtime import graph_schema
++
++    def fake_read(cypher, params=None):
++        if "HAS_BEHAVIOR" in cypher:
++            return [{"schema_name": SCHEMA, "class_name": "InventoryLevel", "name": "lowStockItems",
++                     "description": "d", "golden_question": "q?"}]
++        if "HAS_RELATIONSHIP" in cypher:
++            return [{"schema_name": SCHEMA, "name": "LEVEL_OF", "from_class": "InventoryLevel",
++                     "to_class": "Item", "description": ""}]
++        return [{"schema_name": SCHEMA, "class_name": "InventoryLevel", "description": "재고",
++                 "binding_kind": "virtual", "properties": "[]",
++                 "column_map": json.dumps([{"property": "on_hand", "column": "qty"}]),
++                 "key_columns": '["sku"]', "label_property": None}]
++
++    monkeypatch.setattr(graph_schema, "_read", fake_read)
++    terms = graph_schema.published_terms()
++    cls = terms["classes"][0]
++    assert cls["column_map"] == [{"property": "on_hand", "column": "qty"}]
++    assert cls["behaviors"] == [{"name": "lowStockItems", "description": "d", "golden_question": "q?"}]
++    assert terms["relationships"][0]["to_class"] == "Item"

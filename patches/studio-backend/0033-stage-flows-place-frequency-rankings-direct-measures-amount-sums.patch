@@ -1,0 +1,638 @@
+# 0.1.5: feat/golden-augment's studio-backend 0020, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index 4821baa..1731e32 100644
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -268,7 +268,8 @@ def ontology_graph_schema(
+ #: 판정에서 지도와 함께 싣는 칸 — 점수 내역(`scorer`)·시간 같은 진단 값은 뺀다.
+ _VERDICT_KEYS = (
+     "status", "route", "behavior", "reason", "path", "path_relationships", "next_step", "assumptions",
+-    "state_properties", "durations", "measure_choices", "ranking", "answer_shape", "query_candidates", "literals",
++    "state_properties", "durations", "measure_choices", "ranking", "frequency", "direct_measures", "geo_level",
++    "answer_shape", "query_candidates", "literals",
+     "unchecked", "draft_only", "uncertified", "golden_match", "behavior_candidates",
+ )
+ 
+@@ -349,6 +350,8 @@ def _focus_classes_all(verdict: dict) -> list[str]:
+     ranking = verdict.get("ranking") if isinstance(verdict.get("ranking"), dict) else {}
+     for name in ranking.get("classes") or []:
+         add(name)
++    for d in verdict.get("direct_measures") or []:
++        add(d.get("class"))
+     for h in verdict.get("state_properties") or []:
+         add(h.get("class"))
+     for c in (verdict.get("measure_choices") or []):
+diff --git a/backend/src/modules/ontology/naming.py b/backend/src/modules/ontology/naming.py
+index 1fcf004..36cb0cd 100644
+--- a/backend/src/modules/ontology/naming.py
++++ b/backend/src/modules/ontology/naming.py
+@@ -441,7 +441,10 @@ _M_UNIT = {"unit", "list", "base", "each", "per"}
+ _M_TAX = {"tax", "vat", "gst", "duty"}
+ _M_PCT = {"rate", "pct", "percent", "percentage", "ratio"}
+ _M_DISCOUNT = {"discount", "rebate", "markdown"}
+-_M_AMOUNT = {"amount", "amt", "value", "total", "subtotal", "sum", "extended", "revenue", "sales", "net", "gross"}
++_M_AMOUNT = {"amount", "amt", "value", "total", "subtotal", "sum", "extended", "revenue", "sales", "net", "gross",
++             # 8회차: 장부·거래 기록의 금액 열에 흔한 낱말(이름에 amount 가 없어도 금액이다)
++             "fee", "fees", "charge", "charges", "surcharge", "freight", "shipping", "handling", "balance", "debit",
++             "credit", "deposit", "withdrawal", "payout"}
+ _M_GROSS = {"gross", "total", "grand", "incl", "inclusive", "after", "with"}
+ _M_NET = {"net", "subtotal", "sub", "extended", "pretax", "excl", "exclusive", "before", "line"}
+ #: 이름 끝이 이것이면 참조·식별 열이다(`salesorderid` 는 "sales" 가 들었어도 금액이 아니다).
+@@ -492,6 +495,14 @@ def _num(value) -> float | None:
+     if isinstance(value, (int, float)):
+         out = float(value)
+         return out if math.isfinite(out) else None
++    if isinstance(value, (bytes, bytearray)):
++        value = value.decode("utf-8", "replace")
++    if isinstance(value, dict):
++        # 드라이버가 수를 감싼 꼴({"value": "12.50"}, {"$numeric": …}) — 값 하나만 있으면 그것
++        inner = [v for v in value.values() if not isinstance(v, (dict, list))]
++        if len(inner) != 1:
++            return None
++        return _num(inner[0])
+     text = str(value).strip()
+     negative = text.startswith("(") and text.endswith(")")  # 회계 표기 (12.00) = -12.00
+     text = _CURRENCY.sub("", text.strip("()")).replace(",", "")
+@@ -567,6 +578,38 @@ def _candidate_formulas(roles: dict[str, list[str]]) -> list[tuple[str, str, lis
+             else:
+                 out.append((tax, f"{tax} = {base} × {rate}", [base, rate],
+                             lambda r, o=base, t=rate: _mul(g(r, o), pct(g(r, t)))))
++    # 8회차: 금액 열끼리의 합·차(장부 기록의 total = subtotal + freight …). 세금·할인 역할이 없는 열 사이의 관계는 예전에
++    # 시험하지 않아 「맞는 식 없음」(또는 「수가 있는 행 없음」)이 되었다 — 두 열·세 열의 합, 두 열의 차.
++    parts = [c for c in [*amounts, *(roles.get("tax_amount") or []), *(roles.get("discount") or [])]]
++    if len(parts) <= 8:
++        tried = {f[1] for f in out}
++        # 합을 차보다 먼저 — 같은 관계를 옮겨 쓴 식(net = gross − tax)보다 합의 꼴(gross = net + tax)이 앞선다.
++        for target in amounts:
++            others = [c for c in parts if c != target]
++            for i, a in enumerate(others):
++                for b in others[i + 1:]:
++                    text = f"{target} = {a} + {b}"
++                    if text not in tried and f"{target} = {b} + {a}" not in tried:
++                        out.append((target, text, [a, b], lambda r, x=a, y=b: _add(g(r, x), g(r, y))))
++                        tried.add(text)
++        for target in amounts:
++            others = [c for c in parts if c != target]
++            for a in others:
++                for b in others:
++                    text = f"{target} = {a} − {b}"
++                    if b != a and text not in tried:
++                        out.append((target, text, [a, b], lambda r, x=a, y=b: _sub(g(r, x), g(r, y))))
++                        tried.add(text)
++        for target in amounts:
++            others = [c for c in parts if c != target]
++            if len(others) > 5:
++                continue
++            for i, a in enumerate(others):
++                for j in range(i + 1, len(others)):
++                    for k in range(j + 1, len(others)):
++                        b, c = others[j], others[k]
++                        out.append((target, f"{target} = {a} + {b} + {c}", [a, b, c],
++                                    lambda r, x=a, y=b, z=c: _add(_add(g(r, x), g(r, y)), g(r, z))))
+     # 쓰는 열이 적은 식 먼저(같으면 만든 차례) — 맞는 식이 여럿이면 가장 단순한 것을 적는다
+     # (linetotal = lineamount + taxamount 가 linetotal = quantity × unitprice + taxamount 보다 앞).
+     return [f for _, f in sorted(enumerate(out), key=lambda item: (len(item[1][2]), item[0]))]
+@@ -695,10 +738,25 @@ def measures_note(columns: Iterable[tuple[str, str]], vocab: Vocabulary | None =
+         return f"{head}: {tail}"
+     results = check_formulas(roles, rows)
+     if not any(r["usable"] for r in results):
+-        # 행은 읽었지만 어느 식에도 쓸 값이 없다(열이 비었거나 수로 읽히지 않음) — "맞는 식 없음"이 아니라 확인 못 함이다.
+-        tail = (f"{UNCHECKED_MARK_EN} — {len(rows)} rows read but none has numbers in these columns; "
+-                "do not infer a formula from the names" if english else
+-                f"관계는 {UNCHECKED_MARK} — {len(rows)}행을 읽었지만 이 열들에 수가 있는 행이 없음, 이름으로 식을 짐작하지 말 것")
++        # 행은 읽었지만 어느 식에도 쓸 값이 없다 — 왜 그런지를 그대로 적는다(8회차: 7회차 판은 시험할 식이 없을 때도
++        # 「수가 있는 행이 없음」이라고 했다 — 모든 행에 수가 있었는데).
++        numeric_rows = sum(1 for r in rows if any(_num(r.get(c)) is not None for c in listed))
++        if not results:
++            why_en = f"{len(rows)} rows read, but the column names suggest no formula to test"
++            why_ko = f"{len(rows)}행을 읽었지만 열 이름에서 시험할 식이 없음"
++        elif numeric_rows == 0:
++            missing = [c for c in listed if all(c not in r for r in rows)]
++            if missing:
++                why_en = f"{len(rows)} rows read but the columns {', '.join(missing)} were not in them"
++                why_ko = f"{len(rows)}행을 읽었지만 열 {', '.join(missing)} 이 결과에 없음"
++            else:
++                why_en = f"{len(rows)} rows read but none has numbers in these columns"
++                why_ko = f"{len(rows)}행을 읽었지만 이 열들에 수가 있는 행이 없음"
++        else:
++            why_en = (f"{len(rows)} rows read ({numeric_rows} with numbers) but no row has every column a formula needs")
++            why_ko = f"{len(rows)}행을 읽었지만({numeric_rows}행에 수) 식에 필요한 열이 모두 있는 행이 없음"
++        tail = (f"{UNCHECKED_MARK_EN} — {why_en}; do not infer a formula from the names" if english else
++                f"관계는 {UNCHECKED_MARK} — {why_ko}, 이름으로 식을 짐작하지 말 것")
+         return f"{head}: {tail}"
+     # 비율 열의 값이 백분율(5, 10)이면 식에 /100 을 적는다 — 값은 그렇게 쟀다(`_candidate_formulas` 의 pct).
+     for col in [*roles.get("tax_rate", []), *roles.get("discount_rate", [])]:
+@@ -707,12 +765,18 @@ def measures_note(columns: Iterable[tuple[str, str]], vocab: Vocabulary | None =
+             for r in results:
+                 r["formula"] = re.sub(rf"(?<![\w/]){re.escape(col)}(?![\w/])", f"{col}/100", r["formula"])
+     held: list[dict] = []
++
++    def fresh(r: dict) -> bool:
++        # 같은 관계를 옮겨 쓴 식(gross = net + tax 와 net = gross − tax)은 하나만 — 쓰는 열 집합이 같으면 같은 관계다.
++        cols = {r["target"], *r["uses"]}
++        return all(h["target"] != r["target"] and {h["target"], *h["uses"]} != cols for h in held)
++
+     for r in results:
+-        if r["holds"] and all(h["target"] != r["target"] for h in held):
++        if r["holds"] and fresh(r):
+             held.append(r)
+     # 거의 모든 행에서 맞는 식이 없는 목표 열은, 뚜렷한 다수에서 맞는 식을 몫과 함께 적는다(가장 많이 맞는 것 하나).
+     for r in sorted((x for x in results if x["majority"]), key=lambda x: (-x["share"], len(x["uses"]))):
+-        if all(h["target"] != r["target"] for h in held):
++        if fresh(r):
+             held.append(r)
+     # 이름만 보고 짐작한 식(4회차 메모의 "수량 × 단가 → 금액") — 값과 맞지 않으면 그렇다고 적는다.
+     guess_target = None
+diff --git a/backend/src/modules/ontology_runtime/answerability.py b/backend/src/modules/ontology_runtime/answerability.py
+index e8ea2d6..836cbf8 100644
+--- a/backend/src/modules/ontology_runtime/answerability.py
++++ b/backend/src/modules/ontology_runtime/answerability.py
+@@ -2292,6 +2292,124 @@ _COUNT_RANK_EN = re.compile(r"\bmost\s+(?!valuable\b|important\b|expensive\b|pro
+ _COUNT_RANK_KO = re.compile(r"가장\s*많은\s*(?!매출|금액|판매)[가-힣]{2,}|제일\s*많은\s*(?!매출|금액|판매)[가-힣]{2,}")
+ 
+ 
++#: 빈도를 묻는 말 — "most common", "most popular", "가장 흔한" (값이나 행의 건수로 매긴다).
++_FREQUENCY = re.compile(
++    r"\b(most|least) (common|frequent|popular|used|usual|typical)\b|\bcommonly\b|\bpopular(ity)?\b|"
++    r"\bfrequenc(y|ies)\b|\bfrequent(ly)?\b|\bhow often\b|\boccurs? most\b|\bappears? most\b|"
++    r"가장\s*흔한|제일\s*흔한|가장\s*많이\s*(?:쓰|사용|나오|등장)|자주|빈도|인기", re.IGNORECASE)
++#: 장소의 단계 — 질문의 말 → 이름 낱말. 나라 · 지역 · 주·도 · 도시 · 대륙.
++_GEO_LEVELS = {
++    "country": ("country", "countries", "nation", "nations", "national", "국가", "나라"),
++    "region": ("region", "regions", "regional", "territory", "territories", "지역", "권역"),
++    "state": ("state", "states", "province", "provinces", "prefecture", "county", "counties", "시도", "광역"),
++    "city": ("city", "cities", "town", "towns", "municipality", "도시"),
++    "continent": ("continent", "continents", "대륙"),
++}
++_GEO_WORDS = re.compile(
++    r"\b(" + "|".join(w for words in _GEO_LEVELS.values() for w in words if w.isascii()) + r")\b|"
++    + "|".join(w for words in _GEO_LEVELS.values() for w in words if not w.isascii()), re.IGNORECASE)
++_STRING_TYPES = ("string", "str", "text", "varchar", "char", "character", "nvarchar", "nchar", "keyword", "enum")
++
++
++def _geo_parts(cls: str, prop: str = "") -> list[str]:
++    """이름 낱말에 든 장소 단계(`countryname` → country, `Town` → city)."""
++
++    found = []
++    for part in [p.lower() for p in _name_parts(cls) + (_name_parts(prop) if prop else [])]:
++        for level, words in _GEO_LEVELS.items():
++            if part in words and level not in found:
++                found.append(level)
++    return found
++
++
++def _is_text_attribute(m: dict) -> bool:
++    """글 속성(키·참조 열이 아님) — 그 값의 빈도로 매기는 질문의 주어."""
++
++    if m["type"] != "property" or m["_term"].extra.get("key") or _REFERENCE_SUFFIX.search(m["name"]):
++        return False
++    kind = str(m["_term"].extra.get("type") or "").lower()
++    return kind.startswith(_STRING_TYPES)
++
++
++def _frequency_hint(covered: list[dict], q: str, cfg) -> dict | None:
++    """글 속성 값의 빈도를 묻는 질문 — 값 **전체**를 센다(낱말로 쪼개지 않는다, 8회차 일반 유형)."""
++
++    text = unicodedata.normalize("NFKC", q or "")
++    rank = _RANK_ANY_EN.search(text) or _RANK_ANY_KO.search(text) or _RANK_AMBIGUOUS_EN.search(text)
++    if not (_FREQUENCY.search(text) or rank or re.search(r"\bhow many (times|of each)\b|건수|몇\s*번", text, re.I)):
++        return None
++    props = []
++    for entry in covered:
++        first = next((m for m in entry["scored"] if _counts(m, cfg)), None)
++        if first is not None and _is_text_attribute(first):
++            props.append(f"{first['class']}.{first['name']}")
++    if not props:
++        return None
++    return {"properties": list(dict.fromkeys(props))[:3],
++            "rule": ("글 속성 값의 빈도는 값 **전체**로 센다(GROUP BY 그 열, 행 수) — 값을 낱말로 쪼개지 않는다(질문이 낱말을 "
++                     "물을 때만). 근거 줄에 「값 그대로 셈」을 밝힌다.")}
++
++
++def _direct_measures(covered: list[dict], index: Index, q: str, cfg, schema: str | None) -> list[dict]:
++    """질문이 어떤 기록(클래스)의 측정값을 물을 때, 그 클래스에 그 측정값 열이 **바로** 있으면 그것 — 다른 클래스의 줄을
++    더해 다시 만들지 않게(8회차 일반 유형: 거래 기록의 금액을 다른 클래스의 줄 금액 합으로 다시 구해 크기가 달라짐)."""
++
++    roles = _mention_roles(q)
++    for entry in covered:
++        roles |= _mention_roles(entry["mention"].text)
++    roles &= {"amount", "qty"}
++    if not roles:
++        return []
++    props = _class_props(index)
++    out: list[dict] = []
++    for entry in covered:
++        first = next((m for m in entry["scored"] if _counts(m, cfg)), None)
++        if first is None or first["type"] != "class" or not _in_schema(index, first["class"], schema):
++            continue
++        cls = first["class"]
++        for term in props.get(cls) or []:
++            kind = str(term.extra.get("type") or "").lower()
++            if not kind.startswith(_NUMERIC_TYPES) or term.extra.get("key") or _REFERENCE_SUFFIX.search(term.name):
++                continue
++            role = _prop_role(term.name)
++            if role in roles and all(o["property"] != f"{cls}.{term.name}" for o in out):
++                out.append({"class": cls, "property": f"{cls}.{term.name}", "role": role, "mention": entry["mention"].text})
++    return out[:4]
++
++
++def _geo_level_hint(index: Index, q: str, schema: str | None) -> dict | None:
++    """질문이 이름 댄 장소 단계(나라 · 지역 · 도시 …)의 열 — 더 좁은(또는 넓은) 단계로 바꾸지 않게(8회차 일반 유형)."""
++
++    text = unicodedata.normalize("NFKC", q or "")
++    asked = []
++    for level, words in _GEO_LEVELS.items():
++        for w in words:
++            if (re.search(rf"\b{re.escape(w)}\b", text, re.I) if w.isascii() else w in text) and level not in asked:
++                asked.append(level)
++    if not asked:
++        return None
++    columns: dict[str, list[str]] = {}
++    for cls, terms in _class_props(index).items():
++        if not _in_schema(index, cls, schema):
++            continue
++        for term in terms:
++            if term.extra.get("key") or _REFERENCE_SUFFIX.search(term.name):
++                continue
++            if not str(term.extra.get("type") or "string").lower().startswith(_STRING_TYPES):
++                continue  # 장소의 단계는 이름 같은 글 열이다(인구·면적 같은 수치 열이 아니다)
++            # 열 이름에 단계가 있으면 그것(`countryname` → country), 없으면 장소 클래스의 이름 열(`Town.townname` → city)
++            levels = _geo_parts("", term.name) or (
++                _geo_parts(cls) if str(term.name).lower().endswith(("name", "title", "label")) else [])
++            for level in levels:
++                columns.setdefault(level, []).append(f"{cls}.{term.name}")
++    if len(columns) < 2 or not any(level in columns for level in asked):
++        return None
++    return {"asked": asked,
++            "columns": {level: columns[level][:4] for level in asked if level in columns},
++            "other_levels": {level: cols[:3] for level, cols in columns.items() if level not in asked},
++            "rule": "질문이 이름 댄 장소 단계의 열로 묶는다 — 더 좁거나 넓은 단계(other_levels)로 바꾸지 않는다."}
++
++
+ def _duration_question(text: str) -> bool:
+     return bool(_DURATION_RANK_EN.search(text) or _DURATION_RANK_KO.search(text))
+ 
+@@ -2331,13 +2449,19 @@ def _ranking_hints(index: Index, q: str, classes: list[str], schema: str | None
+         }
+     if not rank_words or _BASIS_QUANTITY.search(text) or _BASIS_COUNT.search(text):
+         return None  # 순위 말이 없거나 기준을 말했다(수량·건수)
+-    if _COUNT_RANK_EN.search(text) or _COUNT_RANK_KO.search(text):
+-        return None  # 무엇의 개수로 매긴다 — 기준은 건수 하나다
++    if _COUNT_RANK_EN.search(text) or _COUNT_RANK_KO.search(text) or _FREQUENCY.search(text):
++        return None  # 무엇의 개수·빈도로 매긴다 — 기준은 건수 하나다
++    if _GEO_WORDS.search(text):
++        return None  # 장소(나라·지역·도시 …)의 순위 — 금액·수량 두 기준을 요구하지 않는다(8회차)
+     if covered and cfg is not None:
+         for entry in covered:
+             first = next((m for m in entry["scored"] if _counts(m, cfg)), None)
+             if first is not None and _is_measure(index, first, schema):
+                 return None  # 질문이 측정값을 이름으로 불렀다("largest population") — 그 속성 하나로 매긴다
++            if first is not None and _is_text_attribute(first):
++                return None  # 글 속성의 값으로 매긴다("top delivery methods") — 값의 건수다(8회차)
++            if first is not None and _geo_parts(first.get("class") or "", first["name"] if first["type"] == "property" else ""):
++                return None  # 순위의 주어가 장소다
+     from ..ontology import naming
+ 
+     props = _class_props(index)
+@@ -2471,7 +2595,7 @@ def _measure_props(entry: dict, index: Index, cfg, schema: str | None, has_hangu
+         props = []  # 말이 가리키는 것이 측정값이 아니라 클래스다("product" → Product)
+     found_by = mention.text
+     roles = _mention_roles(mention.text)
+-    if props and roles and not any(_prop_role(m["name"]) in roles for m in props):
++    if props and roles and all(_prop_role(m["name"]) not in roles | {""} for m in props):
+         props = []  # 말은 수량을 묻는데 닿은 것은 단가("units" → unit price) — 그 안의 측정값 낱말로 다시
+     if not props:
+         words = [w for w in _SPLIT.split(mention.text) if w]
+@@ -2489,7 +2613,9 @@ def _measure_props(entry: dict, index: Index, cfg, schema: str | None, has_hangu
+                     break
+     roles = _mention_roles(found_by)
+     if props and roles:
+-        agreeing = [m for m in props if _prop_role(m["name"]) in roles]
++        # 역할을 알 수 있는데 다른 것(수량을 묻는데 단가)만 뺀다 — 이름을 나누지 못해 역할을 모르는 열("orderqty")은 남긴다.
++        # 8회차: 7회차 판은 역할을 모르는 열까지 빼서, 진짜 두 단계의 같은 수량에서도 단계 선택이 사라졌다.
++        agreeing = [m for m in props if _prop_role(m["name"]) in roles | {""}]
+         props = agreeing or props
+     return props, found_by
+ 
+@@ -2509,13 +2635,137 @@ def _lemmas(word: str) -> list[str]:
+     return list(dict.fromkeys(out))
+ 
+ 
+-def _stage_neighbors(index: Index, cls: str, candidates: list[str]) -> list[str]:
+-    """`cls` 가 가리키는 단계 — 후보 클래스 자신이거나, 관계 한 번으로 닿는 후보가 **하나**뿐이면 그것."""
++#: 줄·항목을 뜻하는 이름 낱말 — 단계를 가르지 못한다("OrderItem" 의 item 은 단계 말이 아니다).
++_LINE_WORDS = {"line", "lines", "item", "items", "part", "parts", "detail", "details", "row", "rows", "entry",
++               "entries", "position", "positions", "record", "records"}
++
++
++def _parents(index: Index) -> dict[str, set[str]]:
++    """클래스 → 관계가 가리키는 클래스(`A -R-> B` 의 B — 초안의 관계는 참조하는 표 → 참조되는 표)."""
++
++    cached = getattr(index, "_parents", None)
++    if cached is None:
++        cached = {}
++        for a, _rel, b in index.edges:
++            if a != b:
++                cached.setdefault(a, set()).add(b)
++        index._parents = cached  # type: ignore[attr-defined]
++    return cached
++
++
++def _ancestors(index: Index, cls: str, depth: int = 3) -> set[str]:
++    out: set[str] = set()
++    layer = {cls}
++    parents = _parents(index)
++    for _ in range(depth):
++        layer = {p for c in layer for p in parents.get(c, ()) if p != cls and p not in out}
++        out |= layer
++    return out
++
++
++def _same_flow(index: Index, a: str, b: str) -> bool:
++    """두 클래스가 한 흐름의 단계인가(주문 줄 → 주문 ← 송장 ← 송장 줄) — 같은 종류의 문서가 거래의 반대편에 있는
++    것(사는 쪽 주문 줄 · 파는 쪽 주문 줄)이 아니라.
++
++    관계로 세 번 안에 서로 닿되, 두 클래스에 **모두** 바로 붙은 클래스(품목 같은 차원)를 지나지 않는 길이 있어야 한다.
++    사는 쪽과 파는 쪽은 품목으로만 이어진다 — 그 길은 흐름이 아니다(8회차, 6·7회차 평가의 일반 유형)."""
++
++    if a == b:
++        return True
++    adjacent = _adjacent(index)
++    near_a = {o for o, _r, _l in adjacent.get(a, [])}
++    near_b = {o for o, _r, _l in adjacent.get(b, [])}
++    if b in near_a:
++        return True
++    blocked = (near_a & near_b)
++    frontier, seen = {a}, {a}
++    for _ in range(3):
++        nxt = set()
++        for cls in frontier:
++            for other, _r, _l in adjacent.get(cls, []):
++                if other == b:
++                    return True
++                if other in seen or other in blocked:
++                    continue
++                seen.add(other)
++                nxt.add(other)
++        frontier = nxt
++    return False
++
++
++def _flow_groups(index: Index, classes: list[str]) -> list[list[str]]:
++    """후보 클래스를 한 흐름끼리 묶는다(차례는 처음 나온 차례)."""
++
++    groups: list[list[str]] = []
++    for cls in classes:
++        home = next((g for g in groups if any(_same_flow(index, cls, other) for other in g)), None)
++        if home is None:
++            groups.append([cls])
++        else:
++            home.append(cls)
++    return groups
++
++
++def _word_alikes(word: str) -> set[str]:
++    """낱말·굴절형·원형과 그 흔한 비슷한 말(ASCII) — invoiced → invoice → bill, bought → buy, purchase → buying."""
++
++    from ..ontology import common_words
++
++    base = {word, _event_root(word), *_lemmas(word)}
++    return base | {x for a in list(base) for x in common_words.near_synonyms(a) if x.isascii() and " " not in x}
++
++
++def _word_hits(word: str, parts: Iterable[str]) -> bool:
++    mine = _word_alikes(word)
++    for p in parts:
++        if any(_same_event(a, b) for a in mine for b in _word_alikes(p)):
++            return True
++    return False
++
++
++def _exclusive_owner(index: Index, cls: str, candidates: list[str]) -> list[str]:
++    """`cls` 가 가리키는 단계 — 후보 클래스 자신이거나, 후보 **하나만의** 위쪽 클래스(그 단계의 머리 문서: 송장 줄의
++    송장). 모든 단계가 함께 닿는 클래스(주문의 고객 · 품목 같은 차원)는 단계를 고르지 않는다(8회차)."""
+ 
+     if cls in candidates:
+         return [cls]
+-    near = [c for c in candidates if any(other == c for other, _r, _l in _adjacent(index).get(cls, []))]
+-    return near if len(near) == 1 else []
++    owners = [c for c in candidates if cls in _ancestors(index, c, 2)]
++    if len(owners) != 1:
++        return []
++    # 다른 단계도 더 멀리서 닿으면(송장 줄 → 송장 → 주문 → 고객) 그 클래스는 흐름 전체의 것이다.
++    if any(cls in _ancestors(index, c, 4) for c in candidates if c != owners[0]):
++        return []
++    return owners
++
++
++def _side_evidence(index: Index, group: list[str], others: list[str], qwords: list[str], entries: list[dict],
++                   cfg, skip) -> list[str]:
++    """질문의 꾸밈말이 이 흐름(거래의 한쪽)을 가리키는 증거 — 이 흐름의 클래스와 그 위쪽 클래스(거래 상대 · 머리 문서)
++    중 다른 흐름과 겹치지 않는 것의 이름 낱말이 질문에 있거나, 다른 말이 그 클래스를 덮었다. "bought from vendors" →
++    사는 쪽."""
++
++    mine = set(group)
++    for cls in group:
++        mine |= _ancestors(index, cls, 2)
++    theirs: set[str] = set(others)
++    for cls in others:
++        theirs |= _ancestors(index, cls, 2)
++    exclusive = mine - theirs
++    words = []
++    parts_of = {c: [p for p in _name_parts(c) if len(p) >= 4 and p.lower() not in _LINE_WORDS] for c in exclusive}
++    shared_parts = {p.lower() for c in (theirs & mine) for p in _name_parts(c)}
++    for w in qwords:
++        if w in skip:
++            continue
++        for c, parts in parts_of.items():
++            if _word_hits(w, [p for p in parts if p.lower() not in shared_parts]):
++                words.append(w)
++                break
++    for entry in entries:
++        first = next((x for x in entry["scored"] if _counts(x, cfg) and x["signal"] != "embedding"), None)
++        if first is not None and first["class"] in exclusive and not _is_measure(index, first, None):
++            words.append(entry["mention"].text)
++    return list(dict.fromkeys(words))
+ 
+ 
+ def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str | None = None) -> list[dict]:
+@@ -2557,6 +2807,22 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str
+                                       "score": 0.0, "signal": "same_measure", "_term": term}
+         if len(by_class) < 2:
+             continue
++        # 8회차: 같은 이름의 측정값이라도 한 흐름의 단계여야 단계 후보다. 거래의 반대편(사는 쪽 주문 줄 · 파는 쪽 주문 줄 —
++        # 품목으로만 이어짐)은 단계가 아니다 — 질문의 꾸밈말(거래 상대 · 방향 말)이 한쪽을 가리키면 그쪽, 아니면 첫 일치의 쪽.
++        groups = _flow_groups(index, list(by_class))
++        side_words: list[str] = []
++        if len(groups) > 1:
++            skip = {w for w in _question_words(found_by)}
++            evidence = [(g, _side_evidence(index, g, [c for o in groups if o is not g for c in o], qwords,
++                                           [e for e in entries if e is not entry], cfg, skip)) for g in groups]
++            chosen = [(g, words) for g, words in evidence if words]
++            if len(chosen) == 1:
++                group, side_words = chosen[0]
++            else:
++                group = next(g for g in groups if top["class"] in g)
++            by_class = {c: by_class[c] for c in group}
++            if len(by_class) < 2:
++                continue
+         key = tuple(sorted((c, m["name"]) for c, m in by_class.items()))
+         if key in done:
+             continue
+@@ -2588,18 +2854,20 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str
+             class_term = next((t for t in index.terms if t.type == "class" and t.cls == cls), None)
+             synonyms = (class_term.extra.get("synonym_texts") if class_term else None) or []
+             # 단계 말은 클래스 이름·동의어와 속성 이름(측정값 낱말 빼고 — "issued quantity" 의 issued)에서 찾는다.
++            # 줄·항목을 뜻하는 낱말(line·item·part …)은 단계를 가르지 못한다(8회차 — "product" 의 비슷한 말 item 이
++            # "OrderItem" 하나를 단계로 골랐다).
+             words = [p for p in _name_parts(cls) + [w for syn in synonyms for w in _norm_tokens(syn)]
+-                     + _name_parts(m["name"]) if len(p) >= 4 and _root(p) not in (shared | (measure_roots or set()))]
++                     + _name_parts(m["name"]) if len(p) >= 4 and p.lower() not in _LINE_WORDS
++                     and _root(p) not in (shared | (measure_roots or set()))]
+             for w in qwords:
+-                if _root(w) in own:
++                if _root(w) in own or w.lower() in _LINE_WORDS:
+                     continue
+-                # ① 낱말 그대로·굴절형, 또는 그 흔한 비슷한 말("invoiced" → invoice → bill)
+-                alikes = {w, _event_root(w), *_lemmas(w)}
+-                alikes |= {x for a in list(alikes) for x in common_words.near_synonyms(a) if x.isascii()}
+-                if any(_same_event(a, p) for a in alikes for p in words):
++                # ① 낱말 그대로·굴절형, 또는 그 흔한 비슷한 말("invoiced" → invoice ↔ bill)
++                if _word_hits(w, words):
+                     stage_of[cls].append(w)
+             stage_of[cls] += [w for w in _korean_words(info.get("description") or "", *synonyms) if w in q]
+-        # ② 다른 말이 덮은 클래스 — 그 단계이거나 관계 한 번으로 닿는 단계가 하나뿐이면(덮은 방식은 묻지 않는다)
++        # ② 다른 말이 덮은 클래스 — 그 단계 자신이거나 **그 단계만의** 위쪽 클래스(송장 줄의 송장)일 때만. 모든 단계가
++        # 함께 닿는 클래스(고객 · 품목)는 단계를 고르지 않는다(8회차 — 묶는 말이 한 단계를 조용히 골랐다).
+         for other in entries:
+             if other is entry or other["mention"].constant or other["mention"].code:
+                 continue
+@@ -2608,11 +2876,11 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str
+                 continue
+             if first["type"] == "property" and _is_measure(index, first, schema):
+                 continue
+-            for cls in _stage_neighbors(index, first["class"], names):
++            for cls in _exclusive_owner(index, first["class"], names):
+                 stage_of[cls].append(other["mention"].text)
+                 via.setdefault(cls, first["signal"])
+         # ③ 측정값 말 자신이 한 단계의 동의어로 덮였다("units sold" 가 한 단계 속성의 동의어)
+-        if top["signal"] in ("synonym", "near_synonym") and top["score"] - max(
++        if top["class"] in stage_of and top["signal"] in ("synonym", "near_synonym") and top["score"] - max(
+                 (m["score"] for c, m in by_class.items() if c != top["class"]), default=0.0) >= 0.1:
+             # 그 동의어는 그 단계의 낱말이다 — 말 전체가 단계 말
+             stage_of[top["class"]].append(mention.text)
+@@ -2630,6 +2898,8 @@ def _measure_choices(entries: list[dict], index: Index, q: str, cfg, schema: str
+         item = {"mention": mention.text, "candidates": candidates, "preferred": preferred}
+         if found_by != mention.text:
+             item["measure_word"] = found_by
++        if side_words:
++            item["side_words"] = side_words[:3]
+         if preferred is None:
+             # 질문이 단계를 말하지 않았다(또는 두 단계를 다 말했다) — 한쪽을 조용히 고르지 않고 단계마다 답한다.
+             # 5회차: 권고만으로는 절반쯤 한쪽만 답했다 — 답의 첫 줄에 들어갈 단계 목록(`stages`)을 준다(answer_shape).
+@@ -3091,6 +3361,16 @@ def check_answerable(
+     measure_choices = _measure_choices(covered + [e for e in uncovered if e not in covered], index, q, cfg,
+                                        hint_schema)
+     ranking = _ranking_hints(index, q, scope_classes, hint_schema, covered, cfg)
++    frequency = _frequency_hint(covered, q, cfg)
++    if frequency:
++        reason += " " + frequency["rule"]
++    direct_measures = _direct_measures(covered, index, q, cfg, hint_schema)
++    if direct_measures:
++        reason += (" 질문이 묻는 측정값이 그 기록에 바로 있습니다(" + ", ".join(d["property"] for d in direct_measures)
++                   + ") — 그 열을 그대로 쓰고, 다른 클래스의 줄을 더해 다시 만들지 않습니다.")
++    geo_level = _geo_level_hint(index, q, hint_schema)
++    if geo_level:
++        reason += " " + geo_level["rule"]
+     if ranking and ranking.get("ambiguous"):
+         reason += (f" '{', '.join(ranking['words'])}' 은(는) 순위의 기준을 말하지 않습니다 — 금액 기준과 수량 "
+                    "기준의 1위를 첫 줄에 나란히, 두 기준 모두 전체 행에서 따로 매겨 쓰세요.")
+@@ -3137,6 +3417,9 @@ def check_answerable(
+         **({"durations": durations} if durations else {}),
+         **({"measure_choices": measure_choices} if measure_choices else {}),
+         **({"ranking": ranking} if ranking else {}),
++        **({"frequency": frequency} if frequency else {}),
++        **({"direct_measures": direct_measures} if direct_measures else {}),
++        **({"geo_level": geo_level} if geo_level else {}),
+         **({"answer_shape": shape} if (shape := _answer_shape(durations, measure_choices, ranking)) else {}),
+         "reason": reason,
+         "scorer": {
+diff --git a/skills/ontologic-agentic-rag/SKILL.md b/skills/ontologic-agentic-rag/SKILL.md
+index f6847e4..f955e2a 100644
+--- a/skills/ontologic-agentic-rag/SKILL.md
++++ b/skills/ontologic-agentic-rag/SKILL.md
+@@ -3,7 +3,7 @@ name: ontologic-agentic-rag
+ description: 지식그래프의 관계·토폴로지 탐색과 데이터소스의 시계열·집계 조회를 결합해 답한다.
+   그래프를 먼저 훑어 대상을 좁힌 뒤, 그 대상에 연결된 데이터소스의 스키마만 그 시점에 받아
+   SQL 로 집계한다. 조회 전용이며 ontology-studio 없이 동작한다.
+-version: 1.6.0
++version: 1.7.0
+ compatibility: 온톨로지가 그래프에 발행돼 있어야 한다(POST /api/schema/{id}/publish).
+   MCP 서버 ontology-studio-search 에 연결되고 MCP_ALLOW_DATASOURCE_EXPANSION=true 여야 한다.
+   Ontology Studio 의 답변 모드도 이 지시문을 쓴다 — 그 경로 역시 같은 MCP 표면을 경유한다
+@@ -157,6 +157,8 @@ SQL 만 쓰지 않습니다. 다음은 `{{tool:cypher}}` 가 더 짧고 정확
+ - **같은 측정값이 업무 단계가 다른 클래스에 있으면**(주문 수량과 송장 수량, 계획과 실적) `measure_choices`
+   를 봅니다. 질문에 단계 말이 있으면(`preferred`) 그 클래스 하나로 답하고 어느 단계를 썼는지 밝힙니다.
+   단계 말이 이름이 아니라 동의어·비슷한 말로 덮였어도 같습니다(`stage_words`, `stage_via`) — 그 단계를 썼다고 밝힙니다.
++  단계는 **한 흐름의 단계**(주문 → 납품 → 송장)뿐입니다. 같은 이름의 측정값이 거래의 반대편(사는 쪽 · 파는 쪽)에 있으면
++  단계가 아니라 다른 것이고, 질문의 꾸밈말(거래 상대 · 방향 말 — `side_words`)이 가리키는 쪽 하나로 답합니다.
+   **단계 말이 없으면(`answer_each: true`) `stages` 의 단계마다 값을 구해 첫 줄에 나란히, 단계 이름을 붙여
+   씁니다**("주문 기준 120 · 송장 기준 112") — 한 문장(`UNION ALL` 이나 단계마다 하위 질의)으로 함께 집계합니다.
+   한쪽만 쓴 답은 틀린 답입니다.
+@@ -168,6 +170,13 @@ SQL 만 쓰지 않습니다. 다음은 `{{tool:cypher}}` 가 더 짧고 정확
+   세전·세후를 짐작하지 말고, 필요하면 표본 몇 행으로 직접 확인한 뒤 씁니다. 식에 몫이 붙어 있으면(「값으로 확인 146/200행
+   (73%) · 나머지 54행은 … 모두 0」) 그 식은 그 몫의 행에서만 맞습니다 — 나머지 행은 다른 종류의 행이니 그 식으로
+   나머지 행을 계산하지 말고, 쓴 정의와 몫을 근거 줄에 밝힙니다.
++- **빈도** — 글 속성 값의 빈도(가장 흔한 결제 방식, top colours)는 값 **전체**를 셉니다(`GROUP BY` 그 열) — 값을 낱말로
++  쪼개지 않습니다(질문이 낱말을 물을 때만). 판정의 `frequency` 가 그 속성입니다.
++- **기록에 바로 있는 측정값** — 질문이 어떤 기록(거래·장부·문서)의 금액·수량을 물으면 그 클래스에 바로 있는 열을 그대로
++  씁니다(판정의 `direct_measures`). 다른 클래스의 줄을 더해 다시 만들지 않습니다 — 그런 열이 없을 때만 줄에서 구하고
++  그렇게 구했다고 밝힙니다.
++- **장소 단계** — 질문이 이름 댄 단계(나라 · 지역 · 도시 …)의 열로 묶습니다(판정의 `geo_level.columns`). 더 좁거나 넓은
++  단계(`other_levels`)로 바꾸지 않습니다.
+ - **모집단은 질문이 말한 그대로** — 맨 앞의 수치는 질문이 이름 댄 모집단 전체여야 합니다. 질문에 없는
+   조건(특정 연도·상태·상위 N)을 덧붙여 좁힌 값을 결론으로 내지 않습니다. 좁혀야 했다면 가정으로 밝히고,
+   전체 값을 구할 수 있으면 그것을 결론으로 씁니다.
+@@ -180,7 +189,8 @@ SQL 만 쓰지 않습니다. 다음은 `{{tool:cypher}}` 가 더 짧고 정확
+     `ORDER BY … LIMIT 1` 하위 질의. 한 기준의 상위 N 안에서 다른 기준을 고르거나 한쪽을 「조회하지 않음」으로 남기지 않습니다.
+   - `basis: "duration"` — 기간으로 매기는 순위("highest lead time", "지연이 가장 긴"). 주체마다 행이 여럿이면 **평균**
+     기간으로 매기고 근거 줄에 「평균」이라고 밝힙니다. 두 기준이 아닙니다.
+-  - `basis: "amount"`·`"quantity"` — 그 기준 하나(근거 줄에 밝힘). `ranking` 이 없으면 질문이 말한 기준입니다.
++  - `basis: "amount"`·`"quantity"` — 그 기준 하나(근거 줄에 밝힘). `ranking` 이 없으면 질문이 말한 기준입니다 —
++    장소(나라·지역·도시)의 순위, 빈도("most common", "가장 흔한")·건수 순위에는 두 기준을 쓰지 않습니다.
+   같은 질문에는 같은 기준을 씁니다.
+ 
+ ## 답의 모양 — 짧게
+diff --git a/skills/ontology-answer/SKILL.md b/skills/ontology-answer/SKILL.md
+index d77d711..a6fad11 100644
+--- a/skills/ontology-answer/SKILL.md
++++ b/skills/ontology-answer/SKILL.md
+@@ -3,7 +3,7 @@ name: ontology-answer
+ description: 이미 구축된 온톨로지와 Neo4j 지식그래프를 조회하여 사용자의 질문에 근거와 함께
+   답한다. 그래프에 있는 개념·관계를 묻거나, 데이터소스에 바인딩된 가상 클래스의 수치·집계·최신
+   데이터를 물을 때 사용한다. 조회 전용이며 스키마나 데이터를 바꾸지 않는다.
+-version: 1.1.2
++version: 1.1.3
+ compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(answer 모드)에
+   연결되어 있어야 한다. **내장 도구 표면(ANSWER_TOOLS_VIA_MCP=false)을 설명한다** — 표준 MCP
+   경유가 기본이며 그 경로의 지시문은 ontologic-agentic-rag 다 (spec 012).
+@@ -155,6 +155,9 @@ references/engine-ontological.md(Ontological DB) 또는 references/engine-neo4j-
+ - **같은 측정값이 업무 단계가 다른 두 클래스에 있으면**(예: 계획 수량과 실적 수량) 질문이 말한 단계의
+   클래스를 고르고, 어느 클래스의 값을 썼는지 답에 밝히세요. 판정의 `measure_choices`(후보·`stage_words`·
+   `preferred`)가 그 단서입니다 — 단계 말이 동의어로 덮였어도 `preferred` 가 그 단계이고, `answer_each` 면 단계마다 나란히.
++  거래의 반대편(사는 쪽 · 파는 쪽)의 같은 이름 측정값은 단계가 아닙니다 — 질문의 꾸밈말이 가리키는 쪽 하나로.
++- 글 속성 값의 빈도는 값 전체로 셉니다(낱말로 쪼개지 않음, 판정의 `frequency`). 기록에 바로 있는 금액·수량은 그 열을
++  그대로(`direct_measures` — 다른 클래스의 줄 합으로 다시 만들지 않음). 장소는 질문이 이름 댄 단계의 열로(`geo_level`).
+ - 판정의 `state_properties` 는 상태 말에 맞는 참/거짓·상태 속성과 그 `filter` 입니다 — 그것으로 거릅니다.
+ - **기간**은 질문의 사건 말과 이름이 맞는 날짜 쌍으로 잽니다(판정의 `durations.suggested_pair`). 쓴 쌍을
+   답에 밝히세요.
+@@ -164,7 +167,8 @@ references/engine-ontological.md(Ontological DB) 또는 references/engine-neo4j-
+   orders 는 행 수. 무엇으로 순위를 매겼는지 답에 적습니다. 기준 말 없는 순위("가장 큰", "top", "biggest")는
+   판정의 `ranking` 을 따릅니다 — `ambiguous: true` 일 때만(금액과 수량으로 갈리는 순위) 금액 기준과 수량 기준의 1위를
+   나란히, **두 기준 모두 전체 행에서 따로** 매겨 씁니다(한 기준의 상위 N 안에서 다른 기준을 고르지 않습니다). `basis` 가
+-  하나면(`duration` — 주체마다 평균 기간, `amount`, `quantity`) 그 기준 하나로 매기고 근거 줄에 밝힙니다. 판정에 `answer_shape` 가
++  하나면(`duration` — 주체마다 평균 기간, `amount`, `quantity`) 그 기준 하나로 매기고 근거 줄에 밝힙니다. 장소의 순위·빈도
++  순위에는 두 기준을 쓰지 않습니다. 판정에 `answer_shape` 가
+   있으면 그 줄들(단계마다의 값, 두 기준, 날짜 쌍과 조인)은 답에 반드시 넣습니다 — 「첫 줄:」 줄은 답의 맨 첫 줄에(그 앞에
+   제목·머리말 없이). 답은 질문의 언어로 씁니다.
+ - 판정의 `assumptions`(비슷한 말로 읽은 말)는 그렇게 읽었다고 답에 밝힙니다.

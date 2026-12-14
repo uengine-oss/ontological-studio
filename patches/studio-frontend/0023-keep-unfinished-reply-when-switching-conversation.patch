@@ -1,5 +1,5 @@
 diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
-index cb82a26..1635d95 100644
+index 73ea1b6..22a78b4 100644
 --- a/src/shared/hooks/useOntologyStudio.js
 +++ b/src/shared/hooks/useOntologyStudio.js
 @@ -1186,7 +1186,9 @@ export function useOntologyStudio() {
@@ -13,7 +13,7 @@ index cb82a26..1635d95 100644
        const last = state.messages[state.messages.length - 1]
        if (last?.role === 'assistant' && !run.running) {
          // 다른 창이 이미 결과를 저장했다.
-@@ -2218,11 +2220,17 @@ export function useOntologyStudio() {
+@@ -2245,11 +2247,17 @@ export function useOntologyStudio() {
        return
      }
      // 진행 중인 턴은 서버에서 계속 돈다. 돌아오면 `resumeRuns` 가 이어서 보여 준다.

@@ -246,10 +246,10 @@ index 44ad6d4..5ea85c7 100644
    await createNewSession()
  }
 diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
-index bab4948..9e206c4 100644
+index f098cba..9b88eda 100644
 --- a/src/shared/hooks/useOntologyStudio.js
 +++ b/src/shared/hooks/useOntologyStudio.js
-@@ -106,6 +106,8 @@ function createBuildBrief() {
+@@ -103,6 +103,8 @@ function createBuildBrief() {
      datasources: [],
      // 서비스 레지스트리에 등록된 시스템 이름 — 골든 커맨드의 액션이 부를 곳.
      systems: [],
@@ -258,7 +258,7 @@ index bab4948..9e206c4 100644
    }
  }
  
-@@ -221,6 +223,8 @@ export function useOntologyStudio() {
+@@ -220,6 +222,8 @@ export function useOntologyStudio() {
    const actSessions = computed(() => sessions.value.filter(s => s.mode === 'act'))
    const targetSchema = ref('')
    const newSchemaName = ref('')
@@ -267,7 +267,7 @@ index bab4948..9e206c4 100644
    const buildBrief = computed(() => modeState.build.buildBrief)
    const buildIntent = computed({
      get: () => buildBrief.value.intent,
-@@ -241,6 +245,7 @@ export function useOntologyStudio() {
+@@ -240,6 +244,7 @@ export function useOntologyStudio() {
      normalizeGoldenQuestions(buildBrief.value.goldenCommands || [])
    )
    const buildSystems = computed(() => buildBrief.value.systems)
@@ -275,7 +275,7 @@ index bab4948..9e206c4 100644
    // A datasource-only ontology needs no documents: the tables are the source.
    // Reference files (role "reference") are not a source: they only guide naming and structure.
    const isBuildBriefReady = computed(
-@@ -352,6 +357,8 @@ export function useOntologyStudio() {
+@@ -351,6 +356,8 @@ export function useOntologyStudio() {
        replaceItems(state.buildBrief.goldenCommands, [''])
        replaceItems(state.buildBrief.datasources, [])
        replaceItems(state.buildBrief.systems, [])
@@ -295,7 +295,7 @@ index bab4948..9e206c4 100644
      // 올린 문서 이름 — 구축 지시문에 적어 두지 않으면 에이전트가 업로드 폴더를 보지 않고 「소스가 없다」고 묻는다(실측)
      // 참고 자료는 따로 싣는다 — 에이전트는 이름·구조를 정할 때만 읽고 인스턴스로 적재하지 않는다.
      const { documents, references } = splitDocuments(uploadedFiles.value)
-@@ -1474,9 +1485,41 @@ export function useOntologyStudio() {
+@@ -1501,9 +1512,41 @@ export function useOntologyStudio() {
      await refreshSchema()
    }
  
@@ -337,7 +337,7 @@ index bab4948..9e206c4 100644
    }
  
    async function saveRelationship({ name, from_class, to_class, description, properties, schema_name }) {
-@@ -1488,9 +1531,55 @@ export function useOntologyStudio() {
+@@ -1515,9 +1558,55 @@ export function useOntologyStudio() {
      await refreshSchema()
    }
  
@@ -393,7 +393,7 @@ index bab4948..9e206c4 100644
      // Load intent + golden questions from the selected schema
      const s = schemas.value.find(sc => sc.name === schemaName)
      if (s) {
-@@ -1505,6 +1594,33 @@ export function useOntologyStudio() {
+@@ -1532,6 +1621,33 @@ export function useOntologyStudio() {
      }
    }
  
@@ -427,7 +427,7 @@ index bab4948..9e206c4 100644
    async function saveSchemaBrief(schemaName) {
      const s = schemas.value.find(sc => sc.name === schemaName)
      if (!s) return
-@@ -1800,6 +1916,10 @@ export function useOntologyStudio() {
+@@ -1827,6 +1943,10 @@ export function useOntologyStudio() {
        if (data.build_report) {
          aiMsg.buildReport = createBuildReport(data.build_report)
        }
@@ -438,7 +438,7 @@ index bab4948..9e206c4 100644
        if (data.files?.length) {
          aiMsg.files = data.files
        }
-@@ -2273,6 +2393,12 @@ export function useOntologyStudio() {
+@@ -2300,6 +2420,12 @@ export function useOntologyStudio() {
      saveRelationship,
      saveSchemaBrief,
      selectTargetSchema,

@@ -1,0 +1,517 @@
+{
+  "schemas": [
+    {
+      "id": "10b2444c7624",
+      "name": "노스윈드 영업 (보강 확인)",
+      "description": "식품 도매회사 영업팀장용 — 거래처 주문·매출, 영업사원 실적, 제품·카테고리 판매 현황 (northwind 데이터소스 가상 바인딩)",
+      "intent": "식품 도매회사 영업팀장이 거래처 주문·매출과 영업사원 실적, 제품 판매 현황을 챙기는 데 쓴다.",
+      "golden_questions": [
+        "1997년 매출 1위 영업사원 누구야?",
+        "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+        "연도별로 영업사원 매출 순위 보여줘",
+        "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+        "1997년 매출 상위 10개 거래처는 어디야?"
+      ],
+      "golden_commands": [],
+      "golden_question_meta": [
+        {
+          "question": "1997년 매출 1위 영업사원 누구야?",
+          "origin": "user"
+        },
+        {
+          "question": "Around the Horn이 주문한 해산물 제품 뭐뭐 있어?",
+          "origin": "user"
+        },
+        {
+          "question": "연도별로 영업사원 매출 순위 보여줘",
+          "origin": "suggestion",
+          "kind": "generalised"
+        },
+        {
+          "question": "Around the Horn이 카테고리별로 어떤 제품을 얼마어치 주문했어?",
+          "origin": "suggestion",
+          "kind": "generalised"
+        },
+        {
+          "question": "1997년 매출 상위 10개 거래처는 어디야?",
+          "origin": "suggestion",
+          "kind": "neighbour"
+        }
+      ],
+      "created_at": 1795886202.3503191,
+      "updated_at": 1795886303.984421,
+      "classes": [
+        {
+          "class_name": "Category",
+          "description": "",
+          "properties": [
+            {
+              "name": "category_id",
+              "type": "integer",
+              "description": "카테고리 ID",
+              "source_column": "category_id",
+              "virtual": true
+            },
+            {
+              "name": "category_name",
+              "type": "string",
+              "description": "카테고리명 — 값: Beverages, Condiments, Confections, Dairy Products, Grains/Cereals, Meat/Poultry, Produce, Seafood(해산물)",
+              "source_column": "category_name",
+              "virtual": true
+            },
+            {
+              "name": "description",
+              "type": "string",
+              "description": "카테고리 설명",
+              "source_column": "description",
+              "virtual": true
+            }
+          ],
+          "binding_kind": "materialized",
+          "synonyms": [
+            "카테고리",
+            "제품군",
+            "분류",
+            "category"
+          ],
+          "certified": false,
+          "certified_by": "",
+          "certified_at": null,
+          "entity_count": 0
+        },
+        {
+          "class_name": "Customer",
+          "description": "",
+          "properties": [
+            {
+              "name": "customer_id",
+              "type": "string",
+              "description": "거래처 코드 (예: AROUT)",
+              "source_column": "customer_id",
+              "virtual": true
+            },
+            {
+              "name": "company_name",
+              "type": "string",
+              "description": "거래처명 (예: Around the Horn)",
+              "source_column": "company_name",
+              "virtual": true
+            },
+            {
+              "name": "contact_name",
+              "type": "string",
+              "description": "담당자명",
+              "source_column": "contact_name",
+              "virtual": true,
+              "pii": true
+            },
+            {
+              "name": "contact_title",
+              "type": "string",
+              "description": "담당자 직함",
+              "source_column": "contact_title",
+              "virtual": true
+            },
+            {
+              "name": "city",
+              "type": "string",
+              "description": "도시",
+              "source_column": "city",
+              "virtual": true
+            },
+            {
+              "name": "region",
+              "type": "string",
+              "description": "지역",
+              "source_column": "region",
+              "virtual": true
+            },
+            {
+              "name": "country",
+              "type": "string",
+              "description": "국가",
+              "source_column": "country",
+              "virtual": true
+            }
+          ],
+          "binding_kind": "materialized",
+          "synonyms": [
+            "거래처",
+            "고객",
+            "고객사",
+            "customer",
+            "client"
+          ],
+          "certified": false,
+          "certified_by": "",
+          "certified_at": null,
+          "entity_count": 0
+        },
+        {
+          "class_name": "Employee",
+          "description": "",
+          "properties": [
+            {
+              "name": "employee_id",
+              "type": "integer",
+              "description": "영업사원 ID",
+              "source_column": "employee_id",
+              "virtual": true
+            },
+            {
+              "name": "first_name",
+              "type": "string",
+              "description": "이름",
+              "source_column": "first_name",
+              "virtual": true
+            },
+            {
+              "name": "last_name",
+              "type": "string",
+              "description": "성",
+              "source_column": "last_name",
+              "virtual": true
+            },
+            {
+              "name": "title",
+              "type": "string",
+              "description": "직함 (Sales Representative 등)",
+              "source_column": "title",
+              "virtual": true
+            },
+            {
+              "name": "hire_date",
+              "type": "date",
+              "description": "입사일",
+              "source_column": "hire_date",
+              "virtual": true
+            },
+            {
+              "name": "city",
+              "type": "string",
+              "description": "근무 도시",
+              "source_column": "city",
+              "virtual": true
+            },
+            {
+              "name": "country",
+              "type": "string",
+              "description": "근무 국가",
+              "source_column": "country",
+              "virtual": true
+            },
+            {
+              "name": "reports_to",
+              "type": "integer",
+              "description": "상사 employee_id",
+              "source_column": "reports_to",
+              "virtual": true
+            }
+          ],
+          "binding_kind": "materialized",
+          "synonyms": [
+            "영업사원",
+            "직원",
+            "담당자",
+            "세일즈",
+            "employee",
+            "salesperson",
+            "sales rep"
+          ],
+          "certified": false,
+          "certified_by": "",
+          "certified_at": null,
+          "entity_count": 0
+        },
+        {
+          "class_name": "Order",
+          "description": "",
+          "properties": [
+            {
+              "name": "order_id",
+              "type": "integer",
+              "description": "주문번호",
+              "source_column": "order_id",
+              "virtual": true
+            },
+            {
+              "name": "customer_id",
+              "type": "string",
+              "description": "주문 거래처 코드",
+              "source_column": "customer_id",
+              "virtual": true
+            },
+            {
+              "name": "employee_id",
+              "type": "integer",
+              "description": "담당 영업사원 ID",
+              "source_column": "employee_id",
+              "virtual": true
+            },
+            {
+              "name": "order_date",
+              "type": "date",
+              "description": "주문일 (매출 연도 기준)",
+              "source_column": "order_date",
+              "virtual": true
+            },
+            {
+              "name": "required_date",
+              "type": "date",
+              "description": "납기 요청일",
+              "source_column": "required_date",
+              "virtual": true
+            },
+            {
+              "name": "shipped_date",
+              "type": "date",
+              "description": "출고일",
+              "source_column": "shipped_date",
+              "virtual": true
+            },
+            {
+              "name": "freight",
+              "type": "float",
+              "description": "운임",
+              "source_column": "freight",
+              "virtual": true
+            },
+            {
+              "name": "ship_city",
+              "type": "string",
+              "description": "배송 도시",
+              "source_column": "ship_city",
+              "virtual": true
+            },
+            {
+              "name": "ship_country",
+              "type": "string",
+              "description": "배송 국가",
+              "source_column": "ship_country",
+              "virtual": true
+            }
+          ],
+          "binding_kind": "materialized",
+          "synonyms": [
+            "주문",
+            "수주",
+            "order"
+          ],
+          "certified": false,
+          "certified_by": "",
+          "certified_at": null,
+          "entity_count": 0
+        },
+        {
+          "class_name": "OrderLine",
+          "description": "",
+          "properties": [
+            {
+              "name": "order_id",
+              "type": "integer",
+              "description": "주문번호",
+              "source_column": "order_id",
+              "virtual": true
+            },
+            {
+              "name": "product_id",
+              "type": "integer",
+              "description": "제품 ID",
+              "source_column": "product_id",
+              "virtual": true
+            },
+            {
+              "name": "unit_price",
+              "type": "float",
+              "description": "판매 단가",
+              "source_column": "unit_price",
+              "virtual": true
+            },
+            {
+              "name": "quantity",
+              "type": "integer",
+              "description": "수량",
+              "source_column": "quantity",
+              "virtual": true
+            },
+            {
+              "name": "discount",
+              "type": "float",
+              "description": "할인율(0~1). 매출액 = unit_price*quantity*(1-discount)",
+              "source_column": "discount",
+              "virtual": true
+            }
+          ],
+          "binding_kind": "materialized",
+          "synonyms": [
+            "주문상세",
+            "주문 라인",
+            "주문 품목",
+            "매출 라인",
+            "order detail",
+            "order line"
+          ],
+          "certified": false,
+          "certified_by": "",
+          "certified_at": null,
+          "entity_count": 0
+        },
+        {
+          "class_name": "Product",
+          "description": "",
+          "properties": [
+            {
+              "name": "product_id",
+              "type": "integer",
+              "description": "제품 ID",
+              "source_column": "product_id",
+              "virtual": true
+            },
+            {
+              "name": "product_name",
+              "type": "string",
+              "description": "제품명",
+              "source_column": "product_name",
+              "virtual": true
+            },
+            {
+              "name": "supplier_id",
+              "type": "integer",
+              "description": "공급사 ID",
+              "source_column": "supplier_id",
+              "virtual": true
+            },
+            {
+              "name": "category_id",
+              "type": "integer",
+              "description": "카테고리 ID",
+              "source_column": "category_id",
+              "virtual": true
+            },
+            {
+              "name": "quantity_per_unit",
+              "type": "string",
+              "description": "포장 단위",
+              "source_column": "quantity_per_unit",
+              "virtual": true
+            },
+            {
+              "name": "unit_price",
+              "type": "float",
+              "description": "정가",
+              "source_column": "unit_price",
+              "virtual": true
+            },
+            {
+              "name": "units_in_stock",
+              "type": "integer",
+              "description": "재고",
+              "source_column": "units_in_stock",
+              "virtual": true
+            },
+            {
+              "name": "discontinued",
+              "type": "integer",
+              "description": "단종 여부(1=단종)",
+              "source_column": "discontinued",
+              "virtual": true
+            }
+          ],
+          "binding_kind": "materialized",
+          "synonyms": [
+            "제품",
+            "상품",
+            "품목",
+            "product",
+            "item"
+          ],
+          "certified": false,
+          "certified_by": "",
+          "certified_at": null,
+          "entity_count": 0
+        }
+      ],
+      "relationships": [
+        {
+          "name": "FOR_PRODUCT",
+          "from_class": "OrderLine",
+          "to_class": "Product",
+          "description": "주문상세는 한 제품을 주문한다. 조인 키: OrderLine.product_id = Product.product_id",
+          "properties": [
+            {
+              "name": "join_key",
+              "from_column": "product_id",
+              "to_column": "product_id"
+            }
+          ]
+        },
+        {
+          "name": "HANDLED_BY",
+          "from_class": "Order",
+          "to_class": "Employee",
+          "description": "주문은 한 영업사원이 담당하며 그 매출은 그 영업사원 실적이다. 조인 키: Order.employee_id = Employee.employee_id",
+          "properties": [
+            {
+              "name": "join_key",
+              "from_column": "employee_id",
+              "to_column": "employee_id"
+            }
+          ]
+        },
+        {
+          "name": "IN_CATEGORY",
+          "from_class": "Product",
+          "to_class": "Category",
+          "description": "제품은 한 카테고리에 속한다. 조인 키: Product.category_id = Category.category_id",
+          "properties": [
+            {
+              "name": "join_key",
+              "from_column": "category_id",
+              "to_column": "category_id"
+            }
+          ]
+        },
+        {
+          "name": "PART_OF",
+          "from_class": "OrderLine",
+          "to_class": "Order",
+          "description": "주문상세(라인)는 한 주문에 속한다. 조인 키: OrderLine.order_id = Order.order_id. 매출액 = unit_price*quantity*(1-discount)",
+          "properties": [
+            {
+              "name": "join_key",
+              "from_column": "order_id",
+              "to_column": "order_id"
+            }
+          ]
+        },
+        {
+          "name": "PLACED_BY",
+          "from_class": "Order",
+          "to_class": "Customer",
+          "description": "주문은 한 거래처가 낸다. 조인 키: Order.customer_id = Customer.customer_id (orders.customer_id = customers.customer_id)",
+          "properties": [
+            {
+              "name": "join_key",
+              "from_column": "customer_id",
+              "to_column": "customer_id"
+            }
+          ]
+        },
+        {
+          "name": "REPORTS_TO",
+          "from_class": "Employee",
+          "to_class": "Employee",
+          "description": "영업사원의 상사. 조인 키: Employee.reports_to = Employee.employee_id",
+          "properties": [
+            {
+              "name": "join_key",
+              "from_column": "reports_to",
+              "to_column": "employee_id"
+            }
+          ]
+        }
+      ],
+      "total_entity_count": 0
+    }
+  ]
+}

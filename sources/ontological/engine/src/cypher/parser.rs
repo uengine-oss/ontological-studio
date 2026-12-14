@@ -15,13 +15,19 @@ pub struct Parser {
     toks: Vec<Token>,
     i: usize,
     src: String,
+    /// Inside the `WHERE` of a list comprehension, `|` starts the projection
+    /// (`[x IN xs WHERE x:A | x.name]`), so it cannot also separate label
+    /// alternatives there.
+    in_comprehension_filter: usize,
+    /// Inside `CALL { … }`: a `}` ends the query being parsed.
+    subquery_depth: usize,
 }
 
 type PResult<T> = Result<T, String>;
 
 pub fn parse(src: &str) -> PResult<Query> {
     let toks = Lexer::new(src).tokenize()?;
-    let mut p = Parser { toks, i: 0, src: src.to_string() };
+    let mut p = Parser { toks, i: 0, src: src.to_string(), in_comprehension_filter: 0, subquery_depth: 0 };
     let q = p.parse_query()?;
     p.expect_eof()?;
     Ok(q)
@@ -127,6 +133,14 @@ impl Parser {
             match self.peek().clone() {
                 Tok::Keyword(k) => match k.as_str() {
                     "match" => clauses.push(self.parse_match(false)?),
+                    "optional" if self.peek_at(1) == &Tok::Keyword("call".into()) => {
+                        self.bump();
+                        let c = self.parse_call()?;
+                        let Clause::Subquery { scope, body, .. } = c else {
+                            return Err(self.err("OPTIONAL CALL is supported for subqueries (`OPTIONAL CALL { … }`), not procedures"));
+                        };
+                        clauses.push(Clause::Subquery { scope, body, optional: true });
+                    }
                     "optional" => {
                         self.bump();
                         self.expect_kw("match")?;
@@ -157,7 +171,11 @@ impl Parser {
                 Tok::Ident(s) if s.eq_ignore_ascii_case("show") => {
                     clauses.extend(self.parse_show()?)
                 }
+                Tok::Ident(s) if s.eq_ignore_ascii_case("foreach") && self.peek_at(1) == &Tok::Punct("(".into()) => {
+                    clauses.push(self.parse_foreach()?)
+                }
                 Tok::Eof => break,
+                Tok::Punct(p) if p == "}" && self.subquery_depth > 0 => break,
                 _ => return Err(self.err("expected a clause keyword")),
             }
         }
@@ -378,6 +396,41 @@ impl Parser {
 
     fn parse_call(&mut self) -> PResult<Clause> {
         self.expect_kw("call")?;
+        // `CALL { … }`, `CALL (a, b) { … }`, `CALL (*) { … }` — a subquery.
+        let scope = if self.at_punct("(") && self.scope_clause_ahead() {
+            self.bump();
+            let mut names = Vec::new();
+            if self.eat_punct("*") {
+                names.push("*".to_string());
+            } else if !self.at_punct(")") {
+                loop {
+                    names.push(self.name()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(")")?;
+            Some(names)
+        } else {
+            None
+        };
+        if self.at_punct("{") || scope.is_some() {
+            self.expect_punct("{")?;
+            self.subquery_depth += 1;
+            let body = self.parse_query();
+            self.subquery_depth -= 1;
+            let body = body?;
+            self.expect_punct("}")?;
+            if self.at_kw("in") && self.word_at(1).as_deref() == Some("transactions") {
+                return Err(self.err(
+                    "CALL { … } IN TRANSACTIONS is not supported: it commits each batch on its own, and a \
+                     statement here runs in one transaction. Send the batches as separate statements, or \
+                     leave out IN TRANSACTIONS to write them all in this one",
+                ));
+            }
+            return Ok(Clause::Subquery { scope, body: Box::new(body), optional: false });
+        }
         let mut name = self.name()?;
         while self.eat_punct(".") {
             name.push('.');
@@ -673,6 +726,45 @@ impl Parser {
         Ok(items)
     }
 
+    /// `FOREACH (x IN list | clause …)` — the clauses are writes.
+    fn parse_foreach(&mut self) -> PResult<Clause> {
+        self.bump(); // FOREACH — an identifier, not a reserved word
+        self.expect_punct("(")?;
+        let var = self.name()?;
+        self.expect_kw("in")?;
+        let list = self.parse_expr()?;
+        self.expect_punct("|")?;
+        let mut body = Vec::new();
+        while !self.at_punct(")") {
+            let c = match self.peek().clone() {
+                Tok::Keyword(k) => match k.as_str() {
+                    "create" => self.parse_create()?,
+                    "merge" => self.parse_merge()?,
+                    "set" => self.parse_set()?,
+                    "remove" => self.parse_remove()?,
+                    "delete" | "detach" => self.parse_delete()?,
+                    other => {
+                        return Err(self.err(&format!(
+                            "FOREACH may only hold writes (CREATE, MERGE, SET, REMOVE, DELETE, FOREACH), not {}",
+                            other.to_uppercase()
+                        )))
+                    }
+                },
+                Tok::Ident(s) if s.eq_ignore_ascii_case("foreach") => self.parse_foreach()?,
+                _ => return Err(self.err("expected a write clause or ')' in FOREACH")),
+            };
+            if matches!(c, Clause::Ddl(_)) {
+                return Err(self.err("a schema command cannot be part of FOREACH"));
+            }
+            body.push(c);
+        }
+        self.expect_punct(")")?;
+        if body.is_empty() {
+            return Err(self.err("FOREACH needs at least one clause after '|'"));
+        }
+        Ok(Clause::Foreach { var, list, body })
+    }
+
     fn parse_delete(&mut self) -> PResult<Clause> {
         let detach = self.eat_kw("detach");
         self.expect_kw("delete")?;
@@ -964,9 +1056,10 @@ impl Parser {
                 self.bump();
                 let p = self.name()?;
                 e = Expr::Prop(Box::new(e), p);
-            } else if self.at_punct(":") {
+            } else if self.at_punct(":") && !matches!(e, Expr::Var(_)) {
                 // `n:Label` as a predicate. Map literals parse their keys as
-                // names, so a `:` reaching here is always a label test.
+                // names, so a `:` reaching here is always a label test. (A variable's
+                // `n:A|B`, `n:A:B`, `n:A&B` are label alternatives, read further down.)
                 let mut labels = Vec::new();
                 while self.eat_punct(":") {
                     labels.push(self.name()?);
@@ -974,14 +1067,57 @@ impl Parser {
                 e = Expr::HasLabel(Box::new(e), labels);
             } else if self.at_punct("[") {
                 self.bump();
-                let idx = self.parse_expr()?;
-                self.expect_punct("]")?;
-                e = Expr::Func { name: "element_at".into(), args: vec![e, idx], distinct: false };
+                // `xs[i]` is one element; `xs[a..b]`, `xs[..b]`, `xs[a..]` a sub-list.
+                let from = if self.at_punct("..") { None } else { Some(self.parse_expr()?) };
+                if self.eat_punct("..") {
+                    let to = if self.at_punct("]") { None } else { Some(Box::new(self.parse_expr()?)) };
+                    self.expect_punct("]")?;
+                    e = Expr::Slice { list: Box::new(e), from: from.map(Box::new), to };
+                } else {
+                    self.expect_punct("]")?;
+                    let idx = from.expect("an index was parsed");
+                    e = Expr::Func { name: "element_at".into(), args: vec![e, idx], distinct: false };
+                }
+            } else if self.at_punct(":") && matches!(e, Expr::Var(_)) && self.name_at(1) {
+                // `n:A` in an expression is a label predicate: `WHERE n:A OR n:B`.
+                // Nothing else can follow a variable with `:` here — map keys and
+                // pattern labels are read by their own rules, never as expressions.
+                let Expr::Var(var) = e else { unreachable!() };
+                e = Expr::HasLabels { var, alts: self.parse_label_alternatives()? };
             } else {
                 break;
             }
         }
         Ok(e)
+    }
+
+    /// Is the token `n` ahead something `name()` accepts?
+    fn name_at(&self, n: usize) -> bool {
+        matches!(self.peek_at(n), Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::Keyword(_))
+    }
+
+    /// `:A`, `:A:B` / `:A&B` (all of them), `:A|B` / `:A|:B` (any of them).
+    /// `&` binds tighter than `|`, as in Cypher's label expressions.
+    fn parse_label_alternatives(&mut self) -> PResult<Vec<Vec<String>>> {
+        self.expect_punct(":")?;
+        let mut alts = vec![vec![self.name()?]];
+        loop {
+            if (self.at_punct(":") || self.at_punct("&")) && self.name_at(1) {
+                self.bump();
+                let n = self.name()?;
+                alts.last_mut().expect("one alternative at least").push(n);
+            } else if self.in_comprehension_filter == 0
+                && self.at_punct("|")
+                && (self.name_at(1) || (self.peek_at(1) == &Tok::Punct(":".into()) && self.name_at(2)))
+            {
+                self.bump();
+                self.eat_punct(":");
+                alts.push(vec![self.name()?]);
+            } else {
+                break;
+            }
+        }
+        Ok(alts)
     }
 
     fn parse_primary(&mut self) -> PResult<Expr> {
@@ -1022,6 +1158,26 @@ impl Parser {
             Tok::Keyword(k) if (k == "count" || k == "exists") => {
                 let name = k.clone();
                 self.bump();
+                if self.at_punct("{") {
+                    let kind = if name == "count" { SubqueryKind::Count } else { SubqueryKind::Exists };
+                    return self.parse_pattern_subquery(kind);
+                }
+                if name == "exists" && self.at_punct("(") {
+                    // `exists((a)-[:R]->())`: the Neo4j 4 spelling of a pattern predicate.
+                    let save = self.i;
+                    self.bump();
+                    if let Some(pat) = self.try_relationship_pattern() {
+                        if self.eat_punct(")") {
+                            return Ok(Expr::Subquery {
+                                kind: SubqueryKind::Exists,
+                                patterns: vec![pat],
+                                where_: None,
+                                project: None,
+                            });
+                        }
+                    }
+                    self.i = save;
+                }
                 if self.at_punct("(") {
                     self.parse_call_args(&name)
                 } else {
@@ -1029,19 +1185,16 @@ impl Parser {
                 }
             }
             Tok::Punct(p) if p == "(" => {
-                // `(us)-[:IMPLEMENTS]->(:BC)` is a pattern predicate; `(a + b)`
-                // is a parenthesised expression. They start the same, so try the
-                // pattern first and rewind if it did not turn out to be one.
-                // Only a pattern with a relationship qualifies — a bare `(x)`
-                // stays an expression.
-                let save = self.i;
-                if let Ok(pat) = self.parse_pattern() {
-                    let has_rel = pat.elems.iter().any(|e| matches!(e, PatElem::Rel(_)));
-                    if has_rel && pat.path_var.is_none() {
-                        return Ok(Expr::PatternPred(Box::new(pat)));
-                    }
+                // `(a)-[:R]->(:B)` in an expression is a pattern predicate; a
+                // parenthesised expression otherwise.
+                if let Some(pat) = self.try_relationship_pattern() {
+                    return Ok(Expr::Subquery {
+                        kind: SubqueryKind::Exists,
+                        patterns: vec![pat],
+                        where_: None,
+                        project: None,
+                    });
                 }
-                self.i = save;
                 self.bump();
                 let e = self.parse_expr()?;
                 self.expect_punct(")")?;
@@ -1049,6 +1202,31 @@ impl Parser {
             }
             Tok::Punct(p) if p == "[" => {
                 self.bump();
+                // `[(a)-[:R]->(b) WHERE … | b.name]` — a pattern comprehension.
+                if self.at_punct("(") {
+                    let save = self.i;
+                    if let Some(pat) = self.try_relationship_pattern() {
+                        if self.at_kw("where") || self.at_punct("|") {
+                            let where_ = if self.eat_kw("where") {
+                                self.in_comprehension_filter += 1;
+                                let f = self.parse_expr();
+                                self.in_comprehension_filter -= 1;
+                                Some(Box::new(f?))
+                            } else {
+                                None
+                            };
+                            let project = if self.eat_punct("|") { Some(Box::new(self.parse_expr()?)) } else { None };
+                            self.expect_punct("]")?;
+                            return Ok(Expr::Subquery {
+                                kind: SubqueryKind::Collect,
+                                patterns: vec![pat],
+                                where_,
+                                project,
+                            });
+                        }
+                    }
+                    self.i = save;
+                }
                 // `[x IN xs …]` is a comprehension, `[a, b, c]` a literal list.
                 // One token of lookahead separates them: a bare name followed by
                 // IN can only be the comprehension's binder.
@@ -1058,7 +1236,10 @@ impl Parser {
                     self.expect_kw("in")?;
                     let source = Box::new(self.parse_expr()?);
                     let filter = if self.eat_kw("where") {
-                        Some(Box::new(self.parse_expr()?))
+                        self.in_comprehension_filter += 1;
+                        let f = self.parse_expr();
+                        self.in_comprehension_filter -= 1;
+                        Some(Box::new(f?))
                     } else {
                         None
                     };
@@ -1122,6 +1303,27 @@ impl Parser {
                 self.bump();
                 self.parse_list_pred(ListPredKind::All)
             }
+            // `reduce(acc = init, x IN list | expr)`.
+            Tok::Ident(name)
+                if name.eq_ignore_ascii_case("reduce")
+                    && self.peek_at(1) == &Tok::Punct("(".into())
+                    && matches!(self.peek_at(2), Tok::Ident(_))
+                    && self.peek_at(3) == &Tok::Punct("=".into()) =>
+            {
+                self.bump();
+                self.expect_punct("(")?;
+                let acc = self.name()?;
+                self.expect_punct("=")?;
+                let init = Box::new(self.parse_expr()?);
+                self.expect_punct(",")?;
+                let var = self.name()?;
+                self.expect_kw("in")?;
+                let list = Box::new(self.parse_expr()?);
+                self.expect_punct("|")?;
+                let expr = Box::new(self.parse_expr()?);
+                self.expect_punct(")")?;
+                Ok(Expr::Reduce { acc, init, var, list, expr })
+            }
             Tok::Ident(name)
                 if matches!(name.to_ascii_lowercase().as_str(), "any" | "none" | "single")
                     && self.list_pred_ahead() =>
@@ -1133,6 +1335,10 @@ impl Parser {
                 };
                 self.bump();
                 self.parse_list_pred(kind)
+            }
+            Tok::Ident(name) if name.eq_ignore_ascii_case("collect") && self.peek_at(1) == &Tok::Punct("{".into()) => {
+                self.bump();
+                self.parse_pattern_subquery(SubqueryKind::Collect)
             }
             Tok::Ident(name) => {
                 self.bump();
@@ -1178,6 +1384,64 @@ impl Parser {
             }
             _ => Err(self.err("expected an expression")),
         }
+    }
+
+    /// After `CALL`, is `( … )` a scope clause followed by `{` — rather than
+    /// the start of a procedure name? (A procedure name never starts with `(`,
+    /// so only the shape has to be checked.)
+    fn scope_clause_ahead(&self) -> bool {
+        let mut n = 1;
+        loop {
+            match self.peek_at(n) {
+                Tok::Punct(p) if p == ")" => return self.peek_at(n + 1) == &Tok::Punct("{".into()),
+                Tok::Punct(p) if p == "," || p == "*" => {}
+                Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::Keyword(_) => {}
+                _ => return false,
+            }
+            n += 1;
+            if n > 256 {
+                return false;
+            }
+        }
+    }
+
+    /// A pattern with at least one relationship, if one starts here; the
+    /// position is left where it was when none does.
+    fn try_relationship_pattern(&mut self) -> Option<Pattern> {
+        let save = self.i;
+        match self.parse_pattern() {
+            Ok(p) if p.path_var.is_none() && p.elems.len() > 1 => Some(p),
+            _ => {
+                self.i = save;
+                None
+            }
+        }
+    }
+
+    /// `{ [MATCH] pattern, … [WHERE …] }` after EXISTS or COUNT.
+    fn parse_pattern_subquery(&mut self, kind: SubqueryKind) -> PResult<Expr> {
+        self.expect_punct("{")?;
+        self.eat_kw("match");
+        let mut patterns = vec![self.parse_pattern()?];
+        while self.eat_punct(",") {
+            patterns.push(self.parse_pattern()?);
+        }
+        let where_ = if self.eat_kw("where") { Some(Box::new(self.parse_expr()?)) } else { None };
+        // A RETURN is what COLLECT { … } collects; in EXISTS / COUNT it does
+        // not change the answer.
+        let project = if self.eat_kw("return") { Some(Box::new(self.parse_expr()?)) } else { None };
+        if !self.at_punct("}") {
+            return Err(self.err(
+                "only `{ [MATCH] pattern [WHERE …] [RETURN expr] }` is supported inside \
+                 EXISTS / COUNT / COLLECT — not WITH, UNION or further clauses",
+            ));
+        }
+        self.bump();
+        if kind == SubqueryKind::Collect && project.is_none() {
+            return Err(self.err("COLLECT { … } needs a RETURN"));
+        }
+        let project = if kind == SubqueryKind::Collect { project } else { None };
+        Ok(Expr::Subquery { kind, patterns, where_, project })
     }
 
     /// Does the call ahead look like `f(x IN …)` rather than `f(expr, …)`?
@@ -1321,12 +1585,69 @@ mod tests {
 
     #[test]
     fn rejects_unknown_clause_loudly() {
-        let e = parse("FOREACH (x IN [1] | SET x.y = 1)").unwrap_err();
+        let e = parse("FROBNICATE (x)").unwrap_err();
         assert!(e.contains("unexpected") || e.contains("expected"));
+        let q = parse("MATCH (n) FOREACH (x IN [1, 2] | SET n.y = x CREATE (:T {v: x}))").unwrap();
+        assert!(matches!(&q.clauses[1], Clause::Foreach { body, .. } if body.len() == 2));
+        assert!(parse("FOREACH (x IN [1] | MATCH (n) SET n.y = 1)").is_err());
+    }
+
+    #[test]
+    fn call_subqueries() {
+        let q = parse("MATCH (p) CALL { WITH p MATCH (p)-->(q) RETURN count(q) AS n } RETURN p, n").unwrap();
+        assert!(matches!(&q.clauses[1], Clause::Subquery { scope: None, optional: false, body } if body.clauses.len() == 3));
+        let q = parse("MATCH (p) CALL (p) { MATCH (p)-->(q) RETURN q } RETURN q").unwrap();
+        assert!(matches!(&q.clauses[1], Clause::Subquery { scope: Some(s), .. } if s == &vec!["p".to_string()]));
+        let q = parse("MATCH (p) OPTIONAL CALL (*) { RETURN 1 AS x UNION RETURN 2 AS x } RETURN x").unwrap();
+        assert!(matches!(&q.clauses[1], Clause::Subquery { optional: true, body, .. } if body.union.is_some()));
+        // A map literal inside does not end the body; a procedure call is still a procedure call.
+        parse("CALL { WITH 1 AS a RETURN {k: a} AS m } RETURN m").unwrap();
+        assert!(matches!(&parse("CALL db.labels() YIELD label RETURN label").unwrap().clauses[0], Clause::Call { .. }));
+        let e = parse("UNWIND [1] AS i CALL { WITH i CREATE (:T) } IN TRANSACTIONS OF 10 ROWS").unwrap_err();
+        assert!(e.contains("IN TRANSACTIONS is not supported"), "{e}");
+        assert!(parse("OPTIONAL CALL db.labels()").is_err());
     }
 
     #[test]
     fn string_predicates() {
         parse("MATCH (a) WHERE a.name STARTS WITH 'x' AND a.b CONTAINS 'y' RETURN a").unwrap();
+    }
+
+    fn return_expr(q: &str) -> Expr {
+        let q = parse(q).unwrap();
+        let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };
+        p.items[0].expr.clone()
+    }
+
+    #[test]
+    fn slices_and_indexes() {
+        let Expr::Slice { from, to, .. } = return_expr("RETURN [1,2,3][1..2] AS x") else { panic!() };
+        assert!(from.is_some() && to.is_some());
+        let Expr::Slice { from, to, .. } = return_expr("RETURN [1,2,3][..2] AS x") else { panic!() };
+        assert!(from.is_none() && to.is_some());
+        let Expr::Slice { from, to, .. } = return_expr("RETURN [1,2,3][1..] AS x") else { panic!() };
+        assert!(from.is_some() && to.is_none());
+        assert!(matches!(return_expr("RETURN [1,2,3][1] AS x"), Expr::Func { ref name, .. } if name == "element_at"));
+        // A slice of an aggregate still groups.
+        assert!(return_expr("MATCH (a) RETURN collect(a.x)[0..3]").is_aggregate());
+    }
+
+    #[test]
+    fn label_predicates() {
+        let q = parse("MATCH (n) WHERE n:A OR NOT n:B:C AND n:D|E RETURN n:A AS isA").unwrap();
+        let Clause::Match { where_: Some(w), .. } = &q.clauses[0] else { panic!() };
+        let Expr::Binary(BinOp::Or, l, r) = w else { panic!("{w:?}") };
+        assert!(matches!(&**l, Expr::HasLabels { alts, .. } if alts == &vec![vec!["A".to_string()]]));
+        let Expr::Binary(BinOp::And, nb, de) = &**r else { panic!() };
+        assert!(matches!(&**nb, Expr::Not(x) if matches!(&**x, Expr::HasLabels { alts, .. }
+            if alts == &vec![vec!["B".to_string(), "C".to_string()]])));
+        assert!(matches!(&**de, Expr::HasLabels { alts, .. } if alts.len() == 2));
+        assert!(matches!(return_expr("MATCH (n) RETURN n:A AS isA"), Expr::HasLabels { .. }));
+        // In a comprehension's WHERE, `|` is the projection.
+        let Expr::ListComp { filter: Some(f), project: Some(_), .. } =
+            return_expr("WITH [1] AS xs RETURN [x IN xs WHERE x:A | x.name] AS n") else { panic!() };
+        assert!(matches!(&*f, Expr::HasLabels { alts, .. } if alts.len() == 1));
+        // A map value is not a label predicate.
+        parse("RETURN {a: 1, b: 'x'} AS m").unwrap();
     }
 }

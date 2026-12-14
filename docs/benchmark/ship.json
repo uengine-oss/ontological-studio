@@ -1,0 +1,85 @@
+{
+  "feature": "benchmark-grounding",
+  "repo": "/Users/uengine/uengine-platform/ontology-studio-desktop",
+  "branch": "feat/benchmark-grounding",
+  "plan": "docs/benchmark/plan.md",
+  "tests": {
+    "unit": [
+      "test/credentials.test.js",
+      "resources/relinfer/test_relinfer.py",
+      "resources/interchange/test_ossie.py"
+    ],
+    "e2e": [
+      "scripts/e2e-credentials.js",
+      "scripts/e2e-grounding.js",
+      "scripts/e2e-parity.js"
+    ],
+    "run": "node --test test/credentials.test.js && runtime/studio/python/bin/python3 -I resources/relinfer/test_relinfer.py && runtime/studio/python/bin/python3 -I resources/interchange/test_ossie.py"
+  },
+  "regressions": [
+    "docs/benchmark/eval/answerability-ko.json"
+  ],
+  "specs": [
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_fabric-secrets"
+    },
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_relationship-suggest"
+    },
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_answerability"
+    },
+    {
+      "spec_repo": "/Users/uengine/uengine-platform/ontology-studio-desktop/docs/specs",
+      "id": "ontological-studio_ossie-interchange"
+    }
+  ],
+  "videos": [
+    {
+      "slug": "22-credentials",
+      "youtube": "KD2r0zyk_ss",
+      "en": "eYQfeSVmX9w"
+    },
+    {
+      "slug": "23-suggest-relationships",
+      "youtube": "P6_EYBbIOLY",
+      "en": "0DN8Pg5IiMo"
+    },
+    {
+      "slug": "24-answerability",
+      "youtube": "dUzcK1I2HSo",
+      "en": "SeOiNrY2-q8"
+    },
+    {
+      "slug": "benchmark-auto-ontology",
+      "youtube": null,
+      "blocked": "NVIDIA API key, Docker, permission to run Auto Ontology"
+    }
+  ],
+  "tutorial": {
+    "site": "/Users/uengine/worktrees/site-os",
+    "docs": "os-docs",
+    "out": "ontological-studio",
+    "chapters": [
+      "credentials",
+      "suggest-relationships",
+      "answerability"
+    ]
+  },
+  "product_page": {
+    "file": "contents/ontologystudio.html",
+    "also": "contents/ontologicaldb.html",
+    "video_ids": [
+      "KD2r0zyk_ss",
+      "P6_EYBbIOLY",
+      "dUzcK1I2HSo"
+    ],
+    "english": true,
+    "site_commit": "beabce7"
+  },
+  "changelog": "CHANGELOG.md",
+  "memory": "/Users/uengine/.claude/projects/-Users-uengine-uengine-platform/memory/nvidia-auto-ontology-adoption.md"
+}

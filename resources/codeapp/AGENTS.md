@@ -40,8 +40,9 @@
   ```bash
   og-api query ./.tmp/q.json
   ```
-- 이 엔진(Ontological)의 Cypher 에서 지킬 것: 노드 패턴마다 라벨을 붙인다, `head()` 와 `WHERE NOT a:Label` 은 없다,
-  집계는 `count()`·`sum()`·`avg()`·`collect()`, 매개변수는 `$name`. 오류가 나면 메시지를 읽고 고친다.
+- 이 엔진(Ontological)의 Cypher 에서 지킬 것: 노드 패턴마다 라벨을 붙인다, 집계는 `count()`·`sum()`·`avg()`·`collect()`,
+  매개변수는 `$name`. 목록의 `head()`·`last()`·`tail()`·자르기(`xs[0]`·`xs[1..3]`)와 WHERE 의 라벨 술어(`WHERE n:Label`·`NOT n:Label`)도 된다.
+  오류가 나면 메시지를 읽고 고친다.
 
 ### 가상 클래스 — `fetchClass()` 로 읽는다
 

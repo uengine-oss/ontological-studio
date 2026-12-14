@@ -1,0 +1,270 @@
+{
+ "runs": {
+  "claude-code": {
+   "agent": "claude-code",
+   "checks": [
+    {
+     "name": "the question/action tab opens",
+     "ok": true
+    },
+    {
+     "name": "a turn is running with a tool call in flight",
+     "ok": true
+    },
+    {
+     "name": "the endpoint answers with a delivery state (delivered)",
+     "ok": true,
+     "detail": {
+      "delivered": true,
+      "state": "delivered",
+      "steering": "live",
+      "agent": "claude-code",
+      "reason": ""
+     }
+    },
+    {
+     "name": "the steering bubble shows its state at once",
+     "ok": true,
+     "detail": "전달됨"
+    },
+    {
+     "name": "the bubble says the steer was applied",
+     "ok": true,
+     "detail": {
+      "last": "반영됨",
+      "state": "applied"
+     }
+    },
+    {
+     "name": "the answer follows the steer",
+     "ok": true,
+     "detail": "AI\n2개 도구 사용됨\n▸\n\n[지시 반영]\nShenzhen Goldline PCB\n\n선적 번호\t늦어진 일수\t발주\nSHP-03\t9일\tPO-002\nSHP-02\t7일\tPO-001\n\n승인된 지표 Shipment.late_inbound_shipments(min_days=3)로 조회했고, 지연 일수 delay_days가 3일을 넘는 입고 선적은 2건입니다. 두 건 모"
+    },
+    {
+     "name": "a refused steer says so on its bubble and goes back to the composer",
+     "ok": true,
+     "detail": {
+      "label": "이 에이전트는 진행 중 지시를 받지 못함",
+      "draft_restored": true
+     }
+    },
+    {
+     "name": "every steering label has an English entry",
+     "ok": true,
+     "detail": []
+    }
+   ],
+   "started": "2026-11-15T14:55:14.072Z",
+   "home_agent": "Claude Code",
+   "tool_started_after_ms": 5873,
+   "steer_response": {
+    "delivered": true,
+    "state": "delivered",
+    "steering": "live",
+    "agent": "claude-code",
+    "reason": ""
+   },
+   "first_label": "전달됨",
+   "turn_ms": 16875,
+   "final_label": "반영됨",
+   "final_state": "applied",
+   "answer_head": "AI\n2개 도구 사용됨\n▸\n\n[지시 반영]\nShenzhen Goldline PCB\n\n선적 번호\t늦어진 일수\t발주\nSHP-03\t9일\tPO-002\nSHP-02\t7일\tPO-001\n\n승인된 지표 Shipment.late_inbound_shipments(min_days=3)로 조회했고, 지연 일수 delay_days가 3일을 넘는 입고 선적은 2건입니다. 두 건 모두 SHIPPED_BY 관계로 이 협력사에 연결됩니다.",
+   "answer_follows_steer": true,
+   "refusal": {
+    "label": "이 에이전트는 진행 중 지시를 받지 못함",
+    "draft_restored": true
+   },
+   "screenshots": [
+    "docs/specs/ontological-studio_steering/e2e/claude-code-1-sent.png",
+    "docs/specs/ontological-studio_steering/e2e/claude-code-2-done.png",
+    "docs/specs/ontological-studio_steering/e2e/claude-code-3-refused.png"
+   ],
+   "finished": "2026-11-15T14:55:37.924Z"
+  },
+  "codex": {
+   "agent": "codex",
+   "checks": [
+    {
+     "name": "the question/action tab opens",
+     "ok": true
+    },
+    {
+     "name": "a turn is running with a tool call in flight",
+     "ok": true
+    },
+    {
+     "name": "the endpoint answers with a delivery state (queued)",
+     "ok": true,
+     "detail": {
+      "delivered": true,
+      "state": "queued",
+      "steering": "resume",
+      "agent": "codex",
+      "reason": ""
+     }
+    },
+    {
+     "name": "the steering bubble shows its state at once",
+     "ok": true,
+     "detail": "다음 단계에 반영"
+    },
+    {
+     "name": "the bubble says the steer was applied",
+     "ok": true,
+     "detail": {
+      "last": "반영됨",
+      "state": "applied"
+     }
+    },
+    {
+     "name": "the answer follows the steer",
+     "ok": true,
+     "detail": "AI\n2개 도구 사용됨\n▸\n\n[지시 반영]\nShenzhen Goldline PCB"
+    },
+    {
+     "name": "a refused steer says so on its bubble and goes back to the composer",
+     "ok": true,
+     "detail": {
+      "label": "이 에이전트는 진행 중 지시를 받지 못함",
+      "draft_restored": true
+     }
+    },
+    {
+     "name": "every steering label has an English entry",
+     "ok": true,
+     "detail": []
+    }
+   ],
+   "started": "2026-11-15T14:55:38.358Z",
+   "home_agent": "Codex",
+   "tool_started_after_ms": 14619,
+   "steer_response": {
+    "delivered": true,
+    "state": "queued",
+    "steering": "resume",
+    "agent": "codex",
+    "reason": ""
+   },
+   "first_label": "다음 단계에 반영",
+   "turn_ms": 30792,
+   "final_label": "반영됨",
+   "final_state": "applied",
+   "answer_head": "AI\n2개 도구 사용됨\n▸\n\n[지시 반영]\nShenzhen Goldline PCB",
+   "answer_follows_steer": true,
+   "refusal": {
+    "label": "이 에이전트는 진행 중 지시를 받지 못함",
+    "draft_restored": true
+   },
+   "screenshots": [
+    "docs/specs/ontological-studio_steering/e2e/codex-1-sent.png",
+    "docs/specs/ontological-studio_steering/e2e/codex-2-done.png",
+    "docs/specs/ontological-studio_steering/e2e/codex-3-refused.png"
+   ],
+   "finished": "2026-11-15T14:56:13.929Z"
+  },
+  "deepagents": {
+   "agent": "deepagents",
+   "checks": [
+    {
+     "name": "the question/action tab opens",
+     "ok": true
+    },
+    {
+     "name": "a turn is running with a tool call in flight",
+     "ok": true
+    },
+    {
+     "name": "the endpoint answers with a delivery state (queued)",
+     "ok": true,
+     "detail": {
+      "delivered": true,
+      "state": "queued",
+      "steering": "next_step",
+      "agent": "deepagents",
+      "reason": ""
+     }
+    },
+    {
+     "name": "the steering bubble shows its state at once",
+     "ok": true,
+     "detail": "다음 단계에 반영"
+    },
+    {
+     "name": "the bubble says the steer was applied",
+     "ok": true,
+     "detail": {
+      "last": "반영됨",
+      "state": "applied"
+     }
+    },
+    {
+     "name": "the answer follows the steer",
+     "ok": true,
+     "detail": "AI\n1개 도구 사용됨\n▸\n\n[지시 반영]\nShenzhen Goldline PCB"
+    },
+    {
+     "name": "a refused steer says so on its bubble and goes back to the composer",
+     "ok": true,
+     "detail": {
+      "label": "이 에이전트는 진행 중 지시를 받지 못함",
+      "draft_restored": true
+     }
+    },
+    {
+     "name": "every steering label has an English entry",
+     "ok": true,
+     "detail": []
+    }
+   ],
+   "started": "2026-11-15T14:56:14.951Z",
+   "llm": "scripted local stand-in (not a real LLM)",
+   "home_agent": "내장 에이전트",
+   "tool_started_after_ms": 859,
+   "steer_response": {
+    "delivered": true,
+    "state": "queued",
+    "steering": "next_step",
+    "agent": "deepagents",
+    "reason": ""
+   },
+   "first_label": "다음 단계에 반영",
+   "turn_ms": 8818,
+   "final_label": "반영됨",
+   "final_state": "applied",
+   "answer_head": "AI\n1개 도구 사용됨\n▸\n\n[지시 반영]\nShenzhen Goldline PCB",
+   "answer_follows_steer": true,
+   "refusal": {
+    "label": "이 에이전트는 진행 중 지시를 받지 못함",
+    "draft_restored": true
+   },
+   "screenshots": [
+    "docs/specs/ontological-studio_steering/e2e/deepagents-1-sent.png",
+    "docs/specs/ontological-studio_steering/e2e/deepagents-2-done.png",
+    "docs/specs/ontological-studio_steering/e2e/deepagents-3-refused.png"
+   ],
+   "finished": "2026-11-15T14:56:30.762Z",
+   "model_calls": [
+    {
+     "steered": false,
+     "tool": "ontology_graph_schema"
+    },
+    {
+     "steered": false,
+     "tool": null
+    },
+    {
+     "steered": true,
+     "tool": null
+    },
+    {
+     "steered": false,
+     "tool": "ontology_graph_schema"
+    }
+   ]
+  }
+ },
+ "mode": "dev",
+ "root": ".",
+ "lang": "ko",
+ "updated": "2026-11-15T14:56:31.094Z"
+}

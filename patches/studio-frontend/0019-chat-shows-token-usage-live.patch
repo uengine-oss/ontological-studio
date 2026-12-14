@@ -1,27 +1,5 @@
---- a/src/shared/hooks/useOntologyStudio.js
-+++ b/src/shared/hooks/useOntologyStudio.js
-@@ -1745,6 +1745,21 @@
-       scrollBottom()
-     })
- 
-+    // Token use, live: this reply (turn) and the whole conversation so far (session).
-+    // Kept on the reply, so it stays with the transcript after the page is reloaded.
-+    on('usage', (event) => {
-+      const data = JSON.parse(event.data)
-+      const aiMsg = getAiMsg()
-+      aiMsg.usage = {
-+        turn: data.turn || null,
-+        session: data.session || null,
-+        calls: data.calls || 0,
-+        costUsd: typeof data.cost_usd === 'number' ? data.cost_usd : (aiMsg.usage?.costUsd ?? null),
-+        model: data.model || aiMsg.usage?.model || '',
-+        final: !!data.final,
-+      }
-+    })
-+
-     // The agent is asking the user to decide before it goes further.
-     on('ask_user', (event) => {
-       const data = JSON.parse(event.data)
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 19fe4e4..b3dde41 100644
 --- a/src/features/chat/ChatPanel.vue
 +++ b/src/features/chat/ChatPanel.vue
 @@ -171,6 +171,21 @@
@@ -46,7 +24,7 @@
              <!-- The agent stopped to ask. Answering feeds the same running
                   turn, so it continues rather than starting over. -->
              <div v-if="msg.askUser" class="ask-user">
-@@ -514,6 +529,30 @@
+@@ -514,6 +529,30 @@ function formatToolArgsSummary(tool) {
    return ''
  }
  
@@ -77,7 +55,7 @@
  function getTextContent(msg) {
    return msg.steps
      .filter((s) => s.type === 'token')
-@@ -765,4 +804,10 @@
+@@ -765,4 +804,10 @@ async function onSendWithFiles() {
  .build-commands-note { font-size: 0.7rem; color: var(--text-muted); }
  .build-commands-ok { color: var(--green); white-space: nowrap; }
  .build-commands-no { color: var(--yellow); white-space: nowrap; }
@@ -88,3 +66,29 @@
 +.msg-usage-session { margin-left: auto; }
 +@keyframes msg-usage-pulse { 50% { opacity: .3; } }
  </style>
+diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+index 383058a..c73ef0e 100644
+--- a/src/shared/hooks/useOntologyStudio.js
++++ b/src/shared/hooks/useOntologyStudio.js
+@@ -1772,6 +1772,21 @@ export function useOntologyStudio() {
+       scrollBottom()
+     })
+ 
++    // Token use, live: this reply (turn) and the whole conversation so far (session).
++    // Kept on the reply, so it stays with the transcript after the page is reloaded.
++    on('usage', (event) => {
++      const data = JSON.parse(event.data)
++      const aiMsg = getAiMsg()
++      aiMsg.usage = {
++        turn: data.turn || null,
++        session: data.session || null,
++        calls: data.calls || 0,
++        costUsd: typeof data.cost_usd === 'number' ? data.cost_usd : (aiMsg.usage?.costUsd ?? null),
++        model: data.model || aiMsg.usage?.model || '',
++        final: !!data.final,
++      }
++    })
++
+     // The agent is asking the user to decide before it goes further.
+     on('ask_user', (event) => {
+       const data = JSON.parse(event.data)

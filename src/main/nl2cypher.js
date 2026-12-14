@@ -9,7 +9,7 @@
 // turn with the engine's message. Write clauses are never tried: they come back for a person to run.
 const FUNCTIONS = 'count, sum, avg, min, max, collect, id, elementId, labels, type, length, size, toUpper, toLower, trim, ' +
   'substring, replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, toInteger, toFloat, timestamp, ' +
-  'datetime, exists, keys'
+  'date, datetime, localdatetime, duration, exists, keys, head, last, tail'
 const WRITE = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|REFRESH|ALTER|GRANT|REVOKE|LOAD|FOREACH)\b/i
 const INTERNAL_TYPE = /^_/ // Studio's registry (_OntologyModel …) and the _Entity root
 const INTERNAL_PROP = new Set(['_source_id', '_parent_source_id', 'created_at', 'updated_at', 'embedding'])
@@ -22,11 +22,12 @@ function system(graph) {
     `Graph: ${graph}. Use only the node labels, relationship types, directions and property names in the schema below.`,
     'Ontological speaks a subset of Cypher. Stay inside it:',
     '- Clauses: MATCH, OPTIONAL MATCH, WHERE, WITH, RETURN, ORDER BY, SKIP, LIMIT, UNWIND, DISTINCT, aggregates.',
-    `- Functions: ${FUNCTIONS}. Nothing else — no head(), last(), nodes(), list or pattern comprehensions, CASE, APOC or db.* procedures.`,
+    `- Functions: ${FUNCTIONS}. Nothing else — no nodes(), pattern comprehensions, APOC or db.* procedures.`,
+    '- Lists: xs[0], xs[-1], slices xs[1..3] / xs[..2], head()/last()/tail(), [x IN xs WHERE … | …]. CASE … WHEN … THEN … ELSE … END works.',
     '- Give EVERY node in a pattern its label: (po:PurchaseOrder)-[:ORDERED_FROM]->(s:Supplier). A relationship in this',
     '  schema may be a join on keys between two tables; it only works when both ends are labelled.',
     '- Follow each relationship from its `from` type to its `to` type as the schema says.',
-    '- Put labels in the pattern (MATCH (n:Supplier)), never as a predicate in WHERE (no `WHERE n:Label`, no `NOT n:Label`).',
+    '- Put labels in the pattern (MATCH (n:Supplier)) where you can; a label predicate in WHERE (`WHERE n:Label`, `NOT n:Label`) also works.',
     '- String matching: =, <>, STARTS WITH, ENDS WITH, CONTAINS. Text values are case-sensitive; codes look like the examples in the schema.',
     '- Read only: never CREATE, MERGE, SET, DELETE or REMOVE unless the question explicitly asks to change data.',
     '- Return named columns (RETURN s.name AS supplier, …), not whole nodes, unless the question asks to see the nodes or a graph.',

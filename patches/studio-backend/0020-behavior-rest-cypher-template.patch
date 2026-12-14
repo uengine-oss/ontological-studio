@@ -1,0 +1,65 @@
+# 0.1.5: feat/golden-augment's studio-backend 0007, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/ontology/datasource_api.py b/backend/src/modules/ontology/datasource_api.py
+index 8035e9e..bff2763 100644
+--- a/backend/src/modules/ontology/datasource_api.py
++++ b/backend/src/modules/ontology/datasource_api.py
+@@ -234,7 +234,9 @@ async def validate_class_binding(class_name: str):
+ # ---------------------------------------------------------------------------
+ 
+ class BehaviorBody(BaseModel):
+-    sql_template: str
++    # Exactly one of the two templates: SQL (a bound class) or read-only Cypher (any class).
++    sql_template: str = ""
++    cypher_template: str = ""
+     description: str = ""
+     parameters: list[dict] = []
+     output_columns: list[dict] = []
+@@ -242,6 +244,8 @@ class BehaviorBody(BaseModel):
+     max_rows: int = 200
+     golden_question: str = ""
+     schema_name: str = ""
++    # None leaves the stored synonyms as they are (an older editor does not clear them).
++    synonyms: list[str] | None = None
+ 
+ 
+ class BehaviorPreviewBody(BehaviorBody):
+@@ -288,11 +292,39 @@ async def put_behavior(class_name: str, behavior_name: str, body: BehaviorBody):
+             max_rows=body.max_rows,
+             golden_question=body.golden_question,
+             schema_name=body.schema_name,
++            cypher_template=body.cypher_template,
++            synonyms=json.dumps(body.synonyms, ensure_ascii=False) if body.synonyms is not None else "",
+         )
+     )
+     return json.loads(result)
+ 
+ 
++@router.get("/api/schema/classes/{class_name}/behaviors/{behavior_name}")
++async def get_behavior_endpoint(class_name: str, behavior_name: str, schema_name: str = ""):
++    """One behavior's full definition, template included — what an editor needs to change it.
++
++    The schema read and the list above leave templates out because they also feed agents and
++    the MCP server; this route is the studio's own screen reading one definition.
++    """
++
++    from ..agent_session.session_store import find_behavior_for_class, get_behavior
++    from .tools import _resolve_class_schema
++
++    def read():
++        if schema_name:
++            schema_id, error = _resolve_class_schema(class_name, schema_name)
++            if error:
++                return error
++            found = get_behavior(schema_id, class_name, behavior_name)
++        else:
++            found = find_behavior_for_class(class_name, behavior_name)
++        if not found:
++            return {"error": f"behavior '{class_name}.{behavior_name}' 이(가) 없습니다."}
++        return {"behavior": found}
++
++    return await anyio.to_thread.run_sync(read)
++
++
+ @router.delete("/api/schema/classes/{class_name}/behaviors/{behavior_name}")
+ async def delete_behavior_endpoint(class_name: str, behavior_name: str, schema_name: str = ""):
+     """Delete one behavior."""

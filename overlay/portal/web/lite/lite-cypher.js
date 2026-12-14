@@ -19,7 +19,8 @@
   // what Ontological's engine accepts (engine/src/cypher/compile.rs)
   const FUNCTIONS = ['count', 'sum', 'avg', 'min', 'max', 'collect', 'id', 'elementId', 'labels', 'type', 'length', 'size',
     'toUpper', 'toLower', 'trim', 'substring', 'replace', 'split', 'coalesce', 'abs', 'ceil', 'floor', 'round', 'sqrt',
-    'rand', 'toString', 'toInteger', 'toFloat', 'timestamp', 'datetime', 'exists', 'keys']
+    'rand', 'toString', 'toInteger', 'toFloat', 'timestamp', 'date', 'datetime', 'localdatetime', 'duration', 'exists', 'keys',
+    'head', 'last', 'tail']
   const HL_WORDS = new Set(['MATCH', 'OPTIONAL', 'WHERE', 'RETURN', 'WITH', 'ORDER', 'BY', 'SKIP', 'LIMIT', 'UNWIND', 'AS',
     'DISTINCT', 'AND', 'OR', 'NOT', 'XOR', 'IN', 'IS', 'NULL', 'STARTS', 'ENDS', 'CONTAINS', 'ASC', 'DESC', 'CREATE',
     'MERGE', 'SET', 'DELETE', 'DETACH', 'REMOVE', 'CALL', 'YIELD', 'UNION', 'ALL', 'EXISTS', 'TRUE', 'FALSE', 'SHOW',

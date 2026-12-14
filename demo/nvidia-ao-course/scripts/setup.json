@@ -1,0 +1,123 @@
+{
+ "say": {
+  "니모트론": "Nemotron",
+  "닷 이엔브이": ".env",
+  "삼천일백 번": "3100번",
+  "삼천 번": "3000번",
+  "맥스 토큰스": "max_tokens",
+  "이천사십팔 차원": "2048차원",
+  "오픈에이아이 슬래시": "openai/",
+  "인밸리드 모델 아이디": "invalid model ID",
+  "사백사": "404",
+  "지피티 오나 육 계열": "gpt-5·6 계열"
+ },
+ "scenes": [
+  {
+   "show": [
+    "@title"
+   ],
+   "text": "제 일 장, 설치와 실행입니다. 오토 온톨로지를 이루는 서비스와 공식 설치 순서를 보고, 이 교재의 화면은 어떻게 띄웠는지 밝힙니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "서비스 다섯 개",
+      "md": "| 구성 요소 | 하는 일 | 공식 포트 | 이 교재 |\n|---|---|---|---|\n| 웹 앱 (Next.js) | 화면, 로그인, 공개 API 관문 | 3000 | 3100 |\n| 백엔드 (FastAPI) | 질문 → SQL 에이전트, 카탈로그·온톨로지 API | 3001 | 3101 |\n| 적재 서비스 | 원천 적재와 의미 계층 컴파일 | 3002 | 3102 |\n| MCP 서버 | 에이전트용 읽기 전용 도구 | 3003 | 3103 |\n| PostgreSQL + pgvector | 카탈로그·온톨로지·앱 데이터·벡터 | 5432 | 28930 |"
+     }
+    }
+   ],
+   "text": "오토 온톨로지는 서비스 다섯 개로 동작합니다. 웹 앱이 화면과 로그인, 공개 에이피아이의 진입점을 맡고, 백엔드는 질문을 에스큐엘로 바꾸는 에이전트를 돌립니다. 적재 서비스는 원천을 읽고 의미 계층을 컴파일하며, 엠씨피 서버는 에이전트가 쓰는 도구를 제공합니다. 데이터는 모두 피지벡터를 설치한 포스트그레스큐엘 하나에 모입니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "바깥에 여는 문은 하나",
+      "md": "- 사람과 스크립트는 **웹 앱(3000)** 으로만 부릅니다 — 로그인·토큰 확인·권한 검사가 여기서 일어납니다\n- 백엔드(3001)는 웹 앱이 넘긴 사용자 머리글 `x-auto-ontology-user-id` 를 **검증 없이** 믿습니다\n- 적재 서비스(3002)의 적재·삭제·초기화·컴파일 엔드포인트에는 **인증이 없습니다**\n\n> README: \"Keep ports 3001 and 3002 on a private network.\""
+     }
+    }
+   ],
+   "text": "외부 요청을 받는 창구는 웹 앱 하나입니다. 리드미는 백엔드와 적재 서비스를 사설망에 두라고 적고 있습니다. 백엔드는 웹 앱이 넘겨준 사용자 정보를 그대로 믿고, 적재 서비스의 엔드포인트에는 인증이 없기 때문입니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "모델은 역할 네 가지",
+      "md": "| 역할 | 기본 모델 | 하는 일 |\n|---|---|---|\n| `REASONING` | nemotron-3.5-lightning-30b-a3b | 온톨로지 만들기, 답의 SQL·설명 쓰기 |\n| `NON_REASONING` | nemotron-3.5-lightning-30b-a3b | 의도·개체 추출, 후보 고르기, SQL 검사·수리 |\n| `EMBED` | nemotron-3.5-embed-1b | 표·열·용어를 pgvector 에 색인하고 질문과 맞춤 |\n| `RERANK` | nemotron-3.5-rerank-8b | 다리 테이블 SQL 속성 후보 순위 |\n\n역할마다 `_ENDPOINT` · `_API_KEY` · `_MODEL`, 비우면 `DEFAULT_MODELS_*` 를 따름"
+     }
+    }
+   ],
+   "text": "모델은 네 가지 역할로 나뉩니다. 추론 모델이 온톨로지를 만들고 답을 구할 에스큐엘을 작성하며, 빠른 모델이 개체 추출과 에스큐엘 검사를 맡습니다. 임베딩 모델과 재순위 모델도 따로 둡니다. 기본값은 엔비디아 니모트론이고, 오픈에이아이 호환 엔드포인트도 쓸 수 있습니다. 다만 구조화 출력을 지원하는 모델을 쓰고, 적재와 질문에는 같은 임베딩 모델을 써야 합니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "공식 Quickstart — Docker Compose",
+      "md": "```bash\ngit clone https://github.com/NVIDIA/auto-ontology.git && cd auto-ontology\ncp .env.example .env        # DEFAULT_MODELS_API_KEY=nvapi-…, 비밀번호들, CONNECTION_STRINGS\ndocker compose up -d --wait postgres\ngit clone https://github.com/NVIDIA/auto-ontology-eval.git ../auto-ontology-eval\n(cd ../auto-ontology-eval && uv sync && cp .env.example .env && \\\n  POSTGRES_PASSWORD='<the same password>' \\\n  uv run python scripts/seed/seed_wwi.py --database-name wideworldimporters --drop)\ndocker compose up -d --build\n```\n<span class=\"src\">— NVIDIA/auto-ontology README Quickstart 1~3단계 (원문 그대로)</span>"
+     }
+    }
+   ],
+   "text": "공식 퀵스타트는 도커 컴포즈입니다. 저장소를 받아 닷 이엔브이를 만들고, 엔비디아 에이피아이 키와 비밀번호를 입력합니다. 포스트그레스큐엘을 먼저 띄워 예제 데이터를 넣은 다음, 나머지 서비스를 빌드해서 띄웁니다. 컴포즈는 포스트그레스큐엘과 웹 앱을 호스트에 개방하므로 기본 비밀번호는 모두 바꿉니다."
+  },
+  {
+   "show": [
+    "nv:login#2"
+   ],
+   "text": "그다음 로컬호스트 삼천 번 포트를 열어, 닷 이엔브이에 적은 관리자 계정으로 로그인합니다. 가입 화면은 없고, 첫 계정이 곧 관리자입니다."
+  },
+  {
+   "show": [
+    "nv:home#1"
+   ],
+   "text": "로그인하면 챗 화면이 열립니다. 아직 연결한 데이터가 없어서 대화 목록은 비어 있습니다. 왼쪽 세로 메뉴에는 챗, 검색, 용어, 그래프, 데이터 카탈로그, 설정이 있습니다."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "이 교재의 화면은 이렇게 띄웠습니다",
+      "md": "| 항목 | 공식 Quickstart | 이 교재 |\n|---|---|---|\n| 띄우기 | `docker compose up` | 서비스마다 직접 실행 |\n| PostgreSQL | 17 + pgvector 이미지 | 16 + pgvector + 직접 빌드한 pg_trgm |\n| 모델 | NVIDIA Nemotron (NIM) | OpenAI **gpt-6.1-sol** + 중계기 |\n| 연결 | `.env` 의 `CONNECTION_STRINGS` | 화면에서 연결 (2장) |\n\n같은 소스 1.2.0 (커밋 c447003). **설치 방법으로 권하지 않습니다** — 따라 할 때는 공식 Docker Compose"
+     }
+    }
+   ],
+   "text": "이 교재의 화면은 공식 방법과 두 가지가 다릅니다. 엔비디아 키가 없어 오픈에이아이의 지피티 육 점 일 솔을 연결했고, 도커 없이 서비스를 직접 띄웠습니다. 그래서 주소가 삼천일백 번 포트입니다. 설치 방법으로 권하는 것은 아니니, 따라 할 때는 공식 도커 컴포즈를 쓰세요."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "모델 앞의 작은 중계기",
+      "md": "```dotenv\nDEFAULT_MODELS_ENDPOINT=http://127.0.0.1:3109/v1\nREASONING_MODEL=openai/gpt-6.1-sol\nNON_REASONING_MODEL=openai/gpt-6.1-sol\nEMBED_MODEL=text-embedding-3-large\nRERANK_ENDPOINT=http://127.0.0.1:3109/v1/rerank\n```\n- `openai/` 접두사 떼기 · `max_tokens` → `max_completion_tokens`\n- 임베딩은 2048차원으로 · 재순위는 임베딩 유사도로 흉내\n- 추론 강도(`reasoning_effort`)도 여기서 붙임 — 1.2.0 에는 설정이 없음"
+     }
+    }
+   ],
+   "text": "모델 앞에는 작은 중계기를 두었습니다. 오토 온톨로지는 모델 이름의 오픈에이아이 슬래시 접두사를 보고 오픈에이아이 경로를 고르는데, 오픈에이아이는 그 이름을 모릅니다. 중계기가 접두사를 떼고, 이 모델이 받지 않는 맥스 토큰스를 바꾸고, 임베딩을 이천사십팔 차원으로 받고, 오픈에이아이에 없는 재순위 기능을 대신 구현합니다."
+  },
+  {
+   "show": [
+    "term:setup-03-ports@0,0,1,0.5"
+   ],
+   "text": "이 교재의 서비스를 종료했다가 다시 띄우고 포트를 확인해 봤습니다. 웹 앱과 적재 서비스는 모든 주소에서 접근할 수 있었습니다. 적재 서비스는 소스 코드에 이렇게 고정되어 있으므로, 직접 띄울 때는 방화벽으로 막아야 합니다. 도커 컴포즈도 두 내부 포트를 호스트에 열어 두니, 공유망에서는 부록의 조치를 보세요."
+  },
+  {
+   "show": [
+    {
+     "slide": {
+      "title": "막히면",
+      "md": "| 증상 | 원인 → 조치 |\n|---|---|\n| `invalid model ID` | `openai/` 접두사가 OpenAI 까지 감 → 게이트웨이·중계기에서 떼고 넘김 |\n| `'max_tokens' is not supported with this model` | gpt-5·6 계열은 `max_completion_tokens` 만 받음 → 중계기에서 바꿈 |\n| 재순위 호출이 404 | OpenAI 에 rerank 없음 → `RERANK_*` 를 따로 줌 |\n| 다시 띄운 뒤 왼쪽 메뉴가 없음 | 지난 로그인 쿠키 → 사이트 데이터 지우고 다시 로그인 |\n\n전체는 부록 「문제 해결」"
+     }
+    }
+   ],
+   "text": "문제가 생길 때의 대처법을 정리합니다. 오픈에이아이를 연결했는데 인밸리드 모델 아이디가 나오면 접두사를 떼어 주세요. 지피티 오나 육 계열에서 맥스 토큰스 오류가 나면 이름을 바꿔 넘기고, 재순위가 사백사로 실패하면 재순위 모델을 따로 지정합니다. 다시 띄운 뒤 메뉴가 사라지면 브라우저의 사이트 데이터를 지우고 다시 로그인합니다."
+  },
+  {
+   "show": [
+    "@next"
+   ],
+   "text": "다음 장에서는 읽기 전용 계정을 만들고, 화면에서 와이드 월드 임포터스를 연결합니다."
+  }
+ ]
+}

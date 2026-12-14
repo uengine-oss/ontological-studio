@@ -1,6 +1,7 @@
-diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
---- a/src/host/AppShell.vue	2026-10-24 15:48:02
-+++ b/src/host/AppShell.vue	2026-10-24 17:27:59
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index e2be99d..defe5f2 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
 @@ -59,7 +59,7 @@
          :title="item.label"
          @click="setView(item.id)"
@@ -64,7 +65,7 @@ diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
  import SystemRegistryPanel from '../features/kinetic/SystemRegistryPanel.vue'
  import Neo4jBrowserPanel from '../features/datasources/Neo4jBrowserPanel.vue'
  import OntologicalPortalPanel from '../features/datasources/OntologicalPortalPanel.vue'
-@@ -672,7 +677,10 @@
+@@ -672,7 +677,10 @@ const selectedSchemaId = computed(() => {
   * `VITE_GRAPH_CONSOLE=ontological` 로 빌드하면 포털 버전이 나온다. 기본값은 Neo4j 다.
   */
  const GRAPH_CONSOLE = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'ontological' : 'neo4j'
@@ -75,7 +76,7 @@ diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
  
  const navItems = [
    { id: 'build', label: '온톨로지 구축', icon: '🏗', conversational: true },
-@@ -692,6 +700,22 @@
+@@ -692,6 +700,22 @@ const navItems = [
  ]
  
  const view = ref(mode.value)
@@ -98,7 +99,7 @@ diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
  //: 대화 모드인 뷰 — 레일에서 고르면 세션 모드도 함께 바뀐다.
  const CONVERSATIONAL_VIEWS = ['build', 'answer', 'act']
  
-@@ -890,7 +914,7 @@
+@@ -890,7 +914,7 @@ async function handleDeleteFile(filename) {
  async function executeReset() {
    const targets = []
    if (resetSandbox.value) targets.push('샌드박스 파일시스템')
@@ -107,10 +108,11 @@ diff -ruN a/src/host/AppShell.vue b/src/host/AppShell.vue
    if (!targets.length) return
  
    if (!confirm(`다음 항목이 초기화됩니다:\n- ${targets.join('\n- ')}\n\n정말 초기화하시겠습니까?`)) {
-diff -ruN a/src/main.js b/src/main.js
---- a/src/main.js	2026-10-24 15:48:02
-+++ b/src/main.js	2026-10-24 16:15:51
-@@ -2,6 +2,8 @@
+diff --git a/src/main.js b/src/main.js
+index c5ea6b2..cb30b60 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -2,6 +2,8 @@ import { createApp } from 'vue'
  
  import App from './App.vue'
  import './styles.css'
@@ -119,7 +121,7 @@ diff -ruN a/src/main.js b/src/main.js
  import { applyTheme, readStoredTheme } from './shared/hooks/useTheme.js'
  
  // Apply the stored (or default light) theme before mount to avoid a flash of
-@@ -9,3 +11,4 @@
+@@ -9,3 +11,4 @@ import { applyTheme, readStoredTheme } from './shared/hooks/useTheme.js'
  applyTheme(readStoredTheme())
  
  createApp(App).mount('#app')

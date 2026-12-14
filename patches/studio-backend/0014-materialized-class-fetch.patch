@@ -1,6 +1,8 @@
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 5ff6d30..57f9ca4 100644
 --- a/backend/src/modules/ontology/tools.py
 +++ b/backend/src/modules/ontology/tools.py
-@@ -2355,6 +2355,53 @@
+@@ -2355,6 +2355,53 @@ def behavior_invoke(
          return json.dumps({"error": str(exc)}, ensure_ascii=False)
  
  
@@ -54,7 +56,7 @@
  def entity_fetch(
      class_name: str,
      filters: str = "{}",
-@@ -2389,23 +2436,11 @@
+@@ -2389,23 +2436,11 @@ def entity_fetch(
      try:
          binding = find_binding_for_class(class_name)
          if not binding:

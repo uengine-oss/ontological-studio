@@ -1,7 +1,8 @@
-diff -ruN a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
---- a/backend/src/modules/agent_session/mcp_answer_tools.py	2026-10-28 11:17:44
-+++ b/backend/src/modules/agent_session/mcp_answer_tools.py	2026-10-28 11:18:03
-@@ -27,6 +27,7 @@
+diff --git a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/modules/agent_session/mcp_answer_tools.py
+index a3857f7..d3dc2d9 100644
+--- a/backend/src/modules/agent_session/mcp_answer_tools.py
++++ b/backend/src/modules/agent_session/mcp_answer_tools.py
+@@ -27,6 +27,7 @@ from ...shared.kernel.mcp_client import (
      run_sync,
  )
  from ...shared.kernel.settings import get_settings
@@ -9,7 +10,7 @@ diff -ruN a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/
  
  #: 답변 모드의 환경변수 접두사. `ANSWER_MCP_TRANSPORT` · `ANSWER_MCP_URL` ·
  #: `ANSWER_MCP_COMMAND` · `ANSWER_MCP_TIMEOUT`. 값이 없으면 `MCP_PORT` 에서 유도한다.
-@@ -96,7 +97,7 @@
+@@ -96,7 +97,7 @@ def compose_act_body(answer_body: str, act_body: str) -> str:
      """질의·액션 모드의 지시문 = 머리말 + 답변 지시문(1부) + 액션 지시문(2부)."""
  
      return (
@@ -18,10 +19,11 @@ diff -ruN a/backend/src/modules/agent_session/mcp_answer_tools.py b/backend/src/
          f"\n\n---\n\n# 2부 — 액션 실행\n\n{act_body.strip()}\n"
      )
  
-diff -ruN a/backend/src/modules/agent_session/skill_registry.py b/backend/src/modules/agent_session/skill_registry.py
---- a/backend/src/modules/agent_session/skill_registry.py	2026-10-28 11:17:44
-+++ b/backend/src/modules/agent_session/skill_registry.py	2026-10-28 11:17:44
-@@ -20,6 +20,7 @@
+diff --git a/backend/src/modules/agent_session/skill_registry.py b/backend/src/modules/agent_session/skill_registry.py
+index 5ea9c50..7adc67d 100644
+--- a/backend/src/modules/agent_session/skill_registry.py
++++ b/backend/src/modules/agent_session/skill_registry.py
+@@ -20,6 +20,7 @@ from breaking.
  
  from __future__ import annotations
  
@@ -29,7 +31,7 @@ diff -ruN a/backend/src/modules/agent_session/skill_registry.py b/backend/src/mo
  import re
  from dataclasses import dataclass, field
  from pathlib import Path
-@@ -158,6 +159,10 @@
+@@ -158,6 +159,10 @@ def _load_folder(folder: Path) -> SkillPackage:
          if k not in {"name", "description", "version"}
      }
  
@@ -40,15 +42,15 @@ diff -ruN a/backend/src/modules/agent_session/skill_registry.py b/backend/src/mo
      return SkillPackage(
          name=name,
          description=description.strip(),
-@@ -165,8 +170,40 @@
+@@ -165,10 +170,42 @@ def _load_folder(folder: Path) -> SkillPackage:
          body=body.strip(),
          metadata=rest,
          path=folder,
 -        files=_read_runtime_files(folder),
 +        files=files,
      )
-+
-+
+ 
+ 
 +#: English mode (the desktop app sets STUDIO_LANG=en): the skills are written in Korean and ask for
 +#: Korean replies. The agent reads them either as the system prompt (`body`) or as the files synced
 +#: into its sandbox, so both carry this note — after the frontmatter, which must stay first.
@@ -79,6 +81,8 @@ diff -ruN a/backend/src/modules/agent_session/skill_registry.py b/backend/src/mo
 +        return in_reply_language(content)
 +    end = content.index("\n", end + 4) + 1 if "\n" in content[end + 4:] else len(content)
 +    return content[:end] + "\n" + in_reply_language(content[end:].lstrip("\n"))
- 
- 
++
++
  def list_skills(root: Path | None = None) -> list[SkillPackage]:
+     """Every skill under `root`, by name.
+ 

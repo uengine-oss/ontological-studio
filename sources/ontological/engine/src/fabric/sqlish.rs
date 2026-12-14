@@ -15,8 +15,11 @@
 //! ```text
 //! CREATE DATASOURCE erp WITH ENGINE = 'postgres', PARAMETERS = {"host": …, "schema": "erp"}
 //! DROP DATASOURCE erp            REFRESH DATASOURCE erp
-//! SHOW DATASOURCES               SHOW TABLES FROM erp
+//! ALTER DATASOURCE erp SET CREDENTIALS = {user: 'erp_ro', credentials: 'keychain:erp'}
+//! SHOW DATASOURCES               SHOW CREDENTIALS               SHOW TABLES FROM erp
 //! SHOW COLUMNS FROM erp.item      SHOW ROWS FROM erp.item LIMIT 5
+//! SHOW COLUMN STATS FROM erp.item [SAMPLE 1000]
+//! SHOW VALUE OVERLAP FROM erp.po(supplier_id) IN erp.supplier(supplier_id) [SAMPLE 200]
 //! CREATE GRAPH scm               SHOW GRAPHS              USE GRAPH scm
 //! CREATE VIRTUAL NODE Item FROM erp.item KEY item_id [PROPERTIES (name, safety_stock AS safety)]
 //! CREATE VIRTUAL RELATIONSHIP SHIPS FROM Shipment(ref_po_no) TO PurchaseOrder(po_id)
@@ -25,6 +28,7 @@
 //! MATERIALIZE VIRTUAL NODE Customer
 //! CREATE VIRTUAL NODE Score KEY supplier_id AS SELECT … FROM erp.a JOIN wms.b …
 //! EXPLAIN FABRIC MATCH …
+//! QUERY FABRIC [WITH {datasource: 'erp', max_rows: 1000, max_bytes: 67108864}] SELECT … FROM erp.item …
 //! MATCH (s:Supplier) RETURN s.name          -- any Cypher query
 //! ```
 //!
@@ -355,17 +359,20 @@ pub fn is_statement(stmt: &str) -> bool {
                 || (w1 == "DATABASE" && s.to_ascii_uppercase().split_whitespace().any(|x| x.starts_with("ENGINE")))
         }
         "DROP" => matches!(w1, "DATASOURCE" | "VIRTUAL"),
-        "SHOW" => matches!(w1, "DATASOURCES" | "TABLES" | "COLUMNS" | "ROWS" | "VIRTUAL" | "GRAPHS"),
+        "ALTER" => w1 == "DATASOURCE",
+        "SHOW" => matches!(w1, "DATASOURCES" | "CREDENTIALS" | "TABLES" | "COLUMNS" | "COLUMN" | "VALUE" | "ROWS" | "VIRTUAL" | "GRAPHS"),
         "REFRESH" => w1 == "DATASOURCE",
         "MATERIALIZE" => true,
         "EXPLAIN" => w1 == "FABRIC",
+        // one read-only SQL statement over the datasources' tables (`query`)
+        "QUERY" => w1 == "FABRIC",
         _ => false,
     }
 }
 
 /// Whether a fabric statement changes anything.
 pub fn is_write(stmt: &str) -> bool {
-    !matches!(first_words(trim_statement(stmt), 1).first().map(String::as_str), Some("SHOW" | "EXPLAIN"))
+    !matches!(first_words(trim_statement(stmt), 1).first().map(String::as_str), Some("SHOW" | "EXPLAIN" | "QUERY"))
 }
 
 /// The result columns of a fabric statement, in order. Known from its opening
@@ -375,13 +382,24 @@ pub fn columns(stmt: &str) -> Vec<String> {
     let w: Vec<&str> = w.iter().map(String::as_str).collect();
     let cols: &[&str] = match w.as_slice() {
         ["SHOW", "GRAPHS", ..] => &["graph", "types"],
-        ["SHOW", "DATASOURCES", ..] => &["name", "engine", "host", "tables"],
-        ["SHOW", "TABLES", ..] => &["table", "columns", "virtual_node"],
-        ["SHOW", "COLUMNS", ..] => &["column", "type", "nullable", "key"],
+        ["SHOW", "DATASOURCES", ..] => &["name", "engine", "host", "tables", "credentials"],
+        ["SHOW", "CREDENTIALS", ..] => &["name", "engine", "credentials", "user", "host", "port", "database", "file"],
+        ["SHOW", "TABLES", ..] => &["table", "columns", "virtual_node", "kind", "primary_key"],
+        ["SHOW", "COLUMNS", ..] => &["column", "type", "nullable", "key", "primary_key"],
         ["SHOW", "ROWS", ..] => &["row"],
+        ["SHOW", "COLUMN", ..] => &[
+            "column", "type", "nullable", "key", "sampled", "nulls", "distinct", "unique", "top_values", "samples",
+            "primary_key",
+        ],
+        ["SHOW", "VALUE", ..] => &[
+            "sampled", "matched", "ratio", "parent_sampled", "parent_distinct", "parent_unique", "parent_key", "compare",
+        ],
         ["SHOW", "VIRTUAL", "NODES"] => &["node", "source", "key", "properties", "storage"],
         ["SHOW", "VIRTUAL", ..] => &["relationship", "from", "to"],
         ["EXPLAIN", "FABRIC", ..] => &["step", "place", "operation", "rows", "detail"],
+        // one row: the result's own columns travel as a list, so their order and
+        // repeated names survive (a jsonb object would sort and merge them)
+        ["QUERY", "FABRIC", ..] => &["columns", "types", "rows", "row_count", "truncated", "bytes", "elapsed_ms"],
         _ => &["result"],
     };
     cols.iter().map(|c| c.to_string()).collect()
@@ -461,24 +479,67 @@ fn split_as_query(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// 문장을 SQL 로 옮긴다.
+/// The byte length of the `{ … }` block `s` starts with — balanced braces,
+/// minding strings inside it, as `tokenize` reads a block.
+fn block_end(s: &str) -> R<usize> {
+    let (mut depth, mut quote): (i32, Option<char>) = (0, None);
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '{' => depth += 1,
+            None if c == '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            None => {}
+        }
+    }
+    Err("unterminated { … } block".into())
+}
+
+/// `QUERY FABRIC [WITH {datasource: …, max_rows: …, max_bytes: …}] <SELECT … | WITH …>`
+/// split into its SQL and its settings (as JSON text). Everything after the prefix
+/// and the settings block is the SQL, verbatim — it is never tokenised here.
+fn query_fabric_parts(s: &str, params: &Map<String, Value>) -> R<(String, String)> {
+    let at = s.to_ascii_uppercase().find("FABRIC").ok_or("expected QUERY FABRIC")? + 6;
+    let mut rest = s[at..].trim_start();
+    let mut options = "{}".to_string();
+    let after_with = rest.get(..4).filter(|w| w.eq_ignore_ascii_case("WITH")).map(|_| rest[4..].trim_start());
+    if let Some(block) = after_with.filter(|r| r.starts_with('{')) {
+        let end = block_end(block)?;
+        options = resolve_block(&block[..end], params)?;
+        rest = block[end..].trim_start();
+    }
+    if rest.is_empty() {
+        return Err("expected a SELECT or WITH statement after QUERY FABRIC".into());
+    }
+    Ok((rest.to_string(), options))
+}
+
+fn translate(stmt: &str, graph: Option<&str>, params: &Map<String, Value>) -> R<String> {
+    translate_args(stmt, graph, params).map(|(sql, _)| sql)
+}
+
+/// 문장을 SQL 로 옮긴다 — SQL 과, 그 SQL 의 `$1 …` 가 가리키는 값들.
 ///
-/// ⚠ `bound` 는 **문장에 박으면 안 되는 값**이 나가는 길이다. 지금은
-/// `CREATE DATASOURCE` 의 파라미터 블록 하나뿐이다 — 거기에 원천 DB 의
-/// 비밀번호가 들어 있고, 박아 넣으면 postgres 가 **실패한 문장을 서버 로그에
-/// 그대로 기록**한다(ISS-68). 돌려받은 쪽이 `$1` 로 바인드한다.
-fn translate(
-    stmt: &str,
-    graph: Option<&str>,
-    params: &Map<String, Value>,
-    bound: &mut Option<String>,
-) -> R<String> {
+/// ⚠ 돌려주는 값 목록은 **문장에 박으면 안 되는 값**이 나가는 길이다:
+/// `CREATE DATASOURCE` · `ALTER DATASOURCE … SET CREDENTIALS` 의 파라미터 블록 —
+/// 거기에 원천 DB 의 비밀번호가 들어 있을 수 있고, 박아 넣으면 postgres 가
+/// **실패한 문장을 서버 로그에 그대로 기록**한다(ISS-68). 돌려받은 쪽이 `$1 …` 로 바인드한다.
+fn translate_args(stmt: &str, graph: Option<&str>, params: &Map<String, Value>) -> R<(String, Vec<String>)> {
     let s = trim_statement(stmt);
     if s.is_empty() {
         return Err("empty statement".into());
     }
     if is_cypher(s) {
-        return cypher_sql(&default_graph(graph)?, s);
+        return Ok((cypher_sql(&default_graph(graph)?, s)?, vec![]));
     }
     if let Some((head, query)) = split_as_query(s) {
         // CREATE VIRTUAL NODE <Type> [IN g] KEY <col> AS <query>
@@ -488,24 +549,41 @@ fn translate(
         p.expect_kw("KEY")?;
         let key = p.word("the key column")?;
         p.end()?;
-        return Ok(format!(
-            "SELECT og_create_view_node({}, {}, {}, {}) AS result",
-            lit(&g), lit(&ty), lit(&key), dq(query)
+        return Ok((
+            format!("SELECT og_create_view_node({}, {}, {}, {}) AS result", lit(&g), lit(&ty), lit(&key), dq(query)),
+            vec![],
         ));
     }
     let head = first_words(s, 2);
+    if head == ["QUERY", "FABRIC"] {
+        // What it stands for in SQL (for og_fabric_translate and EXPLAIN); `run` calls
+        // the query itself without it.
+        let (sql, options) = query_fabric_parts(s, params)?;
+        return Ok((
+            "SELECT x->'columns' AS columns, x->'types' AS types, x->'rows' AS rows, \
+                    (x->>'row_count')::bigint AS row_count, (x->>'truncated')::boolean AS truncated, \
+                    (x->>'bytes')::bigint AS bytes, (x->>'elapsed_ms')::float8 AS elapsed_ms \
+               FROM (SELECT og_fabric_query($1, $2::jsonb) AS x) s"
+                .to_string(),
+            vec![sql, options],
+        ));
+    }
     if head == ["EXPLAIN", "FABRIC"] {
         let at = s.to_ascii_uppercase().find("FABRIC").unwrap() + 6;
         let q = s[at..].trim();
-        return Ok(format!(
-            "SELECT step, place, operation, rows, detail FROM og_fabric_explain({}, {}, true, {}::jsonb)",
-            lit(&default_graph(graph)?),
-            dq(q),
-            lit(&Value::Object(params.clone()).to_string())
+        return Ok((
+            format!(
+                "SELECT step, place, operation, rows, detail FROM og_fabric_explain({}, {}, true, {}::jsonb)",
+                lit(&default_graph(graph)?),
+                dq(q),
+                lit(&Value::Object(params.clone()).to_string())
+            ),
+            vec![],
         ));
     }
 
     let mut p = P { t: tokenize(s)?, i: 0, graph, params };
+    let mut args: Vec<String> = Vec::new();
     let sql = if p.kw("CREATE") {
         if p.kw("GRAPH") {
             let name = p.word("a graph name")?;
@@ -535,15 +613,12 @@ fn translate(
                 _ => return Err(format!("expected PARAMETERS = {{ … }}{}", p.near())),
             };
             p.i += 1;
-            // ⚠ **여기에 비밀번호가 있다.** 박지 않고 `$1` 로 넘긴다 —
+            // ⚠ **여기에 비밀번호가 있을 수 있다.** 박지 않고 `$1` 로 넘긴다 —
             //    기본값에서 postgres 는 바인드 값을 오류 로그에 적지 않는다
             //    (`log_parameter_max_length_on_error` 가 0).
             //    이름과 엔진은 이미 식별자로 검사된 값이라 그대로 둔다.
-            *bound = Some(json);
-            format!(
-                "SELECT og_create_datasource({}, {}, $1::jsonb) AS result",
-                lit(&name), lit(&engine)
-            )
+            args.push(json);
+            format!("SELECT og_create_datasource({}, {}, $1::jsonb) AS result", lit(&name), lit(&engine))
         } else if p.kw("VIRTUAL") {
             if p.kw("NODE") {
                 let ty = p.word("a node type name")?;
@@ -614,6 +689,19 @@ fn translate(
         } else {
             return Err("not a fabric statement".into());
         }
+    } else if p.kw("ALTER") {
+        p.expect_kw("DATASOURCE")?;
+        let name = p.word("a datasource name")?;
+        p.expect_kw("SET")?;
+        p.expect_kw("CREDENTIALS")?;
+        p.sym('=');
+        let json = match p.t.get(p.i) {
+            Some(Tok::Json(j)) => resolve_block(j, p.params)?,
+            _ => return Err(format!("expected CREDENTIALS = {{ … }}{}", p.near())),
+        };
+        p.i += 1;
+        args.push(json);
+        format!("SELECT og_alter_datasource_credentials({}, $1::jsonb) AS result", lit(&name))
     } else if p.kw("REFRESH") {
         p.expect_kw("DATASOURCE")?;
         let name = p.word("a datasource name")?;
@@ -638,13 +726,27 @@ fn translate(
                FROM og_catalog.graph g ORDER BY 1"
                 .to_string()
         } else if p.kw("DATASOURCES") {
+            // `credentials`: the reference the password comes from, or `inline` when the
+            // user mapping holds it (every datasource made before references existed)
             format!(
                 "SELECT d.name, d.engine, d.options->>'host' AS host, \
                         (SELECT count(*) FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid \
-                           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {}) AS tables \
+                           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {}) AS tables, \
+                        coalesce(d.options->>'credentials', 'inline') AS credentials \
                    FROM og_catalog.datasource d ORDER BY d.name",
                 super::owns_sql("d.name", "n.nspname")
             )
+        } else if p.kw("CREDENTIALS") {
+            // What the application that keeps the secrets must write, and where: never a secret.
+            "SELECT d.name, d.engine, coalesce(d.options->>'credentials', 'inline') AS credentials, \
+                    d.options->>'user' AS \"user\", d.options->>'host' AS host, \
+                    coalesce(d.options->>'port', CASE WHEN d.engine IN ('postgres', 'postgresql', 'timescaledb', 'timescale') THEN '5432' \
+                        WHEN d.engine IN ('mysql', 'mariadb') THEN '3306' WHEN d.engine = 'mindsdb' THEN '47335' \
+                        WHEN d.engine = 'oracle' THEN '1521' WHEN d.engine IN ('sqlserver', 'mssql') THEN '1433' END) AS port, \
+                    coalesce(d.options->>'database', d.options->>'service') AS database, \
+                    d.options->>'credentials_file' AS file \
+               FROM og_catalog.datasource d ORDER BY d.name"
+                .to_string()
         } else if p.kw("TABLES") {
             if !(p.kw("FROM") || p.kw("IN")) {
                 return Err(format!("expected FROM <datasource>{}", p.near()));
@@ -664,13 +766,15 @@ fn translate(
                             AND NOT a.attisdropped) AS columns, \
                         (SELECT string_agg(t.name, ', ' ORDER BY t.name) FROM og_catalog.mapping m \
                            JOIN og_catalog.type t USING (type_id) \
-                          WHERE to_regclass(m.source_table) = c.oid) AS virtual_node \
+                          WHERE to_regclass(m.source_table) = c.oid) AS virtual_node, \
+                        {entry}->>'kind' AS kind, {entry}->'pk' AS primary_key \
                    FROM pg_foreign_table ft \
                    JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
                    JOIN og_catalog.datasource d ON {} \
                   WHERE d.name = {} ORDER BY 1",
                 super::owns_sql("d.name", "n.nspname"),
-                lit(&ds)
+                lit(&ds),
+                entry = super::SOURCE_ENTRY_SQL
             )
         } else if p.kw("COLUMNS") {
             if !(p.kw("FROM") || p.kw("IN")) {
@@ -694,7 +798,8 @@ fn translate(
                 "SELECT a.attname AS \"column\", format_type(a.atttypid, a.atttypmod) AS type, \
                         NOT a.attnotnull AS nullable, \
                         EXISTS (SELECT 1 FROM og_catalog.mapping m \
-                                 WHERE to_regclass(m.source_table) = c.oid AND m.id_column = a.attname) AS key \
+                                 WHERE to_regclass(m.source_table) = c.oid AND m.id_column = a.attname) AS key, \
+                        CASE WHEN {entry} IS NULL THEN NULL ELSE coalesce({entry}->'pk', '[]'::jsonb) ? a.attname::text END AS primary_key \
                    FROM pg_foreign_table ft \
                    JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
                    JOIN og_catalog.datasource d ON {} \
@@ -702,7 +807,8 @@ fn translate(
                   WHERE d.name = {} AND c.relname = {} ORDER BY a.attnum",
                 super::owns_sql("d.name", "n.nspname"),
                 lit(ds),
-                lit(rel)
+                lit(rel),
+                entry = super::SOURCE_ENTRY_SQL
             )
         } else if p.kw("ROWS") {
             // SHOW ROWS FROM <datasource>.<table> [LIMIT n] — a few rows of a source table as it is,
@@ -735,6 +841,44 @@ fn translate(
             .flatten()
             .ok_or_else(|| format!("'{ds}.{rel}' is not a table of a registered datasource"))?;
             format!("SELECT to_jsonb(t) AS row FROM {local} t LIMIT {}", limit.clamp(1, 200))
+        } else if p.kw("COLUMN") {
+            p.expect_kw("STATS")?;
+            if !(p.kw("FROM") || p.kw("IN")) {
+                return Err(format!("expected FROM <datasource>.<table>{}", p.near()));
+            }
+            let (ds, rel) = ds_table(&mut p)?;
+            let n = sample(&mut p, 1000)?;
+            format!(
+                "SELECT x->>'column' AS \"column\", x->>'type' AS type, (x->>'nullable')::boolean AS nullable, \
+                        (x->>'key')::boolean AS key, (x->>'sampled')::bigint AS sampled, (x->>'nulls')::bigint AS nulls, \
+                        (x->>'distinct')::bigint AS \"distinct\", (x->>'unique')::boolean AS \"unique\", \
+                        x->'top_values' AS top_values, x->'samples' AS samples, \
+                        (x->>'primary_key')::boolean AS primary_key \
+                   FROM jsonb_array_elements(og_fabric_column_stats({}, {}, {n})) x",
+                lit(&ds),
+                lit(&rel)
+            )
+        } else if p.kw("VALUE") {
+            p.expect_kw("OVERLAP")?;
+            if !p.kw("FROM") {
+                return Err(format!("expected FROM <datasource>.<table>(<column>){}", p.near()));
+            }
+            let (cds, ct) = ds_table(&mut p)?;
+            let cc = paren_word(&mut p, "the child column")?;
+            if !(p.kw("IN") || p.kw("WITH") || p.kw("TO")) {
+                return Err(format!("expected IN <datasource>.<table>(<column>){}", p.near()));
+            }
+            let (pds, pt) = ds_table(&mut p)?;
+            let pcn = paren_word(&mut p, "the parent column")?;
+            let n = sample(&mut p, 200)?;
+            format!(
+                "SELECT (x->>'sampled')::bigint AS sampled, (x->>'matched')::bigint AS matched, \
+                        (x->>'ratio')::float8 AS ratio, (x->>'parent_sampled')::bigint AS parent_sampled, \
+                        (x->>'parent_distinct')::bigint AS parent_distinct, (x->>'parent_unique')::boolean AS parent_unique, \
+                        (x->>'parent_key')::boolean AS parent_key, x->>'compare' AS compare \
+                   FROM (SELECT og_fabric_value_overlap({}, {}, {}, {}, {}, {}, {n}) AS x) s",
+                lit(&cds), lit(&ct), lit(&cc), lit(&pds), lit(&pt), lit(&pcn)
+            )
         } else if p.kw("VIRTUAL") {
             if p.kw("NODES") {
                 let graph = p.graph()?;
@@ -770,7 +914,33 @@ fn translate(
         return Err("not a fabric statement".into());
     };
     p.end()?;
-    Ok(sql)
+    Ok((sql, args))
+}
+
+/// `datasource.table`, split.
+fn ds_table(p: &mut P) -> R<(String, String)> {
+    let q = p.qualified("a datasource table")?;
+    match q.split_once('.') {
+        Some((ds, t)) => Ok((ds.to_string(), t.to_string())),
+        None => Err(format!("expected <datasource>.<table>, found '{q}'")),
+    }
+}
+
+/// `(name)`.
+fn paren_word(p: &mut P, what: &str) -> R<String> {
+    p.expect_sym('(')?;
+    let w = p.word(what)?;
+    p.expect_sym(')')?;
+    Ok(w)
+}
+
+/// An optional `SAMPLE n`.
+fn sample(p: &mut P, default: i64) -> R<i64> {
+    if !p.kw("SAMPLE") {
+        return Ok(default);
+    }
+    let w = p.word("a sample size")?;
+    w.parse::<i64>().map_err(|_| format!("SAMPLE takes a number, found '{w}'"))
 }
 
 /// `Type(property)`.
@@ -791,8 +961,7 @@ fn og_fabric_translate(statement: &str, params: default!(JsonB, "'{}'")) -> Stri
         _ => Map::new(),
     };
     // 보여 주기만 한다 — 가려야 할 값은 `$1` 로 남아 문장에 안 들어간다.
-    let mut bound = None;
-    translate(statement, None, &p, &mut bound).unwrap_or_else(|e| error!("fabric statement: {e}"))
+    translate(statement, None, &p).unwrap_or_else(|e| error!("fabric statement: {e}"))
 }
 
 /// Run a fabric statement or a Cypher query, one jsonb object per result row —
@@ -810,13 +979,16 @@ fn og_fabric(statement: &str, params: default!(JsonB, "'{}'")) -> SetOfIterator<
 /// `og_fabric`. The statement is recorded with its parameter block blanked.
 pub fn run(statement: &str, graph: Option<&str>, params: &Map<String, Value>) -> Vec<Value> {
     let started = std::time::Instant::now();
-    let shown = format!("[{}] {}", graph.unwrap_or("-"), redacted(statement));
-    let audit = |rows: i64, err: Option<&str>| {
+    // Profiling and previews read source tables; they get the same deadline as
+    // a Cypher statement (a no-op when `og_cypher` already armed it).
+    crate::cypher::timeout::arm();
+    let mut shown = format!("[{}] {}", graph.unwrap_or("-"), redacted(statement));
+    let audit = |shown: &str, rows: i64, err: Option<&str>| {
         Spi::run_with_args(
             "INSERT INTO og_data.og_audit (query, lang, rows_out, duration_ms, error_code)
              VALUES ($1, 'fabric', $2, $3, $4)",
             &[
-                shown.as_str().into(),
+                shown.into(),
                 rows.into(),
                 (started.elapsed().as_secs_f64() * 1000.0).into(),
                 err.map(|e| e.chars().take(200).collect::<String>()).into(),
@@ -824,27 +996,40 @@ pub fn run(statement: &str, graph: Option<&str>, params: &Map<String, Value>) ->
         )
         .ok();
     };
-    let mut bound: Option<String> = None;
-    let sql = match translate(statement, graph, params, &mut bound) {
-        Ok(sql) => sql,
+    // QUERY FABRIC runs here, not through SQL: an installation whose extension
+    // script predates the statement has no og_fabric_query() function, and needs none.
+    // It is recorded with the SQL it ran (that names tables and holds no secret).
+    if first_words(trim_statement(statement), 2) == ["QUERY", "FABRIC"] {
+        let (sql, options) = match query_fabric_parts(trim_statement(statement), params) {
+            Ok(x) => x,
+            Err(e) => {
+                audit(&shown, 0, Some(&e));
+                error!("fabric statement: {e}")
+            }
+        };
+        shown = format!("[{}] QUERY FABRIC {}", graph.unwrap_or("-"), sql.chars().take(4000).collect::<String>());
+        let opts = serde_json::from_str::<Map<String, Value>>(&options).unwrap_or_default();
+        let row = super::query::query(&sql, &opts);
+        audit(&shown, 1, None);
+        return vec![row];
+    }
+    let (sql, args) = match translate_args(statement, graph, params) {
+        Ok(x) => x,
         Err(e) => {
-            audit(0, Some(&e));
+            audit(&shown, 0, Some(&e));
             error!("fabric statement: {e}")
         }
     };
+    let args: Vec<pgrx::datum::DatumWithOid> = args.iter().map(|a| a.as_str().into()).collect();
     let rows: Vec<Value> = Spi::connect_mut(|client| {
-        let q = format!("SELECT to_jsonb(t) FROM ({sql}) t");
-        // ⚠ 가려야 할 값은 **바인드로만** 간다(ISS-68). 문장에는 `$1` 만 있다.
-        let result = match bound.as_deref() {
-            Some(value) => client.update(&q, None, &[value.into()]),
-            None => client.update(&q, None, &[]),
-        };
-        result
+        // ⚠ 가려야 할 값은 **바인드로만** 간다(ISS-68). 문장에는 `$1 …` 만 있다.
+        client
+            .update(&format!("SELECT to_jsonb(t) FROM ({sql}) t"), None, &args)
             .unwrap_or_else(|e| error!("{e}"))
             .filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0))
             .collect()
     });
-    audit(rows.len() as i64, None);
+    audit(&shown, rows.len() as i64, None);
     rows
 }
 
@@ -852,14 +1037,12 @@ pub fn run(statement: &str, graph: Option<&str>, params: &Map<String, Value>) ->
 /// parameters are left out of it.
 pub fn shown_sql(statement: &str, graph: &str) -> R<String> {
     if first_words(trim_statement(statement), 2).get(1).map(String::as_str) == Some("DATASOURCE")
-        && first_words(statement, 1).first().map(String::as_str) == Some("CREATE")
+        && matches!(first_words(trim_statement(statement), 1).first().map(String::as_str), Some("CREATE" | "ALTER"))
     {
-        return Ok("-- CREATE DATASOURCE runs og_create_datasource(name, engine, parameters); \
-                   the parameters are not shown"
+        return Ok("-- a datasource's parameters (and so its credentials) are not shown"
             .to_string());
     }
-    let mut bound = None;
-    translate(statement, Some(graph), &Map::new(), &mut bound)
+    translate(statement, Some(graph), &Map::new())
 }
 
 /// A node type defined by a query: the query becomes a view, the view the type.

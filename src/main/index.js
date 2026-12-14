@@ -3,7 +3,7 @@
 // The services (PostgreSQL → Bolt → portal → Studio …) boot in runtime.js, shared with
 // server mode (src/server/index.js); this file adds the window, tabs, menu and tray — and, for
 // MCP, the projects that are not open: they run in the background when asked for (mcp-gateway.js).
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron')
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, safeStorage } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const tabs = require('./tabs')
@@ -13,6 +13,8 @@ const { createProjects } = require('./projects')
 const { readUserEnv } = require('./services')
 const { PREFERRED } = require('./ports')
 const { createWorkers, createGateway } = require('./mcp-gateway')
+const { createInterchange } = require('./interchange')
+const services = require('./services')
 const lang = require('./lang')
 const { tr } = lang
 
@@ -53,6 +55,8 @@ function migrateUserData() {
 const customUserData = process.env.ONTOLOGICAL_STUDIO_USER_DATA || process.env.ONTOLOGY_LITE_USER_DATA
 if (customUserData) app.setPath('userData', customUserData)
 else migrateUserData()
+// Tests: a keychain entry of their own ("<name> Safe Storage"), not the installed app's.
+if (process.env.ONTOLOGY_LITE_KEYCHAIN_NAME) app.setName(process.env.ONTOLOGY_LITE_KEYCHAIN_NAME)
 // One instance per data folder (the lock follows userData): a second data folder — a demo,
 // a test run — can run next to the everyday one; it allocates its own free ports.
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0) }
@@ -90,7 +94,7 @@ function makeRuntime() {
   process.env.OG_PROJECT_ID = project.id
   process.env.OG_PROJECTS_ROOT = userData
   return createRuntime({
-    rt, dirs, log, sample: project.sample !== false,
+    rt, dirs, log, sample: project.sample !== false, safeStorage,
     hooks: {
       onProgress(step, detail) {
         tray.update()
@@ -106,6 +110,14 @@ function makeRuntime() {
 }
 let runtime = makeRuntime()
 let st = runtime.state
+
+// 파일 › 의미 모델 내보내기/가져오기: Apache Ossie YAML, resources/interchange/ossie.py — the open project's
+const interchange = createInterchange({
+  runScript: (input) => services.runStudioScript(rt, dirs, runtime.state.ports, runtime.state.sec, runtime.state.kineticEnv,
+    path.join(rt.resources, 'interchange', 'ossie.py'), log, input),
+  isReady: () => runtime.state.phase === 'ready',
+  log,
+})
 
 // ── MCP reaches every project (mcp-gateway.js) ──
 // The app runs one project — the open one, on the app's ports. Studio's MCP forwards a call for
@@ -305,6 +317,7 @@ function projectMenu() {
 function buildMenu() {
   const tpl = [
     { role: 'appMenu' },
+    { label: tr('파일'), submenu: interchange.menuItems() },
     { role: 'editMenu' },
     { label: tr('프로젝트'), submenu: projectMenu() },
     { label: tr('탭'), submenu: tabs.menuItems() },

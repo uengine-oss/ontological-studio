@@ -19,7 +19,8 @@ rm -rf "$OUT"; mkdir -p "$OUT/ontological" "$OUT/ontology-studio" "$OUT/kinetic-
 # only what the build reads: the extension, the Bolt gateway, the portal
 ( cd "$ROOT/vendor/ontological" && tar --exclude target -cf - engine bolt portal README.md ) | tar -xf - -C "$OUT/ontological"
 ( cd "$STUDIO" && git archive HEAD backend skills frontend pyproject.toml uv.lock ) | tar -xf - -C "$OUT/ontology-studio"
-( cd "$STUDIO/cliagents" && git archive --prefix=cliagents/ HEAD ) | tar -xf - -C "$OUT/ontology-studio"
+# cliagents: the commit the build pins (env.sh CLIAGENTS_REV), not the Studio submodule's HEAD
+( cd "$CLIAGENTS_SRC" && git archive --prefix=cliagents/ "$CLIAGENTS_REV" ) | tar -xf - -C "$OUT/ontology-studio"
 # public/icons.svg: the Vite template's unused sprite of other companies' logos (also dropped by build-frontend.sh)
 rm -rf "$OUT/ontology-studio/frontend/public/analyzer" "$OUT/ontology-studio/frontend/public/icons.svg" \
        "$OUT/ontology-studio/backend/tests" "$OUT/ontology-studio/frontend/tests"
@@ -36,7 +37,8 @@ Made by \`scripts/snapshot-sources.sh\` on $(date -u +%Y-%m-%dT%H:%MZ). Only com
 | directory | repository | branch | commit |
 |---|---|---|---|
 | ontological | $(remote "$FABRIC") | $(branch "$FABRIC") | $(rev "$FABRIC") + patches/ontological |
-| ontology-studio | $(remote "$STUDIO") | $(branch "$STUDIO") | $(rev "$STUDIO") (cliagents $(rev "$STUDIO/cliagents")) |
+| ontology-studio | $(remote "$STUDIO") | $(branch "$STUDIO") | $(rev "$STUDIO") (cliagents ${CLIAGENTS_REV:0:7}, $(remote "$CLIAGENTS_SRC")) |
 | kinetic-action | $(remote "$ONTOLOGIC") (kinetic-action/) | $(branch "$ONTOLOGIC") | $(rev "$ONTOLOGIC") |
+| resources/relinfer (copy, not in sources/) | $(node -p "require('$ROOT/resources/relinfer/UPSTREAM.json').repository") (relinfer/) | — | $(node -p "require('$ROOT/resources/relinfer/UPSTREAM.json').commit.slice(0, 7)") (scripts/sync-relinfer.sh) |
 EOF
 du -sh "$OUT"/*

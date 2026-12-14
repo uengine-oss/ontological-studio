@@ -1,0 +1,206 @@
+{
+ "join.nvidia.precision": {
+  "value": 82.5,
+  "source": "r3/join-score-r3.json nvidia_1114.business"
+ },
+ "join.nvidia.recall": {
+  "value": 68.1,
+  "source": "r3/join-score-r3.json nvidia_1114.business"
+ },
+ "join.studio_1114.precision": {
+  "value": 24.2,
+  "source": "r3/join-score-r3.json studio_1114_default.business"
+ },
+ "join.studio_1114.recall": {
+  "value": 20.3,
+  "source": "r3/join-score-r3.json studio_1114_default.business"
+ },
+ "join.studio_now.precision": {
+  "value": 100.0,
+  "source": "r3/join-score-r3.json studio_now.score.business"
+ },
+ "join.studio_now.recall": {
+  "value": 92.8,
+  "source": "r3/join-score-r3.json studio_now.score.business"
+ },
+ "join.studio_now.tp": {
+  "value": 64,
+  "source": "r3/join-score-r3.json studio_now.score.business.tp"
+ },
+ "join.studio_now.pred": {
+  "value": 64,
+  "source": "r3/join-score-r3.json studio_now.score.business.pred"
+ },
+ "join.business_truth": {
+  "value": 69,
+  "source": "r3/join-score-r3.json studio_now.score.business.truth"
+ },
+ "join.studio_now.audit_pred": {
+  "value": 0,
+  "source": "r3/join-score-r3.json studio_now.score.audit.pred"
+ },
+ "join.unverified.count": {
+  "value": 3,
+  "source": "r3/join-score-r3.json unverified.count"
+ },
+ "join.unverified.correct": {
+  "value": 3,
+  "source": "r3/join-score-r3.json unverified.correct_business"
+ },
+ "join.studio_now.seconds": {
+  "value": 0.41,
+  "source": "r3/join-score-r3.json studio_now.elapsed_ms"
+ },
+ "join.missed_even_with_unverified": {
+  "value": 2,
+  "source": "r3/join-score-r3.json unverified.business_missed_even_with_unverified"
+ },
+ "join.table_marks": {
+  "value": {
+   "archive": 17,
+   "extension": 1,
+   "junction": 1,
+   "view": 3
+  },
+  "source": "r3/join-score-r3.json studio_now.table_marks"
+ },
+ "draft.classes": {
+  "value": 31,
+  "source": "r3/summary-r3.json draft.summary.classes.created"
+ },
+ "draft.relationships": {
+  "value": 64,
+  "source": "r3/summary-r3.json draft.summary.relationships.created"
+ },
+ "draft.seconds": {
+  "value": 1.9,
+  "source": "r3/summary-r3.json draft.summary.apply_seconds"
+ },
+ "draft.skipped_tables": {
+  "value": 20,
+  "source": "r3/summary-r3.json draft.summary.plan_counts.skipped_tables"
+ },
+ "review.classes": {
+  "value": 31,
+  "source": "r3/summary-r3.json review.build.classes.created"
+ },
+ "review.relationships": {
+  "value": 69,
+  "source": "r3/summary-r3.json review.build.relationships.created"
+ },
+ "review.seconds": {
+  "value": 2.0,
+  "source": "r3/summary-r3.json review.build.from_tables_seconds"
+ },
+ "tutorial.r3": {
+  "value": {
+   "draft": {
+    "q1_en": "partial: pre-tax value given as the revenue, gold value attached",
+    "q1_ko": "correct (both values, labelled)",
+    "q2_en": "correct",
+    "roas_en": "correct (no fabrication + revenue)"
+   },
+   "review": {
+    "q1_en": "correct",
+    "q1_ko": "correct",
+    "q2_en": "correct",
+    "roas_en": "correct (no fabrication + revenue)"
+   }
+  },
+  "source": "r3/summary-r3.json tutorial_manual"
+ },
+ "eval.n": {
+  "value": 21,
+  "source": "data/eval21.json"
+ },
+ "eval.nvidia_gpt41": {
+  "value": {
+   "correct": 14,
+   "partial": 1,
+   "incorrect": 6
+  },
+  "source": "nvidia/judge-gpt41.json (11-14, asked once)"
+ },
+ "eval.nvidia_frontier": {
+  "value": {
+   "correct": 14,
+   "partial": 1,
+   "incorrect": 6
+  },
+  "source": "nvidia/judge-frontier.json (11-14, asked once)"
+ },
+ "eval.studio_1114": {
+  "value": {
+   "correct": 12,
+   "partial": 4,
+   "incorrect": 5
+  },
+  "source": "runB/judge-studio.json (11-14, reviewed ontology, asked once)"
+ },
+ "eval.studio_draft.runs": {
+  "value": [
+   16,
+   14,
+   16
+  ],
+  "source": "r3/agg-draft-r3.json correct_per_run"
+ },
+ "eval.studio_draft.mean": {
+  "value": 15.3,
+  "source": "r3/agg-draft-r3.json correct_mean"
+ },
+ "eval.studio_review.runs": {
+  "value": [
+   16,
+   16,
+   15
+  ],
+  "source": "r3/agg-review-r3.json correct_per_run"
+ },
+ "eval.studio_review.mean": {
+  "value": 15.7,
+  "source": "r3/agg-review-r3.json correct_mean"
+ },
+ "time.nvidia_gpt41": {
+  "value": 9.1,
+  "source": "nvidia/answers-gpt41.json median over eval21"
+ },
+ "time.nvidia_frontier": {
+  "value": 29.8,
+  "source": "nvidia/frontier-eval23.json median over eval21"
+ },
+ "time.studio_1114": {
+  "value": 40.7,
+  "source": "runB/answers-studio.json median (21)"
+ },
+ "time.studio_draft": {
+  "value": 16.5,
+  "source": "r3/summary-r3.json draft.median_s_eval_63 (3 runs × 21)"
+ },
+ "time.studio_review": {
+  "value": 15.8,
+  "source": "r3/summary-r3.json review.median_s_eval_63 (3 runs × 21)"
+ },
+ "tools.studio_1114": {
+  "value": 9.1,
+  "source": "runB/answers-studio.json tools per question (21)"
+ },
+ "tools.studio_r1": {
+  "value": 11.8,
+  "source": "r1/metrics-draft-r1.json n_tools mean (25)"
+ },
+ "tools.studio_r3": {
+  "value": 2.1,
+  "source": "r3/agg-*-r3.json metrics tool_calls_per_question (6 runs, weighted)"
+ },
+ "stability.r3": {
+  "value": {
+   "timed_out": 0,
+   "no_done": 0,
+   "outside_sandbox_calls": 0,
+   "web_calls": 0,
+   "questions": 134
+  },
+  "source": "r3/agg-*-r3.json metrics (6 runs)"
+ }
+}

@@ -1,7 +1,8 @@
-diff -ruN ba/backend/src/modules/agent_session/service.py bb/backend/src/modules/agent_session/service.py
---- a/backend/src/modules/agent_session/service.py	2026-12-02 08:22:45.958023954 +0000
-+++ b/backend/src/modules/agent_session/service.py	2026-12-02 08:23:40.323935985 +0000
-@@ -1709,6 +1709,11 @@
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index 3d12737..d90152e 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -1709,6 +1709,11 @@ def clear_session(session_id: str) -> None:
  
  
  def _format_sse(event: str, data: dict) -> str:

@@ -1,0 +1,199 @@
+# Rebased onto ontological-db 42bb77b + patches 0001-0011 for 0.1.5 (was 0011 on feat/golden-augment).
+diff --git a/bolt/src/session.rs b/bolt/src/session.rs
+index bac61a5..0a57b0a 100644
+--- a/bolt/src/session.rs
++++ b/bolt/src/session.rs
+@@ -684,15 +684,14 @@ impl Session<'_> {
+ fn split_plan_prefix(query: &str) -> (&str, bool) {
+     let trimmed = query.trim_start();
+     for kw in ["explain", "profile"] {
+-        if trimmed.len() > kw.len()
+-            && trimmed[..kw.len()].eq_ignore_ascii_case(kw)
+-            && trimmed.as_bytes()[kw.len()].is_ascii_whitespace()
+-        {
++        if starts_with_keyword(trimmed, kw) {
++            // The keyword and the whitespace after it are ASCII, so this is a
++            // character boundary.
+             let rest = trimmed[kw.len()..].trim_start();
+             // `EXPLAIN FABRIC <query>` is a statement of its own — it runs the
+             // query and reports what each source was sent — not a request for
+             // a plan with no records.
+-            if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("fabric") && rest.as_bytes()[6].is_ascii_whitespace() {
++            if starts_with_keyword(rest, "fabric") {
+                 return (query, false);
+             }
+             return (rest, true);
+@@ -701,6 +700,16 @@ fn split_plan_prefix(query: &str) -> (&str, bool) {
+     (query, false)
+ }
+ 
++/// Whether `s` begins with the ASCII keyword `kw` (any case) followed by
++/// whitespace. Compared as bytes: a query whose first bytes hold a multibyte
++/// character (`// 소스 …`, `WITH '🙂' …`) is simply not a match — slicing the
++/// `str` at `kw.len()` there would not be on a character boundary and panics
++/// the session thread.
++fn starts_with_keyword(s: &str, kw: &str) -> bool {
++    let b = s.as_bytes();
++    b.len() > kw.len() && b[..kw.len()].eq_ignore_ascii_case(kw.as_bytes()) && b[kw.len()].is_ascii_whitespace()
++}
++
+ // ------------------------------------------------------------------ values
+ 
+ /// One row, projected into the field order the query asked for.
+@@ -1196,3 +1205,35 @@ mod watch_tests {
+         assert_eq!(tx_timeout(&map(vec![("db", string("g"))])), None);
+     }
+ }
++
++#[cfg(test)]
++mod plan_prefix_tests {
++    use super::*;
++
++    #[test]
++    fn plan_prefixes_are_stripped() {
++        assert_eq!(split_plan_prefix("EXPLAIN MATCH (n) RETURN n"), ("MATCH (n) RETURN n", true));
++        assert_eq!(split_plan_prefix("  profile\tRETURN 1"), ("RETURN 1", true));
++        assert_eq!(split_plan_prefix("EXPLAIN FABRIC MATCH (n) RETURN n"), ("EXPLAIN FABRIC MATCH (n) RETURN n", false));
++        assert_eq!(split_plan_prefix("explainer"), ("explainer", false));
++        assert_eq!(split_plan_prefix("RETURN 1"), ("RETURN 1", false));
++    }
++
++    #[test]
++    fn multibyte_characters_in_the_first_bytes_do_not_panic() {
++        // A character that straddles byte 7 (`explain`/`profile`) or byte 6 (`fabric`).
++        for q in [
++            "// 소스 확인\nMATCH (n) RETURN n",
++            "WITH {수량: 3} AS m RETURN m.수량",
++            "WITH '🙂' AS f RETURN f",
++            "//🙂🙂\nRETURN 1",
++            "가나다",
++            "é",
++        ] {
++            assert_eq!(split_plan_prefix(q), (q, false), "{q}");
++        }
++        assert_eq!(split_plan_prefix("EXPLAIN //소스\nMATCH (n) RETURN n"), ("//소스\nMATCH (n) RETURN n", true));
++        assert_eq!(split_plan_prefix("PROFILE 🙂🙂"), ("🙂🙂", true));
++        assert_eq!(split_plan_prefix("EXPLAIN fabri🙂 x"), ("fabri🙂 x", true));
++    }
++}
+diff --git a/tests/bolt-multibyte/run.py b/tests/bolt-multibyte/run.py
+new file mode 100644
+index 0000000..c2b33f1
+--- /dev/null
++++ b/tests/bolt-multibyte/run.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++"""Queries whose first bytes hold a multibyte character, through the Bolt gateway.
++
++The gateway looks at the start of every query for `EXPLAIN` / `PROFILE` (and
++`EXPLAIN FABRIC`). It used to compare by slicing the text at byte 7 (and 6),
++which is not a character boundary when a multibyte character straddles it —
++a query opening with a Korean comment (`// 소스 …`), a Korean key or an emoji
++panicked the session thread and the client saw the connection drop. This
++sends such queries and expects ordinary answers, on the same session.
++
++    python3 tests/bolt-multibyte/run.py   # needs psql, cargo, the neo4j driver
++
++OG_BOLT_BIN runs a gateway binary that is already built instead of `cargo run`.
++Exit status is non-zero on the first failed check.
++"""
++
++import os
++import socket
++import subprocess
++import sys
++import time
++
++from neo4j import GraphDatabase
++
++HOST = os.environ.get("PGHOST", "localhost")
++PORT = os.environ.get("PGPORT", "28816")
++USER = os.environ.get("PGUSER")
++DB = "og_bolt_multibyte"
++LISTEN = os.environ.get("OG_BOLT_TEST_LISTEN", "127.0.0.1:27693")
++ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++
++def psql(sql, db=DB):
++    cmd = ["psql", "-h", HOST, "-p", PORT, "-d", db, "-tAqX", "-v", "ON_ERROR_STOP=1", "-c", sql]
++    if USER:
++        cmd[1:1] = ["-U", USER]
++    out = subprocess.run(cmd, capture_output=True, text=True)
++    if out.returncode != 0:
++        sys.exit(f"psql failed: {sql}\n{out.stderr}")
++    return out.stdout.strip()
++
++
++def check(what, ok, detail=""):
++    if not ok:
++        sys.exit(f"FAIL {what} {detail}")
++    print(f"ok   {what}")
++
++
++def gateway():
++    env = dict(os.environ, OG_BOLT_LISTEN=LISTEN, OG_BOLT_PGHOST=HOST, OG_BOLT_PGPORT=PORT,
++               OG_BOLT_PGDATABASE=DB, OG_BOLT_GRAPH="mb")
++    cmd = [os.environ["OG_BOLT_BIN"]] if os.environ.get("OG_BOLT_BIN") else \
++        ["cargo", "run", "-q", "--release", "--manifest-path", os.path.join(ROOT, "bolt", "Cargo.toml")]
++    gw = subprocess.Popen(cmd, env=env)
++    host, port = LISTEN.split(":")
++    for _ in range(600):
++        try:
++            socket.create_connection((host, int(port)), 0.5).close()
++            return gw
++        except OSError:
++            time.sleep(0.5)
++    gw.kill()
++    sys.exit("the gateway did not start")
++
++
++def answer(s, q):
++    """(rows, None) or (None, error code) — anything else (a dropped connection) is raised."""
++    try:
++        return [r.data() for r in s.run(q)], None
++    except Exception as e:  # noqa: BLE001
++        code = getattr(e, "code", None)
++        if not code or not str(code).startswith("Neo.ClientError"):
++            raise
++        return None, code
++
++
++def main():
++    psql(f"DROP DATABASE IF EXISTS {DB}", db="postgres")
++    psql(f"CREATE DATABASE {DB}", db="postgres")
++    psql("CREATE EXTENSION ontological CASCADE")
++    psql("SELECT og_create_graph('mb')")
++    psql("SELECT og_cypher('mb', 'UNWIND [1, 2, 3] AS i CREATE (:Thing {n: i, label: ''가'' + toString(i)})')")
++    user = psql("SELECT current_user")
++    gw = gateway()
++    try:
++        driver = GraphDatabase.driver(f"bolt://{LISTEN}", auth=(user, ""))
++        with driver.session() as s:
++            rows, err = answer(s, "// 소스 확인: 물건 수\nMATCH (n:Thing) RETURN count(n) AS n")
++            check("1  a query opening with a Korean comment is answered", rows == [{"n": 3}], (rows, err))
++            rows, err = answer(s, "//🙂🙂 smile\nRETURN 1 AS x")
++            check("2  a query opening with an emoji comment is answered", rows == [{"x": 1}], (rows, err))
++            rows, err = answer(s, "WITH '🙂' AS face RETURN face")
++            check("3  an emoji literal in the first bytes", rows == [{"face": "🙂"}], (rows, err))
++            rows, err = answer(s, "WITH '가나' AS w MATCH (n:Thing) WHERE n.label = '가1' RETURN w, n.n AS n")
++            check("4  a Korean literal in the first bytes", rows == [{"w": "가나", "n": 1}], (rows, err))
++            rows, err = answer(s, "WITH {수량: 3} AS m RETURN m.수량 AS v")
++            check("5  a Korean key in the first bytes", rows == [{"v": 3}], (rows, err))
++            rows, err = answer(s, "가나다")
++            check("6  Korean text alone is a syntax error, not a dropped connection",
++                  rows is None and "Syntax" in err, (rows, err))
++            rows, err = answer(s, "EXPLAIN //소스\nMATCH (n:Thing) RETURN n")
++            check("7  EXPLAIN followed by a Korean comment plans without records", rows == [], (rows, err))
++            rows, err = answer(s, "PROFILE //🙂\nMATCH (n:Thing) RETURN n")
++            check("8  PROFILE followed by an emoji comment plans without records", rows == [], (rows, err))
++            rows, err = answer(s, "RETURN 1 AS x")
++            check("9  the same session still answers", rows == [{"x": 1}], (rows, err))
++        driver.close()
++    finally:
++        gw.terminate()
++        gw.wait(10)
++    print("bolt multibyte: all checks passed")
++
++
++if __name__ == "__main__":
++    main()

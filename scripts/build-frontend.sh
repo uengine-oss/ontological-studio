@@ -21,6 +21,8 @@ cp "$ROOT/src/renderer/brand-box.svg" "$FB/public/favicon.svg"
 for p in "$ROOT"/patches/studio-frontend/*.patch; do
   ( cd "$FB" && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }
 done
+# a *.orig is a patch that needed an offset or fuzz — regenerate it
+left=$(find "$FB/src" \( -name '*.orig' -o -name '*.rej' \)); [ -z "$left" ] || { echo "patches/studio-frontend applied inexactly: $left" >&2; exit 1; }
 # Same-origin (/api proxied by the shell), graph console = Ontological portal.
 # npm 10 rejects the lock file (written by npm 11, which leaves out the optional peers of
 # @napi-rs/wasm-runtime) — then resolve it in the build copy; the next rsync restores the original.

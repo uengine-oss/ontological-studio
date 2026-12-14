@@ -1,6 +1,7 @@
-diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGallery.vue
---- a/src/features/board/BoardGallery.vue	2026-10-24 23:31:46
-+++ b/src/features/board/BoardGallery.vue	2026-10-24 23:31:46
+diff --git a/src/features/board/BoardGallery.vue b/src/features/board/BoardGallery.vue
+index 48e80a1..811d1e2 100644
+--- a/src/features/board/BoardGallery.vue
++++ b/src/features/board/BoardGallery.vue
 @@ -43,6 +43,9 @@
        </div>
      </section>
@@ -19,7 +20,7 @@ diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGaller
  
  const props = defineProps({
    items: { type: Array, default: () => [] },
-@@ -85,8 +89,9 @@
+@@ -85,8 +89,9 @@ const props = defineProps({
    log: { type: Array, default: () => [] },
    classes: { type: Array, default: () => [] },
    making: { type: Boolean, default: false },
@@ -30,7 +31,7 @@ diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGaller
  
  const model = ref(props.models.length ? props.models[0].name : '')
  const pending = ref(null)
-@@ -139,6 +144,9 @@
+@@ -139,6 +144,9 @@ function when(iso) {
    white-space: pre-wrap; word-break: break-word; }
  .gl-log-line.tool_result { color: var(--bd-ok); }
  .gl-log-line.error { color: var(--bd-danger); }
@@ -40,9 +41,10 @@ diff -ruN a/src/features/board/BoardGallery.vue b/src/features/board/BoardGaller
  .gl-empty { margin: 40px 0; font-size: 13px; color: var(--bd-fg-faint); text-align: center; }
  .gl-list { list-style: none; margin: 20px 0 0; padding: 0; display: grid;
    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
-diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
---- a/src/features/board/BoardPanel.vue	2026-10-24 23:31:46
-+++ b/src/features/board/BoardPanel.vue	2026-10-24 23:31:46
+diff --git a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vue
+index 117fb00..dbf14d2 100644
+--- a/src/features/board/BoardPanel.vue
++++ b/src/features/board/BoardPanel.vue
 @@ -9,13 +9,19 @@
        :log="composeLog"
        :classes="board.classes.value"
@@ -63,7 +65,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
    <div v-else class="board">
      <aside class="board-left">
        <ObjectPalette
-@@ -156,6 +162,8 @@
+@@ -156,6 +162,8 @@ import WidgetInspector from './WidgetInspector.vue'
  import WidgetChart from './WidgetChart.vue'
  import { displayName } from './label.js'
  import { useBoard } from './useBoard.js'
@@ -72,7 +74,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  import { candidatesFor, classesToAdd, nodeFromDrop, parseRef, resourceBlock, widgetNode, withoutMentions } from '../../lite/board/mentions.js'
  
  const props = defineProps({
-@@ -190,6 +198,8 @@
+@@ -190,6 +198,8 @@ const asking = ref(false)
  const askTurns = ref([])
  const askPanel = ref(null)
  const making = ref(false)
@@ -81,7 +83,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  let grid = null
  
  /** 필터로 쓸 만한 속성 — 기간(temporal)과 범주. 고유값이 너무 많으면 뺀다. */
-@@ -412,6 +422,7 @@
+@@ -412,6 +422,7 @@ async function openDashboard(id) {
  async function backToGallery() {
    teardownGrid()
    view.value = 'gallery'
@@ -89,7 +91,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
    await refreshGallery()
  }
  
-@@ -474,6 +485,30 @@
+@@ -474,6 +485,30 @@ function onDrop(event) {
    if (cls) addClass(cls)
  }
  
@@ -120,7 +122,7 @@ diff -ruN a/src/features/board/BoardPanel.vue b/src/features/board/BoardPanel.vu
  // ── 멘션 (lite/board) ────────────────────────────────────────────────
  const mentionCandidates = computed(() => candidatesFor(board.classes.value, widgets.value, titleOf))
  
-@@ -493,7 +528,8 @@
+@@ -493,7 +528,8 @@ function freshId(base) {
   * 말로 만드는 앱. 멘션한 클래스(와 멘션한 속성의 클래스)는 엔진이 바로 위젯을 정하고,
   * 남은 말이 있으면 에이전트가 구성안을 낸다 — 적용은 사람이 누른다 (AD: 패치는 승인 후).
   */

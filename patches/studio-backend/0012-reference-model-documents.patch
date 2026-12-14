@@ -26,11 +26,11 @@ source. Phase 1: only documents the user uploads are used, no schema storage cha
   references/reference-models.md (new), `alignments` / `reference_gaps` in _schema_design.json, reference files
   are not sources in Phase 2 and source-types.md, rule + completion criterion, report section in validation.md.
   Version 1.3.0. skills/ontology-brief-draft: look only at `[업로드 문서]` files (1.0.1). skills/README.md.
-
-diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
---- a/backend/src/modules/agent_session/service.py	2026-11-25 06:28:21.750943351 +0000
-+++ b/backend/src/modules/agent_session/service.py	2026-11-25 06:43:15.876238117 +0000
-@@ -8,6 +8,7 @@
+diff --git a/backend/src/modules/agent_session/service.py b/backend/src/modules/agent_session/service.py
+index ef6d03f..978681b 100644
+--- a/backend/src/modules/agent_session/service.py
++++ b/backend/src/modules/agent_session/service.py
+@@ -8,6 +8,7 @@ import re
  import threading
  import time
  import traceback
@@ -38,7 +38,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
  import uuid
  from pathlib import Path
  from typing import Any, Literal
-@@ -380,6 +381,7 @@
+@@ -380,6 +381,7 @@ def _parse_build_context(raw_context: str | None) -> dict[str, Any]:
          "target_schema": "",
          "new_schema_name": "",
          "documents": [],
@@ -46,7 +46,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
          "golden_commands": [],
          "systems": [],
      }
-@@ -425,6 +427,15 @@
+@@ -425,6 +427,15 @@ def _parse_build_context(raw_context: str | None) -> dict[str, Any]:
              "schemas": [_clean_text(s) for s in item.get("schemas", []) if _clean_text(s)],
          })
  
@@ -62,7 +62,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
      return {
          "intent": _clean_text(payload.get("intent")),
          "golden_questions": golden_questions,
-@@ -436,11 +447,15 @@
+@@ -436,11 +447,15 @@ def _parse_build_context(raw_context: str | None) -> dict[str, Any]:
          # 새로 만들 스키마의 이름 — 대상 스키마(기존 것에 추가)와 뜻이 정반대라 키를 나눈다.
          "new_schema_name": _clean_text(payload.get("new_schema_name")),
          # 업로드 문서 이름 — 경로는 샌드박스 기준 `/workspace/uploads/<이름>`.
@@ -78,7 +78,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
          # 골든 커맨드 (spec 014) — 이 온톨로지가 **실행할 수 있어야 하는** 지시문. 골든 퀘스천과
          # 같은 규칙으로 정리한다(원문 유지, 빈 줄 제거).
          "golden_commands": [
-@@ -460,6 +475,63 @@
+@@ -460,6 +475,63 @@ def _parse_build_context(raw_context: str | None) -> dict[str, Any]:
      }
  
  
@@ -142,7 +142,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
  def _compose_build_prompt(prompt: str, build_context: dict[str, Any]) -> str:
      """Label the values the form collected. Nothing more.
  
-@@ -493,6 +565,12 @@
+@@ -493,6 +565,12 @@ def _compose_build_prompt(prompt: str, build_context: dict[str, Any]) -> str:
              + "\n".join(f"- /workspace/uploads/{name}" for name in build_context["documents"])
          )
  
@@ -155,7 +155,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
      if build_context.get("target_schema"):
          sections.append(f"[대상 스키마]\n{build_context['target_schema']}")
      elif build_context.get("new_schema_name"):
-@@ -661,6 +739,12 @@
+@@ -661,6 +739,12 @@ def _compose_continuation_prompt(
              )
          sections.append("[검토 피드백]\n" + "\n".join(feedback_lines))
  
@@ -168,7 +168,7 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
      # 3. Previous session summary
      summary = _summarize_previous_session(session_id, mode)
      if summary:
-@@ -2041,6 +2125,9 @@
+@@ -2041,6 +2125,9 @@ async def generate_sse(
              build_context = _parse_build_context(saved)
              has_build_context = True
  
@@ -178,10 +178,11 @@ diff -ruN a/backend/src/modules/agent_session/service.py b/backend/src/modules/a
      is_continuation = has_checkpoint
      if mode == "build" and not is_continuation:
          # First request — full build prompt with intent, golden questions
-diff -ruN a/backend/src/modules/document_indexing/service.py b/backend/src/modules/document_indexing/service.py
---- a/backend/src/modules/document_indexing/service.py	2026-10-27 01:33:13.762456770 +0000
-+++ b/backend/src/modules/document_indexing/service.py	2026-11-25 06:29:58.364173888 +0000
-@@ -81,16 +81,24 @@
+diff --git a/backend/src/modules/document_indexing/service.py b/backend/src/modules/document_indexing/service.py
+index 31cf74a..fe90375 100644
+--- a/backend/src/modules/document_indexing/service.py
++++ b/backend/src/modules/document_indexing/service.py
+@@ -81,16 +81,24 @@ class DocumentIndexingService:
  
          return [
              path
@@ -208,9 +209,10 @@ diff -ruN a/backend/src/modules/document_indexing/service.py b/backend/src/modul
              if path.is_file() and (
                  path.suffix.lower() in _SUPPORTED_EXTENSIONS
                  or self._is_likely_text_file(path)
-diff -ruN a/backend/src/modules/files/api.py b/backend/src/modules/files/api.py
---- a/backend/src/modules/files/api.py	2026-10-27 01:33:13.762741237 +0000
-+++ b/backend/src/modules/files/api.py	2026-11-25 06:35:26.847395087 +0000
+diff --git a/backend/src/modules/files/api.py b/backend/src/modules/files/api.py
+index e5dc935..a3a10e2 100644
+--- a/backend/src/modules/files/api.py
++++ b/backend/src/modules/files/api.py
 @@ -2,11 +2,21 @@
  
  from __future__ import annotations
@@ -219,10 +221,11 @@ diff -ruN a/backend/src/modules/files/api.py b/backend/src/modules/files/api.py
 +
  from fastapi import APIRouter, File, Form, UploadFile
  from fastapi.responses import FileResponse
-+from pydantic import BaseModel
- 
+-
 -from .service import clear_workspace_files, copy_output_file, delete_upload_file, list_workspace_files, save_uploads
 -from .workspace import set_session
++from pydantic import BaseModel
++
 +from .service import (
 +    clear_workspace_files,
 +    copy_output_file,
@@ -235,7 +238,7 @@ diff -ruN a/backend/src/modules/files/api.py b/backend/src/modules/files/api.py
  
  router = APIRouter(tags=["files"])
  
-@@ -15,17 +25,44 @@
+@@ -15,17 +25,44 @@ router = APIRouter(tags=["files"])
  async def upload_files(
      files: list[UploadFile] = File(...),
      session_id: str = Form(""),
@@ -282,10 +285,11 @@ diff -ruN a/backend/src/modules/files/api.py b/backend/src/modules/files/api.py
  @router.get("/api/files")
  async def list_files(session_id: str = ""):
      """List uploaded and generated files."""
-diff -ruN a/backend/src/modules/files/service.py b/backend/src/modules/files/service.py
---- a/backend/src/modules/files/service.py	2026-10-27 01:33:13.762741237 +0000
-+++ b/backend/src/modules/files/service.py	2026-11-25 06:29:58.363774468 +0000
-@@ -25,17 +25,21 @@
+diff --git a/backend/src/modules/files/service.py b/backend/src/modules/files/service.py
+index b44acea..e8559e9 100644
+--- a/backend/src/modules/files/service.py
++++ b/backend/src/modules/files/service.py
+@@ -25,17 +25,21 @@ def ensure_workspace_dirs() -> None:
      ws.ensure_workspace_dirs()
  
  
@@ -310,10 +314,11 @@ diff -ruN a/backend/src/modules/files/service.py b/backend/src/modules/files/ser
  def list_workspace_files() -> dict:
      return {"uploads": ws.list_uploads(), "output": ws.list_outputs()}
  
-diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/workspace.py
---- a/backend/src/modules/files/workspace.py	2026-10-27 01:33:13.762741237 +0000
-+++ b/backend/src/modules/files/workspace.py	2026-11-25 06:35:35.592480532 +0000
-@@ -13,6 +13,7 @@
+diff --git a/backend/src/modules/files/workspace.py b/backend/src/modules/files/workspace.py
+index b148540..c81e6bb 100644
+--- a/backend/src/modules/files/workspace.py
++++ b/backend/src/modules/files/workspace.py
+@@ -13,6 +13,7 @@ branch on `settings.sandbox_backend` themselves.
  
  from __future__ import annotations
  
@@ -321,7 +326,7 @@ diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/w
  import re
  import subprocess
  import unicodedata
-@@ -144,12 +145,89 @@
+@@ -144,12 +145,89 @@ def _format_file_size(size_bytes: int) -> str:
      return "0 B"
  
  
@@ -412,7 +417,7 @@ diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/w
      name = unicodedata.normalize("NFC", filename or "unknown")
      container_path = f"/workspace/uploads/{name}"
  
-@@ -225,8 +303,9 @@
+@@ -225,8 +303,9 @@ def list_local_upload_files() -> list[Path]:
  
  
  def list_uploads() -> list[dict]:
@@ -423,7 +428,7 @@ diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/w
          for p in list_local_upload_files()
      ]
  
-@@ -306,6 +385,9 @@
+@@ -306,6 +385,9 @@ def resolve_output_for_download(filename: str) -> str | None:
  
  def delete_upload(filename: str) -> bool:
      name = unicodedata.normalize("NFC", filename)
@@ -433,7 +438,7 @@ diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/w
  
      if _is_local():
          target = _local_root() / "uploads" / name
-@@ -335,6 +417,7 @@
+@@ -335,6 +417,7 @@ def delete_upload(filename: str) -> bool:
  
  
  def clear_workspace() -> None:
@@ -441,10 +446,11 @@ diff -ruN a/backend/src/modules/files/workspace.py b/backend/src/modules/files/w
      if _is_local():
          for sub in ("uploads", "output"):
              target = _local_root() / sub
-diff -ruN a/skills/README.md b/skills/README.md
---- a/skills/README.md	2026-10-27 01:33:13.776318630 +0000
-+++ b/skills/README.md	2026-11-25 06:38:15.912367374 +0000
-@@ -170,7 +170,7 @@
+diff --git a/skills/README.md b/skills/README.md
+index f5550f6..ab38814 100644
+--- a/skills/README.md
++++ b/skills/README.md
+@@ -170,7 +170,7 @@ skills/<name>/
  ```
  
  `SKILL.md` 는 "언제 쓰는가 / 전제 / 권한 경계 / 입력 / 작업 경로 / 워크플로우 / 완료 기준" 을 담고,
@@ -453,9 +459,10 @@ diff -ruN a/skills/README.md b/skills/README.md
  본문이 각 참조 자료를 **언제 읽을지** 지목합니다.
  
  스킬을 추가하려면 이 폴더에 같은 구조의 폴더를 하나 만들면 됩니다. 코드 변경은 필요 없습니다 —
-diff -ruN a/skills/ontology-brief-draft/.claude-plugin/plugin.json b/skills/ontology-brief-draft/.claude-plugin/plugin.json
---- a/skills/ontology-brief-draft/.claude-plugin/plugin.json	2026-10-27 01:33:13.778044360 +0000
-+++ b/skills/ontology-brief-draft/.claude-plugin/plugin.json	2026-11-25 06:38:24.011066006 +0000
+diff --git a/skills/ontology-brief-draft/.claude-plugin/plugin.json b/skills/ontology-brief-draft/.claude-plugin/plugin.json
+index e6d86c0..e38b47e 100644
+--- a/skills/ontology-brief-draft/.claude-plugin/plugin.json
++++ b/skills/ontology-brief-draft/.claude-plugin/plugin.json
 @@ -1,6 +1,6 @@
  {
    "name": "ontology-brief-draft",
@@ -464,10 +471,11 @@ diff -ruN a/skills/ontology-brief-draft/.claude-plugin/plugin.json b/skills/onto
    "description": "소스를 살펴보고 구축 의도와 Golden Question 초안을 제안한다 (읽기 전용)",
    "author": { "name": "uEngine" },
    "repository": "https://github.com/uengine-oss/ontology-studio",
-diff -ruN a/skills/ontology-brief-draft/SKILL.md b/skills/ontology-brief-draft/SKILL.md
---- a/skills/ontology-brief-draft/SKILL.md	2026-10-27 01:33:13.778044360 +0000
-+++ b/skills/ontology-brief-draft/SKILL.md	2026-11-25 06:38:15.892789464 +0000
-@@ -3,7 +3,7 @@
+diff --git a/skills/ontology-brief-draft/SKILL.md b/skills/ontology-brief-draft/SKILL.md
+index e9f3132..7834e3c 100644
+--- a/skills/ontology-brief-draft/SKILL.md
++++ b/skills/ontology-brief-draft/SKILL.md
+@@ -3,7 +3,7 @@ name: ontology-brief-draft
  description: 온톨로지를 만들 소스(업로드 문서·등록된 데이터소스)를 살펴보고, 그 소스로 답할 수
    있는 구축 의도와 Golden Question 초안을 제안한다. 사용자가 무엇을 물어야 할지 아직 모르는
    상태에서 브리프의 빈 칸을 채워 주는 것이 목적이며, 스키마나 그래프는 만들지 않는다.
@@ -476,7 +484,7 @@ diff -ruN a/skills/ontology-brief-draft/SKILL.md b/skills/ontology-brief-draft/S
  compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(brief_draft 모드)에
    연결되어 있어야 한다. 파일 읽기 도구가 있으면 문서도 살펴본다.
  ---
-@@ -74,7 +74,8 @@
+@@ -74,7 +74,8 @@ compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bri
  
  **업로드 문서**: 파일 목록을 보고 앞부분을 읽어 어떤 종류의 문서인지(약관·보고서·명세·대장
  등)와 반복되는 개체·항목을 확인합니다. 전부 읽지 않습니다 — 초안에 필요한 것은 주제와
@@ -486,9 +494,10 @@ diff -ruN a/skills/ontology-brief-draft/SKILL.md b/skills/ontology-brief-draft/S
  
  ### 2. 의도를 한 문단으로 적는다
  
-diff -ruN a/skills/ontology-build/.claude-plugin/plugin.json b/skills/ontology-build/.claude-plugin/plugin.json
---- a/skills/ontology-build/.claude-plugin/plugin.json	2026-10-27 01:33:13.778227780 +0000
-+++ b/skills/ontology-build/.claude-plugin/plugin.json	2026-11-25 06:38:24.008440583 +0000
+diff --git a/skills/ontology-build/.claude-plugin/plugin.json b/skills/ontology-build/.claude-plugin/plugin.json
+index 6b8ca83..7586122 100644
+--- a/skills/ontology-build/.claude-plugin/plugin.json
++++ b/skills/ontology-build/.claude-plugin/plugin.json
 @@ -1,6 +1,6 @@
  {
    "name": "ontology-build",
@@ -497,10 +506,11 @@ diff -ruN a/skills/ontology-build/.claude-plugin/plugin.json b/skills/ontology-b
    "description": "문서·데이터소스에서 온톨로지와 지식그래프를 구축한다",
    "author": { "name": "uEngine" },
    "repository": "https://github.com/uengine-oss/ontology-studio",
-diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
---- a/skills/ontology-build/SKILL.md	2026-10-27 01:33:13.778227780 +0000
-+++ b/skills/ontology-build/SKILL.md	2026-11-25 06:36:46.756008696 +0000
-@@ -4,7 +4,7 @@
+diff --git a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
+index a8dcabb..5ef660b 100644
+--- a/skills/ontology-build/SKILL.md
++++ b/skills/ontology-build/SKILL.md
+@@ -4,7 +4,7 @@ description: 업로드된 문서(PDF, Excel, Shapefile 등)와 등록된 데이
    설계하고 Neo4j 지식그래프를 구축한다. 사용자가 온톨로지 구축, 지식그래프 생성, 골든 퀘스천에
    답할 스키마 설계, 문서에서 엔티티·관계 추출, 데이터소스를 가상 클래스로 바인딩하는 일,
    골든 커맨드를 등록 시스템의 API 로 실행하는 키네틱 액션(다단계·보상) 정의를 요청할 때 사용한다.
@@ -509,7 +519,7 @@ diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
  compatibility: Ontology Studio 백엔드가 실행 중이어야 하고 agent-bridge MCP(build 모드)에
    연결되어 있어야 한다. 파일 읽기·쓰기·코드 실행 도구가 필요하다.
  ---
-@@ -64,10 +64,15 @@
+@@ -64,10 +64,15 @@ Neo4j 지식그래프를 구축합니다. 검증 후 부족하면 반복합니
  | 검토 피드백 | `[검토 피드백]` | – |
  | 골든 커맨드 | `[골든 커맨드]` | – (있으면 Phase 2.5) |
  | 연결 시스템 | `[연결 시스템]` | – (골든 커맨드가 쓸 등록 시스템) |
@@ -525,7 +535,7 @@ diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
  ### 절차
  
  1. 받은 것을 점검합니다.
-@@ -113,9 +118,13 @@
+@@ -113,9 +118,13 @@ Neo4j 지식그래프를 구축합니다. 검증 후 부족하면 반복합니
     → **`references/datasource-binding.md` 를 읽으세요.** 추측하지 말고 실제 컬럼을 보고 설계합니다.
  4. 소스의 성격에 따라 인제스천 패턴을 고릅니다.
     → **`references/ingestion-patterns.md` 를 읽으세요.**
@@ -541,7 +551,7 @@ diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
  
  ```json
  {"classes": [{"name": "...", "binding_kind": "materialized|virtual",
-@@ -124,9 +133,17 @@
+@@ -124,9 +133,17 @@ Neo4j 지식그래프를 구축합니다. 검증 후 부족하면 반복합니
   "relationships": [],
   "question_paths": [{"question": "Q", "resolution": "graph|behavior|hybrid",
                       "path": "A-[REL]->B", "behavior": "SalesOrder.orders_by_customer",
@@ -560,7 +570,7 @@ diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
  ### Phase 2: 소스별 실행 (Data-Driven)
  
  **적재는 반드시 신뢰도 게이트를 지나는 도구로 합니다.** 게이트는 근거가 약하거나 스키마를 어기는
-@@ -149,6 +166,10 @@
+@@ -149,6 +166,10 @@ Neo4j 지식그래프를 구축합니다. 검증 후 부족하면 반복합니
  ```
  엑셀은 먼저 CSV 로 바꿔 출력 디렉터리에 두고 그 경로를 넘깁니다.
  
@@ -571,7 +581,7 @@ diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
  **문서 구조 소스(materialized 클래스)**: 모든 업로드 파일을 탐색하고, 파일별 파서를 작성·실행한 뒤
  `batch_ingest` 로 적재합니다.
  → 파서를 쓰기 **직전에 `references/parser-rules.md` 를 반드시 읽으세요.** content 수집 규칙을
-@@ -239,6 +260,9 @@
+@@ -239,6 +260,9 @@ FAIL 이 있으면 Phase 1 또는 2 로 돌아갑니다. 최대 3회 반복합
  
  - **골든 퀘스천이 모든 것을 결정** — 스키마, 파싱 전략, 검증 기준
  - **모든 업로드 파일을 탐색한 후** 전략을 수립 (한 파일에 매몰되지 말 것)
@@ -581,16 +591,18 @@ diff -ruN a/skills/ontology-build/SKILL.md b/skills/ontology-build/SKILL.md
  - **검증 시 반드시 실제 실행.** graph 질문은 Cypher, behavior 질문은 `behavior_invoke` 로 실제 행을
    확인하세요
  - **virtual 클래스는 인스턴스를 적재하지 않습니다.** `batch_ingest` / `entity_create` 금지
-@@ -269,3 +293,6 @@
+@@ -269,3 +293,6 @@ FAIL 이 있으면 Phase 1 또는 2 로 돌아갑니다. 최대 3회 반복합
  - 리포트의 `question` 은 사용자가 입력한 골든 퀘스천과 **동일한 문장**을 유지하세요.
  - 골든 커맨드가 있으면 커맨드마다 액션(다단계면 단계와 보상)이 있고 dry-run 으로 검증됐어야
    합니다. 리포트 `golden_commands` 에 커맨드 → 액션 → 단계 → 검증 여부를 적습니다.
 +- `[참고 모델]` 이 있었으면 만든 클래스·관계마다 `_schema_design.json` 의 `alignments` 항목이
 +  있어야 합니다 — 맞는 개념이 없으면 `"match": "none"` 으로 그렇다고 적습니다. 최종 리포트에는
 +  「참고 모델 정합」 절이 있어야 합니다 (`references/validation.md` 6절).
-diff -ruN a/skills/ontology-build/references/reference-models.md b/skills/ontology-build/references/reference-models.md
---- a/skills/ontology-build/references/reference-models.md	1970-01-01 00:00:00.000000000 +0000
-+++ b/skills/ontology-build/references/reference-models.md	2026-11-25 06:43:50.666347998 +0000
+diff --git a/skills/ontology-build/references/reference-models.md b/skills/ontology-build/references/reference-models.md
+new file mode 100644
+index 0000000..132e46d
+--- /dev/null
++++ b/skills/ontology-build/references/reference-models.md
 @@ -0,0 +1,159 @@
 +# 참고 모델 — 표준·메타모델 문서와 정합 (Phase 1 의 5번)
 +
@@ -751,9 +763,10 @@ diff -ruN a/skills/ontology-build/references/reference-models.md b/skills/ontolo
 +- 카드에 없는 인용을 지어내는 것
 +- 표준에 맞추려고 골든 퀘스천 문장을 고치는 것
 +- 표준에 있다는 이유만으로 클래스·관계를 만드는 것
-diff -ruN a/skills/ontology-build/references/source-types.md b/skills/ontology-build/references/source-types.md
---- a/skills/ontology-build/references/source-types.md	2026-10-27 01:33:13.778741197 +0000
-+++ b/skills/ontology-build/references/source-types.md	2026-11-25 06:36:51.896442484 +0000
+diff --git a/skills/ontology-build/references/source-types.md b/skills/ontology-build/references/source-types.md
+index f30ae1c..a8d11af 100644
+--- a/skills/ontology-build/references/source-types.md
++++ b/skills/ontology-build/references/source-types.md
 @@ -8,7 +8,8 @@
  
  ## 문서 소스 처리 순서 (materialized 클래스)
@@ -764,9 +777,10 @@ diff -ruN a/skills/ontology-build/references/source-types.md b/skills/ontology-b
  2. 각 파일별로 판단합니다:
     - 파일 타입과 내부 구조 (PDF 계층? Excel 컬럼? Shapefile 레이어?)
     - 어떤 패턴(A/B/C)이 적합한지 — `references/ingestion-patterns.md`
-diff -ruN a/skills/ontology-build/references/validation.md b/skills/ontology-build/references/validation.md
---- a/skills/ontology-build/references/validation.md	2026-10-27 01:33:13.778741197 +0000
-+++ b/skills/ontology-build/references/validation.md	2026-11-25 06:43:50.666452628 +0000
+diff --git a/skills/ontology-build/references/validation.md b/skills/ontology-build/references/validation.md
+index f252c16..b36534b 100644
+--- a/skills/ontology-build/references/validation.md
++++ b/skills/ontology-build/references/validation.md
 @@ -88,5 +88,40 @@
  
  `golden_commands` 는 골든 커맨드가 주어졌을 때만 넣습니다 (`references/golden-commands.md`).

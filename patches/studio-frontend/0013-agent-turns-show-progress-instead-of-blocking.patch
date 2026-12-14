@@ -211,10 +211,10 @@ index e9b8fb2..d1cf4ef 100644
  // which is how the desktop home opens things. The conversation is opened once the session
  // list has arrived, so it is not raced by the first load of the default session.
 diff --git a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
-index 3a3b966..12d623c 100644
+index d2deebf..76f7867 100644
 --- a/src/shared/hooks/useOntologyStudio.js
 +++ b/src/shared/hooks/useOntologyStudio.js
-@@ -115,6 +115,9 @@ function createModeState(targetMode) {
+@@ -112,6 +112,9 @@ function createModeState(targetMode) {
      skills: [],
      refFiles: [],
      buildBrief: targetMode === 'build' ? createBuildBrief() : null,
@@ -224,7 +224,7 @@ index 3a3b966..12d623c 100644
    }
  }
  
-@@ -156,7 +159,17 @@ export function useOntologyStudio() {
+@@ -153,7 +156,17 @@ export function useOntologyStudio() {
      answer: createModeState('answer'),
      act: createModeState('act'),
    })
@@ -243,7 +243,7 @@ index 3a3b966..12d623c 100644
    const uploadedFiles = ref([])
    const outputFiles = ref([])
    const sessionId = ref('default')
-@@ -248,7 +261,10 @@ export function useOntologyStudio() {
+@@ -247,7 +260,10 @@ export function useOntologyStudio() {
    })
  
    let neo4jInterval = null
@@ -255,7 +255,7 @@ index 3a3b966..12d623c 100644
  
    /**
     * 지금 **실제로** 흐르는 스트림이 있는가.
-@@ -256,17 +272,58 @@ export function useOntologyStudio() {
+@@ -255,17 +271,58 @@ export function useOntologyStudio() {
     * `isStreaming` 만 보면 안 된다 — 종료 이벤트 없이 끊긴 스트림이 그 깃발을 켠 채로
     * 남긴다. 그러면 보내기 버튼도 초안 버튼도 영영 잠긴다.
     */
@@ -319,7 +319,7 @@ index 3a3b966..12d623c 100644
    function getModeState(targetMode = mode.value) {
      return modeState[targetMode]
    }
-@@ -277,6 +334,8 @@ export function useOntologyStudio() {
+@@ -276,6 +333,8 @@ export function useOntologyStudio() {
  
    function resetModeState(targetMode) {
      const state = getModeState(targetMode)
@@ -328,7 +328,7 @@ index 3a3b966..12d623c 100644
      state.draft = ''
      replaceItems(state.messages, [])
      replaceItems(state.todos, [])
-@@ -638,10 +697,12 @@ export function useOntologyStudio() {
+@@ -637,10 +696,12 @@ export function useOntologyStudio() {
    }
  
    function setMode(nextMode) {
@@ -418,7 +418,7 @@ index 3a3b966..12d623c 100644
    function extractTraversedNodeIds(messages) {
      const ids = []
      for (const msg of messages) {
-@@ -1407,21 +1518,45 @@ export function useOntologyStudio() {
+@@ -1434,21 +1545,45 @@ export function useOntologyStudio() {
      state.messages.push(userMessage)
      state.draft = ''
      traversedNodeIds.value = []
@@ -468,7 +468,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const aiMsg = getAiMsg()
        if (currentTokenIdx >= 0 && aiMsg.steps[currentTokenIdx]?.type === 'token') {
-@@ -1433,7 +1568,7 @@ export function useOntologyStudio() {
+@@ -1460,7 +1595,7 @@ export function useOntologyStudio() {
        scrollBottom()
      })
  
@@ -477,7 +477,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        currentTokenIdx = -1
        getAiMsg().steps.push({
-@@ -1446,7 +1581,7 @@ export function useOntologyStudio() {
+@@ -1473,7 +1608,7 @@ export function useOntologyStudio() {
        scrollBottom()
      })
  
@@ -486,7 +486,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const aiMsg = getAiMsg()
        for (let index = aiMsg.steps.length - 1; index >= 0; index -= 1) {
-@@ -1461,29 +1596,29 @@ export function useOntologyStudio() {
+@@ -1488,29 +1623,29 @@ export function useOntologyStudio() {
      })
  
      // 키네틱 plan · run (spec 014). id 만 온다 — 카드가 REST 로 전체를 다시 받는다.
@@ -521,7 +521,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const schemaName = data.schema_name
        if (schemaName) {
-@@ -1498,7 +1633,7 @@ export function useOntologyStudio() {
+@@ -1525,7 +1660,7 @@ export function useOntologyStudio() {
        }
      })
  
@@ -530,7 +530,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const ids = data.node_ids || []
        if (ids.length) {
-@@ -1506,14 +1641,14 @@ export function useOntologyStudio() {
+@@ -1533,14 +1668,14 @@ export function useOntologyStudio() {
        }
      })
  
@@ -547,7 +547,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const aiMsg = getAiMsg()
        aiMsg.preprocessSummary = data.summary || null
-@@ -1524,12 +1659,12 @@ export function useOntologyStudio() {
+@@ -1551,12 +1686,12 @@ export function useOntologyStudio() {
        scrollBottom()
      })
  
@@ -562,7 +562,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const currentSkills = getModeState(currentMode).skills
        if (!currentSkills.includes(data.name)) {
-@@ -1537,7 +1672,7 @@ export function useOntologyStudio() {
+@@ -1564,7 +1699,7 @@ export function useOntologyStudio() {
        }
      })
  
@@ -571,7 +571,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const currentRefFiles = getModeState(currentMode).refFiles
        if (!currentRefFiles.includes(data.name)) {
-@@ -1545,17 +1680,17 @@ export function useOntologyStudio() {
+@@ -1572,17 +1707,17 @@ export function useOntologyStudio() {
        }
      })
  
@@ -592,7 +592,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const aiMsg = getAiMsg()
        aiMsg.steeredBy = [...(aiMsg.steeredBy || []), data.text || '']
-@@ -1564,7 +1699,7 @@ export function useOntologyStudio() {
+@@ -1591,7 +1726,7 @@ export function useOntologyStudio() {
      })
  
      // The agent is asking the user to decide before it goes further.
@@ -601,7 +601,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const aiMsg = getAiMsg()
        aiMsg.askUser = {
-@@ -1574,7 +1709,7 @@ export function useOntologyStudio() {
+@@ -1601,7 +1736,7 @@ export function useOntologyStudio() {
        scrollBottom()
      })
  
@@ -610,7 +610,7 @@ index 3a3b966..12d623c 100644
        const data = JSON.parse(event.data)
        const aiMsg = getAiMsg()
  
-@@ -1588,29 +1723,49 @@ export function useOntologyStudio() {
+@@ -1615,29 +1750,49 @@ export function useOntologyStudio() {
          aiMsg.files = data.files
        }
  
@@ -670,7 +670,7 @@ index 3a3b966..12d623c 100644
      }
    }
  
-@@ -1742,12 +1897,24 @@ export function useOntologyStudio() {
+@@ -1769,12 +1924,24 @@ export function useOntologyStudio() {
    }
  
    function stopStreaming() {
@@ -698,7 +698,7 @@ index 3a3b966..12d623c 100644
  
      // Mark any running tool as stopped
      const currentMessages = getModeState(mode.value).messages
-@@ -1802,13 +1969,14 @@ export function useOntologyStudio() {
+@@ -1829,13 +1996,14 @@ export function useOntologyStudio() {
      } catch {
        sessions.value = []
      }
@@ -716,7 +716,7 @@ index 3a3b966..12d623c 100644
        const currentMode = mode.value
        const params = new URLSearchParams({ title: title || '새 대화', mode: currentMode })
        const res = await fetch(`${API}/api/sessions?${params}`, {
-@@ -1832,9 +2000,11 @@ export function useOntologyStudio() {
+@@ -1859,9 +2027,11 @@ export function useOntologyStudio() {
  
    async function switchSession(targetSessionId) {
      closeStaleStream()
@@ -729,7 +729,7 @@ index 3a3b966..12d623c 100644
      // Save current session messages before switching (skip pending sessions)
      if (!sessionId.value.startsWith('pending_')) {
        for (const m of MODE_KEYS) {
-@@ -1871,6 +2041,7 @@ export function useOntologyStudio() {
+@@ -1898,6 +2068,7 @@ export function useOntologyStudio() {
          method: 'DELETE',
        })
        if (targetSessionId === sessionId.value) {
@@ -737,7 +737,7 @@ index 3a3b966..12d623c 100644
          sessionId.value = 'default'
          for (const key of MODE_KEYS) {
            resetModeState(key)
-@@ -1917,6 +2088,8 @@ export function useOntologyStudio() {
+@@ -1944,6 +2115,8 @@ export function useOntologyStudio() {
      if (neo4jInterval) {
        clearInterval(neo4jInterval)
      }
@@ -746,7 +746,7 @@ index 3a3b966..12d623c 100644
    })
  
    return {
-@@ -1993,6 +2166,9 @@ export function useOntologyStudio() {
+@@ -2020,6 +2193,9 @@ export function useOntologyStudio() {
      causalDecide,
      causalApply,
      isStreaming,

@@ -3,6 +3,7 @@
 set -euo pipefail
 D="$(dirname "$0")"
 bash "$D/fetch-sources.sh"
+node "$D/check-relinfer.js"       # resources/relinfer = the pinned robo-data-catalog copy (scripts/sync-relinfer.sh)
 bash "$D/build-toolchain.sh"
 bash "$D/build-postgres.sh"
 bash "$D/build-ontological.sh"

@@ -1,6 +1,7 @@
-diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
---- a/backend/src/modules/ontology/tools.py	2026-11-03 04:14:01.407184671 +0000
-+++ b/backend/src/modules/ontology/tools.py	2026-11-03 04:14:25.576412355 +0000
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index 4f041b2..772e415 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
 @@ -2,7 +2,9 @@
  
  from __future__ import annotations
@@ -11,7 +12,7 @@ diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/
  import re
  from typing import Any
  
-@@ -58,6 +60,12 @@
+@@ -58,6 +60,12 @@ def _run_query(query: str, params: dict | None = None) -> list[dict]:
          return [record.data() for record in result]
  
  
@@ -24,7 +25,7 @@ diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/
  def _run_readonly_query(query: str, params: dict | None = None) -> list[dict]:
      """Execute a read-only Cypher query and return row dictionaries.
  
-@@ -73,7 +81,7 @@
+@@ -73,7 +81,7 @@ def _run_readonly_query(query: str, params: dict | None = None) -> list[dict]:
          result = session.run(query, params or {})
          rows = []
          has_node_obj = False
@@ -33,7 +34,7 @@ diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/
              row = record.data()
              for _key, val in record.items():
                  if isinstance(val, Node):
-@@ -147,7 +155,7 @@
+@@ -147,7 +155,7 @@ def _try_inject_element_ids(
  
      try:
          result = session.run(companion, params or {})
@@ -42,9 +43,10 @@ diff -ru a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/
      except Exception:
          return []
  
-diff -ru a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
---- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-03 04:14:01.383460408 +0000
-+++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-11-03 04:14:25.576717565 +0000
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index 8c078d2..8f1fc00 100644
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
 @@ -17,6 +17,7 @@
  
  from __future__ import annotations
@@ -53,7 +55,7 @@ diff -ru a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/mo
  import json
  import re
  
-@@ -274,7 +275,11 @@
+@@ -274,7 +275,11 @@ def graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str
          at = {k: v for k, v in (("validAt", (as_of or "").strip()), ("systemAt", (known_at or "").strip())) if v}
          driver = get_driver()
          with driver.session(**session_kwargs(default_access_mode=READ_ACCESS)) as session:

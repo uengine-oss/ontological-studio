@@ -12,6 +12,8 @@ const pg = require('./postgres')
 const services = require('./services')
 const web = require('./web')
 const { createBridge } = require('./fabric-bridge')
+const { createSourceSql } = require('./source-sql')
+const credentials = require('./credentials')
 const { createFabricSql } = require('./fabric-sql')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
@@ -67,7 +69,9 @@ function dataDirs(userData, root = userData) {
  *   afterReady()              services are up; the desktop waits here for its first page load
  * sample: false for a project made without the sample set — no sample data sources, systems or ontology
  */
-function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
+// `safeStorage`: Electron's (desktop) — source passwords and the app's secrets are kept encrypted (credentials.js);
+// without it (server mode) they stay as before.
+function createRuntime({ rt, dirs, log, hooks = {}, sample = true, safeStorage = null }) {
   const T0 = Date.now()
   const timings = {}
   const mark = (k) => { timings[k] = Date.now() - T0 }
@@ -80,6 +84,9 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     kineticUp: false,
     codeapps: null, // code apps (codeapps.js) — their agent runs are stopped at quit
     platformPublish: null, // publishing to Ontologic Platform (platform-publish.js) — a running upload is stopped at quit
+    keeper: null, // credentials keeper: source passwords and the app's own secrets (credentials.js)
+    inlinePasswords: 'allow', // ontological.fabric_inline_passwords this run's PostgreSQL started with
+    sourceSql: null, // text2sql direct-sql: read-only SELECT over the datasources' foreign tables (QUERY FABRIC, source-sql.js)
   }
 
   procs.init(dirs)
@@ -104,12 +111,19 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     const ports = s.ports = await ports_.allocate(saved)
     fs.writeFileSync(dirs.portsFile, JSON.stringify(ports, null, 2))
     log(`ports ${JSON.stringify(ports)}`)
-    const sec = s.sec = pg.secrets(dirs.userData)
-    if (kinetic.ensureSecrets(sec)) pg.saveSecrets(dirs.userData, sec)
+    const keeper = s.keeper = credentials.createKeeper({ userData: dirs.userData, safeStorage, env: services.readUserEnv(dirs.userEnv), log })
+    const sec = s.sec = pg.secrets(dirs.userData, keeper)
+    if (kinetic.ensureSecrets(sec)) pg.saveSecrets(dirs.userData, sec, keeper)
+    log(`credentials: ${keeper.encrypted() ? keeper.backend() : '암호화 저장소 없음 — 비밀값이 파일에 평문으로 남습니다'}${keeper.vault.configured ? ' · Vault ' + keeper.vault.addr : ''}`)
 
     progress('postgres', 'PostgreSQL 시작')
     const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)
-    pg.start(rt, dirs.dataDir, ports.pg)
+    keeper.clear() // a hard-killed run leaves its files; write them afresh below
+    // every datasource this app makes carries a reference when the keeper can encrypt — then the engine refuses an
+    // inline password from anywhere else too (the portal, a Bolt client): ontological.fabric_inline_passwords
+    s.inlinePasswords = pg.inlinePasswordsFor(keeper)
+    log(`credentials: 데이터소스 암호 직접 넣기 ${s.inlinePasswords === 'refuse' ? '거절(참조만)' : '허용 — 키체인을 쓸 수 없어 암호가 DB 에 평문으로 남습니다'} (ontological.fabric_inline_passwords=${s.inlinePasswords})`)
+    pg.start(rt, dirs.dataDir, ports.pg, keeper.dir, { inlinePasswords: s.inlinePasswords })
     await pg.waitReady(rt, ports.pg); mark('postgres')
     if (fresh || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-bootstrap'))) {
       progress('bootstrap', '첫 실행 — Ontological 확장과 예제 DB 준비')
@@ -118,24 +132,43 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
 
     progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
-    await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
-    s.driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
+    await Promise.all([services.startBolt(rt, ports, services.readUserEnv(dirs.userEnv)), services.startPortal(rt, ports, sec)]); mark('ontological')
+    // 8: up to 4 of them may be source queries waiting on a source (source-sql.js), and the rest of the app's
+    // Bolt work (catalog reads, the datasource tab, code apps) must not queue behind those
+    s.driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 8, disableLosslessIntegers: false })
     const driver = s.driver
+    await credentialsAtStart()
     await services.repointFabric(ports, sec, driver, log, dirs)
     // the services added columns (wms.shipment.priority) the existing foreign tables do not have
     if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
-    if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
+    if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log, keeper)) mark('fabricSeed')
 
     progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
     // Studio's SQL features over the fabric — off unless studio.env says FABRIC_BRIDGE_SQL=true (fabric-sql.js)
     const userEnv = services.readUserEnv(dirs.userEnv)
     if (/^(1|true|yes|on)$/i.test(userEnv.FABRIC_BRIDGE_SQL || '')) {
-      if (!sec.fabricSqlPassword) { sec.fabricSqlPassword = require('crypto').randomBytes(18).toString('base64url'); pg.saveSecrets(dirs.userData, sec) }
+      if (!sec.fabricSqlPassword) { sec.fabricSqlPassword = require('crypto').randomBytes(18).toString('base64url'); pg.saveSecrets(dirs.userData, sec, keeper) }
       s.fabricSql = createFabricSql({ pg: require(path.join(rt.portal, 'node_modules', 'pg')), host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB,
         superuser: pg.SUPERUSER, superPassword: sec.pgPassword, password: sec.fabricSqlPassword, timezone: userEnv.FABRIC_BRIDGE_SQL_TIMEZONE || 'UTC', log })
       log('fabric bridge: SQL 허용 (FABRIC_BRIDGE_SQL) — 읽기 전용 역할 og_fabric_sql')
     }
-    const bridge = createBridge(() => s.driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null })
+    // Otherwise Studio's SQL tools read the datasources' foreign tables through the engine: QUERY FABRIC over Bolt, run
+    // there as a read-only role (studio.env: SOURCE_SQL_TIMEOUT_SECONDS, default 60 · SOURCE_SQL_MAX_ROWS, default 1000)
+    s.sourceSql = createSourceSql({
+      getDriver: () => s.driver, log,
+      timeoutSec: Number(userEnv.SOURCE_SQL_TIMEOUT_SECONDS) > 0 ? Number(userEnv.SOURCE_SQL_TIMEOUT_SECONDS) : undefined,
+      maxRows: Number(userEnv.SOURCE_SQL_MAX_ROWS) > 0 ? Math.floor(Number(userEnv.SOURCE_SQL_MAX_ROWS)) : undefined,
+    })
+    // the SQL path answers only under this run's token, which only Studio's backend is given (TEXT2SQL_BASE_URL)
+    const directSqlToken = require('crypto').randomBytes(24).toString('base64url')
+    services.setBridgeToken(directSqlToken)
+    const bridge = createBridge(() => s.driver, pg.GRAPH, {
+      sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null,
+      keeper, inlinePasswords: s.inlinePasswords, log, sourceSql: s.sourceSql, directSqlToken,
+      // relationship suggestions: resources/relinfer (the pinned robo-data-catalog copy) over Bolt fabric statements
+      suggest: async (body) => JSON.parse(await services.runStudioScript(rt, dirs, s.ports, s.sec, s.kineticEnv,
+        path.join(rt.resources, 'relinfer', 'suggest.py'), log, JSON.stringify(body))),
+    })
     const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
     // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
     s.codeapps = createCodeApps({
@@ -179,6 +212,41 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     if (hooks.afterReady) { await hooks.afterReady(); mark('uiLoaded') }
     fs.writeFileSync(path.join(dirs.logDir, 'boot-timings.json'), JSON.stringify({ at: new Date().toISOString(), fresh, timings }, null, 2))
     log(`timings ${JSON.stringify(timings)}`)
+  }
+
+  /**
+   * The connectors' password files, from the keychain or Vault (SHOW CREDENTIALS says which and
+   * where). Datasources that still keep their password in the user mapping — made before
+   * references existed — are moved to the keychain once, and the mapping table is rewritten.
+   */
+  async function credentialsAtStart() {
+    const keeper = s.keeper
+    const session = s.driver.session({ database: pg.GRAPH })
+    try {
+      let rows
+      try { rows = (await session.run('SHOW CREDENTIALS')).records.map((r) => r.toObject()) } catch (e) {
+        log(`credentials: SHOW CREDENTIALS 실패 — 엔진이 참조를 모르는 판입니다 (${e.message})`); return
+      }
+      const r = await keeper.materialize(rows)
+      log(`credentials: 파일 ${r.written.length} · DB 평문 ${r.inline.length} · 실패 ${r.failed.length}`)
+      if (!r.inline.length || !keeper.encrypted()) return
+      // by datasource: since 0.1.4 servers are shared per connection (og_src_<hash>), see pg.inlineMappings
+      const maps = await pg.inlineMappings(rt, s.ports.pg, s.sec.pgPassword)
+      let moved = 0
+      for (const row of rows.filter((x) => r.inline.includes(x.name))) {
+        const m = maps.find((x) => x.datasource === row.name)
+        if (!m || !m.password) continue
+        const ref = await keeper.prepare(row.name, row.engine, { ...row, user: m.user || row.user }, m.password)
+        await session.run(`ALTER DATASOURCE ${row.name} SET CREDENTIALS = {credentials: $ref}`, { ref })
+        moved++
+      }
+      if (moved) {
+        await pg.scrubMappings(rt, s.ports.pg, s.sec.pgPassword)
+        log(`credentials: DB 에 평문으로 있던 데이터소스 암호 ${moved}개를 ${keeper.backend()} 로 옮겼습니다`)
+      }
+    } catch (e) {
+      log(`credentials: ${e.message}`)
+    } finally { await session.close() }
   }
 
   /**
@@ -288,12 +356,14 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
       try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
       try { if (s.fabricSql) await s.fabricSql.close() } catch {}
+      try { if (s.sourceSql) await s.sourceSql.close() } catch {}
       // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
       await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
         ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])
       await Promise.all([procs.stop('portal', 5000), procs.stop('bolt', 5000)])
       await pg.stopFast(rt, dirs.dataDir) // Windows: pg_ctl (no SIGINT there); a no-op elsewhere
       await procs.stop('postgres', 20000)
+      try { if (s.keeper) s.keeper.clear() } catch {} // the connectors' files are only for while it runs
       log('all stopped')
     })()
     return stopping

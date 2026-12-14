@@ -1,5 +1,7 @@
---- a/src/features/board/BoardGallery.vue	2026-11-25 09:10:10.115922488 +0000
-+++ b/src/features/board/BoardGallery.vue	2026-11-25 09:15:28.683729314 +0000
+diff --git a/src/features/board/BoardGallery.vue b/src/features/board/BoardGallery.vue
+index 811d1e2..58763cb 100644
+--- a/src/features/board/BoardGallery.vue
++++ b/src/features/board/BoardGallery.vue
 @@ -2,8 +2,8 @@
    <div class="gallery" data-testid="board-gallery">
      <header class="gl-head">
@@ -11,9 +13,11 @@
        </div>
        <div class="gl-actions">
          <button class="gl-btn" data-testid="gallery-new" @click="$emit('new')">
---- a/src/host/AppShell.vue	2026-11-25 09:10:10.157268837 +0000
-+++ b/src/host/AppShell.vue	2026-11-25 09:11:04.779505441 +0000
-@@ -707,7 +707,7 @@
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 34d08d3..44ad6d4 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -707,7 +707,7 @@ const navItems = [
    // 액션 지시문을 합친 에이전트가 질문에는 답하고, 지시에는 계획·승인·실행·취소를 한다.
    // 백엔드 `answer` 모드는 MCP·agent-bridge·외부 클라이언트용으로 그대로 남는다.
    { id: 'act', label: '질의·액션', icon: '💬', conversational: true },

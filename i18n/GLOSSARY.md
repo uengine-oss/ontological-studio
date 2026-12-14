@@ -23,6 +23,7 @@ these words. Add a term here before using a new one in more than one place.
 | 첫 실행 준비 | First-run setup |
 | 런타임 › 에이전트 (menu) | Runtime › Agent |
 | 보기 › 언어 (menu) | View › Language |
+| 파일 › 의미 모델 내보내기 · 가져오기 (Ossie YAML)… (menu) | File › Export · Import Semantic Model (Ossie YAML)… |
 | 새 창으로 분리 | Open in new window |
 
 ## Concepts
@@ -31,6 +32,8 @@ these words. Add a term here before using a new one in more than one place.
 |---|---|
 | 온톨로지 · 클래스 · 속성 · 관계 · 인스턴스 · 스키마 | ontology · class · property · relationship · instance · schema |
 | 데이터 패브릭 | data fabric |
+| 의미 모델 (Apache Ossie · NVIDIA Auto Ontology 와 주고받는 것) | semantic model |
+| 참고용 SQL 행위 | reference SQL behavior |
 | 원천 (DB) | source (database) |
 | 가상 노드 · 가상 관계 | virtual node · virtual relationship |
 | 골든 퀘스천 · 골든 커맨드 | Golden Question · Golden Command |

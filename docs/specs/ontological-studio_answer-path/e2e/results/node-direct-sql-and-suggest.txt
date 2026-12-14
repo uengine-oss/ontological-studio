@@ -1,0 +1,32 @@
+✔ one SELECT or WITH statement passes; strings, quoted names and comments do not count (5.705916ms)
+✔ anything else is refused with a reason (0.321084ms)
+✔ the engine's SQLSTATE, carried in the Bolt message, decides the HTTP status; no PostgreSQL client here (0.58525ms)
+✔ with a run token the SQL path answers only under /k/<token>/ (1.840833ms)
+✔ the app gives the token to the backend in TEXT2SQL_BASE_URL only (29.54325ms)
+▶ direct-sql over foreign tables, answered by the engine
+  ✔ a SELECT answers in neo4j-text2sql's shape, values typed (102.166625ms)
+  ✔ qualified names across datasources; unqualified ones find any datasource's table (134.988709ms)
+  ✔ write statements are refused before they run (400), and nothing changed (208.99625ms)
+  ✔ what the check lets through still cannot write or read past the datasources (642.811083ms)
+  ✔ a statement past its time limit is canceled with 408, here and at the source (2334.049417ms)
+  ✔ rows are capped (default 1000) and `truncated` says so (262.141833ms)
+  ✔ a result larger than the byte cap is cut off with 413, not buffered whole (57.99725ms)
+  ✔ database errors are 4xx with the database message; never 501 (10.610125ms)
+  ✔ re-imported tables (REFRESH DATASOURCE, or by hand) are granted again by the engine (517.343666ms)
+  ✔ a page on the app's own origin cannot call it (an agent-written app under /apps/) (0.272334ms)
+  ✔ a caller that goes away takes its statement with it (RESET), here and at the source (961.957708ms)
+✔ direct-sql over foreign tables, answered by the engine (8160.604208ms)
+✔ options are passed to suggest.py as sent (2.928334ms)
+✔ no options: the request carries none (relinfer defaults) (0.685041ms)
+✔ an unknown option key is a 400, nothing is measured (0.409875ms)
+✔ a value of the wrong kind is a 400 (2.357708ms)
+✔ the option list is relinfer.DEFAULT_OPTIONS (2.183416ms)
+✔ the judgement comes back as relinfer made it (unverified links, mirrors, timing) (0.38ms)
+ℹ tests 23
+ℹ suites 0
+ℹ pass 23
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 9191.950625

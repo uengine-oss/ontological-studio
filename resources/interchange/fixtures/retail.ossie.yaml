@@ -1,0 +1,182 @@
+# Test fixture (test_ossie.py). An Apache Ossie 0.2.0.dev0 semantic model shaped the way NVIDIA Auto
+# Ontology exports one through apache/ossie-converters (nvidia @ cb4b46b): lower_snake names,
+# database.schema.table sources, ANSI_SQL expressions, dimension flags on every field, and the original
+# SQL attribute kept in an NVIDIA_AUTO_ONTOLOGY custom extension. Neither NVIDIA dialect carries
+# certification; here it rides in Ontological Studio's own extension (vendor_name x-ontological).
+version: 0.2.0.dev0
+name: retail
+description: Retail orders, customers and shipments
+ai_context:
+  instructions: Prefer certified fields and metrics when answering revenue questions
+  examples:
+  - Which customers placed more than three orders last month?
+  - What is the average order value by segment?
+datasets:
+- name: customers
+  source: retail.main.customers
+  primary_key:
+  - customer_id
+  description: People and companies that buy from us
+  ai_context:
+    synonyms:
+    - clients
+    - buyers
+  fields:
+  - name: customer_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: customer_id
+    datatype: Integer
+    dimension:
+      is_time: false
+  - name: customer_name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: name
+    datatype: String
+    description: Registered legal name
+    ai_context:
+      synonyms:
+      - client name
+    custom_extensions:
+    - vendor_name: x-ontological
+      data: '{"certified":true}'
+  - name: segment
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: segment
+    datatype: String
+    description: SMB, MID or ENTERPRISE
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true}'
+- name: orders
+  source: retail.main.orders
+  primary_key:
+  - order_id
+  description: Customer orders
+  ai_context:
+    synonyms:
+    - purchases
+  fields:
+  - name: order_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_id
+    datatype: Integer
+  - name: customer_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: customer_id
+    datatype: Integer
+  - name: order_date
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_date
+    datatype: Date
+    dimension:
+      is_time: true
+  - name: status
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: status
+    datatype: String
+  - name: subtotal
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: subtotal
+    datatype: Decimal
+  - name: discount
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: discount
+    datatype: Decimal
+  - name: net_total
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: subtotal - discount
+      - dialect: SNOWFLAKE
+        expression: subtotal::NUMBER(12,2) - discount
+    datatype: Decimal
+    description: Order total after discount
+    ai_context:
+      synonyms:
+      - net revenue
+      examples:
+      - What is the net total of order 1042?
+    custom_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data: '{"entity":"sql_attribute","id":"5b0c1f7e-0d1e-5a55-9a3c-2f4c1c7f6a01","ossie_expression":"subtotal - discount","sql":"SELECT subtotal - discount AS \"net_total\" FROM \"retail\".\"main\".\"orders\" AS \"orders\"","sql_column_is":[],"sql_source":"manual","term_id":"0e9d3c55-7c2b-5f0e-8d71-6a1b2c3d4e5f"}'
+    - vendor_name: x-ontological
+      data: '{"certified":true}'
+  - name: is_open
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: status = 'OPEN'
+    datatype: Boolean
+    description: The order is still open
+- name: shipments
+  source: wms.main.shipments
+  primary_key:
+  - shipment_id
+  description: Outbound shipments from the warehouse system
+  fields:
+  - name: shipment_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: shipment_id
+    datatype: String
+  - name: order_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_ref
+    datatype: Integer
+  - name: shipped_at
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: shipped_at
+    datatype: DateTime
+relationships:
+- name: orders_customer_id_to_customers
+  from: orders
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - customer_id
+  ai_context:
+    instructions: The customer who placed the order
+- name: shipments_order_id_to_orders
+  from: shipments
+  to: orders
+  from_columns:
+  - order_id
+  to_columns:
+  - order_id
+metrics:
+- name: average_order_value
+  description: Mean net total per order
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: AVG(orders.subtotal - orders.discount)
+  custom_extensions:
+  - vendor_name: x-ontological
+    data: '{"certified":true}'
+custom_extensions:
+- vendor_name: NVIDIA_AUTO_ONTOLOGY
+  data: '{"model_name":"retail","native_document":{"data_layer":{"databases":[],"foreign_keys":[],"joins":[]},"semantic_layer":{"terms":[]},"zones":[]}}'

@@ -92,6 +92,9 @@ stage() {
   # mysql_fdw dlopen()s the client library by name. Point it next to itself instead of the
   # system search path: @loader_path is mysql_fdw.dylib's directory (lib/postgresql).
   ( cd "$W/b"/mysql_fdw-* && sed -i '' 's|^PG_CPPFLAGS += -D _MYSQL_LIBNAME=.*|PG_CPPFLAGS += -D _MYSQL_LIBNAME=\\"@loader_path/../libmariadb.3.dylib\\"|' Makefile )
+  # this package's changes: a password_file user mapping option (the credentials keeper writes the
+  # file; the catalog keeps only its path) and no password in tds_fdw's debug log or errors
+  for p in "$ROOT"/patches/fdw/*.patch; do ( cd "$W/b" && patch -p1 --forward --quiet < "$p" ); done
   for f in mysql oracle tds; do fdw_make $f >/dev/null; done
   ls -la "$W/b"/*/*.dylib | awk '{print $5, $NF}'
 }

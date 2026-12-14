@@ -1,0 +1,11 @@
+✔ glossary: Supplier has its synonyms and is certified — {"kind":"class","key":"Supplier","synonyms":["공급사","공급업체","벤더","업체","vendor"],"certified":true,"certified_by":"sample seed","certified_at":1794027821.3670368}
+✔ synonym: 공급사 → Supplier, answerable — {"status":"answerable","match":{"type":"class","class":"Supplier","name":"Supplier","score":1,"signal":"synonym","certified":true}}
+✔ certified_only: an uncertified property is not used — {"default":"answerable","certified_only":"partially_answerable","uncertified":["안전재고"]}
+✔ literal: NORMAL is a stored Shipment.priority value — {"text":"NORMAL","class":"Shipment","property":"priority","status":"exact","suggestions":[],"kind":"caps","certified":false,"checked":["Shipment.priority"]}
+✔ literal: URGENT is documented though no row has it yet — {"text":"URGENT","class":"Shipment","property":"priority","status":"documented","suggestions":[],"kind":"caps","certified":false,"checked":["Shipment.priority"]}
+✔ literal: URGNET → ask back, suggesting URGENT — {"text":"URGNET","class":"Shipment","property":"priority","status":"near_miss","suggestions":["URGENT"],"kind":"caps","certified":false,"checked":["Shipment.priority"]}
+✔ golden question routes to the certified behavior — {"route":"behavior","behavior":{"class":"Shipment","name":"late_inbound_shipments","behavior_type":"cypher","certified":true,"tool":"ontology_run_behavior"}}
+✔ behavior runs: late shipments with their orders and suppliers — [{"shipment":"SHP-03","delay_days":9,"po":"PO-002","supplier":"Shenzhen Goldline PCB"},{"shipment":"SHP-02","delay_days":7,"po":"PO-001","supplier":"Shenzhen Goldline PCB"}]
+✔ export: an Ossie file with the sample datasets, relationships and our extension — {"bytes":9152}
+✔ import: NVIDIA's native YAML becomes a new schema with classes — {"schema":"retail","classes":["Customer","SalesOrder"]}
+S6 passed (10 checks)

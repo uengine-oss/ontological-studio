@@ -11,6 +11,7 @@ pub mod compile;
 pub mod eval;
 pub mod lexer;
 pub mod parser;
+pub mod timeout;
 pub mod views;
 
 use ast::*;
@@ -52,7 +53,7 @@ fn schema_epoch() -> i64 {
         .unwrap_or(0)
 }
 
-fn is_write(q: &Query) -> bool {
+pub(crate) fn is_write(q: &Query) -> bool {
     if let Some((_, tail)) = &q.union {
         if is_write(tail) {
             return true;
@@ -66,8 +67,9 @@ fn is_write(q: &Query) -> bool {
                 | Clause::Set(_)
                 | Clause::Remove(_)
                 | Clause::Delete { .. }
+                | Clause::Foreach { .. }
                 | Clause::Ddl(_)
-        )
+        ) || matches!(c, Clause::Subquery { body, .. } if is_write(body))
     })
 }
 
@@ -132,6 +134,10 @@ fn og_cypher(
 /// through here so that it is parsed, checked and audited the same way.
 pub fn run_query(graph: &str, query: &str, params: &Value) -> Vec<Value> {
     let started = std::time::Instant::now();
+    // Every statement gets a deadline (`og.statement_timeout`, two minutes
+    // unless set): a pattern over virtual nodes is a query on a source system,
+    // and a cartesian product of two of them otherwise runs for hours.
+    timeout::arm();
     // Each call reports what *it* changed, so the count starts here rather than
     // accumulating over the connection. See `crate::stats`.
     crate::stats::reset();
@@ -191,13 +197,31 @@ fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
         let table = client
             .select(sql, None, &[JsonB(params.clone()).into()])
             .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
-        table.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect()
+        // Reading the rows out is Rust's loop, not the executor's, so nothing in
+        // it looked at a pending cancel: a timeout or a cancel request that
+        // arrived after SPI finished waited until every row had been converted
+        // (seconds per million rows).
+        table
+            .filter_map(|r| {
+                pgrx::check_for_interrupts!();
+                r.get::<JsonB>(1).ok().flatten().map(|j| j.0)
+            })
+            .collect()
     })
 }
 
 // --------------------------------------------------------------------------
 // Write execution
 // --------------------------------------------------------------------------
+
+/// Clauses that only read: they turn rows of bindings into rows of bindings.
+fn is_read_clause(c: &Clause) -> bool {
+    matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::With { .. } | Clause::Call { .. })
+        || matches!(c, Clause::Subquery { body, .. } if !is_write(body))
+}
+
+/// The parameter a read segment after a write receives the rows so far in.
+const ROWS_PARAM: &str = "__og_rows";
 
 fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // Schema commands stand alone — Cypher does not let them share a statement
@@ -215,293 +239,418 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
 
     let gid = crate::catalog::types::graph_id(graph);
 
-    // 1. Evaluate the read part (if any) to produce bindings.
-    //
-    // `WITH` belongs here. It used to stop the `take_while` and then fall
-    // through the write loop's catch-all, which meant `MATCH (n) WITH n LIMIT 1
-    // DELETE n` dropped the `LIMIT` and deleted the whole label. A clause that
-    // changes which rows are written cannot be ignored — either it is honoured
-    // or the query is refused.
-    let read_clauses: Vec<Clause> = q
-        .clauses
-        .iter()
-        .take_while(|c| {
-            matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::With { .. })
-        })
-        .cloned()
-        .collect();
+    // `REMOVE n:Old SET n:New` — renaming a class. Recognised across the two
+    // clauses and applied once to the catalog — after the rows are matched
+    // (by the old name), before the first one is written — because it is a
+    // schema change and not a per-node one. See `rename_label`.
+    let write_clauses: Vec<&Clause> =
+        q.clauses.iter().filter(|c| !is_read_clause(c) && !matches!(c, Clause::Return(_))).collect();
+    let mut renamed: Option<bool> = None;
 
-    let mut envs: Vec<eval::Env> = Vec::new();
-    let mut with_proj: Option<Projection> = None;
-    if read_clauses.is_empty() {
-        envs.push(HashMap::new());
-    } else {
-        let mut c = compile::Compiler::new(graph);
-        for clause in &read_clauses {
-            match clause {
-                Clause::Match { patterns, optional, where_ } => {
-                    c.begin_match_clause();
-                    for p in patterns {
-                        if let Err(e) = c.compile_pattern(p, *optional) {
-                            error!("cypher error: {e}");
-                        }
+    // The query runs as a pipeline of rows, clause by clause, as Cypher reads.
+    //
+    // A run of reading clauses (MATCH, UNWIND, WITH, CALL … YIELD, a CALL { … }
+    // that only reads) is compiled to one SQL statement and turns the rows so
+    // far into new rows; a writing clause is applied to each row. The reading
+    // part used to be allowed only in front: `WITH` before a write could only
+    // pass plain variables through, and a reading clause *after* a write —
+    // `MERGE (a:A {k: 1}) WITH a MATCH (b:B {k: 2}) MERGE (a)-[:R]->(b)`, the
+    // ordinary way to link two nodes — was skipped without a word, so `b` was a
+    // new, empty node. Now each run of reading clauses after the first starts
+    // from the rows written so far.
+    let mut rename = Rename { clauses: write_clauses, done: renamed.take() };
+    run_clauses(graph, gid, &q.clauses, None, params, Some(&mut rename)).map(|(rows, _)| rows).unwrap_or_default()
+}
+
+/// The one rename a top-level `REMOVE n:Old SET n:New` stands for, decided at
+/// the first write.
+struct Rename<'q> {
+    clauses: Vec<&'q Clause>,
+    done: Option<bool>,
+}
+
+/// Run `clauses` over rows: from the start of a query (`start` = None), or from
+/// `start`'s rows and variables (a subquery's body, one outer row at a time).
+/// Returns the rows of a final RETURN and their column names, or None when the
+/// clauses end without one.
+fn run_clauses(
+    graph: &str,
+    gid: i32,
+    clauses: &[Clause],
+    start: Option<(Vec<eval::Env>, Vec<String>)>,
+    params: &Value,
+    mut rename: Option<&mut Rename>,
+) -> Option<(Vec<Value>, Vec<String>)> {
+    let seeded = start.is_some();
+    let (mut envs, mut names) = start.unwrap_or_else(|| (vec![HashMap::new()], Vec::new()));
+    let mut i = 0;
+    while i < clauses.len() {
+        if is_read_clause(&clauses[i]) {
+            let end = clauses[i..].iter().position(|c| !is_read_clause(c)).map_or(clauses.len(), |k| i + k);
+            let seed = if i == 0 && !seeded { None } else { Some((envs.as_slice(), names.as_slice())) };
+            let (rows, bound) = read_segment(graph, &clauses[i..end], None, seed, params);
+            names = bound;
+            envs = rows
+                .into_iter()
+                .map(|row| match row {
+                    Value::Object(m) => {
+                        let mut env: eval::Env = m.into_iter().collect();
+                        env.remove(ROW_MARK);
+                        env
                     }
-                    if let Some(w) = where_ {
-                        match c.expr(w, None) {
-                            Ok(s) => c.push_where(s),
-                            Err(e) => error!("cypher error: {e}"),
-                        }
-                    }
-                }
-                Clause::Unwind { expr, alias } => {
-                    // `UNWIND $rows AS row MATCH (n) WHERE … SET …` is the
-                    // standard way a Neo4j application writes a batch. The
-                    // compiler has always been able to produce the rows; only
-                    // this path refused them.
-                    if let Err(e) = c.compile_unwind(expr, alias) {
-                        error!("cypher error: {e}");
-                    }
-                }
-                Clause::With { proj, where_ } => {
-                    // What is honoured here is the part of `WITH` that decides
-                    // *which rows* reach the write: DISTINCT, ORDER BY, SKIP,
-                    // LIMIT, and a trailing WHERE. What is refused is the part
-                    // that would re-shape the bindings — expressions, aliases
-                    // and aggregates — because the write clauses that follow
-                    // address pattern variables, and a projection that renames
-                    // or computes them leaves nothing for `DELETE n` to mean.
-                    //
-                    // Refusing is the point. Every one of these used to be
-                    // dropped on the floor along with the LIMIT beside it.
-                    if with_proj.is_some() {
-                        error!("only one WITH is supported before a write clause");
-                    }
-                    // 쓰기 절은 패턴 변수를 *이름으로* 지목한다. 따라서 위험한
-                    // 것은 이름을 바꾸는 투영뿐이다. 계산된 항목은 새 이름으로
-                    // env 에 실릴 뿐 기존 변수를 가리지 않으므로,
-                    // `WITH bc, count(x) AS n MERGE …` 같은 형태는 허용한다.
-                    if !proj.items.iter().all(|i| match &i.expr {
-                        Expr::Var(v) => i.alias.as_deref().unwrap_or(v) == v,
-                        _ => i.alias.is_some(),
-                    }) {
-                        error!(
-                            "WITH before a write clause may not rename a variable, and every \
-                             computed item needs an alias — the write clauses that follow \
-                             address pattern variables by name"
-                        );
-                    }
-                    if let Some(w) = where_ {
-                        match c.expr(w, None) {
-                            Ok(sql) => c.push_where(sql),
-                            Err(e) => error!("cypher error: {e}"),
-                        }
-                    }
-                    with_proj = Some(proj.clone());
-                }
-                _ => {}
+                    _ => HashMap::new(),
+                })
+                .collect();
+            i = end;
+            continue;
+        }
+        if let Clause::Return(proj) = &clauses[i] {
+            // The result is projected by SQL over the rows the writes produced,
+            // so RETURN after a write has everything RETURN has elsewhere —
+            // ORDER BY, SKIP, LIMIT, DISTINCT, aggregates, every function.
+            let (rows, _) = read_segment(graph, &[], Some(proj), Some((&envs, &names)), params);
+            let cols = proj.items.iter().map(|it| it.alias.clone().unwrap_or_else(|| it.expr.default_alias())).collect();
+            return Some((rows, cols));
+        }
+        if let Clause::Subquery { scope, body, optional } = &clauses[i] {
+            let (e, n) = run_subquery(graph, gid, scope.as_deref(), body, *optional, envs, names, params);
+            envs = e;
+            names = n;
+            i += 1;
+            continue;
+        }
+        let renamed = match rename.as_deref_mut() {
+            Some(r) => *r.done.get_or_insert_with(|| rename_label(gid, &r.clauses)),
+            None => false,
+        };
+        for env in envs.iter_mut() {
+            // One binding's writes are a handful of SPI calls; a MATCH that bound a
+            // million rows makes this loop long, and a cancel has to reach it.
+            pgrx::check_for_interrupts!();
+            apply_write(graph, gid, &clauses[i], env, params, renamed);
+        }
+        let introduced: Vec<&Pattern> = match &clauses[i] {
+            Clause::Create(pats) => pats.iter().collect(),
+            Clause::Merge { pattern, .. } => vec![pattern],
+            _ => Vec::new(),
+        };
+        for p in introduced {
+            names.extend(p.path_var.iter().cloned());
+            for e in &p.elems {
+                let v = match e {
+                    PatElem::Node(n) => &n.var,
+                    PatElem::Rel(r) => &r.var,
+                };
+                names.extend(v.iter().cloned());
             }
         }
-        // A WITH that is not last would mean a second scoping horizon, and the
-        // clauses after it were compiled against the first. Refuse rather than
-        // compile something that means neither.
-        if with_proj.is_some()
-            && !matches!(read_clauses.last(), Some(Clause::With { .. }))
-        {
-            error!("WITH must be the last read clause before a write clause");
+        names.sort();
+        names.dedup();
+        i += 1;
+    }
+    None
+}
+
+/// `[OPTIONAL] CALL { … }` whose body writes: the body runs once per row, in
+/// order, each run seeing what the runs before it wrote — Cypher's semantics,
+/// which a single SQL statement cannot have. The body starts from the row's
+/// imported variables only. Each row the body RETURNs joins its outer row (no
+/// rows: the outer row is dropped, or kept with nulls under OPTIONAL); a body
+/// without RETURN (a "unit" subquery) leaves the rows as they were.
+#[allow(clippy::too_many_arguments)]
+fn run_subquery(
+    graph: &str,
+    gid: i32,
+    scope: Option<&[String]>,
+    body: &Query,
+    optional: bool,
+    envs: Vec<eval::Env>,
+    names: Vec<String>,
+    params: &Value,
+) -> (Vec<eval::Env>, Vec<String>) {
+    let mut branches: Vec<(&Query, bool)> = vec![(body, true)];
+    let mut q = body;
+    while let Some((all, tail)) = &q.union {
+        branches.push((tail, *all));
+        q = tail;
+    }
+    let distinct = branches.iter().skip(1).any(|(_, all)| !*all);
+    let mut out = Vec::new();
+    let mut returned: Option<Vec<String>> = None;
+    for env in envs {
+        pgrx::check_for_interrupts!();
+        let mut rows: Vec<Value> = Vec::new();
+        let mut any_return = false;
+        let mut imported_all: Vec<String> = Vec::new();
+        for (branch, _) in &branches {
+            let (imports, clauses) =
+                compile::subquery_imports(scope, branch, &names).unwrap_or_else(|e| error!("cypher error: {e}"));
+            for v in &imports {
+                if !names.contains(v) {
+                    error!("cypher error: CALL {{ … }} imports `{v}`, which is not defined before it");
+                }
+            }
+            let seed: eval::Env = env.iter().filter(|(k, _)| imports.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            if let Some((rs, cols)) = run_clauses(graph, gid, clauses, Some((vec![seed], imports.clone())), params, None) {
+                any_return = true;
+                if returned.is_none() {
+                    returned = Some(cols);
+                }
+                rows.extend(rs);
+            }
+            imported_all.extend(imports);
         }
-        let proj = match &with_proj {
-            Some(p) => p.clone(),
-            None => Projection {
-                items: c
-                    .bound_vars()
-                    .into_iter()
-                    .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v) })
-                    .collect(),
-                ..Default::default()
-            },
-        };
-        if proj.items.is_empty() {
-            envs.push(HashMap::new());
+        // The outer row's elements as the body left them.
+        let mut env = env;
+        for k in &imported_all {
+            let fresh = env.get(k).and_then(|v| {
+                let id = v.get("_id").and_then(Value::as_i64)?;
+                let sql = if v.get("_src").is_some() { "SELECT og_edge_json($1)" } else { "SELECT og_node_json($1)" };
+                crate::spiu::one::<JsonB>(sql, &[id.into()]).ok().flatten().map(|j| j.0)
+            });
+            if let Some(f) = fresh {
+                env.insert(k.clone(), f);
+            }
+        }
+        if !any_return {
+            out.push(env);
+            continue;
+        }
+        if distinct {
+            let mut seen = std::collections::HashSet::new();
+            rows.retain(|r| seen.insert(r.to_string()));
+        }
+        if rows.is_empty() {
+            if optional {
+                let mut e = env.clone();
+                for c in returned.iter().flatten() {
+                    e.entry(c.clone()).or_insert(Value::Null);
+                }
+                out.push(e);
+            }
+            continue;
+        }
+        for r in rows {
+            let mut e = env.clone();
+            if let Value::Object(m) = r {
+                for (k, v) in m {
+                    if k != ROW_MARK && !imported_all.contains(&k) {
+                        if names.contains(&k) {
+                            error!("cypher error: the subquery returns `{k}`, which is already defined outside it — return it under another name");
+                        }
+                        e.insert(k, v);
+                    }
+                }
+            }
+            out.push(e);
+        }
+    }
+    let mut names = names;
+    names.extend(returned.unwrap_or_default());
+    names.sort();
+    names.dedup();
+    (out, names)
+}
+
+/// A column every read segment projects, so that a segment binding no
+/// variables still yields one row per match (`MATCH (:A) CREATE (:B)` creates
+/// a B for every A — it used to create one).
+const ROW_MARK: &str = "__og_row";
+
+/// Compile and run a run of reading clauses, starting from `seed` (the rows a
+/// write produced, and the variables in scope) when given, and project either
+/// every bound variable or `ret`. Returns one object per row, and the
+/// variables bound at the end.
+fn read_segment(
+    graph: &str,
+    clauses: &[Clause],
+    ret: Option<&Projection>,
+    seed: Option<(&[eval::Env], &[String])>,
+    params: &Value,
+) -> (Vec<Value>, Vec<String>) {
+    let mut c = compile::Compiler::new(graph);
+    let mut p = params.clone();
+    if let Some((rows, known)) = seed {
+        let mut names: Vec<String> = rows.iter().flat_map(|e| e.keys().cloned()).collect();
+        names.extend(known.iter().cloned());
+        names.sort();
+        names.dedup();
+        // A variable that is a stored node of the same type in every row can
+        // anchor a pattern on that type's view.
+        let mut types = HashMap::new();
+        for n in &names {
+            let mut tid: Option<i32> = None;
+            let mut same = true;
+            for e in rows {
+                let t = e
+                    .get(n)
+                    .filter(|v| v.get("_src").is_none())
+                    .and_then(|v| v.get("_id"))
+                    .and_then(Value::as_i64)
+                    .map(crate::id::id_type);
+                match (t, tid) {
+                    (Some(t), None) => tid = Some(t),
+                    (Some(t), Some(have)) if t == have => {}
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if let (true, Some(t)) = (same, tid) {
+                types.insert(n.clone(), t);
+            }
+        }
+        let list: Vec<Value> =
+            rows.iter().map(|e| Value::Object(e.iter().map(|(k, v)| (k.clone(), v.clone())).collect())).collect();
+        if let Value::Object(m) = &mut p {
+            m.insert(ROWS_PARAM.into(), Value::Array(list));
         } else {
-            let compiled = match c.build_select_pub(&proj) {
-                Ok(v) => v,
-                Err(e) => error!("cypher error: {e}"),
+            p = json!({ ROWS_PARAM: list });
+        }
+        let flags: Vec<String> = names
+            .iter()
+            .filter(|n| {
+                let mut any = false;
+                rows.iter().all(|e| match e.get(*n) {
+                    Some(Value::Bool(_)) => {
+                        any = true;
+                        true
+                    }
+                    Some(Value::Null) | None => true,
+                    _ => false,
+                }) && any
+            })
+            .cloned()
+            .collect();
+        c.seed_rows(ROWS_PARAM, &names, &types, &flags);
+    }
+    for clause in clauses {
+        let r = match clause {
+            Clause::Match { patterns, optional, where_ } => c.compile_match(patterns, *optional, where_.as_ref()),
+            Clause::Unwind { expr, alias } => c.compile_unwind(expr, alias),
+            Clause::With { proj, where_ } => c.compile_with(proj, where_.as_ref()),
+            Clause::Call { name, args, yields } => c.compile_call(name, args, yields),
+            Clause::Subquery { scope, body, optional } => c.compile_subquery(scope.as_deref(), body, *optional),
+            _ => Err("this clause cannot be part of a read".into()),
+        };
+        if let Err(e) = r {
+            error!("cypher error: {e}");
+        }
+    }
+    let proj = match ret {
+        Some(p) => p.clone(),
+        None => {
+            let mut items: Vec<ReturnItem> = c
+                .bound_vars()
+                .into_iter()
+                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v) })
+                .collect();
+            items.push(ReturnItem { expr: Expr::Lit(Lit::Int(1)), alias: Some(ROW_MARK.into()) });
+            Projection { items, ..Default::default() }
+        }
+    };
+    let bound = c.bound_vars();
+    let compiled = c.build_select_pub(&proj).unwrap_or_else(|e| error!("cypher error: {e}"));
+    (exec_json(&compiled.sql, &p), bound)
+}
+
+/// Apply one writing clause to one row.
+fn apply_write(graph: &str, gid: i32, clause: &Clause, env: &mut eval::Env, params: &Value, renamed: bool) {
+    if renamed
+        && matches!(clause, Clause::Set(items) | Clause::Remove(items)
+            if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
+    {
+        return;
+    }
+    match clause {
+        Clause::Create(pats) => {
+            for p in pats {
+                create_pattern(graph, gid, p, env, params);
+            }
+        }
+        Clause::Merge { pattern, on_create, on_match } => {
+            merge_pattern(graph, gid, pattern, on_create, on_match, env, params);
+        }
+        Clause::Set(items) => apply_set(gid, items, env, params),
+        Clause::Remove(items) => apply_set(gid, items, env, params),
+        Clause::Delete { exprs, detach } => {
+            for e in exprs {
+                let v = eval_or_fail(e, env, params);
+                if let Some(id) = element_id(gid, &v, "DELETE") {
+                    let is_edge = v.get("_src").is_some();
+                    if is_edge {
+                        crate::storage::delete_edge_inner(id);
+                    } else {
+                        if !*detach {
+                            let deg = crate::spiu::one::<i64>(
+                                "SELECT COALESCE(sum(n),0)::int8 FROM og_data.og_adj WHERE src = $1",
+                                &[id.into()],
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or(0);
+                            if deg > 0 {
+                                error!(
+                                    "cannot delete node {id}: it still has {deg} \
+                                     relationship(s). use DETACH DELETE"
+                                );
+                            }
+                        }
+                        crate::storage::delete_node_inner(id);
+                    }
+                }
+            }
+        }
+        // `FOREACH (x IN list | <writes>)`: the writes once per element, with
+        // `x` bound. Variables the body introduces stay inside it, as in
+        // Cypher; what it does to the row's own variables (SET n.x) stays.
+        Clause::Foreach { var, list, body } => {
+            let items = match eval_or_fail(list, env, params) {
+                Value::Array(xs) => xs,
+                Value::Null => Vec::new(),
+                other => error!("FOREACH needs a list, got {other}"),
             };
-            for row in exec_json(&compiled.sql, params) {
-                let mut env = HashMap::new();
-                if let Value::Object(m) = row {
-                    for (k, v) in m {
+            for item in items {
+                let mut local = env.clone();
+                local.insert(var.clone(), item);
+                for c in body {
+                    apply_write(graph, gid, c, &mut local, params, renamed);
+                }
+                for (k, v) in local {
+                    if k != *var && env.contains_key(&k) {
                         env.insert(k, v);
                     }
                 }
-                envs.push(env);
             }
         }
+        other => error!("this clause cannot be used here: {}", clause_name(other)),
     }
-
-    // 2. Apply write clauses per binding row.
-    let write_clauses: Vec<&Clause> = q
-        .clauses
-        .iter()
-        .skip(read_clauses.len())
-        .collect();
-
-    // `REMOVE n:Old SET n:New` — renaming a class. Recognised across the two
-    // clauses and applied once to the catalog, before the per-row loop, because
-    // it is a schema change and not a per-node one. See `rename_label`.
-    let renamed = rename_label(gid, &write_clauses);
-
-    let mut out = Vec::new();
-    for env in envs.iter_mut() {
-        for clause in &write_clauses {
-            if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
-                if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
-            {
-                continue;
-            }
-            match clause {
-                Clause::Create(pats) => {
-                    for p in pats {
-                        create_pattern(graph, gid, p, env, params);
-                    }
-                }
-                Clause::Merge { pattern, on_create, on_match } => {
-                    merge_pattern(graph, gid, pattern, on_create, on_match, env, params);
-                }
-                Clause::Set(items) => apply_set(items, env, params),
-                Clause::Remove(items) => apply_set(items, env, params),
-                Clause::Delete { exprs, detach } => {
-                    for e in exprs {
-                        let v = eval::eval(e, env, params).unwrap_or(Value::Null);
-                        if let Some(id) = v.get("_id").and_then(|x| x.as_i64()) {
-                            let is_edge = v.get("_src").is_some();
-                            if is_edge {
-                                crate::storage::delete_edge_inner(id);
-                            } else {
-                                if !*detach {
-                                    let deg = crate::spiu::one::<i64>(
-                                        "SELECT COALESCE(sum(n),0)::int8 FROM og_data.og_adj WHERE src = $1",
-                                        &[id.into()],
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(0);
-                                    if deg > 0 {
-                                        error!(
-                                            "cannot delete node {id}: it still has {deg} \
-                                             relationship(s). use DETACH DELETE"
-                                        );
-                                    }
-                                }
-                                crate::storage::delete_node_inner(id);
-                            }
-                        }
-                    }
-                }
-                Clause::Return(proj) => {
-                    let mut obj = Map::new();
-                    for item in &proj.items {
-                        let name =
-                            item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
-                        // An aggregate cannot be evaluated one row at a time.
-                        // Keep its *argument* per row; `fold_aggregates` folds
-                        // the column once every row has been produced.
-                        let value = match &item.expr {
-                            Expr::Func { args, .. } if item.expr.is_aggregate() => {
-                                match args.first() {
-                                    None | Some(Expr::Star) => json!(true),
-                                    Some(a) => eval::eval(a, env, params).unwrap_or(Value::Null),
-                                }
-                            }
-                            e => eval::eval(e, env, params).unwrap_or(Value::Null),
-                        };
-                        obj.insert(name, value);
-                    }
-                    out.push(Value::Object(obj));
-                }
-                _ => {}
-            }
-        }
-    }
-    // `… RETURN count(n)` after a write is how an application asks how much it
-    // changed. The write path walks bindings one row at a time and cannot see
-    // across them, so the aggregate is folded here, over the rows it produced.
-    if let Some(Clause::Return(proj)) = write_clauses.iter().find_map(|c| match c {
-        Clause::Return(_) => Some(*c),
-        _ => None,
-    }) {
-        if proj.items.iter().any(|i| i.expr.is_aggregate()) {
-            return vec![fold_aggregates(proj, &out)];
-        }
-    }
-    out
 }
 
-/// Fold a projection containing aggregates over the rows a write produced.
-///
-/// Only the aggregates Cypher's write path realistically ends with are folded —
-/// counting and collecting what changed. A non-aggregate item takes its value
-/// from the first row, which is what grouping by nothing means.
-fn fold_aggregates(proj: &Projection, rows: &[Value]) -> Value {
-    let mut obj = Map::new();
-    for item in &proj.items {
-        let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
-        let value = match &item.expr {
-            Expr::Func { name: f, args, distinct } => {
-                let f = f.to_ascii_lowercase();
-                let mut values: Vec<Value> = rows
-                    .iter()
-                    .filter_map(|r| r.get(&name).cloned())
-                    .filter(|v| !v.is_null())
-                    .collect();
-                if *distinct {
-                    // `Vec::dedup` removes *consecutive* duplicates, and these
-                    // rows arrive in whatever order the plan produced — so
-                    // `count(DISTINCT x)` counted runs, not values. serde_json's
-                    // map is a BTreeMap unless `preserve_order` is on, so a
-                    // value's serialisation is canonical and usable as identity;
-                    // `Value` implements neither `Hash` nor `Ord`, which is why
-                    // this goes through the text form rather than a set of
-                    // values. Order of first appearance is preserved, which is
-                    // what `collect(DISTINCT x)` should return.
-                    let mut seen = std::collections::HashSet::new();
-                    values.retain(|v| seen.insert(v.to_string()));
-                }
-                match f.as_str() {
-                    // `count(*)` counts rows; `count(x)` counts non-null x. The
-                    // per-row pass already evaluated x into this column.
-                    "count" if matches!(args.first(), Some(Expr::Star)) => json!(rows.len()),
-                    "count" => json!(values.len()),
-                    "collect" => Value::Array(values),
-                    "sum" | "avg" => {
-                        let nums: Vec<f64> =
-                            values.iter().filter_map(serde_json::Value::as_f64).collect();
-                        let total: f64 = nums.iter().sum();
-                        if f == "sum" {
-                            json!(total)
-                        } else if nums.is_empty() {
-                            Value::Null
-                        } else {
-                            json!(total / nums.len() as f64)
-                        }
-                    }
-                    "min" => values.into_iter().min_by(cmp_json).unwrap_or(Value::Null),
-                    "max" => values.into_iter().max_by(cmp_json).unwrap_or(Value::Null),
-                    _ => Value::Null,
-                }
-            }
-            _ => rows.first().and_then(|r| r.get(&name).cloned()).unwrap_or(Value::Null),
-        };
-        obj.insert(name, value);
+fn clause_name(c: &Clause) -> &'static str {
+    match c {
+        Clause::Match { .. } => "MATCH",
+        Clause::Unwind { .. } => "UNWIND",
+        Clause::With { .. } => "WITH",
+        Clause::Return(_) => "RETURN",
+        Clause::Create(_) => "CREATE",
+        Clause::Merge { .. } => "MERGE",
+        Clause::Set(_) => "SET",
+        Clause::Remove(_) => "REMOVE",
+        Clause::Delete { .. } => "DELETE",
+        Clause::Call { .. } => "CALL",
+        Clause::Foreach { .. } => "FOREACH",
+        Clause::Subquery { .. } => "CALL { … }",
+        Clause::Ddl(_) => "a schema command",
     }
-    Value::Object(obj)
 }
 
-fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.to_string().cmp(&b.to_string()),
-    }
+/// A value for a write. An expression the write path cannot evaluate used to
+/// become null without a word — `SET n.id = randomUUID()` made the node and
+/// left the property empty — so it is an error now.
+fn eval_or_fail(e: &Expr, env: &eval::Env, params: &Value) -> Value {
+    eval::eval(e, env, params).unwrap_or_else(|err| error!("cypher error: {err}"))
 }
 
 fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, params: &Value) {
@@ -512,7 +661,9 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
         match elem {
             PatElem::Node(np) => {
                 let id = match np.var.as_ref().and_then(|v| env.get(v)) {
-                    Some(v) if v.get("_id").is_some() => v["_id"].as_i64().unwrap(),
+                    Some(v) if v.get("_id").is_some() => {
+                        element_id(gid, v, "CREATE").unwrap_or_else(|| error!("CREATE: '{}' is not a node", np.var.as_deref().unwrap_or("")))
+                    }
                     _ => {
                         let tid = crate::catalog::types::resolve_or_create_label_set(
                             gid,
@@ -562,72 +713,6 @@ fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eva
     }
 }
 
-/// Freeze a MERGE pattern's inline properties into literals, using the bindings
-/// the write path already has.
-///
-/// The lookup below compiles the pattern to SQL and runs it with `params`. But
-/// `MERGE (f:F {fid: item.fid})` under an `UNWIND` names `item`, and an UNWIND
-/// row lives in `env`, not in the compiled read scope — so `item.fid` resolved
-/// to nothing, the key never matched, and MERGE created a row every time. With
-/// a unique constraint on that property the second call did not merely duplicate,
-/// it failed outright:
-///
-/// ```text
-/// duplicate key value violates unique constraint "uq_1058_function_id"
-/// ```
-///
-/// Evaluating the property expressions here — where `env` is in hand — and
-/// handing the compiler plain literals is what makes the key mean the same thing
-/// on both sides. Expressions that do not resolve are left alone: they may be
-/// parameter references the compiler handles on its own, and replacing those
-/// with NULL would turn a working lookup into a broken one.
-fn freeze_pattern_props(p: &Pattern, env: &eval::Env, params: &Value) -> Pattern {
-    fn lit_of(v: &Value) -> Option<Expr> {
-        match v {
-            Value::String(s) => Some(Expr::Lit(Lit::Str(s.clone()))),
-            Value::Bool(b) => Some(Expr::Lit(Lit::Bool(*b))),
-            Value::Number(n) => n
-                .as_i64()
-                .map(|i| Expr::Lit(Lit::Int(i)))
-                .or_else(|| n.as_f64().map(|f| Expr::Lit(Lit::Float(f)))),
-            // Null and containers are deliberately not frozen. A null key would
-            // match everything with that column unset, and a list or map is not
-            // a scalar the pattern compiler can compare against a column.
-            _ => None,
-        }
-    }
-    fn freeze(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Vec<(String, Expr)> {
-        props
-            .iter()
-            .map(|(k, e)| {
-                let frozen = match e {
-                    // Already a literal — nothing to resolve.
-                    Expr::Lit(_) => None,
-                    _ => eval::eval(e, env, params).ok().as_ref().and_then(lit_of),
-                };
-                (k.clone(), frozen.unwrap_or_else(|| e.clone()))
-            })
-            .collect()
-    }
-    Pattern {
-        path_var: p.path_var.clone(),
-        elems: p
-            .elems
-            .iter()
-            .map(|el| match el {
-                PatElem::Node(n) => PatElem::Node(NodePat {
-                    props: freeze(&n.props, env, params),
-                    ..n.clone()
-                }),
-                PatElem::Rel(r) => PatElem::Rel(RelPat {
-                    props: freeze(&r.props, env, params),
-                    ..r.clone()
-                }),
-            })
-            .collect(),
-    }
-}
-
 fn merge_pattern(
     graph: &str,
     gid: i32,
@@ -637,54 +722,86 @@ fn merge_pattern(
     env: &mut eval::Env,
     params: &Value,
 ) {
-    // Try to find it first, with the pattern's inline properties as the key.
-    // The key has to be resolved against `env` before compiling — see
-    // `freeze_pattern_props`.
-    let frozen = freeze_pattern_props(p, env, params);
-    let p = &frozen;
-    let mut c = compile::Compiler::new(graph);
-    if c.compile_pattern(p, false).is_ok() {
-        let vars = c.bound_vars();
-        // Variables an earlier clause already bound are fixed points, not free
-        // ones to match again: `MERGE (a)-[:DIRECTED]->(m)` must look for an
-        // edge between *these* two nodes. Without pinning, the pattern matches
-        // any DIRECTED edge in the graph and MERGE never creates a second one.
-        for v in &vars {
-            let Some(id) = env.get(v).and_then(|e| e.get("_id")).and_then(Value::as_i64) else {
-                continue;
-            };
-            match c.binding(v) {
-                Some(compile::Bind::Node { alias, .. })
-                | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
-                    let w = format!("{alias}.id = {id}");
-                    c.push_where(w);
-                }
-                _ => {}
-            }
-        }
-        let proj = Projection {
-            items: vars
-                .iter()
-                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()) })
-                .collect(),
-            limit: Some(Expr::Lit(Lit::Int(1))),
-            ..Default::default()
+    // The pattern's inline properties are the key it is looked up by. Their
+    // values are fixed here, from the row, and handed to the lookup as
+    // parameters: the lookup is compiled on its own, where a row variable —
+    // `UNWIND $rows AS item MERGE (n:L {product_id: item.node_id})` — is not
+    // bound. It used to fail to compile there, and the failure fell through to
+    // CREATE: every MERGE under UNWIND made a new node (or broke a unique
+    // constraint). Evaluated once, the same values serve the lookup and the
+    // create.
+    let mut pat = p.clone();
+    let mut bound = match params {
+        Value::Object(m) => m.clone(),
+        _ => Map::new(),
+    };
+    let mut k = 0usize;
+    for elem in pat.elems.iter_mut() {
+        let (props, what) = match elem {
+            PatElem::Node(n) => (&mut n.props, "node"),
+            PatElem::Rel(r) => (&mut r.props, "relationship"),
         };
-        if !proj.items.is_empty() {
-            if let Ok(compiled) = c.build_select_pub(&proj) {
-                let rows = exec_json(&compiled.sql, params);
-                if let Some(Value::Object(m)) = rows.into_iter().next() {
-                    for (k, v) in m {
-                        env.insert(k, v);
-                    }
-                    apply_set(on_match, env, params);
-                    return;
-                }
+        for (key, e) in props.iter_mut() {
+            let v = eval_or_fail(e, env, params);
+            if v.is_null() {
+                // Neo4j refuses this too: a null key matches nothing, so every
+                // run would create another.
+                error!(
+                    "cannot MERGE a {what} on a null property value for '{key}' — \
+                     leave the rows without it out first (WHERE … IS NOT NULL)"
+                );
             }
+            let name = format!("__og_merge_{k}");
+            k += 1;
+            bound.insert(name.clone(), v);
+            *e = Expr::Param(name);
         }
     }
-    create_pattern(graph, gid, p, env, params);
-    apply_set(on_create, env, params);
+    let params = &Value::Object(bound);
+
+    // Try to find it first.
+    let mut c = compile::Compiler::new(graph);
+    if let Err(e) = c.compile_pattern(&pat, false) {
+        error!("cypher error: {e}");
+    }
+    let vars = c.bound_vars();
+    // Variables an earlier clause already bound are fixed points, not free
+    // ones to match again: `MERGE (a)-[:DIRECTED]->(m)` must look for an
+    // edge between *these* two nodes. Without pinning, the pattern matches
+    // any DIRECTED edge in the graph and MERGE never creates a second one.
+    for v in &vars {
+        let Some(id) = env.get(v).and_then(|e| element_id(gid, e, "MERGE")) else {
+            continue;
+        };
+        match c.binding(v) {
+            Some(compile::Bind::Node { alias, .. })
+            | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
+                let w = format!("{alias}.id = {id}");
+                c.push_where(w);
+            }
+            _ => {}
+        }
+    }
+    let mut items: Vec<ReturnItem> = vars
+        .iter()
+        .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()) })
+        .collect();
+    // A pattern with no variable (`MERGE (:Tag {name: 'x'})`) still has to be
+    // looked up — it used to be created every time.
+    items.push(ReturnItem { expr: Expr::Lit(Lit::Int(1)), alias: Some(ROW_MARK.into()) });
+    let proj = Projection { items, limit: Some(Expr::Lit(Lit::Int(1))), ..Default::default() };
+    let compiled = c.build_select_pub(&proj).unwrap_or_else(|e| error!("cypher error: {e}"));
+    if let Some(Value::Object(m)) = exec_json(&compiled.sql, params).into_iter().next() {
+        for (k, v) in m {
+            if k != ROW_MARK {
+                env.insert(k, v);
+            }
+        }
+        apply_set(gid, on_match, env, params);
+        return;
+    }
+    create_pattern(graph, gid, &pat, env, params);
+    apply_set(gid, on_create, env, params);
 }
 
 /// Recognise `REMOVE n:Old SET n:New` and carry it out as a rename.
@@ -757,33 +874,80 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> bool {
     true
 }
 
-fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
+/// The identifier of the element a row's value stands for — when it is one of
+/// this graph's.
+///
+/// A write takes its target from the row: a node a MATCH bound, or anything
+/// else carrying an `_id`. A map parameter carries one as easily
+/// (`WITH $m AS n SET n.x = 1`, `$m = {_id: …}`), and such a map used to reach
+/// whatever node that number named — in another graph (project) as readily as
+/// in this one: SET wrote to it, CREATE hung a relationship off it, DETACH
+/// DELETE removed it. Reads were already confined to the graph; writes are now
+/// too. A map that is not an element at all (`{_id: 'x'}`) is no target.
+fn element_id(gid: i32, v: &Value, clause: &str) -> Option<i64> {
+    let id = v.get("_id").and_then(Value::as_i64)?;
+    let tid = crate::id::id_type(id);
+    if type_graph(tid) != Some(gid) {
+        error!(
+            "{clause}: {id} is not a node or relationship of this graph — a map with an `_id` \
+             key does not stand for an element; MATCH the element instead"
+        );
+    }
+    Some(id)
+}
+
+thread_local! {
+    /// Type → graph. A type never moves between graphs, so this cannot go stale.
+    static TYPE_GRAPH: std::cell::RefCell<HashMap<i32, i32>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn type_graph(tid: i32) -> Option<i32> {
+    if let Some(g) = TYPE_GRAPH.with(|m| m.borrow().get(&tid).copied()) {
+        return Some(g);
+    }
+    let g = crate::spiu::one::<i32>("SELECT graph_id FROM og_catalog.type WHERE type_id = $1", &[tid.into()])
+        .ok()
+        .flatten()?;
+    TYPE_GRAPH.with(|m| m.borrow_mut().insert(tid, g));
+    Some(g)
+}
+
+fn apply_set(gid: i32, items: &[SetOp], env: &mut eval::Env, params: &Value) {
     for item in items {
         match item {
             SetOp::Prop { var, prop, value } => {
                 let Some(entity) = env.get(var).cloned() else {
                     error!("SET refers to unbound variable '{var}'");
                 };
-                let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
-                let v = eval::eval(value, env, params).unwrap_or(Value::Null);
+                let Some(id) = element_id(gid, &entity, "SET") else { continue };
+                let v = eval_or_fail(value, env, params);
                 let mut m = Map::new();
                 m.insert(prop.clone(), v.clone());
                 write_props(id, entity.get("_src").is_some(), Value::Object(m));
                 if let Some(Value::Object(e)) = env.get_mut(var) {
-                    e.insert(prop.clone(), v);
+                    // A property set to null is gone, as in Cypher.
+                    if v.is_null() {
+                        e.remove(prop);
+                    } else {
+                        e.insert(prop.clone(), v);
+                    }
                 }
             }
             SetOp::Map { var, value, merge } => {
                 let Some(entity) = env.get(var).cloned() else {
                     error!("SET refers to unbound variable '{var}'");
                 };
-                let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
-                let v = eval::eval(value, env, params).unwrap_or(Value::Null);
+                let Some(id) = element_id(gid, &entity, "SET") else { continue };
+                let v = eval_or_fail(value, env, params);
+                let is_edge = entity.get("_src").is_some();
                 if !*merge {
                     // `SET a = {..}` replaces: clear existing extension payload.
-                    write_props(id, entity.get("_src").is_some(), json!({}));
+                    write_props(id, is_edge, json!({}));
                 }
-                write_props(id, entity.get("_src").is_some(), v);
+                write_props(id, is_edge, v);
+                // The row carries the element as it is now, for what follows
+                // (a RETURN, a later clause).
+                env.insert(var.clone(), if is_edge { edge_json(id) } else { node_json(id) });
             }
             SetOp::Label { var, labels } => {
                 // Adding a label the node already carries — its own type or one
@@ -792,7 +956,7 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
                 let Some(entity) = env.get(var).cloned() else {
                     error!("SET/REMOVE refers to unbound variable '{var}'");
                 };
-                let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
+                let Some(id) = element_id(gid, &entity, "SET") else { continue };
                 let tid = crate::id::id_type(id);
                 let gid = crate::spiu::one::<i32>(
                     "SELECT graph_id FROM og_catalog.type WHERE type_id = $1",
@@ -831,7 +995,7 @@ fn write_props(id: i64, is_edge: bool, props: Value) {
 fn props_json(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Value {
     let mut m = Map::new();
     for (k, v) in props {
-        m.insert(k.clone(), eval::eval(v, env, params).unwrap_or(Value::Null));
+        m.insert(k.clone(), eval_or_fail(v, env, params));
     }
     Value::Object(m)
 }

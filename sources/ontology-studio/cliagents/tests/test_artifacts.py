@@ -53,7 +53,7 @@ def test_codex_layout():
         "AGENTS.md",
         ".agents/skills/ddd-principles/SKILL.md",
         ".agents/skills/implement-ddd-bc/SKILL.md",
-        ".agents/skills/ddd-specialist/SKILL.md",
+        ".codex/agents/ddd-specialist.toml",
         "PRD.md",
         "specs/context-map.md",
     }
@@ -77,6 +77,34 @@ def test_codex_injects_required_skill_frontmatter():
     CodexProvider().emit(_bundle(), sink)
     skill = sink.files[".agents/skills/ddd-principles/SKILL.md"]
     assert skill.startswith("---\nname: ddd-principles\ndescription: Apply DDD tactics\n---\n")
+
+
+def test_native_subagent_formats_carry_scoped_capabilities():
+    import tomllib
+
+    from cliagents import McpServer
+
+    bundle = ArtifactBundle().add_role_agent(
+        "expense-reviewer",
+        "Review the expense.",
+        "Expense reviewer",
+        metadata={
+            "skills": ["expense-policy"],
+            "mcp_servers": [McpServer("office", "npx", ["office-mcp"], {"TOKEN": "x"})],
+        },
+    )
+    claude, codex = MemorySink(), MemorySink()
+    ClaudeCodeProvider().emit(bundle, claude)
+    CodexProvider().emit(bundle, codex)
+
+    claude_text = claude.files[".claude/agents/expense-reviewer.md"]
+    assert "skills:" in claude_text and "expense-policy" in claude_text
+    assert "mcpServers:" in claude_text and '"office"' in claude_text
+    codex_text = codex.files[".codex/agents/expense-reviewer.toml"]
+    assert 'name = "expense-reviewer"' in codex_text
+    assert '[mcp_servers."office"]' in codex_text
+    parsed = tomllib.loads(codex_text)
+    assert parsed["mcp_servers"]["office"]["env"]["TOKEN"] == "x"
 
 
 def test_codex_derives_a_description_when_none_is_given():

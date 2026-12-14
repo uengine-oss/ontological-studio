@@ -1,0 +1,342 @@
+# 0.1.5: feat/golden-augment's studio-backend 0015, rebased onto the 0.1.4 series.
+diff --git a/backend/src/modules/ontology/from_tables.py b/backend/src/modules/ontology/from_tables.py
+index 9ca2fd3..2824a1c 100644
+--- a/backend/src/modules/ontology/from_tables.py
++++ b/backend/src/modules/ontology/from_tables.py
+@@ -59,6 +59,10 @@ class FromTablesError(ValueError):
+     """요청 전체를 진행할 수 없다(스키마가 없음, 패브릭이 없음 등)."""
+ 
+ 
++#: 가상 노드가 없는 그래프 저장소(Neo4j)에서 거절하는 글 — 초안 만들기도 같은 글로 먼저 거절한다.
++NO_FABRIC_MESSAGE = "이 그래프 저장소에는 데이터 패브릭(가상 노드)이 없습니다 — Ontological DB 에서만 됩니다."
++
++
+ # ---------------------------------------------------------------------------
+ # 이름
+ # ---------------------------------------------------------------------------
+@@ -543,9 +547,7 @@ def classes_from_tables_for_schema(
+         fabric = Fabric(session, graph)
+         vnodes = fabric.virtual_nodes()
+         if vnodes is None:
+-            raise FromTablesError(
+-                "이 그래프 저장소에는 데이터 패브릭(가상 노드)이 없습니다 — Ontological DB 에서만 됩니다."
+-            )
++            raise FromTablesError(NO_FABRIC_MESSAGE)
+         vrels = fabric.virtual_relationships()
+         labels = fabric.labels()
+ 
+diff --git a/backend/src/modules/ontology/ontology_draft.py b/backend/src/modules/ontology/ontology_draft.py
+index 76184ea..34b1fea 100644
+--- a/backend/src/modules/ontology/ontology_draft.py
++++ b/backend/src/modules/ontology/ontology_draft.py
+@@ -409,7 +409,7 @@ def draft_request(plan: dict) -> tuple[list[dict], list[dict]]:
+ 
+ def gather_context(candidate_names: list[str], target_schema_id: str = "") -> dict:
+     """모든 스키마의 클래스와 그 원천, 대상 스키마의 관계(`join`), 그래프의 가상 노드,
+-    저장 인스턴스가 있는 같은 이름 라벨."""
++    저장 인스턴스가 있는 같은 이름 라벨, 그리고 그래프에 데이터 패브릭이 있는가(`fabric`)."""
+ 
+     from ..agent_session.session_store import list_bindings_for_schema, list_schemas
+     from . import publish as _publish
+@@ -437,7 +437,9 @@ def gather_context(candidate_names: list[str], target_schema_id: str = "") -> di
+     stored: set[str] = set()
+     with get_driver().session(**session_kwargs()) as session:
+         fabric = Fabric(session, _publish._graph_name())
+-        vnodes = fabric.virtual_nodes() or {}
++        found = fabric.virtual_nodes()
++        has_fabric = found is not None   # `SHOW VIRTUAL NODES` 가 없는 저장소(Neo4j)면 None
++        vnodes = found or {}
+         labels = fabric.labels()
+         for name in candidate_names:
+             if name in labels and name not in vnodes:
+@@ -446,7 +448,8 @@ def gather_context(candidate_names: list[str], target_schema_id: str = "") -> di
+                         stored.add(name)
+                 except Exception:  # noqa: BLE001 - 모르면 만들 때 from_tables 가 다시 본다
+                     pass
+-    return {"classes": classes, "relationships": relationships, "virtual_nodes": vnodes, "stored": stored}
++    return {"classes": classes, "relationships": relationships, "virtual_nodes": vnodes, "stored": stored,
++            "fabric": has_fabric}
+ 
+ 
+ def draft(
+@@ -462,7 +465,7 @@ def draft(
+     """계획을 세우고, `apply` 면 만든다. 대상 스키마는 id 또는 이름(없으면 만들 때 새로 만든다)."""
+ 
+     from ..agent_session import session_store as store
+-    from .from_tables import classes_from_tables_for_schema
++    from .from_tables import NO_FABRIC_MESSAGE, FromTablesError, classes_from_tables_for_schema
+ 
+     if not isinstance(suggestions, dict) or not (suggested_relationships(suggestions)
+                                                   or suggestions.get("tables")):
+@@ -500,14 +503,26 @@ def draft(
+     if not plan["counts"]["classes"] and not plan["counts"]["relationships"]:
+         out["status"] = "nothing"
+         return out
++    # 만들 수 있는지 **먼저** 본다. 초안은 가상 노드로 만드는데 그래프 저장소에 데이터 패브릭이 없으면
++    # (Neo4j) from_tables 가 거절한다 — 그 전에 새 스키마 묶음을 만들면 빈 「… 초안」 묶음만 남는다.
++    if context.get("fabric") is False:
++        raise FromTablesError(NO_FABRIC_MESSAGE)
++    created_here = False
+     if not target:
+         target = store.create_schema(name, "Ontology draft made from relationship suggestions — pending review"
+                                      if _english() else "관계 제안에서 만든 온톨로지 초안 — 검토 대기")
++        created_here = True
+         out["target"].update({"schema_id": target["id"], "exists": True})
+     tables, rels = draft_request(plan)
+     # 초안은 자동 낱말을 붙인다(표 동의어를 함께 보내도) — 사람이 고치기 전의 첫 지도다.
+-    result = classes_from_tables_for_schema(target["id"], tables, rels, publish=True, pending=pending_note(),
+-                                            auto_vocabulary=True)
++    try:
++        result = classes_from_tables_for_schema(target["id"], tables, rels, publish=True,
++                                                pending=pending_note(), auto_vocabulary=True)
++    except FromTablesError:
++        # 요청 전체가 거절됐다(아무것도 만들기 전에 나는 오류다). 여기서 만든 묶음은 거둔다.
++        if created_here:
++            store.delete_schema(target["id"])
++        raise
+     out["status"] = result["status"]
+     out["result"] = result
+     return out
+diff --git a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+index 5510057..73dfd0f 100644
+--- a/backend/src/modules/ontology/publish.py
++++ b/backend/src/modules/ontology/publish.py
+@@ -184,9 +184,12 @@ def _key_property(binding: dict | None, cls: dict, virtual_key: str | None = Non
+     스키마에 등재하는 것'이므로 대표 키 하나면 충분하다. 키가 없으면 제약을 만들지 않고
+     인덱스로 대신한다.
+ 
+-    순서: 바인딩의 키 → 클래스의 `key_columns` → `key: true` 로 표시한 속성 → (가상 클래스면)
+-    가상 노드의 키 → 첫 속성. **가상 클래스는 첫 속성으로 떨어지지 않는다** — 그 값은 원천이
+-    정하는 정체성이 아니고, 가상 노드에는 어차피 제약을 걸지 않는다(원천이 키를 보장한다).
++    순서: 바인딩의 키 → 클래스의 `key_columns` → `key: true` 로 표시한 속성 → (가상 노드 위
++    클래스면) 가상 노드의 키 → 첫 속성. **가상 노드 위 클래스는 첫 속성으로 떨어지지 않는다** —
++    그 값은 원천이 정하는 정체성이 아니고, 가상 노드에는 어차피 제약을 걸지 않는다(원천이 키를
++    보장한다). 바인딩 없이 virtual 로 표시된 클래스도 그렇다(어느 쪽인지 알 수 없다).
++    SQL 로 묶은 클래스(바인딩은 있고 `virtual_node` 는 없음)는 materialized 처럼 첫 속성으로
++    떨어진다 — 노드가 0개라 그 제약이 라벨을 그래프 스키마에 등재하는 유일한 길이다(원본 동작).
+     """
+ 
+     if binding:
+@@ -199,7 +202,8 @@ def _key_property(binding: dict | None, cls: dict, virtual_key: str | None = Non
+     for prop in cls.get("properties") or []:
+         if isinstance(prop, dict) and prop.get("key") and prop.get("name"):
+             return str(prop["name"])
+-    if virtual_key or (cls.get("binding_kind") or "materialized") == "virtual":
++    marked_virtual = (cls.get("binding_kind") or "materialized") == "virtual"
++    if virtual_key or (binding or {}).get("virtual_node") or (marked_virtual and not binding):
+         return str(virtual_key) if virtual_key else None
+     for prop in cls.get("properties") or []:
+         if isinstance(prop, dict) and prop.get("name"):
+@@ -693,13 +697,19 @@ def _project_native_schema(
+ ) -> list[str]:
+     """클래스를 그래프 자체의 스키마에 등재한다.
+ 
+-    materialized 클래스: `_Entity` 하위 타입 선언(키 타입 포함) → 키 제약.
+-    가상 바인딩 클래스: 하위 타입 선언만 한다 — **엔진 제약·인덱스를 만들지 않는다.** 원천이
+-    키를 보장하고, 가상 노드는 원천 표 위의 뷰라 그 위에 인덱스를 만들 수 없다(같은 이름의
+-    가상 노드가 있을 때 발행이 `cannot create index on relation` 으로 실패하던 원인).
++    materialized 클래스와 SQL 로 묶은 클래스: `_Entity` 하위 타입 선언(키 타입 포함) → 키 제약.
++    **가상 노드 위 클래스**(바인딩에 `virtual_node` 가 있거나 패브릭이 같은 이름의 가상 노드를
++    알리는 것): 하위 타입 선언만 한다 — **엔진 제약·인덱스를 만들지 않는다.** 원천이 키를 보장하고,
++    가상 노드는 원천 표 위의 뷰라 그 위에 인덱스를 만들 수 없다(같은 이름의 가상 노드가 있을 때
++    발행이 `cannot create index on relation` 으로 실패하던 원인).
+     이미 가상 노드인 라벨은 선언도 건너뛴다 — 뷰에는 임시 노드를 쓸 수 없다. 가상 노드를
+     만들기 **전에** 선언해 두면(`from_tables` 가 그렇게 한다) 그 노드가 `_Entity` 하위 타입이 된다.
+ 
++    `binding_kind == "virtual"` 만으로 건너뛰지 않는다 — 가상 노드 없이 SQL 로만 읽는 클래스(원본부터
++    있던 바인딩, Neo4j + MindsDB 구성의 유일한 바인딩)는 그래프에 노드가 0개라, 이 제약이 있어야
++    라벨이 `db.labels()` 에 보인다. 예전에 그 클래스까지 건너뛰어 Neo4j 에서 다시 발행할 때마다
++    `_drop_stale_constraints` 가 그 제약을 지웠다(지도에서 `native:false`, 키가 비었다).
++
+     실패는 삼키지 않는다 — `warnings` 에 클래스·사유·원문을 싣고 다음 클래스로 넘어간다.
+     """
+ 
+@@ -708,15 +718,16 @@ def _project_native_schema(
+     created: list[str] = []
+     for entry in planned:
+         label = entry["class_name"]
+-        is_virtual = (entry.get("binding_kind") or "materialized") == "virtual"
+         if label in virtual:
+             continue
++        # 가상 노드가 있다고 기록된 클래스만 저장 구조를 만들지 않는다(위 설명).
++        on_virtual_node = bool(entry.get("virtual_node"))
+ 
+         # 제약보다 먼저. 순서가 뒤집히면 ontological-db 에서 이 클래스는 인스턴스를
+         # 영원히 갖지 못한다 (위 `_declare_subtype` 참조).
+         key = entry.get("key_property")
+         try:
+-            if is_virtual:
++            if on_virtual_node:
+                 _declare_subtype(session, label)
+             else:
+                 _declare_subtype(session, label, key, entry.get("key_type") or "")
+@@ -729,7 +740,7 @@ def _project_native_schema(
+                 "error": str(exc)[:400],
+             })
+ 
+-        if is_virtual:
++        if on_virtual_node:
+             continue
+         if not key or not _LABEL_PATTERN.match(str(key)):
+             # 키로 쓸 속성이 없으면 제약을 건너뛴다. materialized 클래스는 인스턴스가
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index 0899571..92fb65a 100644
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
+@@ -316,13 +316,59 @@ def resolve_entity(text: str, class_name: str = "", limit: int = 5, context: str
+         return {"error": f"엔티티를 해소할 수 없습니다: {exc}", "matches": []}
+ 
+ 
++def _time_travel_refused(driver, as_of: str, known_at: str) -> dict | None:
++    """과거 시점(`as_of` · `known_at`)을 물었는데 저장소에 시간 여행이 없으면 거절 결과, 있으면 None.
++
++    능력은 `shared.kernel.graph_engine` 에 묻는다(Bolt 서버 에이전트, 한 번 확인). 확인하지 못했을
++    때도 거절한다 — 현재 값을 과거 값처럼 돌려주는 것보다 못 한다고 말하는 편이 낫다.
++    """
++
++    from ...shared.kernel.graph_engine import graph_capabilities
++    from ..agent_session.skill_registry import english_mode
++
++    caps = graph_capabilities(driver)
++    if caps.get("time_travel"):
++        return None
++    unknown = caps.get("time_travel") is None
++    agent = caps.get("agent") or ""
++    if english_mode():
++        if unknown:
++            error = ("Time travel could not be confirmed on this graph store "
++                     f"({caps.get('probe_error') or 'no server agent'}) — as_of / known_at were not applied "
++                     "and the query was not run.")
++        else:
++            error = (f"Time travel is not available on this graph store ({agent}) — as_of / known_at "
++                     "were not applied and the query was not run.")
++        hint = ("Do not answer a past-point question with current values. Say that past values cannot be "
++                "looked up in this setup, or ask again without as_of / known_at for the current state.")
++    else:
++        if unknown:
++            error = ("이 그래프 저장소가 시간 여행(과거 시점 조회)을 지원하는지 확인하지 못했습니다"
++                     f"({caps.get('probe_error') or '서버 에이전트 없음'}) — as_of·known_at 을 적용하지 않았고 "
++                     "질의를 보내지 않았습니다.")
++        else:
++            error = (f"이 그래프 저장소({agent})에서는 시간 여행(과거 시점 조회)을 쓸 수 없습니다 — "
++                     "as_of·known_at 을 적용하지 않았고 질의를 보내지 않았습니다.")
++        hint = ("과거 시점의 질문에 현재 값으로 답하지 마세요. 이 구성에서는 과거 시점의 값을 조회할 수 없다고 "
++                "답하거나, 현재 상태가 필요하면 as_of·known_at 없이 다시 조회하세요.")
++    return {
++        "error": error,
++        "status": "time_travel_unavailable",
++        "engine": caps.get("engine") or "unknown",
++        "at": {"as_of": as_of or None, "known_at": known_at or None},
++        "next": {"hint": hint},
++    }
++
++
+ def graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str = "") -> dict:
+     """읽기 전용 Cypher. 카탈로그·레지스트리 라벨은 막고, 결과에 갈 곳을 붙인다.
+ 
+     as_of    그 날짜에 유효했던 값으로 답한다(유효 시각) — 개정 전후 조문, 만기 전후 상품.
+     known_at 그 시각에 기록돼 있던 값으로 답한다(기록 시각) — 나중에 정정된 것을 정정 전대로.
+     둘 다 Bolt 트랜잭션 메타데이터(validAt / systemAt)로 넘긴다. 시점 관리를 지원하지 않는
+-    그래프 저장소(Neo4j)는 메타데이터를 무시하므로, 그 경우 응답의 `at` 은 참고용이다.
++    그래프 저장소(Neo4j)는 그 메타데이터를 오류 없이 무시하고 현재 상태를 돌려준다 — 그것을 과거
++    시점의 답으로 내보내지 않도록, 시간 여행이 없는(또는 확인하지 못한) 저장소에서는 질의를 보내지
++    않고 거절한다(`status: time_travel_unavailable`).
+     """
+ 
+     text = (query or "").strip()
+@@ -363,6 +409,10 @@ def graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str
+ 
+         at = {k: v for k, v in (("validAt", (as_of or "").strip()), ("systemAt", (known_at or "").strip())) if v}
+         driver = get_driver()
++        if at:
++            refused = _time_travel_refused(driver, as_of, known_at)
++            if refused:
++                return refused
+         with driver.session(**session_kwargs(default_access_mode=READ_ACCESS)) as session:
+             # 상한 + 1 행까지만 가져온다(잘렸는지 알 수 있게). 나머지는 세션이 닫힐 때 버려진다 —
+             # list(result) 는 LIMIT 없는 질의의 결과 전체를 MCP 프로세스 메모리에 올린다.
+diff --git a/backend/src/shared/kernel/graph_engine.py b/backend/src/shared/kernel/graph_engine.py
+new file mode 100644
+index 0000000..d3b9ecd
+--- /dev/null
++++ b/backend/src/shared/kernel/graph_engine.py
+@@ -0,0 +1,79 @@
++"""그래프 저장소가 무엇인지 — 엔진과, 지금 답 경로에 필요한 능력 하나(시간 여행).
++
++두 배포 구성(Ontological DB 단일 / Neo4j + MindsDB, `reports/dual-variation/DESIGN.md`)의
++능력 표(`DEPLOY_VARIANT`, `/api/system/capabilities`, 같은 문서 §4.4)가 들어오기 전까지 쓰는 작은
++대역이다. 그 작업이 이 모듈을 대신한다 — 그때까지 호출부는 추측하지 말고 여기에 묻는다.
++
++엔진은 Bolt 서버 에이전트 문자열로 안다. 서버가 연결마다 한 번(HELLO) 보내는 값이다 —
++Ontological 의 Bolt 게이트웨이는 `Neo4j/4.4.0 (ontological-bolt)`, Neo4j 는 `Neo4j/5.x`.
++Robo Analyzer Lite 줄의 판별(`dialect_of_agent`: 에이전트에 "ontolog" 가 있으면 Ontological)과 같은 규칙이다.
++
++확인은 드라이버마다 한 번 하고 그 값을 계속 쓴다(요청마다 다시 묻지 않는다). 확인에 실패하면
++기억하지 않고(다음 호출이 다시 묻는다) `unknown` 으로 돌려준다 — 호출부는 그때 지원한다고도,
++안 한다고도 가정하지 말고 거절한다(설계 §4.4: 능력이 적은 쪽으로든 많은 쪽으로든 조용히 넘어가지 않는다).
++"""
++
++from __future__ import annotations
++
++import threading
++from typing import Any
++
++ONTOLOGICAL = "ontological"
++NEO4J = "neo4j"
++OTHER = "other"
++UNKNOWN = "unknown"
++
++_lock = threading.Lock()
++#: (드라이버, 능력) — 프로세스에 드라이버는 하나다. 드라이버가 바뀌면 다시 확인한다.
++_cached: tuple[Any, dict] | None = None
++
++
++def engine_of_agent(agent: str | None) -> str:
++    """Bolt 서버 에이전트 문자열 → `ontological` · `neo4j` · `other` · (비면) `unknown`."""
++
++    text = (agent or "").strip().lower()
++    if not text:
++        return UNKNOWN
++    if "ontolog" in text:
++        return ONTOLOGICAL
++    return NEO4J if text.startswith("neo4j/") else OTHER
++
++
++def capabilities_of_agent(agent: str | None) -> dict:
++    """에이전트 문자열에서 읽을 수 있는 능력. `time_travel` 은 모르면 None."""
++
++    engine = engine_of_agent(agent)
++    return {
++        "engine": engine,
++        "agent": (agent or "").strip(),
++        # 시간 여행(트랜잭션 메타데이터 validAt / systemAt)은 Ontological 엔진에만 있다.
++        # Neo4j 는 그 메타데이터를 오류 없이 무시하고 현재 상태를 돌려준다.
++        "time_travel": None if engine == UNKNOWN else engine == ONTOLOGICAL,
++    }
++
++
++def graph_capabilities(driver) -> dict:
++    """이 드라이버가 닿는 그래프 저장소의 능력 — 한 번 확인하고 기억한다."""
++
++    global _cached
++    with _lock:
++        if _cached is not None and _cached[0] is driver:
++            return dict(_cached[1])
++    try:
++        info = driver.get_server_info()
++        agent = str(getattr(info, "agent", "") or "")
++    except Exception as exc:  # noqa: BLE001 - 확인 실패는 "모름"이지 "없음"이 아니다
++        return {**capabilities_of_agent(""), "probe_error": str(exc)[:200]}
++    caps = capabilities_of_agent(agent)
++    if caps["engine"] != UNKNOWN:
++        with _lock:
++            _cached = (driver, caps)
++    return dict(caps)
++
++
++def reset() -> None:
++    """기억한 확인 결과를 버린다(시험, 드라이버를 다시 만들 때)."""
++
++    global _cached
++    with _lock:
++        _cached = None

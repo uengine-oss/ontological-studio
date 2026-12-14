@@ -1,0 +1,411 @@
+# 0.1.5: feat/golden-augment's studio-backend-tests 0020 (tests only, not used by the build).
+diff --git a/backend/tests/modules/ontology/test_measures_sums_and_reasons.py b/backend/tests/modules/ontology/test_measures_sums_and_reasons.py
+new file mode 100644
+index 0000000..9011347
+--- /dev/null
++++ b/backend/tests/modules/ontology/test_measures_sums_and_reasons.py
+@@ -0,0 +1,96 @@
++"""8회차(2026-11-15, 7회차 통합 평가 뒤 — 일반 유형만 받았다) — 측정값 확인: 금액 열끼리의 합, 그리고 「미확인」의 이유.
++
++평가의 일반 유형: 장부 같은 클래스 둘이 「미확인 — 200행을 읽었지만 수가 있는 행이 없음」이라고 했는데, 원천은 모든 행에
++수가 있고 합의 관계가 대부분의 행에서 맞았다. 원인(합성 데이터에서 잼): 세금·할인·수량×단가 역할이 없는 금액 열끼리의
++합(total = subtotal + freight)은 시험할 식 목록에 없었다 — 식이 하나도 없으니 "쓸 수 있는 행 0" 이 되어 「수가 있는 행이
++없음」으로 적혔다. 이제 금액 열끼리의 두·세 열 합과 두 열 차를 재고, 「미확인」은 실제 이유(식 없음 · 수 없음 · 열 없음)를 적는다.
++드라이버가 주는 값의 꼴(Decimal · 고정 소수 글 · money 글 · 감싼 값)도 수로 읽는다.
++
++열 이름과 값은 지어낸 것이다.
++"""
++
++from __future__ import annotations
++
++from decimal import Decimal
++
++import pytest
++
++from backend.src.modules.ontology import naming
++
++VOCAB = naming.vocabulary((), general=True)
++COLS = [("subtotalvalue", "numeric(19,4)"), ("freightcharge", "numeric(19,4)"), ("totalvalue", "numeric(19,4)")]
++
++
++def _rows(kind: str, n: int = 200, share: float = 0.8) -> list[dict]:
++    """모든 행에 수가 있다. 앞 `share` 몫은 total = subtotal + freight, 나머지는 total 에 조정 금액이 더 붙은 행."""
++
++    rows = []
++    for i in range(n):
++        sub, fr = 100 + i * 3.25, 7.5 + (i % 4)
++        tot = sub + fr if i < share * n else sub + fr + 12.0
++        rows.append({"subtotalvalue": sub, "freightcharge": fr, "totalvalue": tot})
++
++    def cast(v: float):
++        if kind == "decimal":
++            return Decimal(f"{v:.4f}")
++        if kind == "fixed_text":           # 고정 소수 글(드라이버가 numeric 을 글로) — "1234.5000"
++            return f"{v:.4f}"
++        if kind == "money_text":           # money 글 — "$1,234.50"
++            return f"${v:,.2f}"
++        if kind == "wrapped":              # 감싼 값
++            return {"value": f"{v:.4f}"}
++        return v
++    return [{k: cast(v) for k, v in r.items()} for r in rows]
++
++
++@pytest.mark.parametrize("kind", ["float", "decimal", "fixed_text", "money_text", "wrapped"])
++def test_a_two_column_sum_holding_on_most_rows_comes_out_with_its_share(kind) -> None:
++    note = naming.measures_note(COLS, VOCAB, sample=lambda _c, require_any=None: _rows(kind))
++    assert "totalvalue = subtotalvalue + freightcharge" in note, note
++    assert "값으로 확인 160/200행(80% · 나머지 40행은 맞지 않음)" in note
++    assert naming.UNCHECKED_MARK not in note and "수가 있는 행이 없음" not in note
++
++
++@pytest.mark.parametrize("share,expected", [(0.9, "180/200행(90%"), (0.7, "140/200행(70%")])
++def test_the_share_follows_the_rows(share, expected) -> None:
++    note = naming.measures_note(COLS, VOCAB, sample=lambda _c, require_any=None: _rows("decimal", share=share))
++    assert expected in note
++
++
++def test_a_three_column_sum_is_tried_too() -> None:
++    cols = [("netvalue", "numeric"), ("surcharge", "numeric"), ("feeamount", "numeric"), ("grossvalue", "numeric")]
++    rows = [{"netvalue": 10.0 * i, "surcharge": 1.0, "feeamount": 0.5 * i, "grossvalue": 10.0 * i + 1.0 + 0.5 * i}
++            for i in range(1, 21)]
++    note = naming.measures_note(cols, VOCAB, sample=lambda _c, require_any=None: rows)
++    assert "grossvalue = netvalue + surcharge + feeamount — 값으로 확인 20/20행" in note
++
++
++def test_a_rearranged_relation_is_stated_once() -> None:
++    note = naming.measures_note(COLS, VOCAB, sample=lambda _c, require_any=None: _rows("float", share=1.0))
++    assert note.count("값으로 확인") == 1
++
++
++def test_not_checked_says_no_numbers_only_when_that_is_true() -> None:
++    empty = [{"subtotalvalue": None, "freightcharge": None, "totalvalue": None}] * 5
++    note = naming.measures_note(COLS, VOCAB, sample=lambda _c, require_any=None: empty)
++    assert "5행을 읽었지만 이 열들에 수가 있는 행이 없음" in note
++
++
++def test_not_checked_names_columns_missing_from_the_result() -> None:
++    renamed = [{"SubtotalValue": 1, "FreightCharge": 2, "TotalValue": 3}] * 4   # 결과의 열 이름이 다름
++    note = naming.measures_note(COLS, VOCAB, sample=lambda _c, require_any=None: renamed)
++    assert "결과에 없음" in note and "수가 있는 행이 없음" not in note
++
++
++def test_not_checked_says_when_the_names_suggest_no_formula() -> None:
++    cols = [("openingbalance", "numeric"), ("closingbalance", "numeric")]
++    rows = [{"openingbalance": 10.0 + i, "closingbalance": 3.0 * i} for i in range(6)]
++    note = naming.measures_note(cols, VOCAB, sample=lambda _c, require_any=None: rows)
++    assert naming.UNCHECKED_MARK in note or "맞는 것이 없음" in note
++    assert "수가 있는 행이 없음" not in note
++
++
++def test_ledger_words_are_amounts() -> None:
++    roles, listed = naming.measure_columns([("debitamount", "numeric"), ("freightcharge", "numeric"),
++                                            ("balance", "numeric"), ("ledgerid", "integer")], VOCAB)
++    assert set(roles["amount"]) == {"debitamount", "freightcharge", "balance"} and "ledgerid" not in listed
+diff --git a/backend/tests/modules/ontology_runtime/test_ranking_frequency_geo.py b/backend/tests/modules/ontology_runtime/test_ranking_frequency_geo.py
+new file mode 100644
+index 0000000..6f53d1d
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_ranking_frequency_geo.py
+@@ -0,0 +1,88 @@
++"""8회차(2026-11-15, 7회차 통합 평가 뒤 — 일반 유형만 받았다) — 순위·빈도·장소 단계·기록에 바로 있는 측정값.
++
++평가의 일반 유형:
++
++    두 기준 규칙이 장소 순위(나라·도시)와, 금액이 없는 글 속성의 빈도 질문에도 나옴           → 그런 순위는 단서 없음
++    글 속성 값의 빈도를 값을 낱말로 쪼개 셈                                                   → `frequency`(값 전체로)
++    기록(거래·장부)에 바로 있는 측정값을 다른 클래스 줄의 합으로 다시 만들어 크기가 달라짐     → `direct_measures`
++    질문이 이름 댄 장소 단계(나라)보다 좁은 단계(도시)로 묶음                                  → `geo_level`
++
++표·열 이름은 지어낸 것이다(`test_stage_flows` 의 두 쪽 고정물).
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from backend.src.modules.ontology_runtime import answerability as A
++from backend.tests.modules.ontology_runtime.test_stage_flows import two_sides
++from backend.tests.modules.ontology_runtime import test_ranking_and_stage_scope as R
++
++
++@pytest.fixture(autouse=True)
++def _fresh_index():
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++def _required(out: dict) -> list[str]:
++    return [r["kind"] for r in (out.get("answer_shape") or {}).get("required", [])]
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("Which town is our biggest market?", ["town", "market"]),
++    ("Which country is the biggest?", ["country"]),
++    ("가장 큰 region 은 어디야?", ["region"]),
++    ("Top towns for patrons", ["towns", "patrons"]),
++])
++def test_a_ranking_of_places_asks_for_no_two_bases(question, mentions) -> None:
++    out = two_sides(question, mentions)
++    assert "ranking" not in out and "both_bases" not in _required(out)
++
++
++@pytest.mark.parametrize("question,mentions", [
++    ("What is the most common payment method?", ["payment method"]),
++    ("Which are the top payment methods?", ["payment methods"]),
++    ("Which colour is the most popular?", ["colour"]),
++    ("가장 흔한 payment method 는?", ["payment method"]),
++])
++def test_a_frequency_question_about_a_text_attribute_counts_whole_values(question, mentions) -> None:
++    out = two_sides(question, mentions)
++    assert "ranking" not in out and "both_bases" not in _required(out)
++    freq = out["frequency"]
++    assert freq["properties"][0] in ("Booking.paymentmethod", "Article.colour")
++    assert "값 **전체**" in freq["rule"] and "쪼개지 않는다" in freq["rule"]
++
++
++def test_an_explicit_amount_on_a_place_ranking_is_its_one_basis() -> None:
++    out = two_sides("Which town has the biggest sales amount?", ["town", "sales amount"])
++    assert "both_bases" not in _required(out)
++
++
++def test_amount_versus_quantity_rankings_still_ask_for_both_bases() -> None:
++    out = R.check("Who is our biggest account?", ["account"])
++    assert out["ranking"]["ambiguous"] is True and "both_bases" in _required(out)
++
++
++def test_a_measure_held_by_the_record_itself_is_named_directly() -> None:
++    out = two_sides("What is the total amount of bookings per patron?", ["total amount", "bookings", "patron"])
++    assert {d["property"] for d in out["direct_measures"]} == {"Booking.totalamount"}
++    assert "Booking.totalamount" in out["reason"]
++
++
++def test_no_direct_measure_when_the_record_has_no_such_column() -> None:
++    out = two_sides("What is the total amount of procurements per vendor?", ["total amount", "procurements", "vendor"])
++    assert "direct_measures" not in out
++
++
++def test_the_named_place_level_is_the_grouping_column() -> None:
++    out = two_sides("How many bookings per country?", ["bookings", "country"])
++    geo = out["geo_level"]
++    assert geo["asked"] == ["country"] and geo["columns"] == {"country": ["Town.countryname"]}
++    assert geo["other_levels"]["city"] == ["Town.townname"] and geo["other_levels"]["region"] == ["Town.regionname"]
++    assert "Town.population" not in str(geo)
++
++
++def test_no_place_level_hint_without_a_place_word() -> None:
++    assert "geo_level" not in two_sides("How many bookings per patron?", ["bookings", "patron"])
+diff --git a/backend/tests/modules/ontology_runtime/test_stage_flows.py b/backend/tests/modules/ontology_runtime/test_stage_flows.py
+new file mode 100644
+index 0000000..bcfa953
+--- /dev/null
++++ b/backend/tests/modules/ontology_runtime/test_stage_flows.py
+@@ -0,0 +1,208 @@
++"""8회차(2026-11-15, 7회차 통합 평가 뒤 — 구현 쪽은 일반 유형만 받았다) — 단계 선택은 한 흐름의 단계에만.
++
++평가의 일반 유형(0019 이 들여온 두 행동):
++
++    같은 이름의 측정값이 거래의 **반대편**(사는 쪽 · 파는 쪽 — 같은 종류의 문서, 다른 거래 상대)에 있고 질문의 꾸밈말이
++    한쪽을 가리키는데 단계 선택이 나와 첫 줄에 두 쪽을 나란히 썼다                                     → 흐름 묶기 · 꾸밈말
++    같은 수량이 **한 흐름의 두 단계**(주문 · 납품)에 있고 질문이 단계를 말하지 않는데 단계 선택이 나오지 않아
++    한 단계만 조용히 골랐다                                                                         → 단계를 고르는 말의 범위
++
++표·열 이름과 값은 지어낸 것이다(자동 초안 모양 — 붙여 쓴 소문자, 속성 = 열).
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from backend.src.modules.ontology_runtime import answerability as A
++from backend.tests.modules.ontology_runtime import test_answer_shape_hints as H
++
++SCHEMA = "market draft"
++
++#: 사는 쪽(Vendor → Procurement → ProcurementPart, Intake → IntakePart)과 파는 쪽(Patron → Booking → BookingPart,
++#: Dispatch → DispatchPart). 두 쪽은 품목(Article)으로만 이어진다.
++TWO_SIDES = {
++    "Town": ("towns", "townid", [("townid", "integer"), ("townname", "string"), ("countryname", "string"),
++                                 ("regionname", "string"), ("population", "integer")]),
++    "Vendor": ("vendors", "vendorid", [("vendorid", "integer"), ("vendorname", "string"), ("townid", "integer")]),
++    "Patron": ("patrons", "patronid", [("patronid", "integer"), ("patronname", "string"), ("townid", "integer")]),
++    "Article": ("articles", "articleid", [("articleid", "integer"), ("articlename", "string"), ("colour", "string")]),
++    "Procurement": ("procurements", "procurementid", [("procurementid", "integer"), ("vendorid", "integer"),
++                                                      ("placedon", "date")]),
++    "ProcurementPart": ("procurementparts", "procurementpartid", [
++        ("procurementpartid", "integer"), ("procurementid", "integer"), ("articleid", "integer"),
++        ("quantity", "integer"), ("unitprice", "float"), ("linetotal", "float")]),
++    "Intake": ("intakes", "intakeid", [("intakeid", "integer"), ("procurementid", "integer"), ("receivedon", "date")]),
++    "IntakePart": ("intakeparts", "intakepartid", [("intakepartid", "integer"), ("intakeid", "integer"),
++                                                    ("articleid", "integer"), ("quantity", "integer")]),
++    "Booking": ("bookings", "bookingid", [("bookingid", "integer"), ("patronid", "integer"), ("bookedon", "date"),
++                                          ("paymentmethod", "string"), ("totalamount", "float")]),
++    "BookingPart": ("bookingparts", "bookingpartid", [
++        ("bookingpartid", "integer"), ("bookingid", "integer"), ("articleid", "integer"),
++        ("quantity", "integer"), ("unitprice", "float"), ("linetotal", "float")]),
++    "Dispatch": ("dispatches", "dispatchid", [("dispatchid", "integer"), ("bookingid", "integer"),
++                                              ("dispatchedon", "date")]),
++    "DispatchPart": ("dispatchparts", "dispatchpartid", [("dispatchpartid", "integer"), ("dispatchid", "integer"),
++                                                          ("articleid", "integer"), ("quantity", "integer")]),
++}
++TWO_SIDES_RELS = [
++    ("Vendor", "Town"), ("Patron", "Town"),
++    ("Procurement", "Vendor"), ("ProcurementPart", "Procurement"), ("ProcurementPart", "Article"),
++    ("Intake", "Procurement"), ("IntakePart", "Intake"), ("IntakePart", "Article"),
++    ("Booking", "Patron"), ("BookingPart", "Booking"), ("BookingPart", "Article"),
++    ("Dispatch", "Booking"), ("DispatchPart", "Dispatch"), ("DispatchPart", "Article"),
++]
++
++#: 한 흐름: 요청(머리에 수량) → 이행(같은 수량). 줄 클래스 이름에 줄 낱말이 한쪽만(RequestItem · FulfilmentLine).
++ONE_FLOW = {
++    "Account": ("accounts", "accountid", [("accountid", "integer"), ("accountname", "string")]),
++    "Product": ("products", "productid", [("productid", "integer"), ("productname", "string")]),
++    "Request": ("requests", "requestid", [("requestid", "integer"), ("accountid", "integer"), ("requestedon", "date")]),
++    "RequestItem": ("requestitems", "requestitemid", [("requestitemid", "integer"), ("requestid", "integer"),
++                                                      ("productid", "integer"), ("quantity", "integer")]),
++    "Fulfilment": ("fulfilments", "fulfilmentid", [("fulfilmentid", "integer"), ("requestid", "integer"),
++                                                   ("fulfilledon", "date")]),
++    "FulfilmentLine": ("fulfilmentlines", "fulfilmentlineid", [
++        ("fulfilmentlineid", "integer"), ("fulfilmentid", "integer"), ("productid", "integer"),
++        ("quantity", "integer")]),
++    "Quota": ("quotas", "quotaid", [("quotaid", "integer"), ("accountid", "integer"), ("quantity", "integer")]),
++    "Grant": ("grants", "grantid", [("grantid", "integer"), ("quotaid", "integer"), ("quantity", "integer")]),
++}
++ONE_FLOW_RELS = [
++    ("Request", "Account"), ("RequestItem", "Request"), ("RequestItem", "Product"),
++    ("Fulfilment", "Request"), ("FulfilmentLine", "Fulfilment"), ("FulfilmentLine", "Product"),
++    ("Quota", "Account"), ("Grant", "Quota"),
++]
++
++
++class Registry:
++    def __init__(self, tables: dict, rels: list[tuple[str, str]]):
++        self.tables, self.rels = tables, rels
++
++    def models(self):
++        return [{"schema_id": "m1", "name": SCHEMA, "golden_questions": [], "format_version": 1, "published_at": 1.0}]
++
++    def snapshot(self, _schema):
++        return {"classes": H._classes(SCHEMA, self.tables),
++                "relationships": [{"schema_name": SCHEMA, "name": f"{a.upper()}_{b.upper()}", "from_class": a,
++                                   "to_class": b, "description": ""} for a, b in self.rels]}
++
++
++@pytest.fixture(autouse=True)
++def _fresh_index():
++    A.reset_cache()
++    yield
++    A.reset_cache()
++
++
++def two_sides(question: str, mentions: list[str]) -> dict:
++    return A.check_answerable(question, mentions, registry=Registry(TWO_SIDES, TWO_SIDES_RELS),
++                              prober=H.NoProbe(), embedder=H.NoEmbedding())
++
++
++def one_flow(question: str, mentions: list[str]) -> dict:
++    return A.check_answerable(question, mentions, registry=Registry(ONE_FLOW, ONE_FLOW_RELS),
++                              prober=H.NoProbe(), embedder=H.NoEmbedding())
++
++
++BUYING = {"ProcurementPart", "IntakePart"}
++SELLING = {"BookingPart", "DispatchPart"}
++
++
++def _classes_of(out: dict) -> set[str]:
++    return {c["class"] for choice in out.get("measure_choices") or [] for c in choice["candidates"]}
++
++
++# ---------------------------------------------------------------------------
++# 1. 거래의 반대편은 단계가 아니다 — 꾸밈말이 한쪽을 고른다
++# ---------------------------------------------------------------------------
++
++def test_the_flow_test_separates_opposite_sides_from_stages() -> None:
++    index = A._index_for(Registry(TWO_SIDES, TWO_SIDES_RELS), Registry(TWO_SIDES, TWO_SIDES_RELS).models(), "")
++    assert A._same_flow(index, "ProcurementPart", "IntakePart")
++    assert A._same_flow(index, "BookingPart", "DispatchPart")
++    assert not A._same_flow(index, "ProcurementPart", "BookingPart")   # 품목으로만 이어짐
++    assert not A._same_flow(index, "IntakePart", "DispatchPart")
++    groups = A._flow_groups(index, ["ProcurementPart", "BookingPart", "IntakePart", "DispatchPart"])
++    assert sorted(frozenset(g) for g in groups) == sorted([frozenset(BUYING), frozenset(SELLING)])
++
++
++@pytest.mark.parametrize("question,mentions,side", [
++    ("How many units of each article were bought from vendors?", ["units", "article", "vendors"], BUYING),
++    ("Units of each article per vendor", ["units", "article", "vendor"], BUYING),
++    ("How many units of each article did patrons book?", ["units", "article", "patrons"], SELLING),
++    ("Total quantity per article for patrons", ["quantity", "article", "patrons"], SELLING),
++])
++def test_a_modifier_naming_one_side_keeps_the_other_side_out(question, mentions, side) -> None:
++    out = two_sides(question, mentions)
++    assert _classes_of(out) <= side, out.get("measure_choices")
++    for choice in out.get("measure_choices") or []:
++        assert set(choice.get("stages") or []) <= {f"{c}.quantity" for c in side}
++        assert choice.get("side_words")
++
++
++def test_opposite_sides_never_become_stages_of_one_choice() -> None:
++    """꾸밈말이 없어도 두 쪽을 한 단계 선택에 넣지 않는다 — 단계 선택은 한 흐름 안에서만."""
++
++    for question, mentions in [("How many units of each article?", ["units", "article"]),
++                               ("Total quantity per article", ["quantity", "article"])]:
++        out = two_sides(question, mentions)
++        for choice in out.get("measure_choices") or []:
++            names = {c["class"] for c in choice["candidates"]}
++            assert names <= BUYING or names <= SELLING, choice
++
++
++def test_a_side_and_a_stage_word_together_pick_the_stage_on_that_side() -> None:
++    out = two_sides("How many units of each article came in on intakes from vendors?",
++                    ["units", "article", "intakes", "vendors"])
++    choice = out["measure_choices"][0]
++    assert {c["class"] for c in choice["candidates"]} == BUYING
++    assert choice["preferred"] == "IntakePart"
++
++
++# ---------------------------------------------------------------------------
++# 2. 한 흐름의 두 단계 — 질문이 단계를 말하지 않으면 둘 다
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("question,mentions", [
++    ("What is the total quantity per product?", ["total quantity", "product"]),     # product ~ item: 줄 낱말
++    ("Quantity per product", ["quantity", "product"]),
++    ("How many units per account?", ["units", "account"]),                           # 두 단계가 함께 닿는 거래 상대
++])
++def test_two_stages_of_one_flow_are_both_answered_when_nothing_names_a_stage(question, mentions) -> None:
++    out = one_flow(question, mentions)
++    choice = next(c for c in out["measure_choices"] if {x["class"] for x in c["candidates"]} >= {"RequestItem", "FulfilmentLine"})
++    assert choice["preferred"] is None and choice["answer_each"] is True, choice
++    assert any(r["kind"] == "each_stage" for r in out["answer_shape"]["required"])
++
++
++def test_a_shared_counterparty_does_not_pick_the_header_stage() -> None:
++    """수량이 머리 문서에 있는 흐름(Quota → Grant) — 둘 다 닿는 거래 상대(Account)로 묻는 질문은 단계를 고르지 않는다."""
++
++    out = one_flow("Quantity per account on quotas and grants?", ["quantity", "account"])
++    choice = next(c for c in out["measure_choices"] if {x["class"] for x in c["candidates"]} == {"Quota", "Grant"})
++    assert choice["answer_each"] is True
++
++
++@pytest.mark.parametrize("question,mentions,preferred", [
++    ("How many units were fulfilled per product?", ["units", "fulfilled", "product"], "FulfilmentLine"),
++    ("How many units were requested per product?", ["units", "requested", "product"], "RequestItem"),
++])
++def test_a_stage_word_still_picks_one_stage_of_the_flow(question, mentions, preferred) -> None:
++    choice = one_flow(question, mentions)["measure_choices"][0]
++    assert choice["preferred"] == preferred
++
++
++# ---------------------------------------------------------------------------
++# 3. 7회차의 동의어 경우는 그대로 (test_ranking_and_stage_scope 도 함께 돈다)
++# ---------------------------------------------------------------------------
++
++def test_the_round_seven_synonym_cases_still_select_the_stage() -> None:
++    from backend.tests.modules.ontology_runtime import test_ranking_and_stage_scope as R
++
++    choice = R.check("How many units were invoiced per product?", ["units", "invoiced", "product"])["measure_choices"][0]
++    assert choice["preferred"] == "BillLine"
++    choice = R.check("How many units were billed per product?", ["units", "billed", "product"])["measure_choices"][0]
++    assert choice["preferred"] == "BillLine"
++    choice = R.check("How many units of each product were sold?", ["units", "product"])["measure_choices"][0]
++    assert choice["answer_each"] is True

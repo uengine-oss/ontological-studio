@@ -320,7 +320,7 @@ index c36da82..250c16f 100644
      return {**report, "details": {"shapes": shape, "lint": orphan, "identity": ident,
                                    "impute": impute}}
 diff --git a/backend/src/modules/quality/codes.py b/backend/src/modules/quality/codes.py
-index b78c08e..1a5973a 100644
+index 65cadec..2afd4aa 100644
 --- a/backend/src/modules/quality/codes.py
 +++ b/backend/src/modules/quality/codes.py
 @@ -14,6 +14,7 @@ SRC_FK = "SRC_FK"
@@ -331,7 +331,7 @@ index b78c08e..1a5973a 100644
  ID_MISSING = "ID_MISSING"
  REL_ENDPOINT_MISSING = "REL_ENDPOINT_MISSING"
  
-@@ -60,6 +61,7 @@ DESCRIPTIONS: dict[str, str] = {
+@@ -61,6 +62,7 @@ DESCRIPTIONS: dict[str, str] = {
      SRC_UNIQUE: "원천 고유성 제약 위반",
      SRC_FK: "원천 외래 키 정합성 위반",
      PARSE_JSON: "추출 결과를 JSON 으로 해석하지 못함",
@@ -339,7 +339,7 @@ index b78c08e..1a5973a 100644
      ID_MISSING: "필수 식별자 결측 — 노드로 승격하지 않음",
      REL_ENDPOINT_MISSING: "관계의 양 끝 노드를 찾지 못함",
      ONTO_CLASS_UNKNOWN: "스키마에 없는 클래스",
-@@ -93,7 +95,7 @@ DESCRIPTIONS: dict[str, str] = {
+@@ -95,7 +97,7 @@ DESCRIPTIONS: dict[str, str] = {
  HARD = {
      ID_MISSING, REL_ENDPOINT_MISSING, ONTO_CLASS_UNKNOWN, ONTO_DOMAIN, ONTO_RANGE,
      ONTO_PREDICATE_UNKNOWN, ONTO_PROPERTY_UNKNOWN, ONTO_CARDINALITY, ONTO_INVALID_NAME,
@@ -495,7 +495,7 @@ index 30b655d..18ddbf2 100644
      params[f"{prefix}_conf"] = params["confidence"]
      # 다중 정체성 보존: 원천 시스템과 그 시스템의 키를 노드에 남긴다(덮어쓰지 않는다).
 diff --git a/backend/src/modules/quality/lint.py b/backend/src/modules/quality/lint.py
-index 43e95b8..dbecf0a 100644
+index 4b43c28..71f2ca8 100644
 --- a/backend/src/modules/quality/lint.py
 +++ b/backend/src/modules/quality/lint.py
 @@ -21,9 +21,10 @@ def find_orphans(schema: dict, read: Callable[[str, dict], list[dict]]) -> list[

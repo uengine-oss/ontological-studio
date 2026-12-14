@@ -99,7 +99,8 @@ class _FakeCodexCli:
         self.fail = fail
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv, capture_output=False, text=False):
+    def __call__(self, argv, capture_output=False, text=False, env=None):
+        self.env = env
         self.calls.append(list(argv))
         verb = argv[2]
         if verb == "get":
@@ -179,6 +180,18 @@ def test_codex_bridge_needs_the_cli_only_for_mcp_registration(tmp_path):
 def test_codex_home_follows_the_env_var(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom"))
     assert CodexProvider.codex_home() == tmp_path / "custom"
+
+
+def test_codex_bridge_uses_the_isolated_home_and_keeps_auth(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_API_KEY", "secret")
+    isolated = tmp_path / "isolated"
+    cli = _FakeCodexCli()
+    result = _codex().install_bridge(
+        str(tmp_path), COMMAND, [SERVER], env={"CODEX_HOME": str(isolated)}, runner=cli
+    )
+    assert result.mcp_config_path == str(isolated / "config.toml")
+    assert cli.env["CODEX_HOME"] == str(isolated)
+    assert cli.env["CODEX_API_KEY"] == "secret"
 
 
 def test_real_subprocess_run_is_the_default_runner():
