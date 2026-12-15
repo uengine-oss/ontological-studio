@@ -37,7 +37,9 @@ function run(cmd, args, env) {
     execFile(cmd, args, { env: { ...process.env, ...env }, maxBuffer: 16 << 20, windowsHide: true }, (err, stdout, stderr) => {
       // the exit code tells a missing DLL (3221225781 = 0xC0000135) from a process killed from outside (1, no output)
       const exit = err && (err.signal ? `signal ${err.signal}` : `exit ${err.code}`)
-      if (err) reject(new Error(`${path.basename(cmd)} ${args.slice(-2).join(' ')} (${exit}): ${stderr || err.message}`))
+      // 0xC0000135: Windows did not even start the program — usually the Visual C++ runtime is missing
+      const hint = err && err.code === 3221225781 ? ' — 실행에 필요한 DLL(Microsoft Visual C++ 재배포 패키지 등)을 찾지 못했습니다' : ''
+      if (err) reject(new Error(`${path.basename(cmd)} ${args.slice(-2).join(' ')} (${exit}${hint}): ${stderr || err.message}`))
       else resolve(stdout)
     })
   })
