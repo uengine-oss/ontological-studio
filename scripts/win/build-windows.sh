@@ -151,6 +151,24 @@ for p in "$ROOT"/patches/studio-frontend/*.patch; do ( cd "$FB" && patch -p1 --f
 ( cd "$FB" && npm install --no-audit --no-fund && VITE_API_BASE= VITE_GRAPH_CONSOLE=ontological VITE_PORTAL_GRAPH=ontology \
     npx vite build --outDir "$(W "$RT/frontend")" --emptyOutDir )
 
+step "Microsoft Visual C++ runtime (next to every MSVC-built exe)"
+# EDB's zip, pgrx's ontological.dll, the Rust connectors and ontological-bolt.exe are all linked against
+# the dynamic VC++ runtime. The runner has it system-wide, a clean PC (an Azure VM, a new laptop) does
+# not: initdb.exe then exits 0xC0000135 (STATUS_DLL_NOT_FOUND) before printing anything. Windows looks
+# next to the exe first, so a copy in each bin folder is enough (the redistributable terms allow it).
+CRT=""
+if [ -n "${VCToolsRedistDir:-}" ]; then
+  CRT="$(ls -d "$(cygpath -u "$VCToolsRedistDir")"x64/Microsoft.VC*.CRT 2>/dev/null | sort | tail -1)"
+fi
+[ -n "$CRT" ] || CRT="$(cygpath -u "${SYSTEMROOT:-C:\Windows}")/System32"
+for d in "$RT/pg/bin" "$RT/bin"; do
+  for f in vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll; do
+    if [ -f "$CRT/$f" ]; then cp -f "$CRT/$f" "$d/"; fi
+  done
+  [ -f "$d/vcruntime140.dll" ] && [ -f "$d/vcruntime140_1.dll" ] || { echo "VC++ runtime not found in $CRT" >&2; exit 1; }
+done
+echo "from $CRT"
+
 step "installer"
 ( cd "$ROOT" && npm ci --no-audit --no-fund && npx electron-builder --win --x64 --config electron-builder.yml --publish never )
 ls -la "$ROOT/dist" | grep -i -E "\.exe$" || true
