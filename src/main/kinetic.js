@@ -89,8 +89,8 @@ async function start(rt, dirs, ports, sec, { superuser, graph, sample = true }) 
     },
   })
   await Promise.all([
-    ...samples.map((n) => procs.waitFor(`예제 ${n.toUpperCase()} 서비스`, () => procs.probeHttp(`http://127.0.0.1:${ports[n]}/health`), { name: n, timeoutMs: 60000 })),
-    procs.waitFor('kinetic-action', () => procs.probeHttp(`http://127.0.0.1:${ports.kinetic}/api/kinetic/health`), { name: 'kinetic', timeoutMs: 60000 }),
+    ...samples.map((n) => procs.waitFor(`예제 ${n.toUpperCase()} 서비스`, () => procs.probeHttp(`http://127.0.0.1:${ports[n]}/health`), { name: n, timeoutMs: 180000 })),
+    procs.waitFor('kinetic-action', () => procs.probeHttp(`http://127.0.0.1:${ports.kinetic}/api/kinetic/health`), { name: 'kinetic', timeoutMs: 180000 }),
   ])
 }
 

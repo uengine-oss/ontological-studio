@@ -181,8 +181,8 @@ async function startStudio(rt, dirs, ports, sec, kineticEnv) {
     cwd: dirs.userData, env,
   })
   await Promise.all([
-    procs.waitFor('Studio 백엔드', () => procs.probeHttp(`http://127.0.0.1:${ports.backend}/openapi.json`), { name: 'backend', timeoutMs: 120000 }),
-    procs.waitFor('Studio MCP', () => procs.probeTcp(ports.mcp), { name: 'mcp', timeoutMs: 120000 }),
+    procs.waitFor('Studio 백엔드', () => procs.probeHttp(`http://127.0.0.1:${ports.backend}/openapi.json`), { name: 'backend', timeoutMs: 300000 }),
+    procs.waitFor('Studio MCP', () => procs.probeTcp(ports.mcp), { name: 'mcp', timeoutMs: 300000 }),
   ])
   return agent
 }
