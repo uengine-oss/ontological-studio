@@ -122,6 +122,11 @@ uv pip install --python "$PY" -r "$(W "$CACHE/studio-req2.txt")" --break-system-
 cp -R "$SRC/ontology-studio/backend" "$SRC/ontology-studio/skills" "$RT/studio/app/"
 cp -R "$SRC/ontology-studio/cliagents/src/cliagents" "$RT/studio/app/"
 for p in "$ROOT"/patches/studio-backend/*.patch; do ( cd "$RT/studio/app" && patch -p1 --forward --quiet < "$p" ); done
+# Bytecode that stays valid once installed (as scripts/build-studio.sh does on macOS): the installer
+# gives every file a new mtime and the app runs with PYTHONDONTWRITEBYTECODE=1, so timestamp pycs
+# would be stale and each start would compile the whole of site-packages again. unchecked-hash pycs
+# are used without looking at the source.
+"$PY" -m compileall -q -j0 --invalidation-mode unchecked-hash "$(W "$RT/studio/python/Lib")" "$(W "$RT/studio/app")" >/dev/null || true
 ( cd "$RT/studio/app" && PYTHONPATH="$(W "$RT/studio/app")" "$PY" -c 'import backend.src.host.app, backend.src.modules.ontology_mcp.__main__' )
 # Studio's sandbox runs subprocess(["bash", …]): Windows looks in python.exe's own folder before
 # System32 (where WSL's bash.exe launcher sits) and before PATH — so bash goes next to python.exe too
@@ -138,6 +143,7 @@ for p in "$ROOT"/patches/kinetic-action/*.patch; do
   [ -e "$p" ] || continue
   ( cd "$RT/kinetic/app" && patch -p1 --forward --quiet < "$p" ) || { echo "patch failed: $p" >&2; exit 1; }
 done
+"$PY" -m compileall -q -j0 --invalidation-mode unchecked-hash "$(W "$RT/kinetic/site")" "$(W "$RT/kinetic/app")" >/dev/null || true
 ( cd "$RT/kinetic/app" && PYTHONPATH="$(W "$RT/kinetic/site");$(W "$RT/kinetic/app")" "$PY" -c 'import app.main, fastapi, uvicorn, psycopg' )
 
 step "Studio SPA"

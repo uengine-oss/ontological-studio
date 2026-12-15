@@ -1,0 +1,15 @@
+--- a/backend/src/shared/sandbox/local_backend.py
++++ b/backend/src/shared/sandbox/local_backend.py
+@@ -108,7 +108,11 @@
+         be rewritten before the shell sees them.
+         """
+ 
+-        return _WORKSPACE_PREFIX_RE.sub(str(self._root), command)
++        # A function, not a string: a string replacement is a template, and a Windows root
++        # (C:\Users\...) reads as the escape \U — re.error on every command. Forward slashes,
++        # because a backslash inside a bash command line is an escape too (busybox-w32 takes C:/...).
++        root = self._root.as_posix()
++        return _WORKSPACE_PREFIX_RE.sub(lambda _m: root, command)
+ 
+     def assert_ready(self, *, timeout: int = 10) -> None:
+         """Raise when the local sandbox root is missing, unwritable, or bash is absent."""
