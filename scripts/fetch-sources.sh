@@ -16,6 +16,7 @@ fi
 # relative to the repository root and silently skips them (later patches fail)
 # This package's own additions to Ontological (e.g. SHOW COLUMNS for the datasource tab).
 for p in "$ROOT"/patches/ontological/*.patch; do
+  [ -e "$p" ] || continue
   ( cd "$ROOT/vendor/ontological" && patch -p1 --forward --quiet < "$p" )
 done
-echo "vendor/ontological <- $(cd "$FABRIC" && git rev-parse --short HEAD) + $(ls "$ROOT"/patches/ontological | wc -l | tr -d ' ') local patch(es)"
+echo "vendor/ontological <- $(cd "$FABRIC" && git rev-parse --short HEAD) + $(ls "$ROOT"/patches/ontological/*.patch 2>/dev/null | wc -l | tr -d ' ') local patch(es)"

@@ -166,7 +166,7 @@ pub fn drop_alias_view(name: &str) {
     let _ = Spi::run(&format!("DROP VIEW IF EXISTS {}", alias_view_name(name)));
 }
 
-fn alias_view_name(name: &str) -> String {
+pub fn alias_view_name(name: &str) -> String {
     format!("og_data.\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -209,11 +209,12 @@ pub fn type_id(gid: i32, name: &str) -> i32 {
 /// and inherits the names above it. The two line up exactly when the labels in
 /// a pattern form a chain: `(:_Entity:Doc)` is the node whose type is `Doc`,
 /// because `Doc` already *is* an `_Entity`. So the label set resolves to its
-/// most specific member, and a set with no most-specific member — two unrelated
-/// labels — can match nothing, which is reported rather than guessed at.
+/// most specific member. A set with no most-specific member — labels on
+/// different chains — is `Several`: only a type with several parents, under
+/// each of the labels, carries them all, and a MATCH reads those types (D47).
+/// Writing such a set creates nothing (`resolve_or_create_label_set`).
 ///
-/// Returns `Err(unmatchable)` for a set no node can satisfy, and `Err(unknown)`
-/// naming the first label that does not exist.
+/// A label that does not exist makes the set `Nothing`.
 pub fn resolve_label_set(gid: i32, graph: &str, labels: &[String]) -> Result<LabelMatch, String> {
     if labels.is_empty() {
         return Ok(LabelMatch::Any);
@@ -247,14 +248,16 @@ pub fn resolve_label_set(gid: i32, graph: &str, labels: &[String]) -> Result<Lab
         .find(|c| ids.iter().all(|o| c == o || labeling::og_is_subtype(*c, *o)));
     match most_specific {
         Some(t) => Ok(LabelMatch::Type(t)),
-        // Unrelated labels: no node carries both, so the pattern matches
-        // nothing. Cypher would say the same, quietly.
-        None => Ok(LabelMatch::Nothing),
+        // Labels on different chains: a node carries them all when its type
+        // is under every one of them — a type with several parents (D47).
+        // Which types those are is the caller's question; it may know the
+        // hierarchy already.
+        None => Ok(LabelMatch::Several(ids)),
     }
 }
 
 /// What a label set resolves to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelMatch {
     /// No label written — every node qualifies.
     Any,
@@ -262,6 +265,10 @@ pub enum LabelMatch {
     Type(i32),
     /// Nothing can satisfy this label set. Not an error: an empty result.
     Nothing,
+    /// Labels no one of which is under all the others (their type ids, in
+    /// the order written). A node has them all when its type is a subtype
+    /// of each — possible only below a type with several parents.
+    Several(Vec<i32>),
 }
 
 /// Same resolution as `resolve_label_set`, but on the write path, where an
@@ -275,6 +282,15 @@ pub enum LabelMatch {
 pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kind: &str) -> i32 {
     if labels.is_empty() {
         error!("CREATE requires a label per new node");
+    }
+    // Every label already exists and sits on one chain, widest first: nothing
+    // to create or adopt, so no catalog lock (D27). Taking it here on every
+    // write serialised all Cypher writes to a graph until commit, whether or
+    // not they changed its schema.
+    if let Some(t) = crate::storage::label_chain_kept(gid, labels, || {
+        existing_label_chain(gid, labels).or_else(|| existing_common_subtype(labels, gid))
+    }) {
+        return t;
     }
     // Hold the graph's catalog lock across the whole look-then-create loop.
     // Taking it only inside `create_type_inner` would still let two writers of
@@ -307,13 +323,78 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
     match resolve_label_set(gid, graph, labels) {
         Ok(LabelMatch::Type(t)) => t,
         Ok(LabelMatch::Any) => error!("CREATE requires a label per new node"),
-        Ok(LabelMatch::Nothing) => error!(
+        Ok(LabelMatch::Nothing | LabelMatch::Several(_)) => error!(
             "no node can carry the labels (:{}) at once — they are not on one \
-             inheritance chain, so there is no type to create",
+             inheritance chain and no type is under all of them, so there is no type \
+             to create. Declare one with these labels as its parents to create such nodes",
             labels.join(":")
         ),
         Err(e) => error!("{e}"),
     }
+}
+
+/// The type a label list names when every label exists and each one is a
+/// subtype of all the labels before it — the case in which
+/// `resolve_or_create_label_set` would create nothing and adopt nothing.
+fn existing_label_chain(gid: i32, labels: &[String]) -> Option<i32> {
+    let mut ids: Vec<i32> = Vec::with_capacity(labels.len());
+    for name in labels {
+        let t = try_type_id(gid, name)?;
+        if !ids.iter().all(|p| *p == t || labeling::og_is_subtype(t, *p)) {
+            return None;
+        }
+        ids.push(t);
+    }
+    ids.last().copied()
+}
+
+/// The type to create for labels that all exist but lie on different
+/// inheritance chains (`(:A:D)`, D48): the one type under all of them that
+/// `MATCH (n:A:D)` compiles to — the single widest type below every label. A
+/// node of it carries every label written. Several such types: an error naming
+/// them, since which one is meant is not written. None: `None`, and the caller
+/// goes on as before (adopting a constraint's placeholder type, else refusing).
+/// A label set on one chain, or with a label not yet declared, is not this
+/// case (`None`).
+fn existing_common_subtype(labels: &[String], gid: i32) -> Option<i32> {
+    if labels.len() < 2 {
+        return None;
+    }
+    let mut ids: Vec<i32> = Vec::with_capacity(labels.len());
+    for name in labels {
+        ids.push(try_type_id(gid, name)?);
+    }
+    if ids.iter().any(|c| ids.iter().all(|o| c == o || labeling::og_is_subtype(*c, *o))) {
+        return None;
+    }
+    let tops = common_subtype_tops(&ids);
+    match tops.as_slice() {
+        [] => None,
+        [t] => Some(*t),
+        _ => error!(
+            "the labels (:{}) are carried by nodes of several types ({}) — name the one \
+             to create, e.g. (:{})",
+            labels.join(":"),
+            tops.iter().map(|t| crate::storage::type_name_of(*t)).collect::<Vec<_>>().join(", "),
+            crate::storage::type_name_of(tops[0])
+        ),
+    }
+}
+
+/// The widest types under every type in `ids`: of the types that are a subtype
+/// of each, those not under another such type. The rule `MATCH` uses for a
+/// label set on different chains (`common_subtypes` in the Cypher compiler).
+pub fn common_subtype_tops(ids: &[i32]) -> Vec<i32> {
+    let Some((first, rest)) = ids.split_first() else { return Vec::new() };
+    let common: Vec<i32> = labeling::og_subtypes(*first)
+        .into_iter()
+        .filter(|c| rest.iter().all(|o| c == o || labeling::og_is_subtype(*c, *o)))
+        .collect();
+    common
+        .iter()
+        .copied()
+        .filter(|m| !common.iter().any(|c| c != m && labeling::og_is_subtype(*m, *c)))
+        .collect()
 }
 
 /// Place an already-declared type under `parents`, if that is safe.
@@ -365,11 +446,71 @@ fn adopt_if_unplaced(gid: i32, tid: i32, name: &str, parents: &[String]) {
     if occupied {
         return;
     }
+    if parent_ids.iter().any(|pid| type_kind(*pid) != kind) {
+        return;
+    }
+
+    // The adopted type joins its new ancestors' union views and gains their
+    // columns: lock those views and its own relations before the first DDL,
+    // all at once (D37), and rebuild just those views afterwards. Before, the
+    // adoption dropped every view of the graph after its DDL. The caller
+    // (`resolve_or_create_label_set`) holds the catalog lock already.
+    let mut view_tids = parent_ids.clone();
+    view_tids.push(tid);
+    let views = crate::cypher::views::begin_change(gid, &view_tids, &[tid], Vec::new());
+
+    // A placeholder the constraint left behind (an inferred property, on a
+    // type with no rows) may have a type other than the one the new parents
+    // declare for the same name — `CREATE CONSTRAINT … REQUIRE d.id IS UNIQUE`
+    // records `id` as text, the parent has it as int8. The write that follows
+    // would retype the empty column anyway; doing it here lets the parents'
+    // views be rebuilt in place now (D37) instead of failing to stack the two.
+    let mut inherited: Vec<i32> = Vec::new();
+    for pid in &parent_ids {
+        for a in labeling::og_supertypes(*pid) {
+            if !inherited.contains(&a) {
+                inherited.push(a);
+            }
+        }
+    }
+    let settle: Vec<(String, String)> = if crate::storage::has_inferred_flag() {
+        Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT DISTINCT ON (c.column_name) c.column_name, p.data_type
+                       FROM og_catalog.property c
+                       JOIN og_catalog.property p ON p.name = c.name AND p.type_id = ANY($2)
+                      WHERE c.type_id = $1 AND c.inferred AND p.data_type <> c.data_type
+                      ORDER BY c.column_name, p.type_id",
+                    None,
+                    &[tid.into(), inherited.into()],
+                )
+                .expect("placeholder lookup failed")
+                .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
+    if !settle.is_empty() {
+        // Nothing may read the columns while they change type: the views stop
+        // reading this type's table first, then its alias view goes.
+        crate::cypher::views::refresh_views_without(&views, &[tid]);
+        drop_alias_view(name);
+        for (col, to) in &settle {
+            Spi::run(&format!("ALTER TABLE {table} ALTER COLUMN {col} TYPE {to} USING NULL"))
+                .unwrap_or_else(|e| error!("could not settle {table}.{col} to {to}: {e}"));
+            Spi::run_with_args(
+                "UPDATE og_catalog.property SET data_type = $3 WHERE type_id = $1 AND column_name = $2",
+                &[tid.into(), col.clone().into(), to.clone().into()],
+            )
+            .expect("placeholder retype failed");
+        }
+        crate::temporal::sync_history(tid);
+        ensure_alias_view(tid, name, &table);
+    }
 
     for pid in parent_ids {
-        if type_kind(pid) != kind {
-            return;
-        }
         Spi::run_with_args(
             "INSERT INTO og_catalog.type_parent (type_id, parent_id) VALUES ($1, $2)
              ON CONFLICT DO NOTHING",
@@ -382,8 +523,9 @@ fn adopt_if_unplaced(gid: i32, tid: i32, name: &str, parents: &[String]) {
     // not `type_parent` directly. Without this the edge exists and
     // `og_is_subtype` still says no — the adoption would look like it did
     // nothing at all.
-    labeling::relabel_graph(gid);
-    labeling::bump_schema_version(gid, &format!("adopt {name} under {}", parents.join(":")));
+    labeling::relabel_graph_keep_views(gid);
+    labeling::record_schema_version(gid, &format!("adopt {name} under {}", parents.join(":")));
+    crate::cypher::views::refresh_views(&views);
     log!("type '{name}' adopted under ({}) on first labelled write", parents.join(":"));
 }
 
@@ -475,25 +617,320 @@ fn og_create_graph(name: &str) -> i32 {
     gid
 }
 
+/// Drop a graph and everything stored under it.
+///
+/// Deleting the `graph` row cascades through the catalog, but most of what a
+/// graph leaves behind is not reachable by a foreign key: the shared registries
+/// in `og_data` carry no FK (they are the hottest write path), history tables
+/// do not depend on the storage table they copy, action functions only have a
+/// catalog row pointing at them, and grants and settings record the graph by
+/// **name** — so a graph recreated under the same name would inherit them.
+/// Each of those is removed here explicitly (docs/06_data/11, SV-01).
+///
+/// `og_data.og_history` (spec 008) is left alone, as `og_drop_type` leaves it:
+/// it is the record of who wrote what, keyed by entity id, and outlives the
+/// entity on purpose.
 #[pg_extern]
 fn og_drop_graph(name: &str) {
     let gid = graph_id(name);
-    Spi::connect(|client| {
-        let rows = client
+    // The ids are the only handle on most of what is removed below, and the
+    // catalog rows that hold them go last — so read them first.
+    let tids: Vec<i32> = Spi::connect(|client| {
+        client
             .select(
-                "SELECT storage_table FROM og_catalog.type
-                  WHERE graph_id = $1 AND storage_table IS NOT NULL",
+                "SELECT type_id FROM og_catalog.type WHERE graph_id = $1 ORDER BY type_id",
                 None,
                 &[gid.into()],
             )
-            .expect("type lookup failed");
-        let tables: Vec<String> = rows.filter_map(|r| r.get::<String>(1).ok().flatten()).collect();
-        for t in tables {
-            Spi::run(&format!("DROP TABLE IF EXISTS {t} CASCADE")).expect("drop table failed");
-        }
+            .expect("type lookup failed")
+            .filter_map(|r| r.get::<i32>(1).ok().flatten())
+            .collect()
     });
+
+    // Generated union views of an abstract type with no concrete descendant
+    // depend on no storage table, so dropping the tables would not take them.
+    crate::cypher::views::drop_views_for_graph(gid);
+    purge_types(name, &tids);
+
+    // Action functions: the catalog row cascades, the function would not.
+    let action_fns: Vec<String> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT fn_name FROM og_catalog.action WHERE graph_id = $1 AND fn_name <> ''",
+                None,
+                &[gid.into()],
+            )
+            .expect("action lookup failed")
+            .filter_map(|r| r.get::<String>(1).ok().flatten())
+            .collect()
+    });
+    for f in action_fns {
+        Spi::run(&format!(
+            "DROP FUNCTION IF EXISTS og_action.{}(jsonb)",
+            crate::spiu::ident(&f)
+        ))
+        .unwrap_or_else(|e| error!("could not drop action function og_action.{f}: {e}"));
+    }
+
+    // Recorded by name or by a bare graph_id without a foreign key.
+    Spi::run_with_args("DELETE FROM og_catalog.grantee WHERE graph = $1", &[name.into()])
+        .expect("grantee cleanup failed");
+    Spi::run_with_args(
+        "DELETE FROM og_catalog.schema_version WHERE graph_id = $1",
+        &[gid.into()],
+    )
+    .expect("schema version cleanup failed");
+    Spi::run_with_args(
+        "DELETE FROM og_data.og_triple_overflow WHERE graph_id = $1",
+        &[gid.into()],
+    )
+    .expect("triple overflow cleanup failed");
+
+    // A role names its player type through a foreign key with no cascade, and
+    // the cascade from `graph` removes types in an order of its own: a player
+    // type that goes before the relation naming it fails the whole delete.
+    Spi::run_with_args(
+        "DELETE FROM og_catalog.role WHERE rel_type_id = ANY($1)",
+        &[tids.to_vec().into()],
+    )
+    .expect("role cleanup failed");
+
     Spi::run_with_args("DELETE FROM og_catalog.graph WHERE graph_id = $1", &[gid.into()])
         .expect("graph delete failed");
+}
+
+/// The type bits of an identifier column, as a SQL expression — what
+/// `og_id_type()` computes, spelled out so a scan over a whole registry does
+/// not pay a function call per row.
+pub fn id_type_sql(col: &str) -> String {
+    format!(
+        "(({col} >> {}) & {})::int4",
+        crate::id::TYPE_SHIFT,
+        crate::id::TYPE_MASK
+    )
+}
+
+/// `pg_class.relkind` of a relation, or `None` when it does not exist.
+fn relkind(rel: &str) -> Option<char> {
+    crate::spiu::one::<String>(
+        "SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass($1)",
+        &[rel.into()],
+    )
+    .expect("relation lookup failed")
+    .and_then(|s| s.chars().next())
+}
+
+/// Drop a type's relation, whatever it currently is.
+///
+/// A type's storage is a table until it is mapped onto rows that live
+/// elsewhere, and then it is a view (`fabric::map_relation`, `og_map_table`).
+/// `DROP TABLE` on a view is an error, not a no-op, so asking first is what
+/// lets a graph holding a virtual type be dropped at all.
+fn drop_relation(rel: &str) {
+    let what = match relkind(rel) {
+        None => return,
+        Some('v') => "VIEW",
+        Some('m') => "MATERIALIZED VIEW",
+        Some('f') => "FOREIGN TABLE",
+        Some(_) => "TABLE",
+    };
+    Spi::run(&format!("DROP {what} IF EXISTS {rel} CASCADE"))
+        .unwrap_or_else(|e| error!("failed to drop {rel}: {e}"));
+}
+
+/// Edges of types **outside** `tids` with an endpoint of a type inside it.
+fn count_reaching_edges(tids: &[i32]) -> i64 {
+    crate::spiu::one::<i64>(
+        &format!(
+            "SELECT count(*) FROM og_data.og_edge e
+              WHERE e.type_id <> ALL($1) AND ({} = ANY($1) OR {} = ANY($1))",
+            id_type_sql("e.src"),
+            id_type_sql("e.dst")
+        ),
+        &[tids.to_vec().into()],
+    )
+    .expect("reaching edge count failed")
+    .unwrap_or(0)
+}
+
+/// Remove the edges of other types that end on a node of `tids`, the way
+/// `storage::delete_edge_inner` removes one edge — adjacency on the surviving
+/// end, typed row, registry row, role players — but one statement per step
+/// rather than several per edge. A type with a million nodes would otherwise
+/// cost several million SPI round trips here.
+///
+/// The node side needs nothing: its segments are deleted wholesale with the
+/// type (`purge_types`).
+fn detach_reaching_edges(tids: &[i32]) {
+    let ids = tids.to_vec();
+    let etypes: Vec<i32> = Spi::connect(|client| {
+        client
+            .select(
+                &format!(
+                    "SELECT DISTINCT e.type_id FROM og_data.og_edge e
+                      WHERE e.type_id <> ALL($1) AND ({} = ANY($1) OR {} = ANY($1))",
+                    id_type_sql("e.src"),
+                    id_type_sql("e.dst")
+                ),
+                None,
+                &[ids.clone().into()],
+            )
+            .expect("reaching edge lookup failed")
+            .filter_map(|r| r.get::<i32>(1).ok().flatten())
+            .collect()
+    });
+    if etypes.is_empty() {
+        return;
+    }
+
+    // 1. Splice the doomed edges out of the surviving endpoint's segments.
+    //    Those segments are found by their primary-key prefix (src, etype, dir)
+    //    from the doomed edges themselves; the arrays are rebuilt in order
+    //    without the doomed entries, and a segment left empty is deleted, as
+    //    `adjacency::remove` does. Must run while the og_edge rows still exist.
+    Spi::run_with_args(
+        &format!(
+            "WITH doomed AS (
+                 SELECT e.id, e.type_id, e.src, e.dst FROM og_data.og_edge e
+                  WHERE e.type_id = ANY($2) AND ({es} = ANY($1) OR {ed} = ANY($1))
+             ),
+             ends AS (
+                 SELECT d.src AS node, d.type_id AS etype, 'o'::\"char\" AS dir
+                   FROM doomed d WHERE {ds} <> ALL($1)
+                 UNION
+                 SELECT d.dst, d.type_id, 'i'::\"char\"
+                   FROM doomed d WHERE {dd} <> ALL($1)
+             ),
+             kept AS (
+                 SELECT a.src, a.etype, a.dir, a.seq,
+                        COALESCE(array_agg(u.nbr ORDER BY u.ord) FILTER (WHERE g.id IS NULL),
+                                 '{{}}'::int8[]) AS nbr,
+                        COALESCE(array_agg(u.eid ORDER BY u.ord) FILTER (WHERE g.id IS NULL),
+                                 '{{}}'::int8[]) AS eid
+                   FROM og_data.og_adj a
+                   JOIN ends x ON x.node = a.src AND x.etype = a.etype AND x.dir = a.dir
+                   CROSS JOIN LATERAL unnest(a.nbr, a.eid) WITH ORDINALITY AS u(nbr, eid, ord)
+                   LEFT JOIN doomed g ON g.id = u.eid
+                  GROUP BY a.src, a.etype, a.dir, a.seq
+                 HAVING bool_or(g.id IS NOT NULL)
+             ),
+             emptied AS (
+                 DELETE FROM og_data.og_adj a USING kept k
+                  WHERE a.src = k.src AND a.etype = k.etype AND a.dir = k.dir AND a.seq = k.seq
+                    AND cardinality(k.eid) = 0
+             )
+             UPDATE og_data.og_adj a
+                SET nbr = k.nbr, eid = k.eid, n = cardinality(k.eid)
+               FROM kept k
+              WHERE a.src = k.src AND a.etype = k.etype AND a.dir = k.dir AND a.seq = k.seq
+                AND cardinality(k.eid) > 0",
+            es = id_type_sql("e.src"),
+            ed = id_type_sql("e.dst"),
+            ds = id_type_sql("d.src"),
+            dd = id_type_sql("d.dst"),
+        ),
+        &[ids.clone().into(), etypes.clone().into()],
+    )
+    .unwrap_or_else(|e| error!("could not detach adjacency of reaching edges: {e}"));
+
+    // 2. The typed rows. A plain DELETE, so history and temporal triggers on
+    //    those tables record the removal like any other.
+    for et in &etypes {
+        let Some(table) = storage_table(*et) else { continue };
+        if !matches!(relkind(&table), Some('r' | 'p')) {
+            continue;
+        }
+        Spi::run_with_args(
+            &format!(
+                "DELETE FROM {table} WHERE {} = ANY($1) OR {} = ANY($1)",
+                id_type_sql("src"),
+                id_type_sql("dst")
+            ),
+            &[ids.clone().into()],
+        )
+        .unwrap_or_else(|e| error!("could not delete reaching edges from {table}: {e}"));
+    }
+
+    // 3. Registry rows, and the role players hanging off them.
+    Spi::run_with_args(
+        &format!(
+            "WITH gone AS (
+                 DELETE FROM og_data.og_edge e
+                  WHERE e.type_id = ANY($2) AND ({} = ANY($1) OR {} = ANY($1))
+                 RETURNING e.id
+             )
+             DELETE FROM og_data.og_role_player rp USING gone WHERE rp.edge_id = gone.id",
+            id_type_sql("e.src"),
+            id_type_sql("e.dst")
+        ),
+        &[ids.into(), etypes.into()],
+    )
+    .unwrap_or_else(|e| error!("could not delete reaching edges: {e}"));
+}
+
+/// Remove everything stored under `tids` short of their catalog rows: edges of
+/// other types ending on them, storage and history relations, and every
+/// registry row whose identifier carries one of these types.
+///
+/// The catalog rows must still exist while this runs. Row-level security on
+/// the registries (`og_type_priv` in access.sql) treats a type whose storage is
+/// gone as deletable but a type that is not in the catalog at all as not —
+/// so for anyone but the owner, deleting the type first would leave its rows
+/// silently in place.
+fn purge_types(graph: &str, tids: &[i32]) {
+    if tids.is_empty() {
+        return;
+    }
+    let ids = tids.to_vec();
+    detach_reaching_edges(&ids);
+
+    for &tid in tids {
+        if let Some(table) = storage_table(tid) {
+            drop_relation(&table);
+        }
+        // `h_<tid>` is created `LIKE` the storage table, not from it, so the
+        // CASCADE above does not reach it (temporal::enable_table).
+        drop_relation(&format!("og_data.h_{tid}"));
+    }
+
+    // Identifiers embed their type, so "belongs to one of these types" is a
+    // bit test even where the row itself records no type.
+    let by_id = |col: &str| format!("{} = ANY($1)", id_type_sql(col));
+    let statements = [
+        "DELETE FROM og_data.og_node WHERE type_id = ANY($1)".to_string(),
+        "DELETE FROM og_data.og_edge WHERE type_id = ANY($1)".to_string(),
+        // Segments of these relation types, and every segment *of* these
+        // nodes — the latter hold edges of other types that
+        // `detach_reaching_edges` has just removed. One scan for both: there is
+        // no index on `etype` (DATA-03).
+        format!("DELETE FROM og_data.og_adj WHERE etype = ANY($1) OR {}", by_id("src")),
+        "DELETE FROM og_data.og_id_alloc WHERE type_id = ANY($1)".to_string(),
+        format!(
+            "DELETE FROM og_data.og_role_player
+              WHERE {} OR {}
+                 OR role_id IN (SELECT role_id FROM og_catalog.role WHERE rel_type_id = ANY($1))",
+            by_id("edge_id"),
+            by_id("player_id")
+        ),
+        format!("DELETE FROM og_data.og_embedding_state WHERE {}", by_id("entity_id")),
+        format!("DELETE FROM og_data.og_source WHERE {}", by_id("entity_id")),
+        format!("DELETE FROM og_data.og_iri WHERE {}", by_id("entity_id")),
+    ];
+    for sql in &statements {
+        Spi::run_with_args(sql, &[ids.clone().into()])
+            .unwrap_or_else(|e| error!("type cleanup failed ({sql}): {e}"));
+    }
+
+    // `og_enable_history` records its switch by graph and type *name*. Left
+    // behind, it would turn capture back on for a type recreated under the
+    // same name (`inherit_history_capture`).
+    Spi::run_with_args(
+        "DELETE FROM og_catalog.setting
+          WHERE key IN (SELECT 'history.' || $1 || '.' || t.name
+                          FROM og_catalog.type t WHERE t.type_id = ANY($2))",
+        &[graph.into(), ids.into()],
+    )
+    .expect("history setting cleanup failed");
 }
 
 /// Declare a type.
@@ -555,6 +992,23 @@ pub fn create_type_inner(
         })
         .collect();
 
+    // The new type joins the union views of its ancestors. Lock them (and
+    // their build locks) before any DDL, all at once (D27); a root type
+    // touches no existing view at all.
+    let ancestor_tids: Vec<i32> = {
+        let mut v: Vec<i32> = Vec::new();
+        for pid in &parent_ids {
+            for a in labeling::og_supertypes(*pid) {
+                if !v.contains(&a) {
+                    v.push(a);
+                }
+            }
+        }
+        v
+    };
+    let ancestor_views = crate::cypher::views::affected_views(&ancestor_tids);
+    crate::catalog::schema_lock::lock_all_or_nothing(&crate::cypher::views::view_needs(&ancestor_views));
+
     let tid = crate::spiu::one_mut::<i32>(
         "INSERT INTO og_catalog.type (type_id, graph_id, name, kind, is_abstract)
          VALUES (nextval('og_catalog.type_id_seq')::int4, $1, $2, $3::text::\"char\", $4)
@@ -614,7 +1068,9 @@ pub fn create_type_inner(
     )
     .expect("id alloc init failed");
 
-    labeling::relabel_graph(gid);
+    // Only the ancestors' views change; the graph's other views stay where
+    // readers are using them (D27).
+    labeling::relabel_graph_keep_views(gid);
 
     // Settings declared on an ancestor reach a subtype created later: the
     // labels above are what make the ancestry visible, so this comes after.
@@ -630,6 +1086,7 @@ pub fn create_type_inner(
         inherit_history_capture(graph, tid);
         crate::security::replay_write_grants(tid);
     }
+    crate::cypher::views::refresh_views(&ancestor_views);
     tid
 }
 
@@ -705,6 +1162,19 @@ pub fn copy_inherited_properties(parent: i32, child: i32, child_table: &str) {
         )
         .expect("inherited property record failed");
     }
+    // A copy is as inferred as the declaration it copies (D12: only an
+    // inferred column may be retyped by a write). Skipped on a catalog that
+    // has not been migrated to carry the flag.
+    if crate::storage::has_inferred_flag() {
+        Spi::run_with_args(
+            "UPDATE og_catalog.property c SET inferred = true
+              WHERE c.type_id = $2 AND c.inferred IS DISTINCT FROM true
+                AND EXISTS (SELECT 1 FROM og_catalog.property p
+                             WHERE p.type_id = ANY($1) AND p.name = c.name AND p.inferred)",
+            &[labeling::og_supertypes(parent).into(), child.into()],
+        )
+        .expect("inherited property flag failed");
+    }
 }
 
 /// Declare a property. Optional properties are added without rewriting existing
@@ -719,9 +1189,60 @@ fn og_add_property(
     is_key: default!(bool, false),
 ) {
     let gid = graph_id(graph);
+    // The look and the change are one step per graph (D27): two sessions
+    // adding the same property both saw it absent and the loser failed on
+    // `property_type_id_name_key`.
+    labeling::lock_graph_catalog(gid);
     let tid = type_id(gid, type_name);
     let dtype = map_data_type(data_type);
     let col = column_name(prop);
+
+    // Declaring what is already declared, exactly as it is, changes nothing —
+    // so a second session declaring the same property is not an error.
+    if let Some((dt, req, key)) = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT data_type, coalesce(required, false), coalesce(is_key, false)
+                   FROM og_catalog.property WHERE type_id = $1 AND name = $2",
+                Some(1),
+                &[tid.into(), prop.into()],
+            )
+            .ok()
+            .and_then(|mut r| r.next())
+            .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<bool>(2).ok()??, r.get::<bool>(3).ok()??)))
+    }) {
+        if dt == dtype && req == required && key == is_key {
+            return;
+        }
+        error!(
+            "property '{prop}' already exists on '{type_name}' as {dt}{}{}; \
+             it cannot be declared again as {dtype}{}{}",
+            if req { " required" } else { "" },
+            if key { " key" } else { "" },
+            if required { " required" } else { "" },
+            if is_key { " key" } else { "" },
+        );
+    }
+
+    // Every relation this change alters or rebuilds, locked all at once before
+    // the first DDL statement (D27): the type tables of the type and its
+    // subtypes, their history tables and alias views, and the union views of
+    // every type above them.
+    let subs = labeling::og_subtypes(tid);
+    let views = crate::cypher::views::affected_views(&subs);
+    let mut needs = crate::cypher::views::view_needs(&views);
+    for sub in &subs {
+        if let Some(sub_name) = try_type_name(*sub) {
+            needs.push(crate::catalog::schema_lock::Need::Relation(alias_view_name(&sub_name)));
+        }
+        if let Some(table) = storage_table(*sub) {
+            if let Some(h) = crate::temporal::history_table(&table) {
+                needs.push(crate::catalog::schema_lock::Need::Relation(h));
+            }
+            needs.push(crate::catalog::schema_lock::Need::Relation(table));
+        }
+    }
+    crate::catalog::schema_lock::lock_all_or_nothing(&needs);
 
     if required {
         // Relation instances live in og_edge, not og_node; counting only nodes
@@ -804,22 +1325,37 @@ fn og_add_property(
         // A grant on "every property" of a type covers this column too.
         crate::security::replay_write_grants(sub);
     }
-    labeling::bump_schema_version(gid, &format!("add property {type_name}.{prop}"));
+    // Rebuild the views that select the new column in place rather than
+    // dropping every view of the graph (D27).
+    labeling::record_schema_version(gid, &format!("add property {type_name}.{prop}"));
+    crate::cypher::views::refresh_views(&views);
 }
 
 /// Create a secondary index on a declared property (spec 001 FR-016).
+///
+/// No union view changes: an index is not part of any view's definition. The
+/// tables are locked `SHARE` (what `CREATE INDEX` takes) all at once before
+/// the first index is built, under the catalog lock (D37) — so readers carry
+/// on, and a writer holding one subtype's table while wanting another's cannot
+/// close a cycle with a build holding the other. Before, it dropped every view
+/// of the graph after building, which deadlocked with readers and left a
+/// reader that had just compiled a view name with "relation does not exist".
 #[pg_extern]
 fn og_create_index(graph: &str, type_name: &str, prop: &str) {
     let gid = graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let tid = type_id(gid, type_name);
     let col = column_name(prop);
-    for sub in labeling::og_subtypes(tid) {
-        if let Some(table) = storage_table(sub) {
-            Spi::run(&format!("CREATE INDEX IF NOT EXISTS ix_{sub}_{col} ON {table} ({col})"))
-                .expect("index creation failed");
-        }
+    let tables: Vec<(i32, String)> =
+        labeling::og_subtypes(tid).into_iter().filter_map(|sub| storage_table(sub).map(|t| (sub, t))).collect();
+    crate::catalog::schema_lock::lock_all_or_nothing(
+        &tables.iter().map(|(_, t)| crate::catalog::schema_lock::Need::Shared(t.clone())).collect::<Vec<_>>(),
+    );
+    for (sub, table) in &tables {
+        Spi::run(&format!("CREATE INDEX IF NOT EXISTS ix_{sub}_{col} ON {table} ({col})"))
+            .expect("index creation failed");
     }
-    labeling::bump_schema_version(gid, &format!("create index {type_name}.{prop}"));
+    labeling::record_schema_version(gid, &format!("create index {type_name}.{prop}"));
 }
 
 pub fn storage_table(tid: i32) -> Option<String> {
@@ -842,6 +1378,7 @@ fn og_add_role(
     card_max: default!(Option<i32>, "NULL"),
 ) {
     let gid = graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let rid = type_id(gid, rel_type);
     if type_kind(rid) != 'r' {
         error!("'{rel_type}' is not a relation type; roles only exist on relations");
@@ -859,7 +1396,8 @@ fn og_add_role(
         &[rid.into(), role.into(), player.into(), ordinal.into(), card_min.into(), card_max.into()],
     )
     .expect("role insert failed");
-    labeling::bump_schema_version(gid, &format!("add role {rel_type}.{role}"));
+    // Catalog rows only: no union view reads roles, so none is touched (D37).
+    labeling::record_schema_version(gid, &format!("add role {rel_type}.{role}"));
 }
 
 /// Declare a relation characteristic driving inference — spec 002 FR-027.
@@ -871,6 +1409,7 @@ fn og_add_rule(
     target_type: default!(Option<&str>, "NULL"),
 ) {
     let gid = graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let rid = type_id(gid, rel_type);
     let c = characteristic.to_ascii_lowercase();
     if !["transitive", "symmetric", "reflexive", "inverse"].contains(&c.as_str()) {
@@ -887,13 +1426,14 @@ fn og_add_rule(
         &[rid.into(), c.into(), target.into()],
     )
     .expect("rule insert failed");
-    labeling::bump_schema_version(gid, &format!("add rule on {rel_type}"));
+    labeling::record_schema_version(gid, &format!("add rule on {rel_type}"));
 }
 
 /// Drop a type. Refuses when instances exist unless `cascade` — spec 002 FR-024.
 #[pg_extern]
 fn og_drop_type(graph: &str, name: &str, cascade: default!(bool, false)) {
     let gid = graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let tid = type_id(gid, name);
     let subs = labeling::og_subtypes(tid);
     let n = crate::spiu::one::<i64>(
@@ -906,15 +1446,39 @@ fn og_drop_type(graph: &str, name: &str, cascade: default!(bool, false)) {
     if n > 0 && !cascade {
         error!("type '{name}' has {n} instance(s) (including subtypes). pass cascade => true to remove them");
     }
-    for sub in subs {
-        if let Some(table) = storage_table(sub) {
-            Spi::run(&format!("DROP TABLE IF EXISTS {table} CASCADE")).expect("drop failed");
+    // Edges of *other* types that end here go with the type — left in place
+    // they point at nothing and no check found them (SV-02). For a stored type
+    // they only exist alongside instances, so the count above already refused;
+    // a virtual type has no instances here and can still have stored edges
+    // hanging off its rows, and those are data the caller should be told about.
+    if !cascade {
+        let reaching = count_reaching_edges(&subs);
+        if reaching > 0 {
+            error!(
+                "type '{name}' has {reaching} relationship(s) of other types ending on it. \
+                 pass cascade => true to remove them"
+            );
         }
-        Spi::run_with_args("DELETE FROM og_data.og_node WHERE type_id = $1", &[sub.into()]).ok();
-        Spi::run_with_args("DELETE FROM og_data.og_edge WHERE type_id = $1", &[sub.into()]).ok();
-        Spi::run_with_args("DELETE FROM og_data.og_adj WHERE etype = $1", &[sub.into()]).ok();
-        Spi::run_with_args("DELETE FROM og_catalog.type WHERE type_id = $1", &[sub.into()])
-            .expect("type delete failed");
     }
-    labeling::relabel_graph(gid);
+    // The ancestors' union views stack the doomed tables. Dropping a table
+    // `CASCADE` used to take those views along, and then the relabel dropped
+    // every other view of the graph too. Now (D37): lock the views and the
+    // doomed relations all at once, rebuild the ancestors' views in place
+    // without the doomed types (same OIDs, no dependency left on the tables),
+    // and only then drop the tables. The doomed types' own views go with them.
+    let views = crate::cypher::views::begin_change(gid, &subs, &subs, crate::cypher::views::rls_registry_needs(&subs));
+    let (doomed, kept): (Vec<(i32, bool)>, Vec<(i32, bool)>) = views.into_iter().partition(|(t, _)| subs.contains(t));
+    for (t, e) in doomed {
+        let v = if e { crate::cypher::views::edge_view(t) } else { crate::cypher::views::node_view(t) };
+        Spi::run(&format!("DROP VIEW IF EXISTS {v} CASCADE")).ok();
+    }
+    crate::cypher::views::refresh_views_without(&kept, &subs);
+    // `og_data.og_history` rows are kept: it is the change record keyed by
+    // entity id, and outliving the entity is what it is for. The per-type
+    // `h_<tid>` tables go with the type (`purge_types`).
+    purge_types(graph, &subs);
+    Spi::run_with_args("DELETE FROM og_catalog.type WHERE type_id = ANY($1)", &[subs.into()])
+        .expect("type delete failed");
+    labeling::relabel_graph_keep_views(gid);
+    labeling::record_schema_version(gid, &format!("drop type {name}"));
 }

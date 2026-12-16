@@ -51,6 +51,15 @@ pub fn is_temporal(tid: i32) -> bool {
 /// Concrete temporal types of one kind (`'n'` node tables, `'e'` edge tables)
 /// in a graph.
 pub fn temporal_tables(gid: i32, kind: char) -> Vec<i32> {
+    // No temporal type anywhere — the usual case — needs no look at the
+    // graph's types (a query per type below; 8 ms of a compile at 300, D48).
+    let any = spiu::one::<bool>("SELECT EXISTS (SELECT 1 FROM og_catalog.temporal)", &[])
+        .ok()
+        .flatten()
+        .unwrap_or(true);
+    if !any {
+        return Vec::new();
+    }
     let pattern = format!("og_data.{kind}\\_%");
     let candidates: Vec<i32> = Spi::connect(|client| {
         client
@@ -84,10 +93,16 @@ pub fn guard_current_only(gid: i32, what: &str) {
 #[pg_extern]
 fn og_enable_temporal(graph: &str, type_name: &str) {
     let gid = types::graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let tid = types::type_id(gid, type_name);
     if !matches!(types::type_kind(tid), 'e' | 'r') {
         error!("only entity and relation types can be temporal");
     }
+    // The union views of the subtypes and their ancestors gain the history
+    // branches; lock them and the tables first, all at once, and rebuild them
+    // in place below (D37) instead of dropping every view of the graph.
+    let subs = labeling::og_subtypes(tid);
+    let views = crate::cypher::views::begin_change(gid, &subs, &subs, Vec::new());
     Spi::run_with_args(
         "INSERT INTO og_catalog.temporal (type_id) VALUES ($1) ON CONFLICT DO NOTHING",
         &[tid.into()],
@@ -101,7 +116,8 @@ fn og_enable_temporal(graph: &str, type_name: &str) {
     for sub in labeling::og_subtypes(tid) {
         enable_table(sub);
     }
-    labeling::bump_schema_version(gid, &format!("enable temporal on {type_name}"));
+    labeling::record_schema_version(gid, &format!("enable temporal on {type_name}"));
+    crate::cypher::views::refresh_views(&views);
 }
 
 /// Attach versioning to one concrete type's storage. Idempotent; also called
@@ -258,4 +274,53 @@ fn og_temporal_types(graph: &str) -> Vec<String> {
             .map(|rows| rows.filter_map(|r| r.get::<String>(1).ok().flatten()).collect())
             .unwrap_or_default()
     })
+}
+
+/// Run `f` with `og.valid_at` / `og.system_at` set for its duration only — the
+/// `as_of` / `system_as_of` arguments of `og_cypher` and `og_cypher_json`.
+///
+/// `valid` is the valid-time instant, `system` the system-time one; `None` (SQL
+/// NULL) means "now" on that axis for this call, whatever the session has set.
+///
+/// The settings go through PostgreSQL's own function-scoped GUC machinery —
+/// the nest level a `SET` clause on a function uses — so they are taken back
+/// at the end of the call, and on an error by the (sub)transaction abort that
+/// error causes: inside a PL/pgSQL exception block the caller's own settings
+/// are back by the time its handler runs, and nothing leaks into the session.
+pub fn with_instant<R>(
+    valid: Option<pgrx::datum::TimestampWithTimeZone>,
+    system: Option<pgrx::datum::TimestampWithTimeZone>,
+    f: impl FnOnce() -> R,
+) -> R {
+    // ISO 8601 whatever the session's DateStyle, so og_valid_at() reads back
+    // exactly this instant.
+    let text = |t: Option<pgrx::datum::TimestampWithTimeZone>| -> String {
+        match t {
+            None => String::new(),
+            Some(t) => spiu::one::<String>("SELECT to_json($1::timestamptz) #>> '{}'", &[t.into()])
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        }
+    };
+    let v = std::ffi::CString::new(text(valid)).expect("instant text");
+    let s = std::ffi::CString::new(text(system)).expect("instant text");
+    unsafe {
+        let level = pg_sys::NewGUCNestLevel();
+        for (name, value) in [(c"og.valid_at", &v), (c"og.system_at", &s)] {
+            pg_sys::set_config_option(
+                name.as_ptr(),
+                value.as_ptr(),
+                pg_sys::GucContext::PGC_USERSET,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_SAVE,
+                true,
+                pgrx::PgLogLevel::ERROR as i32,
+                false,
+            );
+        }
+        let out = f();
+        pg_sys::AtEOXact_GUC(true, level);
+        out
+    }
 }

@@ -36,6 +36,12 @@ impl Parser {
         &self.toks[(self.i + n).min(self.toks.len() - 1)].tok
     }
 
+    /// The source text of the tokens from `first` up to the last one taken.
+    fn text_since(&self, first: usize) -> Option<String> {
+        let (a, b) = (self.toks.get(first)?, self.toks.get(self.i.checked_sub(1)?)?);
+        (self.i > first).then(|| self.src.get(a.pos..b.end).map(str::to_string)).flatten()
+    }
+
     fn bump(&mut self) -> Tok {
         let t = self.toks[self.i.min(self.toks.len() - 1)].tok.clone();
         if self.i < self.toks.len() - 1 {
@@ -213,14 +219,16 @@ impl Parser {
     fn parse_projection(&mut self) -> PResult<Projection> {
         let mut proj = Projection { distinct: self.eat_kw("distinct"), ..Default::default() };
         loop {
+            let first = self.i;
             let expr = if self.at_punct("*") {
                 self.bump();
                 Expr::Star
             } else {
                 self.parse_expr()?
             };
+            let text = self.text_since(first);
             let alias = if self.eat_kw("as") { Some(self.name()?) } else { None };
-            proj.items.push(ReturnItem { expr, alias });
+            proj.items.push(ReturnItem { expr, alias, text });
             if !self.eat_punct(",") {
                 break;
             }
@@ -247,6 +255,7 @@ impl Parser {
         if self.eat_kw("limit") {
             proj.limit = Some(self.parse_expr()?);
         }
+        proj.check_order_scope()?;
         Ok(proj)
     }
 
@@ -760,9 +769,12 @@ impl Parser {
             }
             if self.eat_punct("*") {
                 // Cypher: `*` is 1..unbounded, `*n` is exactly n, `*n..` is
-                // n..unbounded, `*..m` is 1..m. "Unbounded" is capped at
-                // MAX_VAR_LENGTH. A bare `*` used to fall through to `min` and
-                // came out as exactly one hop — a silently wrong answer.
+                // n..unbounded, `*..m` is 1..m. "Unbounded" is recorded as no
+                // upper bound; the compiler resolves it from og.max_var_length
+                // (so a cached plan cannot outlive a change of the setting) and
+                // says when the walk was cut there. A bare `*` used to fall
+                // through to `min` and came out as exactly one hop — a silently
+                // wrong answer.
                 let explicit_min = if let Tok::Int(n) = self.peek().clone() {
                     self.bump();
                     Some(n as u32)
@@ -773,16 +785,16 @@ impl Parser {
                 let max = if self.eat_punct("..") {
                     if let Tok::Int(n) = self.peek().clone() {
                         self.bump();
-                        n as u32
+                        Some(n as u32)
                     } else {
-                        super::MAX_VAR_LENGTH
+                        None
                     }
                 } else if explicit_min.is_some() {
-                    min
+                    Some(min)
                 } else {
-                    super::MAX_VAR_LENGTH
+                    None
                 };
-                range = Some((min, max.max(min)));
+                range = Some((min, max.map(|m| m.max(min))));
             }
             if self.at_punct("{") {
                 props = self.parse_prop_map()?;
@@ -1280,6 +1292,7 @@ fn projection_of(yields: &[(String, String)]) -> Projection {
             .map(|(_, alias)| ReturnItem {
                 expr: Expr::Var(alias.clone()),
                 alias: Some(alias.clone()),
+                text: None,
             })
             .collect(),
         distinct: false,
@@ -1294,6 +1307,39 @@ fn projection_of(yields: &[(String, String)]) -> Projection {
 mod tests {
     use super::*;
 
+    fn last_proj(q: &str) -> Projection {
+        match parse(q).unwrap().clauses.pop().unwrap() {
+            Clause::Return(p) => p,
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn column_names_as_written() {
+        let p = last_proj("MATCH (z) RETURN toString(1.0e17), 'a', 1 + 2, z . k, z.k AS k, count( * )");
+        let names: Vec<String> = p.items.iter().map(|i| i.name()).collect();
+        assert_eq!(names, ["toString(1.0e17)", "'a'", "1 + 2", "z . k", "k", "count( * )"]);
+    }
+
+    #[test]
+    fn order_by_scope() {
+        // The alias wins over the variable of the same name.
+        let p = last_proj("MATCH (n) RETURN n.name AS n ORDER BY n");
+        assert!(p.order_inlined(&p.order[0].expr).is_some());
+        // A name that is the variable itself is left alone.
+        let p = last_proj("MATCH (n) RETURN n ORDER BY n.x");
+        assert!(p.order_inlined(&p.order[0].expr).is_none());
+        // A comprehension's own variable is not the alias.
+        let p = last_proj("MATCH (n) RETURN n.x AS x ORDER BY [x IN [1] | x]");
+        assert!(p.order_inlined(&p.order[0].expr).is_none());
+        // DISTINCT and aggregation keep only what was projected.
+        assert!(parse("MATCH (n) RETURN DISTINCT n.a AS a ORDER BY n.b").is_err());
+        assert!(parse("MATCH (n) RETURN count(*) AS c ORDER BY n.b").is_err());
+        assert!(parse("MATCH (n) RETURN DISTINCT n.a ORDER BY n.a").is_ok());
+        assert!(parse("MATCH (n) RETURN n.a AS a, count(*) AS c ORDER BY a, c, count(*)").is_ok());
+        assert!(parse("MATCH (n) RETURN n.a AS a ORDER BY n.b").is_ok());
+    }
+
     #[test]
     fn simple_match_return() {
         let q = parse("MATCH (a:Person)-[:KNOWS]->(b) WHERE a.age > 30 RETURN b.name AS n").unwrap();
@@ -1305,7 +1351,7 @@ mod tests {
         let q = parse("MATCH (a)-[:R*1..3]->(b) RETURN b").unwrap();
         let Clause::Match { patterns, .. } = &q.clauses[0] else { panic!() };
         let PatElem::Rel(r) = &patterns[0].elems[1] else { panic!() };
-        assert_eq!(r.range, Some((1, 3)));
+        assert_eq!(r.range, Some((1, Some(3))));
     }
 
     #[test]
@@ -1316,13 +1362,14 @@ mod tests {
             let PatElem::Rel(r) = &patterns[0].elems[1] else { panic!() };
             r.range
         };
-        let max = super::super::MAX_VAR_LENGTH;
-        assert_eq!(range("MATCH (a)-[:R*]->(b) RETURN b"), Some((1, max)));
-        assert_eq!(range("MATCH (a)-[*]->(b) RETURN b"), Some((1, max)));
-        assert_eq!(range("MATCH (a)-[:R*2]->(b) RETURN b"), Some((2, 2)));
-        assert_eq!(range("MATCH (a)-[:R*2..]->(b) RETURN b"), Some((2, max)));
-        assert_eq!(range("MATCH (a)-[:R*..3]->(b) RETURN b"), Some((1, 3)));
-        assert_eq!(range("MATCH (a)-[:R*0..1]->(b) RETURN b"), Some((0, 1)));
+        assert_eq!(range("MATCH (a)-[:R*]->(b) RETURN b"), Some((1, None)));
+        assert_eq!(range("MATCH (a)-[*]->(b) RETURN b"), Some((1, None)));
+        assert_eq!(range("MATCH (a)-[:R*2]->(b) RETURN b"), Some((2, Some(2))));
+        assert_eq!(range("MATCH (a)-[:R*2..]->(b) RETURN b"), Some((2, None)));
+        assert_eq!(range("MATCH (a)-[:R*..3]->(b) RETURN b"), Some((1, Some(3))));
+        assert_eq!(range("MATCH (a)-[:R*0..1]->(b) RETURN b"), Some((0, Some(1))));
+        assert_eq!(range("MATCH (a)-[:R*3..1]->(b) RETURN b"), Some((3, Some(3))));
+        assert_eq!(range("MATCH (a)-[:R*..12]->(b) RETURN b"), Some((1, Some(12))));
     }
 
     #[test]

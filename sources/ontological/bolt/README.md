@@ -14,6 +14,16 @@ Every query it receives goes to `og_cypher()`, so Cypher semantics, compilation,
 error messages and transactions are spec 003's — reached through a different
 transport, not a second implementation.
 
+One statement per RUN: when the database has `og_cypher_run()` (checked once
+per connection, after HELLO), the gateway prepares
+`SELECT og_cypher_run($1,$2,$3::jsonb)` and sends each RUN as one Bind/Execute.
+That one call returns the parse check, the field order, the rows and the write
+counters. Without it — a database created before the engine `.so` that has it,
+or `OG_BOLT_SINGLE_CALL=0` — the gateway makes the old four calls
+(`og_cypher_check`, `og_cypher_columns`, `og_cypher`, `og_cypher_stats`), each
+of them a prepare plus an execute. A read costs 6 round trips that way and a
+write costs 8. `EXPLAIN`/`PROFILE` still uses `og_cypher_check` alone.
+
 ## Running it
 
 ```bash
@@ -72,7 +82,8 @@ Stated precisely, because "supported" without a matrix is not a claim
 | `CALL` procedures, APOC | whatever spec 003 supports; `docs/cypher.md` has the registry |
 
 Cypher coverage is spec 003's, unchanged: `docs/cypher.md` is the authority, and
-`UNION` and `shortestPath` fail here exactly as they fail over psql.
+what it does not support (`shortestPath`, `FOREACH`, `CALL {}`) fails here exactly
+as it fails over psql.
 
 `EXPLAIN` is the one place the gateway looks at a query at all, and it still
 does not parse one: it asks `og_cypher_check()` whether the statement writes, so

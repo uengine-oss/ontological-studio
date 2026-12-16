@@ -35,12 +35,13 @@ pub const CATALOG_LOCK_NS: i32 = 0x6F67_0001u32 as i32;
 ///
 /// Re-entrant — Postgres counts advisory locks per transaction, so a caller
 /// that already holds it (type creation, which then relabels) may take it again.
+///
+/// The same lock `pg_advisory_xact_lock(CATALOG_LOCK_NS, graph_id)` takes.
+/// A transaction that already holds one of the graph's relations does not wait
+/// for another session's schema change; it fails with SQLSTATE 40001 (D37, see
+/// `schema_lock::lock_graph_catalog`).
 pub fn lock_graph_catalog(graph_id: i32) {
-    Spi::run_with_args(
-        "SELECT pg_advisory_xact_lock($1, $2)",
-        &[CATALOG_LOCK_NS.into(), graph_id.into()],
-    )
-    .expect("failed to take the graph catalog lock");
+    crate::catalog::schema_lock::lock_graph_catalog(graph_id);
 }
 
 /// Spacing between successive labels. Inserting a type between a parent and its
@@ -139,14 +140,38 @@ fn assign(
 /// Called on any structural change to the hierarchy. For large ontologies this
 /// is the fallback path — [`insert_between`] handles the common case without
 /// touching existing labels.
+///
+/// Every union view of the graph that exists is locked before and rebuilt in
+/// place after (D37) — this is the hand-run repair, whose effect on the
+/// hierarchy is not known in advance. The schema-change paths use
+/// [`relabel_graph_keep_views`] and rebuild the views they affect themselves.
 pub fn relabel_graph(graph_id: i32) {
+    let views = crate::cypher::views::begin_graph_change(graph_id, Vec::new());
+    if relabel_labels(graph_id) {
+        record_schema_version(graph_id, "relabel");
+    }
+    crate::cypher::views::refresh_views(&views);
+}
+
+/// [`relabel_graph`] for a change that rebuilds the union views it affects
+/// itself (a new type: its ancestors' views, D27) — records the schema version
+/// but leaves the graph's other views in place, so readers using them are not
+/// in the way.
+pub fn relabel_graph_keep_views(graph_id: i32) {
+    if relabel_labels(graph_id) {
+        record_schema_version(graph_id, "relabel");
+    }
+}
+
+/// Rewrite the labels; false when the graph has no types.
+fn relabel_labels(graph_id: i32) -> bool {
     // Before reading the DAG: the read has to be inside the same critical
     // section as the write, or two callers relabel from the same stale picture.
     lock_graph_catalog(graph_id);
 
     let dag = load_dag(graph_id);
     if dag.is_empty() {
-        return;
+        return false;
     }
 
     // Roots = types with no parent inside this graph.
@@ -194,15 +219,26 @@ pub fn relabel_graph(graph_id: i32) {
         )
         .expect("failed to insert label");
     }
-
-    bump_schema_version(graph_id, "relabel");
+    true
 }
 
+/// Record a schema version and drop every union view of the graph. Since D37
+/// only `og_create_graph` uses it (a new graph has no views); every other
+/// schema change locks the views it affects up front and rebuilds them in place
+/// (`views::begin_change` / `refresh_views`) with [`record_schema_version`].
 pub fn bump_schema_version(graph_id: i32, description: &str) {
     // Generated per-type union views encode the descendant set, so any schema
     // change invalidates them (spec 003 / cypher::views) — but only this
     // graph's, since an inheritance chain never leaves its graph.
     crate::cypher::views::drop_views_for_graph(graph_id);
+    record_schema_version(graph_id, description);
+}
+
+/// Record a schema version without dropping the graph's union views. For the
+/// schema-growth paths (D27), which rebuild exactly the views they change in
+/// place (`views::refresh_views`) instead of dropping every view of the graph
+/// under the readers using them.
+pub fn record_schema_version(graph_id: i32, description: &str) {
     // The whole catalog of the graph as it stands after this change, so "what
     // structure was this written under?" has an answer (spec 012 FR-009).
     Spi::run_with_args(
@@ -211,6 +247,8 @@ pub fn bump_schema_version(graph_id: i32, description: &str) {
         &[graph_id.into(), description.into()],
     )
     .expect("failed to bump schema version");
+    // Answers a write statement kept about the hierarchy and roles (D44).
+    crate::storage::forget_statement_answers();
 }
 
 // --------------------------------------------------------------------------
@@ -223,56 +261,279 @@ pub fn bump_schema_version(graph_id: i32, description: &str) {
 /// a label predicate in a compiled Cypher plan.
 #[pg_extern(stable, parallel_safe, strict)]
 pub fn og_subtypes(type_id: i32) -> Vec<i32> {
-    Spi::connect(|client| {
-        let rows = client
-            .select(
-                "SELECT DISTINCT d.type_id
-                   FROM og_catalog.type_label a
-                   JOIN og_catalog.type_label d
-                     ON d.graph_id = a.graph_id
-                    AND d.lft >= a.lft AND d.rgt <= a.rgt
-                  WHERE a.type_id = $1",
-                None,
-                &[type_id.into()],
-            )
-            .expect("subtype lookup failed");
-        rows.map(|r| r.get::<i32>(1).unwrap().unwrap()).collect()
-    })
+    hierarchy_ids(
+        0,
+        "SELECT DISTINCT d.type_id
+           FROM og_catalog.type_label a
+           JOIN og_catalog.type_label d
+             ON d.graph_id = a.graph_id
+            AND d.lft >= a.lft AND d.lft <= a.rgt AND d.rgt <= a.rgt
+          WHERE a.type_id = $1
+          ORDER BY 1",
+        type_id,
+    )
 }
 
 /// All type ids that are `type_id` or any of its ancestors.
 #[pg_extern(stable, parallel_safe, strict)]
 pub fn og_supertypes(type_id: i32) -> Vec<i32> {
-    Spi::connect(|client| {
-        let rows = client
-            .select(
-                "SELECT DISTINCT a.type_id
-                   FROM og_catalog.type_label d
-                   JOIN og_catalog.type_label a
-                     ON a.graph_id = d.graph_id
-                    AND d.lft >= a.lft AND d.rgt <= a.rgt
-                  WHERE d.type_id = $1",
-                None,
-                &[type_id.into()],
-            )
-            .expect("supertype lookup failed");
-        rows.map(|r| r.get::<i32>(1).unwrap().unwrap()).collect()
-    })
+    hierarchy_ids(
+        1,
+        "SELECT DISTINCT a.type_id
+           FROM og_catalog.type_label d
+           JOIN og_catalog.type_label a
+             ON a.graph_id = d.graph_id
+            AND d.lft >= a.lft AND d.rgt <= a.rgt
+          WHERE d.type_id = $1
+          ORDER BY 1",
+        type_id,
+    )
 }
 
 /// Constant-time subtype test: `sub ⊑ sup`.
 #[pg_extern(stable, parallel_safe, strict)]
 pub fn og_is_subtype(sub: i32, sup: i32) -> bool {
-    crate::spiu::one::<bool>(
-        "SELECT EXISTS (
-           SELECT 1 FROM og_catalog.type_label d, og_catalog.type_label a
-            WHERE d.type_id = $1 AND a.type_id = $2
-              AND a.graph_id = d.graph_id
-              AND d.lft >= a.lft AND d.rgt <= a.rgt)",
-        &[sub.into(), sup.into()],
+    if sub == sup {
+        // A type is its own subtype when it is labelled at all — the common
+        // case of a check against the declared type, answered by one probe.
+        return !hierarchy_ids(2, "SELECT type_id FROM og_catalog.type_label WHERE type_id = $1 LIMIT 1", sub)
+            .is_empty();
+    }
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[3].is_none() {
+                let stmt = client
+                    .prepare(
+                        "SELECT EXISTS (
+                           SELECT 1 FROM og_catalog.type_label d, og_catalog.type_label a
+                            WHERE d.type_id = $1 AND a.type_id = $2
+                              AND a.graph_id = d.graph_id
+                              AND d.lft >= a.lft AND d.rgt <= a.rgt)",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID), PgOid::BuiltIn(PgBuiltInOids::INT4OID)],
+                    )
+                    .expect("subtype test could not be planned");
+                plans[3] = Some(stmt.keep());
+            }
+            client
+                .select(plans[3].as_ref().unwrap(), Some(1), &[sub.into(), sup.into()])
+                .expect("subtype test failed")
+                .first()
+                .get_one::<bool>()
+                .ok()
+                .flatten()
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// `type_id` and its subtypes with their names, by type id; at most `limit`
+/// of them (None when there are more). What the Cypher compiler writes into
+/// SQL instead of a catalog lookup per row (E44).
+pub fn subtype_names(type_id: i32, limit: usize) -> Option<Vec<(i32, String)>> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[4].is_none() {
+                let stmt = client
+                    .prepare(
+                        // No ORDER BY / LIMIT: with them the kept generic
+                        // plan walked every type of the database against the
+                        // subtree (5 ms for a subtree of 300, D44). `d.lft <=
+                        // a.rgt` holds anyway (lft < rgt) and ends the index
+                        // range at the subtree's end.
+                        "SELECT d.type_id, t.name
+                           FROM og_catalog.type_label a
+                           JOIN og_catalog.type_label d
+                             ON d.graph_id = a.graph_id
+                            AND d.lft >= a.lft AND d.lft <= a.rgt AND d.rgt <= a.rgt
+                           JOIN og_catalog.type t ON t.type_id = d.type_id
+                          WHERE a.type_id = $1",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID)],
+                    )
+                    .expect("subtype lookup could not be planned");
+                plans[4] = Some(stmt.keep());
+            }
+            let mut rows: Vec<(i32, String)> = client
+                .select(plans[4].as_ref().unwrap(), None, &[type_id.into()])
+                .expect("subtype lookup failed")
+                .filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)))
+                .collect();
+            // A type under two parents has a label row per path.
+            rows.sort_unstable_by_key(|r| r.0);
+            rows.dedup_by_key(|r| r.0);
+            (rows.len() <= limit).then_some(rows)
+        })
+    })
+}
+
+/// Every type of graph `graph_id`: (type id, name, is a relationship type,
+/// a parent), one row per parent and one with no parent for a root; None when
+/// that is more than `limit` rows. The Cypher compiler reads it once per
+/// compile and answers supertype and name questions from it (D44).
+///
+/// From `type_parent`, not `type_label`: the labels are derived from these
+/// edges (`relabel_labels`, in the same transaction as every change of them),
+/// so both say the same, and `type_label` is the table each type creation
+/// rewrites — mostly dead rows after a few hundred types, which made reading
+/// a graph's labels slower than reading its types. One row of arrays rather
+/// than a row per type (300 rows cost 0.1 ms more to fetch), and a hash join
+/// (`+ 0`): the kept generic plan otherwise probes `type_parent` once per
+/// type, twice as slow at 300 types.
+pub fn graph_hierarchy(graph_id: i32, limit: usize) -> Option<Vec<(i32, String, bool, Option<i32>)>> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[5].is_none() {
+                let stmt = client
+                    .prepare(
+                        "SELECT array_agg(s.type_id), array_agg(s.name), array_agg(s.rel), array_agg(s.parent_id)
+                           FROM (SELECT t.type_id, t.name, t.kind = 'r' AS rel, tp.parent_id
+                                   FROM og_catalog.type t
+                                   LEFT JOIN og_catalog.type_parent tp ON tp.type_id + 0 = t.type_id
+                                  WHERE t.graph_id = $1
+                                  LIMIT $2) s",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID), PgOid::BuiltIn(PgBuiltInOids::INT8OID)],
+                    )
+                    .expect("type hierarchy lookup could not be planned");
+                plans[5] = Some(stmt.keep());
+            }
+            let rows = client
+                .select(plans[5].as_ref().unwrap(), Some(1), &[graph_id.into(), (limit as i64 + 1).into()])
+                .expect("type hierarchy lookup failed");
+            let r = rows.first();
+            let ids: Vec<Option<i32>> = r.get::<Vec<Option<i32>>>(1).ok().flatten().unwrap_or_default();
+            let names: Vec<Option<String>> = r.get::<Vec<Option<String>>>(2).ok().flatten().unwrap_or_default();
+            let rels: Vec<Option<bool>> = r.get::<Vec<Option<bool>>>(3).ok().flatten().unwrap_or_default();
+            let parents: Vec<Option<i32>> = r.get::<Vec<Option<i32>>>(4).ok().flatten().unwrap_or_default();
+            if ids.len() > limit {
+                return None;
+            }
+            Some(
+                ids.into_iter()
+                    .zip(names)
+                    .zip(rels)
+                    .zip(parents)
+                    .filter_map(|(((t, n), k), p)| Some((t?, n?, k?, p)))
+                    .collect(),
+            )
+        })
+    })
+}
+
+/// `type_id` and its ancestors with their names, ascending — `og_supertypes`
+/// with the names (D44).
+pub fn supertype_names(type_id: i32) -> Vec<(i32, String)> {
+    let mut rows = kept_pairs(
+        7,
+        "SELECT a.type_id, t.name
+           FROM og_catalog.type_label d
+           JOIN og_catalog.type_label a
+             ON a.graph_id = d.graph_id
+            AND d.lft >= a.lft AND d.rgt <= a.rgt
+           JOIN og_catalog.type t ON t.type_id = a.type_id
+          WHERE d.type_id = $1",
+        PgOid::BuiltIn(PgBuiltInOids::INT4OID),
+        type_id.into(),
+        |r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)),
+    );
+    rows.sort_unstable_by_key(|r| r.0);
+    rows.dedup_by_key(|r| r.0);
+    rows
+}
+
+/// (type, parent) for each parent of each of `type_ids` (D44).
+pub fn parents_of(type_ids: Vec<i32>) -> Vec<(i32, i32)> {
+    kept_pairs(
+        8,
+        "SELECT type_id, parent_id FROM og_catalog.type_parent WHERE type_id = ANY($1)",
+        PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID),
+        type_ids.into(),
+        |r| Some((r.get::<i32>(1).ok()??, r.get::<i32>(2).ok()??)),
     )
-    .expect("subtype test failed")
-    .unwrap_or(false)
+}
+
+/// Run hierarchy query number `slot` (`sql`, one argument of type `ty`)
+/// through its kept plan and map every row with `f`.
+fn kept_pairs<T>(
+    slot: usize,
+    sql: &'static str,
+    ty: PgOid,
+    arg: pgrx::datum::DatumWithOid<'_>,
+    f: impl Fn(&pgrx::spi::SpiHeapTupleData) -> Option<T>,
+) -> Vec<T> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[slot].is_none() {
+                let stmt = client.prepare(sql, &[ty]).expect("type hierarchy lookup could not be planned");
+                plans[slot] = Some(stmt.keep());
+            }
+            client
+                .select(plans[slot].as_ref().unwrap(), None, &[arg])
+                .expect("type hierarchy lookup failed")
+                .filter_map(|r| f(&r))
+                .collect()
+        })
+    })
+}
+
+/// The relationship types of graph `graph_id` with their names, ascending;
+/// None when there are more than `limit`. What `type(r)` of an unlabelled
+/// relationship can be (D44).
+pub fn relationship_type_names(graph_id: i32, limit: usize) -> Option<Vec<(i32, String)>> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[6].is_none() {
+                let stmt = client
+                    .prepare(
+                        "SELECT type_id, name FROM og_catalog.type
+                          WHERE graph_id = $1 AND kind = 'r' ORDER BY type_id LIMIT $2",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID), PgOid::BuiltIn(PgBuiltInOids::INT8OID)],
+                    )
+                    .expect("relationship type lookup could not be planned");
+                plans[6] = Some(stmt.keep());
+            }
+            let rows: Vec<(i32, String)> = client
+                .select(plans[6].as_ref().unwrap(), None, &[graph_id.into(), (limit as i64 + 1).into()])
+                .expect("relationship type lookup failed")
+                .filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)))
+                .collect();
+            (rows.len() <= limit).then_some(rows)
+        })
+    })
+}
+
+thread_local! {
+    /// The hierarchy lookups above, planned once per backend (E44): unplanned,
+    /// each call was a parse and plan of its query — about 50 µs, which a
+    /// compile paid per label and a per-row caller paid per row. A kept plan
+    /// is replanned by PostgreSQL's plan cache when the catalog tables or the
+    /// role it depends on change.
+    static HIERARCHY_PLANS: std::cell::RefCell<[Option<pgrx::spi::OwnedPreparedStatement>; 9]> =
+        const { std::cell::RefCell::new([None, None, None, None, None, None, None, None, None]) };
+}
+
+/// Run hierarchy query number `slot` (`sql`, one int4 argument) through its
+/// kept plan and return the first column of every row.
+fn hierarchy_ids(slot: usize, sql: &'static str, arg: i32) -> Vec<i32> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[slot].is_none() {
+                let stmt = client
+                    .prepare(sql, &[PgOid::BuiltIn(PgBuiltInOids::INT4OID)])
+                    .expect("type hierarchy lookup could not be planned");
+                plans[slot] = Some(stmt.keep());
+            }
+            client
+                .select(plans[slot].as_ref().unwrap(), None, &[arg.into()])
+                .expect("type hierarchy lookup failed")
+                .map(|r| r.get::<i32>(1).unwrap().unwrap())
+                .collect()
+        })
+    })
 }
 
 /// Re-run labelling by hand (diagnostics / repair).

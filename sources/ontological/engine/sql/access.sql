@@ -195,6 +195,9 @@ COMMENT ON FUNCTION og_reach_sql IS
 -- for a reason that has nothing to do with either — the planner would pick
 -- different join orders for the two and the comparison would measure the guess.
 ALTER FUNCTION og_reach(int8, int4[], "char", int4, int4) ROWS 100;
+-- og__reach is og_reach for a pattern with no upper bound (it also reports a
+-- walk cut at og.max_var_length); same answer, same estimate.
+ALTER FUNCTION og__reach(int8, int4[], "char", int4, int4, bool) ROWS 100;
 
 -- ---------------------------------------------------------------------------
 -- Row → JSON helpers used when a query returns a whole node/relationship whose
@@ -222,7 +225,12 @@ BEGIN
     IF raw IS NULL THEN RETURN NULL; END IF;
 
     -- Physical column -> declared property name.
-    SELECT jsonb_object_agg(p.name, raw -> p.column_name) INTO mapped
+    -- A float column's whole value keeps its fraction: to_jsonb writes 7, a
+    -- Cypher float is 7.0 (E45).
+    SELECT jsonb_object_agg(p.name, CASE WHEN p.data_type = 'float8'
+                                          AND jsonb_typeof(raw -> p.column_name) = 'number'
+                                         THEN to_jsonb((raw ->> p.column_name)::numeric + 0.0)
+                                         ELSE raw -> p.column_name END) INTO mapped
       FROM og_catalog.property p
      WHERE p.type_id = t.type_id
        AND raw ? p.column_name
@@ -250,7 +258,12 @@ BEGIN
       INTO raw USING og_edge_json.id;
     IF raw IS NULL THEN RETURN NULL; END IF;
 
-    SELECT jsonb_object_agg(p.name, raw -> p.column_name) INTO mapped
+    -- A float column's whole value keeps its fraction: to_jsonb writes 7, a
+    -- Cypher float is 7.0 (E45).
+    SELECT jsonb_object_agg(p.name, CASE WHEN p.data_type = 'float8'
+                                          AND jsonb_typeof(raw -> p.column_name) = 'number'
+                                         THEN to_jsonb((raw ->> p.column_name)::numeric + 0.0)
+                                         ELSE raw -> p.column_name END) INTO mapped
       FROM og_catalog.property p
      WHERE p.type_id = t.type_id
        AND raw ? p.column_name
@@ -935,3 +948,75 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
      WHERE jsonb_typeof(e) = 'object'
 $$;
 GRANT EXECUTE ON FUNCTION og__param_list(jsonb, text) TO PUBLIC;
+
+-- Variable-length patterns with no upper bound (`*`, `*n..`) walk to
+-- og.max_var_length; these report when the walk was cut there (D21). The
+-- Cypher compiler emits them into the SQL every reader runs, and they run as
+-- that reader — every row they read is checked against the caller's own
+-- privileges and policies — so, like og__row_visible, they are open to all.
+-- Listing them under og_grant would leave out every role granted before an
+-- upgrade that added them (function grants are not replayed).
+GRANT EXECUTE ON FUNCTION og__reach(int8, int4[], "char", int4, int4, bool) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__vl_more(int8, int8[], int4[], "char", int4) TO PUBLIC;
+
+-- og__trails: trails (og_vlp's answer) with row-level security applied inside
+-- the walk, for graphs with an RLS node type (D20). Runs as the caller, like
+-- og__reach above.
+ALTER FUNCTION og__trails(int8, int4[], "char", int4, int4, bool) ROWS 100;
+GRANT EXECUTE ON FUNCTION og__trails(int8, int4[], "char", int4, int4, bool) TO PUBLIC;
+
+-- og__node_json / og__node_prop: `og_node_json(id)` and `og_node_json(id) -> prop`
+-- for a node of a known type (the type_id of its og_node row), from a statement
+-- prepared once per backend and type (D31; cypher/node_read.rs). The Cypher
+-- compiler uses them for unlabelled nodes reached by a hop or named by id. They
+-- run as the caller — the type table's own privileges and row-level security
+-- decide what they return, as they do for og_node_json — so they are open to
+-- all. `epoch` is the schema version the calling SQL was compiled under.
+CREATE FUNCTION og__node_json(id int8, type_id int4, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__node_json';
+CREATE FUNCTION og__node_prop(id int8, type_id int4, prop text, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__node_prop';
+GRANT EXECUTE ON FUNCTION og__node_json(int8, int4, int8) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__node_prop(int8, int4, text, int8) TO PUBLIC;
+-- og__edge_json / og__edge_prop: `og_edge_json(id)` and `og_edge_json(id) -> prop`
+-- likewise, for a relationship matched without a type (D45); its type is the
+-- one in its id. Run as the caller, open to all, as the two above.
+CREATE FUNCTION og__edge_json(id int8, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__edge_json';
+CREATE FUNCTION og__edge_prop(id int8, prop text, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__edge_prop';
+GRANT EXECUTE ON FUNCTION og__edge_json(int8, int8) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__edge_prop(int8, text, int8) TO PUBLIC;
+
+-- Values typed only at run time (D44; cypher/value_fn.rs): `l op r` over two
+-- jsonb values, the sum of jsonb values or of `l op r` over the rows, a float
+-- as a JSON number that keeps its fraction, and the Cypher type error. The
+-- Cypher compiler uses them where it used a CASE over jsonb_typeof, when the
+-- database has them. They compute on their arguments only and read nothing,
+-- so they are open to all.
+CREATE FUNCTION og__arith(l jsonb, r jsonb, op int4) RETURNS jsonb
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__arith';
+CREATE FUNCTION og__float_json(x float8) RETURNS jsonb
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__float_json';
+CREATE FUNCTION og__type_error(message text) RETURNS text
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__type_error';
+CREATE FUNCTION og__sum_step(internal, jsonb) RETURNS internal
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__sum_step';
+CREATE FUNCTION og__sum_step(internal, jsonb, jsonb, int4) RETURNS internal
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__sum_op_step';
+CREATE FUNCTION og__sum_final(internal) RETURNS numeric
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__sum_final';
+CREATE AGGREGATE og__sum(jsonb) (SFUNC = og__sum_step, STYPE = internal, FINALFUNC = og__sum_final);
+CREATE AGGREGATE og__sum(jsonb, jsonb, int4) (SFUNC = og__sum_step, STYPE = internal, FINALFUNC = og__sum_final);
+GRANT EXECUTE ON FUNCTION og__arith(jsonb, jsonb, int4) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__float_json(float8) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__type_error(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__sum(jsonb) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__sum(jsonb, jsonb, int4) TO PUBLIC;
+
+-- Float arithmetic over declared values (D45; cypher/value_fn.rs): `l op r`
+-- of two float8s for `+ - * / ^`, null where float8's operators raise an
+-- overflow error, as on the write path. Computes on its arguments only.
+CREATE FUNCTION og__float_op(l float8, r float8, op int4) RETURNS float8
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__float_op';
+GRANT EXECUTE ON FUNCTION og__float_op(float8, float8, int4) TO PUBLIC;
