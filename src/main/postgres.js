@@ -51,6 +51,43 @@ function psql(rt, port, password, db, sqlOrFile, { file = false } = {}) {
   return run(bin(rt, 'psql'), args, { PGPASSWORD: password, PGCONNECT_TIMEOUT: '5' })
 }
 
+const NON_ASCII = /[^\x00-\x7f]/
+
+/** Windows: the 8.3 short form of a path (ASCII), or null when the volume keeps no short names. */
+function shortPath(p) {
+  try {
+    // windowsVerbatimArguments: cmd does not follow the quoting Node would add
+    const out = require('child_process').execFileSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${p}") do @echo %~sI"`],
+      { windowsVerbatimArguments: true, windowsHide: true, encoding: 'latin1', timeout: 10000 }).trim()
+    return out && !NON_ASCII.test(out) && fs.existsSync(out) ? out : null
+  } catch { return null }
+}
+
+/**
+ * initdb's input folder (postgres.bki, sql_features.txt …) as a path with ASCII characters only, or
+ * null when the installed one already is. initdb writes that folder into SQL
+ * (`COPY information_schema.sql_features FROM '<share>\sql_features.txt'`) in the Windows code page,
+ * and the UTF8 bootstrap backend refuses the bytes — "invalid byte sequence for encoding UTF8" — as
+ * soon as the app is installed under a user folder with a Korean (any non-ASCII) name, which is the
+ * default for a per-user install (C:\Users\<name>\AppData\Local\Programs\…).
+ */
+function asciiShareDir(rt, log) {
+  if (process.platform !== 'win32') return null
+  const share = [path.join(rt.pg, 'share'), path.join(rt.pg, 'share', 'postgresql')]
+    .find((d) => fs.existsSync(path.join(d, 'postgres.bki')))
+  if (!share || !NON_ASCII.test(share)) return null
+  const short = shortPath(share)
+  if (short) return short
+  // no 8.3 names on this volume: a copy of the folder where the path is ASCII (initdb only reads it)
+  const base = process.env.ProgramData || process.env.PUBLIC || 'C:\\ProgramData'
+  const copy = path.join(base, 'OntologicalStudio', 'pg-share')
+  if (NON_ASCII.test(copy)) return null
+  log(`initdb 입력 폴더를 ASCII 경로로 복사합니다: ${copy}`)
+  fs.rmSync(copy, { recursive: true, force: true })
+  fs.cpSync(share, copy, { recursive: true })
+  return copy
+}
+
 async function initdb(rt, dataDir, password, log) {
   if (fs.existsSync(path.join(dataDir, 'global', 'pg_control'))) return false
   // PG_VERSION without pg_control: an initdb killed half-way (security software on a corporate PC
@@ -64,7 +101,10 @@ async function initdb(rt, dataDir, password, log) {
   fs.writeFileSync(pw, password, { mode: 0o600 })
   try {
     log('initdb')
-    await run(bin(rt, 'initdb'), ['-D', dataDir, '-U', SUPERUSER, '--auth=scram-sha-256', `--pwfile=${pw}`, '-E', 'UTF8', '--locale=C', '--no-instructions'])
+    const share = asciiShareDir(rt, log)
+    if (share) log(`initdb -L ${share}`)
+    await run(bin(rt, 'initdb'), ['-D', dataDir, '-U', SUPERUSER, '--auth=scram-sha-256', `--pwfile=${pw}`, '-E', 'UTF8', '--locale=C',
+      ...(share ? ['-L', share] : []), '--no-instructions'])
   } finally { fs.rmSync(pw, { force: true }) }
   // Small-footprint settings for a desktop. Port/listen are passed per start.
   fs.appendFileSync(path.join(dataDir, 'postgresql.conf'), [
