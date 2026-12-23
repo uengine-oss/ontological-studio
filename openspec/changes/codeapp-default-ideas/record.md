@@ -15,8 +15,9 @@
   - 첫 추천 「입고 지연 긴급 처리판」(질문 1 · 명령 2)이 기본으로 채워짐(칩 @Shipment @PurchaseOrder @Supplier). 둘째 카드 · 직접 쓰기 · 대시보드 전환(추천 숨김)을 확인함.
   - 그대로 만들기: 124초 만에 app.js · index.html · style.css 를 씀. 미리보기에 골든 퀘스천의 답이 보임(SHP-03 9일 PO-002 $41,000 · SHP-02 7일 PO-001 $82,000, 둘 다 Shenzhen Goldline PCB). 골든 커맨드 「긴급 처리」(Shipment.expediteShipment) 단추가 있고 사유 기본값은 「생산 차질 우려」. 에이전트 보고에 「골든 퀘스천 답」 절이 따로 있음.
   - 사진 `e2e/after/01-ideas-running.png`(고르는 중 · 기준) · `02-first-idea-default.png`(첫 추천 채움) · `03-second-idea.png` · `04-agent-writing.png` · `05-app-made.png` · `06-app-preview.png`.
+- 영어 모드(`ONTOLOGICAL_STUDIO_LANG=en` 워커, `run_e2e.js … --lang en`, 만들기 없이) 9/9 단계 통과. 추천 4개를 16초에 영어로 받음(Late Shipment Desk · Supplier PO Hold Console · Claim to Customer Tracer · Supplier Risk Scorecard). 머리 · 카드 · 상세 · 단추가 모두 영어이고, 요청 문장도 영어(@Shipment @PurchaseOrder @Supplier 칩). 카드 표지가 「1 questions」로 보여 「Questions: 1」 · 「Commands: 2」 꼴로 고침. 워커를 다시 띄운 뒤에는 저장된 추천이 곧바로 보임(기다림 0초 · 에이전트 다시 안 돎) — 사진 `e2e/after-en/01-ideas-running.png`(첫 실행) · `02-first-idea-default.png` · `03-second-idea.png`(다시 띄운 뒤), 결과 `result-first-run.json` · `result.json`.
 - 그림: design.md 의 classDiagram · sequenceDiagram 두 장을 렌더해 직접 봄(중괄호 · `#` 때문에 깨진 줄을 고침).
-- 시험하지 않은 것: 영어 모드 화면, Codex 로 추천, Electron 창 · 설치 꾸러미 · Windows. 에이전트가 쓴 앱의 「긴급 처리」를 실제로 눌러 실행하는 것은 시험 단계에 넣지 않음.
+- 시험하지 않은 것: 영어 모드로 앱을 실제로 만드는 것, Codex 로 추천, Electron 창 · 설치 꾸러미 · Windows. 에이전트가 쓴 앱의 「긴급 처리」를 실제로 눌러 실행하는 것은 시험 단계에 넣지 않음.
 
 ### 독립 검증(spec-check)에서 고친 것
 

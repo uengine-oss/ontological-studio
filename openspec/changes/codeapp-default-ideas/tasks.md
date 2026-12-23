@@ -12,7 +12,8 @@
 - [x] 2.2 실제 Studio 화면 시험(창 없는 워커 + 헤드리스 Chromium, 실제 Claude Code) `e2e/run_e2e.js --make` 10/10
 - [x] 2.3 고치기 전 화면(0.1.4) 사진
 - [x] 2.4 design.md Mermaid 그림 렌더 확인
-- [ ] 2.5 영어 모드 화면 · Codex 로 추천 · Electron 창 · 설치 꾸러미 · Windows 에서 확인
+- [x] 2.5 영어 모드 화면(추천 · 첫 추천 채움 · 다른 카드 · 직접 쓰기 · 대시보드 전환) 9/9
+- [ ] 2.6 Codex 로 추천 · Electron 창 · 설치 꾸러미 · Windows 에서 확인
 
 ## 3. 문서 · 영상
 - [x] 3.1 스펙 델타 · ADR(design.md) · 설명서(docs/DEVELOPMENT.ko.md)
