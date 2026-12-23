@@ -582,7 +582,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
   const ideasFile = path.join(dir, IDEAS_FILE)
   const ideaRuns = new Map() // model name → { started_at, child }
   const readIdeas = () => { try { return JSON.parse(fs.readFileSync(ideasFile, 'utf8')) } catch { return {} } }
-  const writeIdeas = (all) => fs.writeFileSync(ideasFile, JSON.stringify(all, null, 2))
+  const writeIdeas = (all) => {
+    const tmp = `${ideasFile}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2))
+    fs.renameSync(tmp, ideasFile)
+  }
 
   /** The model's definition from Studio (/api/schemas: intent, golden questions and commands, classes, relationships). */
   async function modelDef(name) {
@@ -606,8 +610,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     const classes = (m.classes || []).map((c) => {
       const x = inGraph.get(c.class_name) || {}
       const virtual = !!x.virtual || c.binding_kind === 'virtual'
+      // `properties` (for the prompt) prefers the graph's keys — what the app will actually read;
+      // `defined` (for the fingerprint) is the model's own definition, so new data never asks again.
       return { name: c.class_name, description: c.description || '', virtual,
                properties: (x.properties && x.properties.length ? x.properties : propNames(c.properties)).slice(0, 24),
+               defined: propNames(c.properties),
                count: virtual ? null : x.count ?? c.entity_count ?? null, example: x.example || null }
     })
     return {
@@ -620,11 +627,12 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     }
   }
 
-  /** Changes when what the ideas are made of changes — not when the data does (counts and examples are left out). */
+  /** Changes when the model's definition changes — not when the data does: counts, examples and the keys
+   *  one example node happens to have are left out; the properties are the model's own (`defined`). */
   function ideaFingerprint(src) {
     const basis = {
       lang: lang.lang, model: src.model, questions: src.questions, commands: src.commands,
-      classes: src.classes.map((c) => [c.name, [...c.properties].sort()]).sort(),
+      classes: src.classes.map((c) => [c.name, [...(c.defined || [])].sort()]).sort(),
       relationships: src.relationships.map((r) => `${r.from}|${r.type}|${r.to}`).sort(),
       actions: src.actions.map((a) => `${a.class}.${a.action}|${a.golden_command || ''}`).sort(),
     }

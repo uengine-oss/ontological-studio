@@ -296,7 +296,7 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
     「## 고른 앱 아이디어」 절(답할 골든 퀘스천 · 실행할 골든 커맨드)로 간다.
     - API: `GET /codeapps/api/ideas?schema=<모델 이름>` → `{status: running|ready|error|empty, ideas, questions, commands, classes, actions}`,
       `POST /codeapps/api/ideas {schema}` = 「다시 추천」. Studio 화면(Origin = 이 서버)만 — 앱 · og-api 는 403.
-    - 저장: `<프로젝트>/codeapps/.ideas.json`(모델 이름 → 지문 · 아이디어 또는 실패 까닭). 지문은 목적 · 질문 · 명령 · 클래스와 속성 · 관계 · 액션 · 화면
+    - 저장: `<프로젝트>/codeapps/.ideas.json`(모델 이름 → 지문 · 아이디어 또는 실패 까닭). 지문은 목적 · 질문 · 명령 · 클래스와 모델에 정의한 속성 · 관계 · 액션 · 화면
       언어로 잰다(건수 · 예시 값은 빼서 데이터가 늘어도 다시 묻지 않음). 실패도 남겨 같은 모델이면 저절로 다시 돌지 않는다. 한 모델에 한 번에 하나.
     - 실측(예제 「공급망 운영 (예제)」, Claude Code 2.1.341): 추천 20~22초 · 4개(지연 입고 긴급 처리 · 협력사 발주 보류 · 품질 클레임 고객 안내 ·
       협력사 납기 성과 — 질문 3개 · 명령 4개가 고루 나뉨). 시험 `test/codeapp-ideas.test.js`(7), 화면 `openspec/changes/codeapp-default-ideas/e2e/run_e2e.js`.

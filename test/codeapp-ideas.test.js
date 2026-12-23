@@ -45,6 +45,25 @@ const ANSWER = {
   ],
 }
 
+// The graph as Neo4j would answer schema(): one example node per class and a count. The keys of that one node
+// are what the data happens to have — changing them (or the count) must not ask the agent again.
+const GRAPH = { count: 3, example: { Shipment: { id: 'S-1', status: 'late', eta: '2026-12-01' }, PurchaseOrder: { id: 'P-1', amount: 10 } } }
+const fakeDriver = () => ({
+  session: () => ({
+    run: (cypher) => {
+      let rows = []
+      if (cypher.startsWith('CALL db.labels()')) rows = Object.keys(GRAPH.example).map((label) => ({ label }))
+      else {
+        const m = cypher.match(/^MATCH \(n:`(\w+)`\) (WITH n LIMIT 1 RETURN n|RETURN count\(n\) AS c)$/)
+        if (m) rows = m[2].startsWith('WITH') ? [{ n: GRAPH.example[m[1]] }] : [{ c: GRAPH.count }]
+      }
+      const recs = rows.map((r) => ({ toObject: () => r }))
+      return { async * [Symbol.asyncIterator] () { yield * recs }, keys: async () => Object.keys(rows[0] || {}) }
+    },
+    close: async () => {},
+  }),
+})
+
 const until = async (fn, ms = 10000) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 50)) } }
 const runs = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
 
@@ -87,7 +106,7 @@ setTimeout(() => {
   await new Promise((r) => backend.listen(0, '127.0.0.1', r))
 
   const dir = path.join(tmp, 'codeapps')
-  const codeapps = createCodeApps({ dir, driver: () => null, graph: 'g', runtimeDir: path.join(ROOT, 'resources', 'codeapp', 'runtime'),
+  const codeapps = createCodeApps({ dir, driver: fakeDriver, graph: 'g', runtimeDir: path.join(ROOT, 'resources', 'codeapp', 'runtime'),
     templateDir: path.join(ROOT, 'resources', 'codeapp', 'template'), rulesFile: path.join(ROOT, 'resources', 'codeapp', 'AGENTS.md'),
     spawnTurn: () => spawn(PY, [path.join(ROOT, 'resources', 'code_app_turn.py')], { env: { ...process.env, PYTHONPATH: stub, FAKE_CLI: cli, EXTERNAL_AGENT_ID: 'claude-code' } }),
     webPort: 0, backendPort: backend.address().port, log: () => {} })
@@ -156,6 +175,25 @@ test('추천은 모델마다 남고, 모델이 바뀌거나 「다시 추천」�
   assert.equal(runs().length, n + 1)
   const kept = JSON.parse(fs.readFileSync(path.join(tmp, 'codeapps', '.ideas.json'), 'utf8'))
   assert.ok(kept[MODEL.name].fingerprint && kept[MODEL.name].ideas.length === 2)
+})
+
+test('데이터만 바뀌면(건수 · 예시 노드의 키) 다시 묻지 않는다 — 지문은 모델의 정의로', { skip }, async () => {
+  const before = runs().length
+  const saved = JSON.parse(JSON.stringify(GRAPH))
+  try {
+    GRAPH.count = 40
+    GRAPH.example.Shipment = { id: 'S-9', status: 'late', eta: '2026-12-09', carrier: 'KR-EXP', delay_days: 9 }
+    const r = await ideasOf()
+    assert.equal(r.body.status, 'ready', JSON.stringify(r.body))
+    assert.equal(runs().length, before)
+  } finally { Object.assign(GRAPH, saved) }
+  // 모델의 정의에 속성이 늘면 다시 묻는다
+  MODEL.classes[0].properties.push({ name: 'carrier' })
+  try {
+    assert.equal((await ideasOf()).body.status, 'running')
+    assert.equal((await settled()).status, 'ready')
+    assert.equal(runs().length, before + 1)
+  } finally { MODEL.classes[0].properties.pop() }
 })
 
 test('추천은 Studio 화면만 받는다 — 앱(Origin null) · 도구(og-api) 는 403', { skip }, async () => {
