@@ -272,7 +272,7 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
 - **편집 화면**: 「AI 로 고치기」 입력창도 같은 멘션 입력창이다 — 클래스·속성·위젯을 `@` 로, 왼쪽 팔레트의 클래스나 펼친 속성(▸)을 끌어다 놓아도 된다.
   위젯 머리의 `@` 는 그 위젯을 멘션한다. 속성을 캔버스에 놓으면 그 클래스의 위젯이 생긴다. 보낼 때 「[사람이 고른 자원]」 블록과 대시보드 id 를 붙인다.
 - **코드 앱** (ainaru 퀵 앱처럼 에이전트가 앱 코드를 쓴다 — `src/main/codeapps.js`, `resources/code_app_turn.py`, `resources/codeapp/`,
-  `overlay/…/lite/board/CodeAppView.vue`·`CodeAppList.vue`·`codeapps.js`, `patches/studio-frontend/0006`): 입력창에서 「코드 앱」을 고르고 만들면
+  `overlay/…/lite/board/CodeAppView.vue`·`CodeAppList.vue`·`codeapps.js`, `patches/studio-frontend/0006`): 입력창의 「코드 앱」(기본)으로 만들면
   CLI 코딩 에이전트(cliagents: Claude Code · Codex)가 `<userData>/codeapps/<id>/` 에서 Vue 앱(`index.html`·`app.js`·`style.css`, 빌드 없음)을 쓴다.
   - 데이터: 앱은 `/apps/_runtime/og.js` 의 `query(cypher)` 로 **읽기 전용** Cypher 를 부른다(`POST /codeapps/api/query` → Bolt, 쓰기 절은 403).
     라이브러리(Vue 3.5 · ECharts 6)와 테마 토큰(`og.css`, Studio 의 낮/밤 설정을 따름)도 앱이 싣고 있어 오프라인에서 뜬다.
@@ -288,6 +288,18 @@ Studio 의 보드(`features/board`)를 그대로 쓰고, 만드는 방식을 ain
   - 화면: 왼쪽 대화(질의 시험·파일 작성이 흐름, 멘션 입력으로 이어서 고치기), 오른쪽 미리보기(파일이 바뀔 때마다 다시 뜸)·파일, 「앱 탭으로 열기」
     (셸 API 가 없는 탭, `tabs.js` kind `app`). 홈의 최근 항목에도 뜬다.
   - 실측: 「협력사 리스크 보드」 2분 22초(질의 3개 시험 → 파일 3개 17 KB), 「3일 넘는 지연은 빨간 배지·맨 위에 미결 합계」 고치기 68초.
+  - **기본은 코드 앱 · 추천 앱** (2026-12-23, `AppIdeas.vue`, `codeapps.js` ideas, `code_app_turn.py` `mode: "ideas"`, 패치 `0025`,
+    change `codeapp-default-ideas`): 「말로 만드는 온톨로지 앱」은 열 때마다 「코드 앱」이 골라져 있다(「코드 앱 | 대시보드」 순서). 그 위의 「추천 앱」은
+    같은 CLI 에이전트가 모델 하나(목적 · 골든 퀘스천 · 골든 커맨드 · 그 모델의 액션과 골든 커맨드 · 클래스 · 관계)를 읽고 **도구 없이**(`--tools ""` ·
+    `--no-session-persistence`, Codex 는 `--sandbox read-only`) 낸 앱 아이디어 3~4개다 — 어떤 앱인지는 에이전트가 판단한다. 아무것도 안 썼으면
+    첫 추천이 앱 이름과 요청(@클래스 칩)으로 채워져 「코드로 앱 만들기 →」만 누르면 된다. 고른 아이디어는 `.app.json` 의 `idea` 로 남고 첫 턴 프롬프트의
+    「## 고른 앱 아이디어」 절(답할 골든 퀘스천 · 실행할 골든 커맨드)로 간다.
+    - API: `GET /codeapps/api/ideas?schema=<모델 이름>` → `{status: running|ready|error|empty, ideas, questions, commands, classes, actions}`,
+      `POST /codeapps/api/ideas {schema}` = 「다시 추천」. Studio 화면(Origin = 이 서버)만 — 앱 · og-api 는 403.
+    - 저장: `<프로젝트>/codeapps/.ideas.json`(모델 이름 → 지문 · 아이디어 또는 실패 까닭). 지문은 목적 · 질문 · 명령 · 클래스와 모델에 정의한 속성 · 관계 · 액션 · 화면
+      언어로 잰다(건수 · 예시 값은 빼서 데이터가 늘어도 다시 묻지 않음). 실패도 남겨 같은 모델이면 저절로 다시 돌지 않는다. 한 모델에 한 번에 하나.
+    - 실측(예제 「공급망 운영 (예제)」, Claude Code 2.1.341): 추천 20~22초 · 4개(지연 입고 긴급 처리 · 협력사 발주 보류 · 품질 클레임 고객 안내 ·
+      협력사 납기 성과 — 질문 3개 · 명령 4개가 고루 나뉨). 시험 `test/codeapp-ideas.test.js`(7), 화면 `openspec/changes/codeapp-default-ideas/e2e/run_e2e.js`.
 - **액션 버튼** (온톨로지에 행위가 있으면 — `overlay/…/lite/board/WidgetActions.vue`, `patches/studio-frontend/0007`, `codeapps.js` `/codeapps/api/act/*`,
   `resources/codeapp/runtime/og.js` `actions()`·`act()`): 골든 커맨드로 만든 액션이 대시보드와 코드 앱의 버튼이 된다. 둘 다 채팅의 계획 카드와 같은 길
   (Studio `/api/act/*` → kinetic-action: 계획(dry-run, 대상마다 정책) → **사람 승인** → 실행 → 취소·보상)로만 업무 시스템에 닿는다.

@@ -1,0 +1,58 @@
+{
+  "base": "http://127.0.0.1:61312",
+  "steps": [
+    {
+      "name": "기본은 코드 앱",
+      "ok": true,
+      "detail": "순서: Code app | Dashboard"
+    },
+    {
+      "name": "추천 앱 카드",
+      "ok": true,
+      "detail": "저장된 추천(ready) — 기다림 0초"
+    },
+    {
+      "name": "추천 기준이 보인다",
+      "ok": true,
+      "detail": "Based on 3 Golden Questions · 4 Golden Commands · 7 classes"
+    },
+    {
+      "name": "첫 추천이 기본으로 채워짐",
+      "ok": true,
+      "detail": "이름 「Late Shipment Desk」 · 칩 @Shipment @PurchaseOrder @Supplier"
+    },
+    {
+      "name": "고른 추천의 골든 퀘스천 · 골든 커맨드",
+      "ok": true,
+      "detail": "Screen Table of undelivered shipments with delay_days > 3, joined to PO and supplier · Delay-days bar chart by supplier · Expedite button with required reason ("
+    },
+    {
+      "name": "만들기 단추는 코드로",
+      "ok": true,
+      "detail": "Create app as code →"
+    },
+    {
+      "name": "다른 추천을 고르면 바뀐다",
+      "ok": true,
+      "detail": "「Supplier PO Hold Console」"
+    },
+    {
+      "name": "직접 쓰기는 비운다",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "대시보드 모드는 예전 그대로",
+      "ok": true,
+      "detail": "추천 숨김"
+    }
+  ],
+  "ok": true,
+  "first_status": "ready",
+  "ideas": [
+    "Late Shipment Desk",
+    "Supplier PO Hold Console",
+    "Claim to Customer Tracer",
+    "Supplier Risk Scorecard"
+  ]
+}

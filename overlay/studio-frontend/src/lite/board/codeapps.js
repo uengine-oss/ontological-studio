@@ -21,8 +21,13 @@ async function call(path, { timeout = 0, ...options } = {}) {
 
 export const listApps = () => call('/apps').then((b) => b.apps || [])
 export const getApp = (id) => call(`/apps/${encodeURIComponent(id)}`)
-export const createApp = (name, text, resources) =>
-  call('/apps', { method: 'POST', body: JSON.stringify({ name, text, resources }) })
+// idea: the recommended app a person picked (AppIdeas) — the agent's first turn is told what it must answer and do
+export const createApp = (name, text, resources, idea = null) =>
+  call('/apps', { method: 'POST', body: JSON.stringify({ name, text, resources, ...(idea ? { idea } : {}) }) })
+/** 앱 아이디어 추천 — {status: ready|running|error|empty, ideas, questions, commands, …}. running 이면 다시 물어본다 */
+export const getIdeas = (schema) => call(`/ideas?schema=${encodeURIComponent(schema || '')}`, { timeout: 60000 })
+/** 「다시 추천」 — 같은 모델이라도 새로 묻는다 */
+export const refreshIdeas = (schema) => call('/ideas', { method: 'POST', body: JSON.stringify({ schema }), timeout: 60000 })
 // 서버는 턴을 등록하자마자 답한다 — 이 시간 안에 답이 없으면 보내졌는지 앱 상태로 확인한다
 export const startTurn = (id, text, resources) =>
   call(`/apps/${encodeURIComponent(id)}/turns`, { method: 'POST', body: JSON.stringify({ text, resources }), timeout: 15000 })

@@ -14,6 +14,11 @@
 //   /codeapps/api/apps/<id>/events?from=n   SSE: the running (or last) turn's events
 //   /codeapps/api/apps/<id>/file?path=      source of one file
 //   /codeapps/api/apps/<id>/launch          GET {url} — where the screen opens the app (server mode: a cap address)
+//   /codeapps/api/ideas?schema=   GET (Studio's screen) — app ideas for one ontology model, recommended by the same CLI
+//                                 agent from the model's intent, golden questions, golden commands, classes, relationships
+//                                 and actions: {status: ready|running|error|empty, ideas, …}. Kept per model in
+//                                 .ideas.json and asked again only when the model changed (its fingerprint)
+//                                 POST {schema} — ask again (「다시 추천」)
 //   /codeapps/api/query           POST {cypher, params} → {columns, rows}
 //   /codeapps/api/fetch           POST {class, filters, limit, order_by, descending, group_by} → {rows, count}
 //                                 a virtual class (bound to a source table, no instances in the graph) through
@@ -42,6 +47,10 @@ const lang = require('./lang')
 const REPLY_LANG = () => (lang.lang === 'en'
   ? 'Language: English — write your progress notes and report in English, and every text in the app (titles, labels, buttons, messages, number units) in English, whatever the rules file says about Korean.'
   : '진행 설명과 보고는 한국어로 씁니다.')
+// The language the recommended ideas are written in (names, summaries, the request they put in the box).
+const IDEA_LANG = () => (lang.lang === 'en'
+  ? 'Language: English — write every name, summary, feature and prompt in English (class names stay as they are).'
+  : '모든 글은 한국어로 쓴다(클래스 이름은 그대로).')
 const crypto = require('crypto')
 const neo4j = require('neo4j-driver')
 const { createAgentDefs } = require('./codeapp-agents')
@@ -49,6 +58,10 @@ const { userOf } = require('./caller-user')
 
 const META = '.app.json'
 const HIDDEN = new Set([META, 'CLAUDE.md', 'AGENTS.md'])
+// app ideas per ontology model: { <model name>: { fingerprint, lang, agent, generated_at, ideas | error } }
+const IDEAS_FILE = '.ideas.json'
+const IDEAS_WORK = '.ideas-work'   // the agent's working folder while it recommends (no tools: nothing is written there)
+const MAX_IDEAS = 4
 // Keys an app needs for an outside service (a map key, a client-side SDK key …).
 //   og-needs.json  the agent declares them: { keys: [{ name, label, help, link }] } — names and how to get one, never values
 //   .app.json      app_keys: { name: value } — a person types them on the app's screen; the source
@@ -206,6 +219,68 @@ function killTree(child) {
   const hard = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') }, 10000)
   hard.unref?.()
   child.once('close', () => clearTimeout(hard))
+}
+
+// ── app ideas: the agent's answer → ideas the screen can show ────────
+const clip = (v, n) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, n) : '')
+/** A golden question or command as stored (a sentence, or {question|text}) → its sentence. */
+const sentenceOf = (q) => (typeof q === 'string' ? q : (q && (q.question || q.command || q.text)) || '').trim()
+
+/** The JSON object in an agent's final text: the whole text, a ```json block, or the outermost {…}. */
+function jsonIn(text) {
+  const s = String(text || '').trim()
+  const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(s)
+  for (const c of [s, fence && fence[1], s.slice(s.indexOf('{'), s.lastIndexOf('}') + 1)]) {
+    if (!c) continue
+    try { return JSON.parse(c) } catch { /* 다음 후보 */ }
+  }
+  return null
+}
+
+/**
+ * The agent's answer → at most MAX_IDEAS ideas. Golden questions and commands are referred to by number (1-based)
+ * or by their exact sentence and come back as the sentences; classes the model does not have are dropped.
+ * The judgment (which apps, which questions) is the agent's — this only keeps the answer to what the model has.
+ */
+function parseIdeas(text, { questions = [], commands = [], classes = [] } = {}) {
+  const raw = jsonIn(text)
+  const list = Array.isArray(raw) ? raw : raw && Array.isArray(raw.ideas) ? raw.ideas : null
+  if (!list) throw new Error('에이전트의 답에서 아이디어(JSON)를 찾지 못했습니다.')
+  const known = new Set(classes.map((c) => c.name || c))
+  const pick = (refs, from) => {
+    const out = []
+    for (const r of Array.isArray(refs) ? refs : []) {
+      const n = Number(r)
+      const s = Number.isInteger(n) && n >= 1 && n <= from.length ? from[n - 1] : from.find((x) => typeof r === 'string' && x === r.trim())
+      if (s && !out.includes(s)) out.push(s)
+    }
+    return out
+  }
+  const ideas = []
+  for (const x of list) {
+    if (!x || typeof x !== 'object') continue
+    const name = clip(x.name, 40)
+    const prompt = clip(x.prompt, 1500)
+    if (!name || !prompt) continue
+    ideas.push({
+      id: `idea-${ideas.length + 1}`, name, summary: clip(x.summary, 240), prompt,
+      features: (Array.isArray(x.features) ? x.features : []).map((f) => clip(f, 140)).filter(Boolean).slice(0, 5),
+      questions: pick(x.questions, questions), commands: pick(x.commands, commands),
+      classes: [...new Set((Array.isArray(x.classes) ? x.classes : []).map(String).filter((c) => known.has(c)))].slice(0, 12),
+    })
+    if (ideas.length >= MAX_IDEAS) break
+  }
+  if (!ideas.length) throw new Error('에이전트가 낸 아이디어에 이름과 요청 문장이 없습니다.')
+  return ideas
+}
+
+/** The idea a person picked, as the screen sent it back — kept in .app.json and told to the agent on the first turn. */
+function cleanIdea(x) {
+  if (!x || typeof x !== 'object' || !clip(x.name, 40)) return null
+  const list = (v, n, max) => (Array.isArray(v) ? v : []).map((s) => clip(s, n)).filter(Boolean).slice(0, max)
+  return { name: clip(x.name, 40), summary: clip(x.summary, 240), features: list(x.features, 140, 5),
+           questions: list(x.questions, 400, 20), commands: list(x.commands, 400, 20), classes: list(x.classes, 80, 12),
+           ...(clip(x.schema, 120) ? { schema: clip(x.schema, 120) } : {}) }
 }
 
 function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, kineticAgent = () => null, mapHosts = () => [], log }) {
@@ -499,7 +574,197 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     fs.writeFileSync(path.join(root, 'AGENTS.md'), rules)   // Codex too
   }
 
-  async function create({ name, text, resources }) {
+  // ── app ideas ────────────────────────────────────────────────────────
+  // Before a person writes anything, the same CLI agent that writes code apps reads one ontology model — its
+  // intent, golden questions (what it must answer), golden commands (what it must be able to do) and their
+  // actions, classes and relationships — and recommends a few apps. Which apps is the agent's judgment; the
+  // answer is kept per model and asked again only when the model changes (or a person asks: 「다시 추천」).
+  const ideasFile = path.join(dir, IDEAS_FILE)
+  const ideaRuns = new Map() // model name → { started_at, child }
+  const readIdeas = () => { try { return JSON.parse(fs.readFileSync(ideasFile, 'utf8')) } catch { return {} } }
+  const writeIdeas = (all) => {
+    const tmp = `${ideasFile}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2))
+    fs.renameSync(tmp, ideasFile)
+  }
+
+  /** The model's definition from Studio (/api/schemas: intent, golden questions and commands, classes, relationships). */
+  async function modelDef(name) {
+    if (!backendPort) throw Object.assign(new Error('Studio 백엔드에 연결되지 않았습니다.'), { status: 503 })
+    const r = await fetch(`http://127.0.0.1:${backendPort}/api/schemas`)
+    const out = await r.json().catch(() => ({}))
+    if (!r.ok || out.error) throw Object.assign(new Error(out.error || `온톨로지 모델을 읽지 못했습니다 (HTTP ${r.status})`), { status: 502 })
+    const all = out.schemas || []
+    const m = name ? all.find((s) => s.name === name) : all[0]
+    if (!m) throw Object.assign(new Error(name ? `그 온톨로지 모델이 없습니다: ${name}` : '온톨로지 모델이 없습니다.'), { status: 404 })
+    return m
+  }
+
+  /** What the ideas are made of: the definition, its classes as the graph has them (count, one example) and its actions. */
+  async function ideaSource(name) {
+    const m = await modelDef(name)
+    const names = new Set((m.classes || []).map((c) => c.class_name))
+    const [g, actions] = await Promise.all([schema().catch(() => ({ classes: [] })), actionList()])
+    const inGraph = new Map(g.classes.map((c) => [c.name, c]))
+    const propNames = (ps) => (Array.isArray(ps) ? ps : []).map((p) => (typeof p === 'string' ? p : p && p.name)).filter(Boolean)
+    const classes = (m.classes || []).map((c) => {
+      const x = inGraph.get(c.class_name) || {}
+      const virtual = !!x.virtual || c.binding_kind === 'virtual'
+      // `properties` (for the prompt) prefers the graph's keys — what the app will actually read;
+      // `defined` (for the fingerprint) is the model's own definition, so new data never asks again.
+      return { name: c.class_name, description: c.description || '', virtual,
+               properties: (x.properties && x.properties.length ? x.properties : propNames(c.properties)).slice(0, 24),
+               defined: propNames(c.properties),
+               count: virtual ? null : x.count ?? c.entity_count ?? null, example: x.example || null }
+    })
+    return {
+      model: { name: m.name, intent: m.intent || '', description: m.description || '' },
+      questions: (m.golden_questions || []).map(sentenceOf).filter(Boolean),
+      commands: (m.golden_commands || []).map(sentenceOf).filter(Boolean),
+      classes,
+      relationships: (m.relationships || []).map((r) => ({ from: r.from_class, type: r.name, to: r.to_class, description: r.description || '' })),
+      actions: actions.filter((a) => names.has(a.class)),
+    }
+  }
+
+  /** Changes when the model's definition changes — not when the data does: counts, examples and the keys
+   *  one example node happens to have are left out; the properties are the model's own (`defined`). */
+  function ideaFingerprint(src) {
+    const basis = {
+      lang: lang.lang, model: src.model, questions: src.questions, commands: src.commands,
+      classes: src.classes.map((c) => [c.name, [...(c.defined || [])].sort()]).sort(),
+      relationships: src.relationships.map((r) => `${r.from}|${r.type}|${r.to}`).sort(),
+      actions: src.actions.map((a) => `${a.class}.${a.action}|${a.golden_command || ''}`).sort(),
+    }
+    return crypto.createHash('sha256').update(JSON.stringify(basis)).digest('hex').slice(0, 16)
+  }
+
+  function ideaPrompt(src) {
+    const numbered = (list) => list.map((s, i) => `${i + 1}. ${s}`)
+    const cls = src.classes.map((c) => {
+      const ex = c.example ? Object.fromEntries(Object.entries(c.example).filter(([k]) => !k.startsWith('_')).slice(0, 6)) : null
+      return `- ${c.name}${c.description ? ` — ${c.description}` : ''} (${c.virtual ? '원천 테이블에서 바로 읽는 가상 클래스' : `${c.count ?? '?'}건`})`
+        + ` 속성: ${c.properties.join(', ') || '(모름)'}` + (ex ? `\n    예: ${JSON.stringify(ex).slice(0, 400)}` : '')
+    })
+    const rels = src.relationships.map((r) => `- (:${r.from})-[:${r.type}]->(:${r.to})${r.description ? ` — ${r.description}` : ''}`)
+    const acts = src.actions.map((a) => `- ${a.class}.${a.action} — ${a.description || ''}${a.golden_command ? ` (골든 커맨드: “${a.golden_command}”)` : ''}`)
+    return [
+      '# 할 일: 이 온톨로지 모델로 만들 코드 앱 아이디어를 3~4개 추천한다',
+      '',
+      '코드 앱은 에이전트가 이 온톨로지 위에 쓰는 정적 Vue 앱이다. 온톨로지를 읽기 전용으로 질의해 표 · 차트 · 지도로 보여 주고,',
+      '온톨로지의 액션을 버튼으로 부를 수 있다(계획 → 사람 승인 → 실행). 데이터를 직접 바꾸지는 못한다.',
+      '',
+      '아래 모델의 목적, 골든 퀘스천(이 온톨로지가 답해야 하는 질문), 골든 커맨드(이 온톨로지가 실행할 수 있어야 하는 지시)와',
+      '액션을 보고, 이 업무를 하는 사람이 날마다 열어 쓸 만한 앱을 고른다.',
+      '- 아이디어마다 쓰는 사람과 여는 때(무엇을 판단하거나 처리하려고 여는지)가 서로 달라야 한다.',
+      '- 가장 쓸모 있는 것을 첫째로 둔다. 골든 커맨드가 있으면 첫째 아이디어는 관련 골든 퀘스천에 답하는 화면과',
+      '  그 커맨드를 실행하는 버튼을 한 화면에 묶는다.',
+      '- 골든 퀘스천과 골든 커맨드가 아이디어들에 골고루 쓰이게 하고, 번호로 적는다.',
+      '- 0건인 클래스에만 기대는 화면은 내지 않는다. 목록에 없는 클래스 · 속성 · 액션을 지어내지 않는다.',
+      '- 도구를 쓰지 말고 아래 내용만으로 판단한다.',
+      '',
+      `## 모델: ${src.model.name}`,
+      ...(src.model.intent ? [`목적: ${src.model.intent}`] : []),
+      ...(src.model.description ? [`설명: ${src.model.description}`] : []),
+      '', '## 골든 퀘스천', ...(src.questions.length ? numbered(src.questions) : ['(없음)']),
+      '', '## 골든 커맨드', ...(src.commands.length ? numbered(src.commands) : ['(없음)']),
+      '', '## 클래스', ...cls,
+      '', '## 관계', ...(rels.length ? rels : ['(없음)']),
+      '', '## 액션', ...(acts.length ? acts : ['(없음 — 이 모델에는 실행할 액션이 없다)']),
+      '',
+      '## 답 — JSON 하나만, 앞뒤에 다른 글 없이',
+      '{"ideas": [{"name": "앱 이름(20자 이내)", "summary": "누가 무엇을 하려고 여는지 한 문장",',
+      ' "features": ["화면에 있는 것 2~4개, 짧게"], "questions": [답하는 골든 퀘스천 번호], "commands": [실행하는 골든 커맨드 번호],',
+      ' "classes": ["쓰는 클래스 이름"], "prompt": "코드 앱 에이전트에게 그대로 줄 요청 3~5문장, 한 줄로 — 쓰는 클래스는 @클래스이름 으로(예: @Shipment)"}]}',
+      IDEA_LANG(),
+    ].join('\n')
+  }
+
+  /** Asks the agent (code_app_turn.py, mode "ideas": no tools) and keeps the answer — or why there is none — per model. */
+  function runIdeas(src, fingerprint) {
+    const key = src.model.name
+    if (ideaRuns.has(key)) return ideaRuns.get(key)
+    const work = path.join(dir, IDEAS_WORK)
+    fs.mkdirSync(work, { recursive: true })
+    const run = { started_at: new Date().toISOString() }
+    ideaRuns.set(key, run)
+    let child
+    try { child = spawnTurn() } catch (e) {
+      ideaRuns.delete(key)
+      throw Object.assign(new Error(`에이전트를 시작하지 못했습니다: ${e.message || e}`), { status: 500 })
+    }
+    run.child = child
+    let buf = '', final = null, error = '', agent = '', stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      buf += chunk
+      if (buf.length > 4 << 20 && buf.indexOf('\n') < 0) buf = ''
+      let i
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1)
+        let ev
+        try { ev = JSON.parse(line) } catch { continue }
+        if (ev.kind === 'final') final = ev.text || ''
+        else if (ev.kind === 'error' && !error) error = ev.message || ''
+        else if (ev.kind === 'token' && ev.agent) agent = ev.agent
+      }
+    })
+    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-2000) })
+    child.on('error', (e) => { error = error || String(e.message || e) })
+    child.on('close', (code) => {
+      ideaRuns.delete(key)
+      const entry = { fingerprint, lang: lang.lang, agent, generated_at: new Date().toISOString(),
+                      seconds: Math.round((Date.now() - Date.parse(run.started_at)) / 1000) }
+      try {
+        if (run.stopped) throw new Error('추천을 멈췄습니다.')
+        if (!final && (error || code !== 0)) throw new Error(error || `에이전트가 끝나지 못했습니다 (exit ${code}) ${stderr.slice(-300)}`)
+        entry.ideas = parseIdeas(final, src)
+      } catch (e) {
+        entry.error = String(error || e.message || e).slice(0, 600)
+      }
+      const all = readIdeas()
+      all[key] = entry
+      try { writeIdeas(all) } catch (e) { log(`code app ideas: ${IDEAS_FILE} — ${e.message}`) }
+      log(`code app ideas: ${key} — ${entry.ideas ? `${entry.ideas.length} ideas` : `failed: ${entry.error}`} (${entry.seconds} s${agent ? `, ${agent}` : ''})`)
+    })
+    child.stdin.on('error', () => {})
+    child.stdin.end(JSON.stringify({ mode: 'ideas', prompt: ideaPrompt(src), cwd: work, session_id: crypto.randomUUID(), resume: false, api_base: '' }))
+    return run
+  }
+
+  /** The ideas for one model: kept ones while the model is the same, otherwise a new recommendation starts. */
+  async function ideas(name, { refresh = false } = {}) {
+    const busy = name && ideaRuns.get(name)
+    if (busy) return { status: 'running', schema: name, started_at: busy.started_at }
+    const src = await ideaSource(name)
+    const key = src.model.name
+    const basis = { schema: key, questions: src.questions.length, commands: src.commands.length, classes: src.classes.length, actions: src.actions.length }
+    if (ideaRuns.has(key)) return { status: 'running', ...basis, started_at: ideaRuns.get(key).started_at }
+    if (!src.classes.length) return { status: 'empty', ...basis }
+    const fingerprint = ideaFingerprint(src)
+    const have = readIdeas()[key]
+    if (!refresh && have && have.fingerprint === fingerprint) {
+      return have.ideas
+        ? { status: 'ready', ...basis, ideas: have.ideas, agent: have.agent || '', generated_at: have.generated_at }
+        : { status: 'error', ...basis, error: have.error || '', generated_at: have.generated_at }
+    }
+    const run = runIdeas(src, fingerprint)
+    return { status: 'running', ...basis, started_at: run.started_at }
+  }
+
+  /** The picked idea, for the agent's first turn: what this app has to answer and to do. */
+  function ideaBlock(idea) {
+    if (!idea) return ''
+    const lines = ['', `## 고른 앱 아이디어 — 「${idea.name}」 (온톨로지 모델 · 골든 퀘스천 · 골든 커맨드로 추천받은 것)`]
+    if (idea.summary) lines.push(idea.summary)
+    if (idea.features.length) lines.push('화면에 둘 것:', ...idea.features.map((f) => `- ${f}`))
+    if (idea.questions.length) lines.push('', '이 앱이 화면에서 바로 답해야 하는 골든 퀘스천 — 질의를 og-api 로 시험해 답이 실제로 나오는지 확인한다:', ...idea.questions.map((q) => `- ${q}`))
+    if (idea.commands.length) lines.push('', '이 앱에서 실행할 수 있어야 하는 골든 커맨드 — 아래 액션 목록에서 그 커맨드의 액션을 찾아 버튼으로 잇는다(CLAUDE.md 「액션」):', ...idea.commands.map((c) => `- ${c}`))
+    lines.push('', '사람의 요청이 이 아이디어와 다르면 사람의 요청을 따른다.')
+    return lines.join('\n') + '\n'
+  }
+
+  async function create({ name, text, resources, idea }) {
     const id = `app-${crypto.randomBytes(4).toString('hex')}`
     const root = appDir(id)
     fs.mkdirSync(root, { recursive: true })
@@ -507,7 +772,8 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     writeRules(root)
     const now = new Date().toISOString()
     const title = (name || '').trim() || (text || '').replace(/@/g, '').trim().slice(0, 28) || lang.tr('새 앱')
-    writeMeta(id, { id, name: title, prompt: text, resources: resources || [], created_at: now, updated_at: now,
+    const picked = cleanIdea(idea)
+    writeMeta(id, { id, name: title, prompt: text, resources: resources || [], ...(picked ? { idea: picked } : {}), created_at: now, updated_at: now,
                     session_id: crypto.randomUUID(), turns: [] })
     return { id, name: title }
   }
@@ -560,7 +826,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     }
     Promise.all([schema().catch((e) => ({ classes: [], relationships: [], error: e.message })), actionList()]).then(([s, actions]) => {
       const prompt = first
-        ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources),
+        ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources), ideaBlock(meta.idea),
            '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), agents.block(), mapBlock(), keysBlock(id), '',
            '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 og-api 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
         : [text, resourceBlock(resources), mapBlock(), keysBlock(id), '(같은 앱을 고칩니다. 바뀐 질의는 og-api 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
@@ -671,11 +937,20 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       if (url.pathname === '/schema') return json(res, 200, await schema())
       if (url.pathname.startsWith('/act/')) return act(req, res, url, who)
       if (await agents.handle(req, res, url, { json, body, who })) return
+      if (url.pathname === '/ideas') {
+        // a recommendation runs the agent: only Studio's own screen asks for one (not an app, not og-api)
+        if (who !== 'person') return json(res, 403, { error: '앱 추천은 Studio 화면에서 받습니다.' })
+        if (req.method === 'POST') {
+          const b = await body(req)
+          return json(res, 200, await ideas(String(b.schema || ''), { refresh: true }))
+        }
+        return json(res, 200, await ideas(url.searchParams.get('schema') || ''))
+      }
       if (parts[0] !== 'apps') return json(res, 404, { error: 'not found' })
       if (parts.length === 1) {
         if (req.method === 'POST') {
           const b = await body(req)
-          return json(res, 200, await create({ name: b.name, text: b.text, resources: b.resources }))
+          return json(res, 200, await create({ name: b.name, text: b.text, resources: b.resources, idea: b.idea }))
         }
         const list = fs.readdirSync(dir).filter(validId).map((id) => {
           const m = readMeta(id)
@@ -778,9 +1053,12 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     } finally { fs.closeSync(fd) }
   }
 
-  function stopAll() { for (const t of running.values()) if (!t.done) { t.stopping = true; killTree(t.child) } }
+  function stopAll() {
+    for (const t of running.values()) if (!t.done) { t.stopping = true; killTree(t.child) }
+    for (const r of ideaRuns.values()) if (r.child) { r.stopped = true; killTree(r.child) }
+  }
 
   return { handle, serve, stopAll, schema, isWrite }
 }
 
-module.exports = { createCodeApps, isWrite, callerOf, appRoute, APP_CSP, appCsp, parseMapHosts, DEFAULT_MAP_HOSTS }
+module.exports = { createCodeApps, isWrite, callerOf, appRoute, APP_CSP, appCsp, parseMapHosts, DEFAULT_MAP_HOSTS, parseIdeas, cleanIdea }

@@ -271,10 +271,36 @@ function clear () {
   announce()
 }
 
+/**
+ * 내용을 통째로 바꾼다 — 추천 앱 아이디어를 고를 때(AppIdeas). 글 안의 `@이름` 가운데 `nodes`(멘션 후보)에
+ * 있는 이름은 칩이 된다. 같은 자리에서 맞는 이름이 여럿이면 가장 긴 것("@Shipment" 와 "@ShipmentLine")을,
+ * 이미 칩으로 넣은 것은 이름만 글로 둔다. 포커스는 옮기지 않는다(사람이 아직 고르는 중일 수 있다).
+ */
+function setContent (text, nodes = []) {
+  if (!box.value) return
+  box.value.innerHTML = ''
+  const byName = nodes.filter((n) => n && n.name).sort((a, b) => b.name.length - a.name.length)
+  const s = String(text || '').replace(/\s*\n\s*/g, ' ').slice(0, props.maxlength)
+  let buf = ''
+  const flush = () => { if (buf) { box.value.appendChild(document.createTextNode(buf)); buf = '' } }
+  for (let i = 0; i < s.length; i++) {
+    const n = s[i] === '@' && byName.find((x) => s.startsWith(x.name, i + 1))
+    if (!n) { buf += s[i]; continue }
+    i += n.name.length
+    if (has(n.ref)) { buf += n.name; continue }
+    flush()
+    box.value.appendChild(makeChip(n, null))
+  }
+  flush()
+  savedRange = null
+  pop.value = null
+  announce()
+}
+
 const focus = () => box.value && box.value.focus()
 
 onMounted(announce)
-defineExpose({ insert, insertText, clear, focus, text: currentText, resources: currentRefs })
+defineExpose({ insert, insertText, setContent, clear, focus, text: currentText, resources: currentRefs })
 </script>
 
 <template>
