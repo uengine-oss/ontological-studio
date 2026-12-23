@@ -45,3 +45,4 @@
   - 승인 창의 가로 위치가 계획 · 승인 · 실행 단계마다 조금씩 다르다(겉모양, 사소함).
   - 추천 이름은 실행할 때마다 조금씩 다르다(시험 때 「입고 지연 긴급 처리판」, 녹화 때 「지연 입고 긴급 처리판」). 뜻은 에이전트가 정하므로 예상한 동작이다.
   - 워커를 처음 실행할 때 로그에 「Embedding failed: HTTP Error 404」가 남는다(예제 온톨로지를 심을 때 임베딩 서버가 없음). 발행은 정상적으로 이루어진다.
+- 제작 파일 삭제 · 2026-12-23 16:25 · 3곳 · 약 269MB (데모 폴더 `codeapp-default-ideas-demo-ko/` 134MB · explain 의 slug 파일 diagrams · extra · narration · preview · out · scripts 26MB · 녹화용 워커 데이터 · 임시 폴더 `/tmp/codeapp-ideas-video` 109MB)
