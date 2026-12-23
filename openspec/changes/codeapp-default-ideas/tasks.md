@@ -8,7 +8,7 @@
 - [x] 1.7 영어 모드 사전(ko-en.json) · 영어로 쓰라는 지시
 
 ## 2. 검증
-- [x] 2.1 단위 · HTTP 시험 `test/codeapp-ideas.test.js` 7건(가짜 CLI · 가짜 백엔드, 실제 web.js · codeapps.js · code_app_turn.py) — `npm test` 26/26
+- [x] 2.1 단위 · HTTP 시험 `test/codeapp-ideas.test.js` 8건(가짜 CLI · 가짜 백엔드 · 가짜 그래프, 실제 web.js · codeapps.js · code_app_turn.py) — `npm test` 27/27
 - [x] 2.2 실제 Studio 화면 시험(창 없는 워커 + 헤드리스 Chromium, 실제 Claude Code) `e2e/run_e2e.js --make` 10/10
 - [x] 2.3 고치기 전 화면(0.1.4) 사진
 - [x] 2.4 design.md Mermaid 그림 렌더 확인
