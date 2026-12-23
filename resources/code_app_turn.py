@@ -9,6 +9,9 @@
 Claude Code 는 파일 도구(Read·Write·Edit·Glob·Grep)와 `og-api`(codeapp/og-api.py) 만 쓴다 — Studio 에는
 그것으로만 닿는다(curl 은 없다: 아무 주소·헤더로 승인 경로를 부를 수 있어서). 규칙은 AGENTS.md → CLAUDE.md. 세션 id 를 앱이 정해 두고 다음 턴은 `--resume` 으로 잇는다.
 사용자 설정의 훅·MCP 는 물려받지 않는다(`--setting-sources project`, `--strict-mcp-config`).
+
+"mode": "ideas" — 앱 아이디어 추천(src/main/codeapps.js ideas). 같은 에이전트에게 **도구 없이** 묻는다: 프롬프트에
+온톨로지 모델·골든 퀘스천·골든 커맨드·액션이 다 들어 있고, 답은 JSON 한 덩어리(final)다. 세션은 남기지 않는다.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ import threading
 from cliagents import Surface, registry
 
 TIMEOUT_SECONDS = 20 * 60
+# 아이디어 추천은 도구 없이 한 번 답하는 일 — 이보다 오래 걸리면 멈추고 화면이 「다시 추천」을 보인다
+IDEAS_TIMEOUT_SECONDS = 5 * 60
 # 멈춤: 그룹에 SIGTERM 을 보낸 뒤 이만큼 기다렸다 SIGKILL
 GRACE_SECONDS = 5
 # 질의 시험용 JSON 은 `./.tmp/` 에 Write 로 쓰고 `og-api query ./.tmp/q.json` 으로 보낸다(AGENTS.md).
@@ -81,7 +86,19 @@ def main() -> int:
         return 3
 
     cwd, prompt = req["cwd"], req["prompt"]
-    if agent_id == "codex":
+    ideas = req.get("mode") == "ideas"
+    timeout = IDEAS_TIMEOUT_SECONDS if ideas else TIMEOUT_SECONDS
+    if ideas and agent_id == "codex":
+        # 읽기 전용 샌드박스 — 답은 마지막 메시지(final)
+        argv = [executable, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-C", cwd, prompt]
+        structured = False
+    elif ideas:
+        # 도구 없음(`--tools ""`), 세션도 남기지 않는다 — 프롬프트만 보고 JSON 으로 답한다
+        argv = [executable, "-p", prompt, "--output-format", "stream-json", "--verbose",
+                "--tools", "", "--setting-sources", "project", "--strict-mcp-config",
+                "--no-session-persistence"]
+        structured = True
+    elif agent_id == "codex":
         # codex 는 세션을 잇지 않는다 — 앱 폴더의 파일이 곧 이전 상태다
         argv = [executable, "exec", "--skip-git-repo-check", "--full-auto", "-C", cwd, prompt]
         structured = False
@@ -123,7 +140,7 @@ def main() -> int:
     if os.name != "nt":
         signal.signal(signal.SIGTERM, lambda *_: end("stopped"))
         signal.signal(signal.SIGINT, lambda *_: end("stopped"))
-    timer = threading.Timer(TIMEOUT_SECONDS, lambda: end("timeout"))
+    timer = threading.Timer(timeout, lambda: end("timeout"))
     timer.daemon = True
     timer.start()
     final, tools = "", {}
@@ -180,7 +197,7 @@ def main() -> int:
         emit("final", text=final.strip(), exit_code=code, stopped=True)
         return 130
     if reason == "timeout":
-        emit("error", message=f"{TIMEOUT_SECONDS // 60}분 안에 끝나지 않아 멈췄습니다.")
+        emit("error", message=f"{timeout // 60}분 안에 끝나지 않아 멈췄습니다.")
     elif code != 0:
         emit("error", message=f"CLI 에이전트가 끝나지 못했습니다 (exit {code}): {err[-400:]}")
     emit("final", text=final.strip(), exit_code=code)

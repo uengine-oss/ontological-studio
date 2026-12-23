@@ -1744,7 +1744,22 @@
   "발급 안내 ↗": "How to get one ↗",
   "이 앱이 더 이상 선언하지 않는 키입니다.": "This app no longer declares this key.",
   "이 앱에만 적용되고, 발행하면 앱과 함께 Platform 으로 갑니다. 앱을 여는 브라우저가 읽을 수 있는 값이므로 브라우저용 키(발급 도메인에 묶는 키)만 넣으세요 — 서버 비밀번호·관리자 키는 넣지 마세요.": "Applies to this app only, and goes to Platform with the app when published. The browser that opens the app can read these values — enter only browser keys (bound to a domain when issued), never server passwords or admin keys.",
-  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen."
+  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen.",
+  "은 에이전트가 앱의 코드를 직접 씁니다. 추천 앱 하나를 고르면 그대로 만들고, 문장을 고쳐도 됩니다.": ": the agent writes the app's code itself. Pick a recommended app to create it as it is, or edit the request first.",
+  "추천 앱": "Recommended apps",
+  "다시 추천": "Recommend again",
+  "추천": "Top pick",
+  "직접 쓰기": "Write my own",
+  "답하는 골든 퀘스천": "Golden Questions it answers",
+  "실행하는 골든 커맨드": "Golden Commands it carries out",
+  "아래에 직접 적어 만들 수도 있습니다.": "You can still describe the app below and create it.",
+  "이 모델에는 클래스가 없어 추천할 앱이 없습니다.": "This model has no classes, so there is no app to recommend.",
+  "앱 추천은 Studio 화면에서 받습니다.": "App recommendations are requested from Studio's own screen.",
+  "에이전트의 답에서 아이디어(JSON)를 찾지 못했습니다.": "No ideas (JSON) were found in the agent's answer.",
+  "에이전트가 낸 아이디어에 이름과 요청 문장이 없습니다.": "The ideas the agent gave have no name or request.",
+  "온톨로지 모델이 없습니다.": "There is no ontology model.",
+  "추천을 멈췄습니다.": "The recommendation was stopped.",
+  "화면": "Screen"
  },
  "patterns": [
   [
@@ -4850,6 +4865,42 @@
   [
    "입력할 키: {0}",
    "Keys to enter: {0}"
+  ],
+  [
+   "골든 퀘스천 {0} · 골든 커맨드 {1} · 클래스 {2} 기준",
+   "Based on {0} Golden Questions · {1} Golden Commands · {2} classes"
+  ],
+  [
+   "에이전트가 모델 · 골든 퀘스천 · 골든 커맨드를 읽고 만들 만한 앱을 고르는 중입니다… {0}초",
+   "The agent is reading the model, its Golden Questions and Golden Commands to pick apps worth making… {0}s"
+  ],
+  [
+   "추천을 받지 못했습니다 — {0}",
+   "Could not get recommendations — {0}"
+  ],
+  [
+   "질문 {0}",
+   "{0} questions"
+  ],
+  [
+   "명령 {0}",
+   "{0} commands"
+  ],
+  [
+   "그 온톨로지 모델이 없습니다: {0}",
+   "No such ontology model: {0}"
+  ],
+  [
+   "온톨로지 모델을 읽지 못했습니다 (HTTP {0})",
+   "Could not read the ontology models (HTTP {0})"
+  ],
+  [
+   "에이전트가 끝나지 못했습니다 (exit {0}) {1}",
+   "The agent did not finish (exit {0}) {1}"
+  ],
+  [
+   "추천 「{0}」 그대로 만듭니다 — 몇 분 걸립니다.",
+   "Creates the pick “{0}” as it is — takes a few minutes."
   ]
  ],
  "context": [

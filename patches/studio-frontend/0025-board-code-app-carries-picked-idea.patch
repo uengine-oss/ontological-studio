@@ -1,0 +1,32 @@
+--- a/src/features/board/BoardPanel.vue	2026-12-23 15:27:44
++++ b/src/features/board/BoardPanel.vue	2026-12-23 15:27:44
+@@ -560,12 +560,15 @@
+ // ── 코드 앱 (lite/board/CodeAppView) ────────────────────────────────
+ const codeCandidates = computed(() => candidatesFor(board.classes.value))
+ 
+-/** 에이전트가 앱 코드를 쓴다. 폴더를 만들고 첫 턴을 시작한 뒤 코드 앱 화면으로 간다. */
+-async function makeCodeApp({ name: appName, text, resources }) {
++/**
++ * 에이전트가 앱 코드를 쓴다. 폴더를 만들고 첫 턴을 시작한 뒤 코드 앱 화면으로 간다.
++ * idea: 사람이 고른 추천 앱(lite/board/AppIdeas) — 첫 턴에 답할 골든 퀘스천 · 실행할 골든 커맨드로 간다.
++ */
++async function makeCodeApp({ name: appName, text, resources, idea }) {
+   if (making.value) return
+   making.value = true
+   try {
+-    const made = await createCodeApp(appName, text, resources)
++    const made = await createCodeApp(appName, text, resources, idea)
+     await startCodeTurn(made.id, text, resources)
+     openCodeApp(made.id)
+   } catch (e) {
+@@ -600,8 +603,8 @@
+  * 말로 만드는 앱. 멘션한 클래스(와 멘션한 속성의 클래스)는 엔진이 바로 위젯을 정하고,
+  * 남은 말이 있으면 에이전트가 구성안을 낸다 — 적용은 사람이 누른다 (AD: 패치는 승인 후).
+  */
+-async function makeApp({ mode, name: appName, text, resources }) {
+-  if (mode === 'code') return makeCodeApp({ name: appName, text, resources })
++async function makeApp({ mode, name: appName, text, resources, idea }) {
++  if (mode === 'code') return makeCodeApp({ name: appName, text, resources, idea })
+   if (making.value) return
+   making.value = true
+   try {
