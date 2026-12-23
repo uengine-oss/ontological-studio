@@ -17,4 +17,4 @@
 
 ## 3. 문서 · 영상
 - [x] 3.1 스펙 델타 · ADR(design.md) · 설명서(docs/DEVELOPMENT.ko.md)
-- [ ] 3.2 영상 두 편(데모 · 구현 설명) 유튜브 일부 공개 → record.md 「영상」
+- [x] 3.2 영상 두 편(데모 Zcx39b6KWOw 2:46 · 구현 설명 rS_y_vcaB9g 3:15) 유튜브 일부 공개 → record.md 「영상」
