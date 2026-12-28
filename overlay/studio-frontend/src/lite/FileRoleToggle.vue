@@ -52,6 +52,12 @@ const OPTIONS = [
     short: '참고',
     title: '참고 자료 — 표준·메타모델 문서로, 클래스와 관계의 이름·구조를 정할 때 참고하며 인스턴스로 적재하지 않습니다',
   },
+  {
+    value: 'standard',
+    label: '기준 온톨로지',
+    short: '기준',
+    title: '기준 온톨로지 — 구축이 지켜야 하는 OWL(앵커 클래스·네임스페이스). 대상 스키마에 걸리고 발행 때 검사됩니다',
+  },
 ]
 
 const current = computed(() => fileRole(props.file))
@@ -104,6 +110,11 @@ function choose(value) {
 .file-role-opt.on.reference {
   background: color-mix(in srgb, var(--og-purple, var(--purple)) 14%, transparent);
   color: var(--og-purple, var(--purple));
+  font-weight: 600;
+}
+.file-role-opt.on.standard {
+  background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
+  color: var(--warning, #b45309);
   font-weight: 600;
 }
 .file-role-opt:disabled {

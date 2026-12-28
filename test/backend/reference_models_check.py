@@ -73,7 +73,7 @@ check("역할 표는 업로드 폴더 밖 대화 폴더에", roles_file(S1).is_f
       and not (base / "uploads" / "upload_roles.json").exists())
 check("역할 표는 목록에 뜨지 않는다", "upload_roles.json" not in listing(S1))
 
-up = upload(S1, "bad.txt", b"x", role="standard")
+up = upload(S1, "bad.txt", b"x", role="no-such-role")
 check("모르는 역할은 저장하지 않고 오류", "error" in up[0] and "bad.txt" not in listing(S1), json.dumps(up, ensure_ascii=False))
 up = upload(S1, "empty-role.txt", b"x", role="")
 check("빈 역할은 source", up[0].get("role") == "source")

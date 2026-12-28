@@ -1,0 +1,359 @@
+diff -ruN a/src/features/ontology/OntologyBuildBriefPanel.vue b/src/features/ontology/OntologyBuildBriefPanel.vue
+--- a/src/features/ontology/OntologyBuildBriefPanel.vue	2026-12-21 12:27:18.850474118 +0900
++++ b/src/features/ontology/OntologyBuildBriefPanel.vue	2026-12-21 12:27:18.851624300 +0900
+@@ -134,6 +134,45 @@
+                   <span class="build-upload-add">+ 추가</span>
+                 </div>
+               </div>
++            </div>
++
++            <!--
++              기준 온톨로지 — 구축이 지켜야 하는 OWL(예: TM Forum SID 상위 개념을 앵커로 담은 파일).
++              참고 자료와 달리 구속력이 있다: 대상 스키마 그룹에 표준 프로필로 걸리고, 모든 클래스가
++              앵커 아래에 있어야 발행된다. 하나만 둔다.
++            -->
++            <div class="build-brief-field" data-testid="brief-standard">
++              <span>기준 온톨로지 <em class="build-brief-optional">선택</em></span>
++              <p class="build-brief-subhint build-brief-subhint-tight">
++                지켜야 할 표준 OWL(Turtle·RDF/XML) — 상위 클래스(앵커)와 네임스페이스를 정합니다. 모든 클래스가 앵커 아래에
++                있어야 발행됩니다.
++              </p>
++              <div
++                class="build-upload-zone build-upload-zone-standard"
++                :class="{ 'drag-active': dragOver === 'standard' }"
++                @dragover.prevent="dragOver = 'standard'"
++                @dragleave="dragOver = ''"
++                @drop.prevent="handleDrop($event, 'standard')"
++                @click="stdFileInput?.click()"
++              >
++                <input ref="stdFileInput" type="file" hidden accept=".ttl,.owl,.rdf,.xml,.jsonld,.nt,.n3" @change="handleDocSelect($event, 'standard')" />
++                <div v-if="!standardFiles.length" class="build-upload-placeholder">
++                  + 기준 온톨로지 업로드 (예: SID 정렬 앵커 .ttl)
++                </div>
++                <div v-else class="build-upload-file-list">
++                  <span v-for="f in standardFiles" :key="f.name" class="build-upload-chip standard">
++                    {{ f.name }} <span class="build-upload-size">{{ f.size }}</span>
++                    <FileRoleToggle
++                      v-if="setFileRole"
++                      class="build-upload-role"
++                      :file="f"
++                      :busy="roleBusy === f.name"
++                      :disabled="isStreaming"
++                      @change="changeRole(f.name, $event)"
++                    />
++                  </span>
++                </div>
++              </div>
+               <p v-if="roleError" class="ds-message error" role="alert">{{ roleError }}</p>
+             </div>
+ 
+@@ -549,7 +588,7 @@
+ import { computed, onMounted, reactive, ref, watch } from 'vue'
+ import { useKineticApi } from '../kinetic/useKineticApi.js'
+ import FileRoleToggle from '../../lite/FileRoleToggle.vue'
+-import { isReferenceFile, isSourceFile } from '../../lite/file-roles.js'
++import { isReferenceFile, isSourceFile, isStandardFile } from '../../lite/file-roles.js'
+ 
+ const STEPS = [
+   { no: 1, label: '소스' },
+@@ -683,12 +722,14 @@
+ const fileInputRef = ref(null)
+ const docFileInput = ref(null)
+ const refFileInput = ref(null)
+-// 끌어다 놓는 중인 칸 — 'source' | 'reference' | ''
++const stdFileInput = ref(null)
++// 끌어다 놓는 중인 칸 — 'source' | 'reference' | 'standard' | ''
+ const dragOver = ref('')
+ 
+ // 적재 대상만 소스다. 참고 자료는 구축 시작 조건·전략 추천에 들어가지 않는다.
+ const sourceFiles = computed(() => props.uploadedFiles.filter(isSourceFile))
+ const referenceFiles = computed(() => props.uploadedFiles.filter(isReferenceFile))
++const standardFiles = computed(() => props.uploadedFiles.filter(isStandardFile))
+ 
+ const roleBusy = ref('')
+ const roleError = ref('')
+@@ -855,6 +896,7 @@
+     const parts = []
+     if (sourceFiles.value.length) parts.push(`문서 ${sourceFiles.value.length}개`)
+     if (referenceFiles.value.length) parts.push(`참고 자료 ${referenceFiles.value.length}개`)
++    if (standardFiles.value.length) parts.push(`기준 온톨로지 ${standardFiles.value[0].name}`)
+     if (props.selectedDatasources.length) {
+       parts.push(props.selectedDatasources.map((item) => item.name).join(', '))
+     }
+@@ -951,7 +993,7 @@
+ 
+ // 참고 자료 칸에서 올리면 role=reference 로 올린다. 적재 대상은 백엔드 기본값이라 따로 보내지 않는다.
+ function uploadOptions(role) {
+-  return role === 'reference' ? { role: 'reference' } : {}
++  return role === 'reference' || role === 'standard' ? { role } : {}
+ }
+ 
+ function handleDocSelect(event, role = 'source') {
+@@ -1018,6 +1060,13 @@
+ .build-upload-chip .build-upload-size {
+   margin-left: 0;
+ }
++.build-upload-chip.standard {
++  border-color: color-mix(in srgb, var(--warning, #d97706) 45%, transparent);
++}
++.build-upload-zone-standard:hover,
++.build-upload-zone-standard.drag-active {
++  border-color: var(--warning, #d97706);
++}
+ .build-upload-chip.reference {
+   background: color-mix(in srgb, var(--purple) 10%, transparent);
+   border-color: color-mix(in srgb, var(--purple) 35%, transparent);
+diff -ruN a/src/features/ontology/OntologySchemaPanel.vue b/src/features/ontology/OntologySchemaPanel.vue
+--- a/src/features/ontology/OntologySchemaPanel.vue	2026-12-21 12:27:18.856194322 +0900
++++ b/src/features/ontology/OntologySchemaPanel.vue	2026-12-21 12:27:18.857213517 +0900
+@@ -4,6 +4,11 @@
+       스키마가 아직 없습니다. 대화로 설계를 시작하세요.
+     </div>
+ 
++    <!-- 상위 클래스 입력 후보: 펼친 그룹의 기준 온톨로지 앵커 + 모든 클래스 -->
++    <datalist id="schema-parent-options">
++      <option v-for="name in parentOptions" :key="name" :value="name" />
++    </datalist>
++
+     <!-- Schema Groups -->
+     <div v-for="s in schemas" :key="s.id" class="schema-group">
+       <div
+@@ -34,13 +39,37 @@
+         </div>
+       </div>
+       <div v-if="expandedGroups[s.id]" class="schema-group-body">
++        <!-- 기준 온톨로지 — 걸려 있으면 검사 결과(발행 게이트와 같은 검사)를 보인다 -->
++        <div v-if="standardChecks[s.id] && standardChecks[s.id].profile" class="schema-standard indented"
++             :data-testid="'standard-check-' + s.id">
++          <div class="schema-standard-head">
++            <span class="schema-standard-badge" :class="standardChecks[s.id].ok ? 'ok' : 'bad'">
++              {{ standardChecks[s.id].ok ? '표준 준수' : `표준 위반 ${standardChecks[s.id].errors.length}` }}
++            </span>
++            <span class="schema-standard-file" :title="standardChecks[s.id].profile.base_iri">
++              기준: {{ standardChecks[s.id].profile.source_file }}
++            </span>
++            <span v-if="standardChecks[s.id].warnings.length" class="schema-standard-warn">
++              경고 {{ standardChecks[s.id].warnings.length }}
++            </span>
++            <button class="btn-icon-xs" title="다시 검사" @click.stop="loadStandardCheck(s.id)">↻</button>
++          </div>
++          <ul v-if="standardChecks[s.id].errors.length" class="schema-standard-list">
++            <li v-for="(e, i) in standardChecks[s.id].errors.slice(0, 8)" :key="i">
++              <b>{{ e.element }}</b> {{ e.message }}
++            </li>
++            <li v-if="standardChecks[s.id].errors.length > 8">… 외 {{ standardChecks[s.id].errors.length - 8 }}건</li>
++          </ul>
++          <p v-if="!standardChecks[s.id].ok" class="schema-standard-hint">위반이 남아 있으면 발행이 거부됩니다.</p>
++        </div>
+         <!-- Classes -->
+         <div v-for="cls in s.classes" :key="cls.class_name" class="schema-class indented">
+           <!-- View mode -->
+           <template v-if="editingClass !== cls.class_name">
+             <div class="schema-class-header">
+               <span class="schema-icon">C</span>
+-              <span class="schema-class-name">{{ cls.class_name }}</span>
++              <span class="schema-class-name" :title="cls.iri || ''">{{ cls.class_name }}</span>
++              <span v-if="cls.is_abstract" class="abstract-badge" title="인스턴스를 직접 갖지 않는 분류용 클래스">추상</span>
+               <span
+                 v-if="cls.binding_kind === 'virtual'"
+                 class="virtual-badge"
+@@ -57,6 +86,9 @@
+                 <button class="btn-icon-xs" title="삭제" @click.stop="confirmDeleteClass(cls.class_name)">✕</button>
+               </div>
+             </div>
++            <div v-if="cls.parent_class" class="schema-class-parent" :title="cls.iri || ''">
++              상위 ↑ {{ cls.parent_class }}
++            </div>
+             <div v-if="cls.description" class="schema-class-desc">{{ cls.description }}</div>
+             <div v-for="prop in cls.properties || []" :key="prop.name" class="schema-prop">
+               <span class="prop-name">{{ prop.name }}</span>
+@@ -77,6 +109,8 @@
+             <div class="edit-class-form">
+               <input v-model="editForm.name" class="inline-edit-input" placeholder="클래스 이름" />
+               <input v-model="editForm.description" class="inline-edit-input" placeholder="설명 (선택)" />
++              <input v-model="editForm.parent_class" class="inline-edit-input" list="schema-parent-options"
++                     placeholder="상위 클래스 (기준 온톨로지의 앵커 또는 다른 클래스)" />
+               <div class="edit-props-section">
+                 <div v-for="(prop, pi) in editForm.properties" :key="pi" class="prop-edit-row">
+                   <input v-model="prop.name" class="inline-edit-input prop-name-input" placeholder="속성명" />
+@@ -101,6 +135,8 @@
+             <div class="edit-class-form">
+               <input v-model="editForm.name" class="inline-edit-input" placeholder="새 클래스 이름" />
+               <input v-model="editForm.description" class="inline-edit-input" placeholder="설명 (선택)" />
++              <input v-model="editForm.parent_class" class="inline-edit-input" list="schema-parent-options"
++                     placeholder="상위 클래스 (기준 온톨로지의 앵커 또는 다른 클래스)" />
+               <div class="edit-props-section">
+                 <div v-for="(prop, pi) in editForm.properties" :key="pi" class="prop-edit-row">
+                   <input v-model="prop.name" class="inline-edit-input prop-name-input" placeholder="속성명" />
+@@ -231,12 +267,45 @@
+ 
+ // Edit state
+ const editingClass = ref(null)
+-const editForm = reactive({ name: '', description: '', properties: [] })
++const editForm = reactive({ name: '', description: '', properties: [], parent_class: '' })
+ const addingRelFor = ref(null)
+ const relForm = reactive({ name: '', from_class: '', to_class: '', description: '' })
+ 
++const API = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000'
++// 기준 온톨로지 검사 결과 — 그룹을 펼칠 때 읽는다. 프로필이 없는 그룹은 profile: null 이라 아무것도 그리지 않는다.
++const standardChecks = reactive({})
++const standardAnchors = reactive({})
++const parentOptions = computed(() => {
++  const names = new Set()
++  for (const list of Object.values(standardAnchors)) for (const a of list) names.add(a)
++  for (const s of props.schemas) for (const c of s.classes || []) names.add(c.class_name)
++  return [...names].sort()
++})
++async function loadStandardAnchors(schemaId) {
++  try {
++    const res = await fetch(`${API}/api/schemas/${encodeURIComponent(schemaId)}/standard-profile`)
++    const body = await res.json()
++    standardAnchors[schemaId] = (body.standard_profile?.anchors || []).map((a) => a.name)
++  } catch {
++    /* 앵커 후보가 없어도 직접 입력할 수 있다 */
++  }
++}
++async function loadStandardCheck(schemaId) {
++  try {
++    const res = await fetch(`${API}/api/schemas/${encodeURIComponent(schemaId)}/standard-check`)
++    const body = await res.json()
++    if (!body.error) standardChecks[schemaId] = body
++  } catch {
++    /* 검사를 못 읽어도 스키마 보기는 그대로 */
++  }
++}
++
+ function toggleGroup(schemaId) {
+   expandedGroups[schemaId] = !expandedGroups[schemaId]
++  if (expandedGroups[schemaId]) {
++    loadStandardCheck(schemaId)
++    loadStandardAnchors(schemaId)
++  }
+ }
+ 
+ const ungroupedClasses = computed(() => {
+@@ -255,6 +324,7 @@
+   editForm.name = cls.class_name
+   editForm.description = cls.description || ''
+   editForm.properties = (cls.properties || []).map(p => ({ ...p }))
++  editForm.parent_class = cls.parent_class || ''
+   editForm._schemaName = schemaName
+ }
+ 
+@@ -263,6 +333,7 @@
+   editForm.name = ''
+   editForm.description = ''
+   editForm.properties = []
++  editForm.parent_class = ''
+ }
+ 
+ function cancelEdit() {
+@@ -279,6 +350,7 @@
+     description: editForm.description,
+     properties: validProps,
+     schema_name: schemaName,
++    parent_class: (editForm.parent_class || '').trim(),
+   })
+   editingClass.value = null
+ }
+@@ -390,6 +462,62 @@
+   background: rgba(255, 255, 255, 0.1);
+   color: var(--text);
+ }
++.schema-standard {
++  margin: 4px 0 6px;
++  padding: 6px 8px;
++  border: 1px solid var(--border);
++  border-radius: 6px;
++  font-size: 0.72rem;
++}
++.schema-standard-head {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++.schema-standard-badge {
++  padding: 0 6px;
++  border-radius: 4px;
++  font-weight: 600;
++}
++.schema-standard-badge.ok {
++  background: var(--accent-soft);
++  color: var(--accent);
++}
++.schema-standard-badge.bad {
++  background: color-mix(in srgb, var(--danger, #dc2626) 14%, transparent);
++  color: var(--danger, #dc2626);
++}
++.schema-standard-file {
++  color: var(--text-muted);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  flex: 1;
++}
++.schema-standard-warn {
++  color: var(--warning, #b45309);
++}
++.schema-standard-list {
++  margin: 4px 0 0;
++  padding-left: 16px;
++  color: var(--text-muted);
++}
++.schema-standard-hint {
++  margin: 4px 0 0;
++  color: var(--danger, #dc2626);
++}
++.schema-class-parent {
++  font-size: 0.7rem;
++  color: var(--text-muted);
++  margin: 1px 0 2px 22px;
++}
++.abstract-badge {
++  font-size: 0.62rem;
++  padding: 0 4px;
++  border-radius: 3px;
++  border: 1px solid var(--border);
++  color: var(--text-muted);
++}
+ .schema-group-body {
+   padding-left: 8px;
+ }
+diff -ruN a/src/shared/hooks/useOntologyStudio.js b/src/shared/hooks/useOntologyStudio.js
+--- a/src/shared/hooks/useOntologyStudio.js	2026-12-21 12:27:18.861636048 +0900
++++ b/src/shared/hooks/useOntologyStudio.js	2026-12-21 12:27:18.862675153 +0900
+@@ -1450,13 +1450,16 @@
+     await ensureSessionOnServer()
+     const names = await uploadFiles(fileList, { role })
+     const asReference = role === 'reference'
+-    // 문서도 소스다. 고른 즉시 초안을 뽑아 3단계 빈 칸을 채운다. 참고 자료는 초안의 근거가 아니다.
+-    if (names.length && !asReference) scheduleBriefDraft()
++    const asStandard = role === 'standard'
++    // 문서도 소스다. 고른 즉시 초안을 뽑아 3단계 빈 칸을 채운다. 참고 자료·기준 온톨로지는 초안의 근거가 아니다.
++    if (names.length && !asReference && !asStandard) scheduleBriefDraft()
+     const shouldNotifyInChat = mode.value !== 'build' || getModeState().messages.length > 0
+     if (names.length && shouldNotifyInChat) {
+       getModeState().messages.push({
+         role: 'user',
+-        text: asReference ? `참고 자료 업로드: ${names.join(', ')}` : `파일 업로드: ${names.join(', ')}`,
++        text: asStandard
++          ? `기준 온톨로지 업로드: ${names.join(', ')}`
++          : asReference ? `참고 자료 업로드: ${names.join(', ')}` : `파일 업로드: ${names.join(', ')}`,
+         files: names,
+       })
+       scrollBottom()
+@@ -1521,11 +1524,12 @@
+     await refreshFiles()
+   }
+ 
+-  async function saveClass({ name, original_name, description, properties, schema_name }) {
++  async function saveClass({ name, original_name, description, properties, schema_name, parent_class }) {
+     await fetch(`${API}/api/schema/classes`, {
+       method: 'PUT',
+       headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ name, original_name: original_name || '', description, properties, schema_name }),
++      // parent_class: 기준 온톨로지의 앵커 또는 상위 클래스. 빈 값은 저장된 값을 유지한다.
++      body: JSON.stringify({ name, original_name: original_name || '', description, properties, schema_name, parent_class: parent_class || '' }),
+     })
+     await refreshSchema(true)
+   }

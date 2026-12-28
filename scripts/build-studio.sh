@@ -22,6 +22,8 @@ uv pip install --python "$PY/bin/python3" -r "$OUT/requirements.txt" --break-sys
 # this package's additions (patches/studio-backend): sqlglot translates a query whose tables are all
 # on one Databricks warehouse so it runs there whole (0017, ontology/remote_sql.py)
 uv pip install --python "$PY/bin/python3" "sqlglot==27.29.0" --break-system-packages --link-mode copy --compile-bytecode >/dev/null
+# rdflib reads the 기준 온톨로지 (OWL: Turtle · RDF/XML · JSON-LD) a schema group is held to (0021, ontology/standard_profile.py)
+uv pip install --python "$PY/bin/python3" "rdflib==7.1.4" --break-system-packages --link-mode copy --compile-bytecode >/dev/null
 
 # pip is only needed to build the runtime, not to run it.
 rm -rf "$PY"/lib/python3.*/site-packages/pip "$PY"/lib/python3.*/site-packages/pip-*.dist-info
