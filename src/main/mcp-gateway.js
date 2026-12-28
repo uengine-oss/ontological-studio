@@ -74,6 +74,7 @@ function createWorkers({ userData, projects, log, script, idleMs, max = Infinity
       if (!m || typeof m !== 'object') return
       if (m.type === 'phase') w.step = m.phase // boot step, for the log only
       else if (m.type === 'ready') { w.phase = 'ready'; w.ports = m.ports; log(`프로젝트 준비 완료: ${w.name} (${id}) — web :${m.ports.web}`) }
+      else if (m.type === 'active') w.lastUsed = Date.now() // Bolt use the proxy does not see (worker.js)
       else if (m.type === 'failed') { w.phase = 'error'; w.error = m.error; log(`프로젝트를 시작하지 못했습니다: ${w.name} (${id}) — ${m.error}`) }
       else if (m.type === 'reply') {
         const c = w.calls.get(m.id)

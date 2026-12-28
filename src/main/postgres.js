@@ -51,6 +51,12 @@ function psql(rt, port, password, db, sqlOrFile, { file = false } = {}) {
   return run(bin(rt, 'psql'), args, { PGPASSWORD: password, PGCONNECT_TIMEOUT: '5' })
 }
 
+/** One query's output, unaligned and without headers (-At): a single value comes back as itself. */
+function scalar(rt, port, password, db, sql) {
+  const args = ['-h', '127.0.0.1', '-p', String(port), '-U', SUPERUSER, '-d', db, '-X', '-At', '-c', sql]
+  return run(bin(rt, 'psql'), args, { PGPASSWORD: password, PGCONNECT_TIMEOUT: '5' }).then((out) => out.trim())
+}
+
 const NON_ASCII = /[^\x00-\x7f]/
 
 /** Windows: the 8.3 short form of a path (ASCII), or null when the volume keeps no short names. */
@@ -205,4 +211,4 @@ async function stopFast(rt, dataDir) {
   await run(bin(rt, 'pg_ctl'), ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '20']).catch(() => {})
 }
 
-module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, initdb, start, waitReady, bootstrap, migrateServices, stopFast }
+module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, migrateServices, stopFast }

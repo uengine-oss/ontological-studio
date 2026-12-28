@@ -7,7 +7,7 @@
 // desktop app (src/main/index.js) runs the open project itself and, so, the projects MCP asks for
 // besides it. The parent talks to the worker over the fork channel:
 //   worker → parent  { type: 'phase', phase } · { type: 'ready', ports, graph } · { type: 'failed', error }
-//                    { type: 'reply', id, result | error }
+//                    { type: 'reply', id, result | error } · { type: 'active' } (Bolt use, see boltActivity)
 //   parent → worker  { type: 'call', id, fn: 'info' | 'translate', arg } · { type: 'shutdown' }
 // The desktop app adds, in OG_WORKER (JSON — workerOptions in index.js):
 //   root, resources   where the runtime is (a packaged app: not next to this file)
@@ -22,6 +22,7 @@ const procs = require('../main/procs')
 const { PREFERRED } = require('../main/ports')
 const { createRuntime, runtimePaths, dataDirs } = require('../main/runtime')
 const { createProjects } = require('../main/projects')
+const pg = require('../main/postgres')
 const { version } = require('../../package.json')
 
 const [userData, projectId] = process.argv.slice(2)
@@ -111,11 +112,33 @@ async function ownPorts(file, avoid) {
   fs.writeFileSync(file, JSON.stringify(saved, null, 2))
 }
 
+/**
+ * Bolt clients (Neo4j drivers, Browser, the ontological-bolt gateway on this project's own port)
+ * reach PostgreSQL without passing the parent's proxy, so its idle timer (mcp-gateway.js) never
+ * saw them: a project stopped STUDIO_PROJECT_IDLE_MINUTES into a long Bolt query and cut it off.
+ * Every minute, a Bolt session that is running something or ran something in the last 90 seconds
+ * counts as use. Pooled connections sitting idle do not.
+ */
+function boltActivity() {
+  const sql = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'ontological-bolt'" +
+    " AND (state <> 'idle' OR state_change > now() - interval '90 seconds')"
+  let running = false
+  setInterval(async () => {
+    if (running) return
+    running = true
+    try {
+      const n = await pg.scalar(rt, runtime.state.ports.pg, runtime.state.sec.pgPassword, pg.GRAPH_DB, sql)
+      if (Number(n) > 0) send({ type: 'active' })
+    } catch {} finally { running = false }
+  }, 60000).unref()
+}
+
 if (opt.reap) procs.reapOrphans(rt.root, log).catch((e) => log(`reap: ${e.message}`)).finally(() => process.exit(0))
 else {
   log(`프로젝트 ${project.name} (${project.id}) — ${dir}`)
   Promise.resolve(opt.avoidPorts && ownPorts(dirs.portsFile, opt.avoidPorts)).then(() => runtime.boot()).then(() => {
     send({ type: 'ready', ports: runtime.state.ports, graph: runtime.graph })
+    boltActivity()
   }).catch((err) => {
     runtime.fail(err)
     send({ type: 'failed', error: String(err && err.message || err) })
