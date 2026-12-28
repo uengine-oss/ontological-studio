@@ -1,0 +1,68 @@
+diff -ruN a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-12-21 16:55:53.933388704 +0900
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py	2026-12-21 16:55:53.936264047 +0900
+@@ -448,6 +448,21 @@
+ # ontology_query_datasource_sql
+ # ---------------------------------------------------------------------------
+ 
++def _mcp_row_cap(limit: int = 0) -> int:
++    """MCP 응답에 실을 행 수.
++
++    `limit` 을 주지 않으면 에이전트 미리보기 상한(DATASOURCE_AGENT_ROW_PREVIEW, 기본 30)만 싣는다 —
++    LLM 문맥이 결과로 넘치지 않게. 호출자가 `limit` 을 명시하면(앱·대시보드처럼 결과 전체가 필요한
++    MCP 클라이언트) 전역 상한(DATASOURCE_MAX_ROWS) 안에서 그만큼 싣는다. 예전에는 limit 을 줘도
++    30행에서 잘려서, 앱이 코어 96개 중 30개만 받는 일이 있었다.
++    """
++
++    preview = get_settings().datasource_agent_row_preview
++    if limit and limit > 0:
++        return max(preview, datasource_exec.effective_limit(limit))
++    return preview
++
++
+ def query_datasource_sql(sql: str, limit: int = 0) -> dict:
+     """바인딩된 테이블 안에서만 도는 읽기 전용 SQL. 집계는 DB 가 한다."""
+ 
+@@ -473,7 +488,7 @@
+             **({"disabled": True} if outcome.get("disabled") else {}),
+         }
+ 
+-    cap = get_settings().datasource_agent_row_preview
++    cap = _mcp_row_cap(limit)
+     rows = outcome["rows"]
+     # 직렬화 **전에** 자른다. 사후 문자열 절단은 행 중간을 잘라 깨진 JSON 을 만든다.
+     truncated_for_agent = len(rows) > cap
+@@ -561,7 +576,7 @@
+             **({"disabled": True} if outcome.get("disabled") else {}),
+         }
+ 
+-    cap = get_settings().datasource_agent_row_preview
++    cap = _mcp_row_cap(limit)
+     rows = outcome["rows"]
+     return {
+         "status": "ok",
+diff -ruN a/backend/src/modules/ontology_mcp/server.py b/backend/src/modules/ontology_mcp/server.py
+--- a/backend/src/modules/ontology_mcp/server.py	2026-12-21 16:55:53.934720200 +0900
++++ b/backend/src/modules/ontology_mcp/server.py	2026-12-21 16:55:53.936330408 +0900
+@@ -385,7 +385,9 @@
+         SELECT/WITH statement, no comments. Do not write LIMIT — pass `limit`.
+ 
+         Let the database aggregate. Do not pull rows back to average them
+-        yourself.
++        yourself. Without `limit` at most 30 rows come back
++        (`truncated_for_agent`); pass `limit` (up to the server cap, 500) when
++        you need every row.
+         """
+ 
+         return await _scoped(
+@@ -405,7 +407,9 @@
+         question, call it here instead of writing SQL — it is a reviewed query
+         that runs in one step. `arguments` is an object keyed by parameter name;
+         omitted optional parameters take their defaults. Do not write LIMIT —
+-        pass `limit`.
++        pass `limit`. Without `limit` at most 30 rows come back
++        (`truncated_for_agent`); pass `limit` (up to the server cap, 500) when
++        you need every row.
+         """
+ 
+         return await _scoped(

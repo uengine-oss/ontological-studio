@@ -1,0 +1,105 @@
+--- a/backend/src/modules/ontology_runtime/entity_resolution.py
++++ b/backend/src/modules/ontology_runtime/entity_resolution.py
+@@ -273,13 +273,22 @@
+             if not cols:
+                 return cls, b, None, None
+             terms = [query] + tokens
+-            where = " OR ".join(
+-                f"LOWER({c}) LIKE LOWER('%{_sql_quote(t)}%')" for c in cols for t in terms
+-            )
++            fabric = str(b.get("datasource") or "").startswith("fabric:")  # Cypher 로 옮겨진다 — CAST·CASE 불가
++
++            def _like(t):
++                # 키는 숫자일 수 있다. PostgreSQL 에는 LOWER(bigint) 가 없어 문자로 바꾼다
++                return " OR ".join((f"LOWER({c})" if fabric else f"LOWER(CAST({c} AS TEXT))")
++                                   + f" LIKE LOWER('%{_sql_quote(t)}%')" for c in cols)
++
++            where = " OR ".join(_like(t) for t in terms)
+             table = f"{b['source_schema']}.{b['table_name']}" if b.get("source_schema") else b["table_name"]
++            # 행 수를 자르기 전에 많이 맞은 행부터 — "종로구" 하나만 맞은 행이 상한을 채우면 정답이 빠진다
++            order = "" if fabric else " ORDER BY " + " + ".join(
++                [f"CASE WHEN {_like(t)} THEN 1 ELSE 0 END" for t in terms]
++                + [f"CASE WHEN LOWER(CAST({cols[0]} AS TEXT)) = LOWER('{_sql_quote(query)}') THEN 1 ELSE 0 END"]) + " DESC"
+             try:
+                 prepared, ds = datasource_exec.prepare_scoped_adhoc_sql(
+-                    f"SELECT * FROM {table} WHERE {where}", all_b, PER_SOURCE)
++                    f"SELECT * FROM {table} WHERE {where}{order}", all_b, PER_SOURCE)
+             except Exception as exc:  # noqa: BLE001
+                 return cls, b, table, {"status": "error", "error": str(exc)}
+             return cls, b, table, datasource_exec.run_direct_sql(prepared, ds, SQL_TIMEOUT)
+@@ -303,10 +312,13 @@
+             for r in out.get("rows") or []:
+                 row = dict(zip(columns, r)) if isinstance(r, (list, tuple)) else dict(r)
+                 key = {k: row.get(k) for k in keys} if keys else None
+-                lab = b.get("label_property")
++                lab = _label_column(b)
+                 add({"class_name": cls, "properties": row, "key": key, "binding_kind": "virtual",
+                      "label": str(row.get(lab)) if lab and row.get(lab) is not None else None,
+-                     "source": {"datasource": b.get("datasource"), "table": table}}, "sql")
++                     "source": {"datasource": b.get("datasource"), "table": table}}, "sql",
++                    sum(any(t.lower() in str(row.get(c) or "").lower() for c in _text_columns(b))
++                        for t in [query] + tokens)
++                    + (str(row.get(lab) or "").lower() == query.lower()))
+                 sql_n += 1
+             sql_log.append({"class": cls, "rows": out.get("row_count")})
+     trace["stages"].append({"stage": "sql", "at_ms": round((time.time() - t0) * 1000), "candidates": sql_n, "tables": sql_log})
+@@ -317,7 +329,7 @@
+     def _prior(c):
+         rs = c["retrieval_scores"]
+         return (-len(c["retrieved_by"]), -(1 if "sql" in c["retrieved_by"] else 0),
+-                -(rs.get("lexical") or 0), -(rs.get("vector") or 0))
++                -(rs.get("lexical") or rs.get("sql") or 0), -(rs.get("vector") or 0))
+     items.sort(key=_prior)
+     pooled_out = max(0, len(items) - RERANK_POOL)
+     items = items[:RERANK_POOL]
+@@ -331,7 +343,7 @@
+         items.sort(key=lambda c: -c["score"])
+     else:
+         # 재순위 없이: 어휘 적중 수 → 벡터 점수 순
+-        items.sort(key=lambda c: (-(c["retrieval_scores"].get("lexical") or 0),
++        items.sort(key=lambda c: (-(c["retrieval_scores"].get("lexical") or c["retrieval_scores"].get("sql") or 0),
+                                   -(c["retrieval_scores"].get("vector") or 0)))
+     trace["stages"].append({"stage": "rerank", "at_ms": round((time.time() - t0) * 1000), "candidates": len(items), "pruned_before_rerank": pooled_out,
+                            "reranker": reranked})
+@@ -391,16 +403,30 @@
+     return json.dumps(c.get("key") or {}, ensure_ascii=False)
+ 
+ 
++def _label_column(b: dict) -> str:
++    """`label_property` 의 실제 컬럼 이름.
++
++    바인딩마다 속성 이름(`officeName`)이거나 컬럼 이름(`OFC_NM`)이다. SQL 과 결과 행은 컬럼
++    이름을 쓰므로 속성이면 `column_map` 으로 바꾸고, 이미 컬럼이면 그대로 둔다.
++    """
++
++    lab = b.get("label_property") or ""
++    maps = [m for m in b.get("column_map") or [] if isinstance(m, dict) and m.get("column")]
++    if any(m["column"] == lab for m in maps):
++        return lab
++    return next((m["column"] for m in maps if m.get("property") == lab), lab)
++
++
+ def _text_columns(b: dict) -> list[str]:
+     """LIKE 를 걸 컬럼 — 레이블·키, 그리고 이름 같아 보이는 문자열 컬럼 몇 개."""
+ 
+     cols: list[str] = []
+-    for c in [b.get("label_property")] + list(b.get("key_columns") or []):
++    for c in [_label_column(b)] + list(b.get("key_columns") or []):
+         if c and c not in cols:
+             cols.append(c)
+     for m in b.get("column_map") or []:
+         col = (m or {}).get("column") if isinstance(m, dict) else None
+-        if col and re.search(r"name|nm|title|code|cd$|_no$", col) and col not in cols:
++        if col and re.search(r"name|nm|title|code|cd$|_no$", col, re.IGNORECASE) and col not in cols:
+             cols.append(col)
+     return [c for c in cols if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c)][:4]
+ 
+@@ -448,7 +474,7 @@
+     원천 DB 를 클래스당 한 번 읽고 캐시한다.
+     """
+ 
+-    lab = b.get("label_property")
++    lab = _label_column(b)
+     if not lab or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", lab):
+         return ""
+     hit = _PROFILE_CACHE.get(_profile_key(b))
