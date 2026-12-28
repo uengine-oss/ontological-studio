@@ -460,6 +460,17 @@ pub fn virtual_rel(rel_tid: i32) -> Option<VirtualRel> {
     })
 }
 
+/// The property that shows the key column of `tid`'s rows, if one does.
+pub fn key_property(tid: i32) -> Option<String> {
+    one::<String>(
+        "SELECT p.name FROM og_catalog.mapping m, jsonb_each_text(m.property_map) p(name, col)
+          WHERE m.type_id = $1 AND p.col = m.id_column ORDER BY p.name <> p.col, p.name LIMIT 1",
+        &[tid.into()],
+    )
+    .ok()
+    .flatten()
+}
+
 /// What a datasource-backed graph looks like, for an agent deciding what to ask.
 #[pg_extern]
 fn og_fabric_catalog(graph: &str) -> JsonB {

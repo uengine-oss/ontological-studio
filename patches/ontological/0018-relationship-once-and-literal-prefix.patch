@@ -1,0 +1,331 @@
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index 1c833ad..0ba0e41 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -165,6 +165,15 @@ pub enum Bind {
+     Scalar { sql: String },
+ }
+ 
++/// The relationships one MATCH clause has crossed, one hop each.
++#[derive(Default)]
++struct Hops {
++    /// Edge-id expressions of the stored ones.
++    edges: Vec<String>,
++    /// The virtual ones: type, source node alias, target node alias.
++    joins: Vec<(i32, String, String)>,
++}
++
+ pub struct Compiler {
+     pub graph: String,
+     pub gid: i32,
+@@ -173,9 +182,9 @@ pub struct Compiler {
+     wheres: Vec<String>,
+     ctes: Vec<String>,
+     n: usize,
+-    /// Edge-id expressions of the single hops joined so far in the current
+-    /// MATCH clause — see `begin_match_clause`.
+-    rel_ids: Vec<String>,
++    /// The single hops joined so far in the current MATCH clause — see
++    /// `begin_match_clause`.
++    hops: Hops,
+     /// Emitted for EXPLAIN-style diagnostics and the agent surface (spec 008).
+     pub notes: Vec<String>,
+     /// Set while an OPTIONAL MATCH is being compiled. See `OptionalScope`.
+@@ -588,7 +597,7 @@ impl Compiler {
+             wheres: Vec::new(),
+             ctes: Vec::new(),
+             n: 0,
+-            rel_ids: Vec::new(),
++            hops: Hops::default(),
+             notes: Vec::new(),
+             optional: None,
+             reachability_only: false,
+@@ -1560,7 +1569,7 @@ impl Compiler {
+         let from_mark = self.from.len();
+         let where_mark = self.wheres.len();
+         let saved_binds = self.binds.clone();
+-        let saved_rel_ids = std::mem::take(&mut self.rel_ids);
++        let saved_hops = std::mem::take(&mut self.hops);
+         // Inside a predicate nothing is optional, and the enclosing OPTIONAL
+         // scope must not swallow these predicates.
+         let saved_optional = self.optional.take();
+@@ -1570,7 +1579,7 @@ impl Compiler {
+         let new_from: Vec<String> = self.from.drain(from_mark..).collect();
+         let new_wheres: Vec<String> = self.wheres.drain(where_mark..).collect();
+         self.binds = saved_binds;
+-        self.rel_ids = saved_rel_ids;
++        self.hops = saved_hops;
+         self.optional = saved_optional;
+         res?;
+ 
+@@ -1614,7 +1623,7 @@ impl Compiler {
+         let from_mark = self.from.len();
+         let where_mark = self.wheres.len();
+         let saved_binds = self.binds.clone();
+-        let saved_rel_ids = std::mem::take(&mut self.rel_ids);
++        let saved_hops = std::mem::take(&mut self.hops);
+         let saved_optional = self.optional.take();
+ 
+         let res = self.compile_pattern(pat, false);
+@@ -1645,7 +1654,7 @@ impl Compiler {
+         let new_from: Vec<String> = self.from.drain(from_mark..).collect();
+         let mut new_wheres: Vec<String> = self.wheres.drain(where_mark..).collect();
+         self.binds = saved_binds;
+-        self.rel_ids = saved_rel_ids;
++        self.hops = saved_hops;
+         self.optional = saved_optional;
+         res?;
+         let proj_sql = proj_sql?;
+@@ -1710,7 +1719,7 @@ impl Compiler {
+     /// co-actor. The rule is scoped to the clause, so the set of hops resets
+     /// here. Variable-length hops are excluded: `og_vlp` already walks trails.
+     pub fn begin_match_clause(&mut self) {
+-        self.rel_ids.clear();
++        self.hops = Hops::default();
+     }
+ 
+     fn fresh(&mut self, p: &str) -> String {
+@@ -1909,7 +1918,7 @@ impl Compiler {
+ 
+         self.from = vec![format!("({}) AS {alias}({})", inner.sql, quoted.join(", "))];
+         self.wheres.clear();
+-        self.rel_ids.clear();
++        self.hops = Hops::default();
+         self.binds = cols
+             .iter()
+             .zip(&quoted)
+@@ -2901,6 +2910,25 @@ impl Compiler {
+         self.notes.push(format!(
+             "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
+         ));
++        // It has no id to compare: between two nodes there is one relationship
++        // of the type at most, so two hops are the same one when both their
++        // ends are.
++        for (t, s, d) in std::mem::take(&mut self.hops.joins) {
++            if t == rtid {
++                let apart: Vec<String> = [(s.as_str(), s_alias), (d.as_str(), d_alias)]
++                    .iter()
++                    .filter(|(a, b)| a != b)
++                    .map(|(a, b)| self.nodes_differ(a, b))
++                    .collect();
++                self.constrain(match apart.len() {
++                    0 => "false".into(),
++                    1 => apart[0].clone(),
++                    _ => format!("({})", apart.join(" OR ")),
++                });
++            }
++            self.hops.joins.push((t, s, d));
++        }
++        self.hops.joins.push((rtid, s_alias.to_string(), d_alias.to_string()));
+ 
+         let rel_json = format!(
+             "jsonb_build_object('_id', og_make_id(0, {rtid}, \
+@@ -2915,6 +2943,27 @@ impl Compiler {
+         Ok(rel_json)
+     }
+ 
++    /// `a` and `b` are not the same node. Two rows of one virtual type are told
++    /// apart by the source's key column, which goes to the source with the join;
++    /// their ids are made here, and comparing those would keep the join here too.
++    fn nodes_differ(&self, a: &str, b: &str) -> String {
++        let tid = |x: &str| self.alias_tid.get(x).copied().flatten();
++        let key = match (tid(a), tid(b)) {
++            (Some(t), Some(u)) if t == u && self.subtypes_of(t).len() == 1 => {
++                crate::fabric::key_property(t).map(|p| (t, p))
++            }
++            _ => None,
++        };
++        if let Some((t, p)) = key {
++            let (ka, ty) = self.prop_sql(a, Some(t), &p);
++            // a type every key value keeps its difference in
++            if matches!(ty.as_deref(), Some("int2" | "int4" | "int8" | "numeric" | "text")) {
++                return format!("{ka} <> {}", self.prop_sql(b, Some(t), &p).0);
++            }
++        }
++        format!("{a}.id <> {b}.id")
++    }
++
+     fn push_prop_filters(
+         &mut self,
+         alias: &str,
+@@ -3230,7 +3279,11 @@ impl Compiler {
+         // join_collapse_limit (8: a 3-hop chain is 10) the planner plans the
+         // pieces apart, and the third hop became a seq scan of all of og_adj
+         // and a hash join (1M edges: 78 ms vs 19 ms, D26).
+-        let fence = if self.hop_fence { " OFFSET 0" } else { "" };
++        // The same for a further hop of an OPTIONAL MATCH: comparing its
++        // relationship with the ones before (below) gave the planner a join of
++        // the two hops to start from, and it read all of og_adj for each row.
++        let further = optional && !self.hops.edges.is_empty();
++        let fence = if self.hop_fence || further { " OFFSET 0" } else { "" };
+         if temporal_rels.is_empty() {
+             let vis_pred = if optional { self.move_visibility_to_hop(to_alias) } else { String::new() };
+             self.from.push(format!(
+@@ -3273,13 +3326,14 @@ impl Compiler {
+         self.note_optional_join(&u);
+         self.constrain(format!("{to_alias}.id = {u}.nbr"));
+ 
+-        if !optional {
+-            for other in std::mem::take(&mut self.rel_ids) {
+-                self.constrain(format!("{u}.eid <> {other}"));
+-                self.rel_ids.push(other);
+-            }
+-            self.rel_ids.push(format!("{u}.eid"));
++        // Inside an OPTIONAL MATCH the condition is part of the optional match,
++        // like every other one (`constrain`): a row it leaves without a match
++        // keeps its nulls.
++        for other in std::mem::take(&mut self.hops.edges) {
++            self.constrain(format!("{u}.eid <> {other}"));
++            self.hops.edges.push(other);
+         }
++        self.hops.edges.push(format!("{u}.eid"));
+ 
+         if let Some(v) = &rel.var {
+             let rtid = if rel.types.len() == 1 {
+@@ -4683,8 +4737,8 @@ impl Compiler {
+             let ls = self.expr(l, Some("text"))?;
+             let rs = self.expr(r, Some("text"))?;
+             return Ok(match op {
+-                BinOp::StartsWith => format!("(({ls})::text LIKE ({rs})::text || '%')"),
+-                BinOp::EndsWith => format!("(({ls})::text LIKE '%' || ({rs})::text)"),
++                BinOp::StartsWith => format!("(({ls})::text LIKE {} || '%')", like_literal(r, &rs)),
++                BinOp::EndsWith => format!("(({ls})::text LIKE '%' || {})", like_literal(r, &rs)),
+                 BinOp::Contains => format!("(strpos(({ls})::text, ({rs})::text) > 0)"),
+                 BinOp::Regex => format!("(({ls})::text ~ ({rs})::text)"),
+                 _ => format!("(({ls})::text || ({rs})::text)"),
+@@ -7565,6 +7619,21 @@ enum Out {
+     FloatPart,
+ }
+ 
++/// The text `rs` (the compiled `r`) as a LIKE pattern that matches just itself:
++/// `STARTS WITH 'A_1'` is not "A, any character, 1". Still a LIKE, not
++/// `starts_with()`: an index and a foreign source both answer it.
++fn like_literal(r: &Expr, rs: &str) -> String {
++    match r {
++        Expr::Lit(Lit::Str(s)) if s.contains(['\\', '%', '_']) => {
++            let p = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
++            format!("({})::text", sql_str(&p))
++        }
++        Expr::Lit(_) => format!("({rs})::text"),
++        // a constant once the parameters are known, and folded into one
++        _ => format!(r"replace(replace(replace(({rs})::text, '\', '\\'), '%', '\%'), '_', '\_')"),
++    }
++}
++
+ pub fn sql_str(s: &str) -> String {
+     format!("'{}'", s.replace('\'', "''"))
+ }
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index bab5652..5c48119 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -460,6 +460,17 @@ pub fn virtual_rel(rel_tid: i32) -> Option<VirtualRel> {
+     })
+ }
+ 
++/// The property that shows the key column of `tid`'s rows, if one does.
++pub fn key_property(tid: i32) -> Option<String> {
++    one::<String>(
++        "SELECT p.name FROM og_catalog.mapping m, jsonb_each_text(m.property_map) p(name, col)
++          WHERE m.type_id = $1 AND p.col = m.id_column ORDER BY p.name <> p.col, p.name LIMIT 1",
++        &[tid.into()],
++    )
++    .ok()
++    .flatten()
++}
++
+ /// What a datasource-backed graph looks like, for an agent deciding what to ask.
+ #[pg_extern]
+ fn og_fabric_catalog(graph: &str) -> JsonB {
+diff --git a/engine/tests/sql/66_same_relationship_and_literal_prefix.sql b/engine/tests/sql/66_same_relationship_and_literal_prefix.sql
+new file mode 100644
+index 0000000..beaf9c5
+--- /dev/null
++++ b/engine/tests/sql/66_same_relationship_and_literal_prefix.sql
+@@ -0,0 +1,86 @@
++-- Two answers that held rows they should not:
++--
++--  1. One MATCH crosses a relationship once. Two hops of one virtual relationship did not check it
++--     (`(a)-[:AT]->(o)<-[:AT]-(b)` gave `a` as its own neighbour), nor did two hops of an OPTIONAL
++--     MATCH, stored or virtual.
++--  2. `STARTS WITH` / `ENDS WITH` compare text, and `_`, `%` and `\` in it are characters: compiled
++--     to a LIKE, they were wildcards.
++--
++-- Every query runs over the same rows stored here and read through virtual nodes.
++\set ON_ERROR_STOP 1
++CREATE SCHEMA src;
++CREATE TABLE src.office (id bigint PRIMARY KEY, upper_id bigint);
++CREATE TABLE src.equip (id bigint PRIMARY KEY, tid text, office_id bigint, pre text);
++INSERT INTO src.office VALUES (1, 1), (2, 1), (3, 2), (4, 2);
++INSERT INTO src.equip VALUES (10, 'ICN_01', 3, 'ICN_'), (11, 'ICNX02', 3, 'ICN_'), (12, 'ICN_03', 3, 'ICNX'),
++                             (13, 'SEL%01', 4, 'SEL%'), (14, 'SELX%1', 4, 'SEL%'), (15, 'A\B', 4, 'A\');
++
++SELECT og_create_graph('st'); SELECT og_create_graph('vi');
++SELECT og_map_relation('vi', 'Office', 'src.office', 'id');
++SELECT og_map_relation('vi', 'Equip', 'src.equip', 'id');
++-- the same rows without their key among the properties
++SELECT og_map_relation('vi', 'Nameless', 'src.equip', 'id', '{"tid": "tid", "office_id": "office_id"}');
++SELECT og_create_virtual_rel('vi', 'AT', 'Equip', 'office_id', 'Office', 'id');
++SELECT og_create_virtual_rel('vi', 'NAT', 'Nameless', 'office_id', 'Office', 'id');
++SELECT og_create_virtual_rel('vi', 'UPPER', 'Office', 'upper_id', 'Office', 'id');
++
++DO $$
++DECLARE r jsonb;
++BEGIN
++    FOR r IN SELECT to_jsonb(x) FROM src.office x LOOP PERFORM og_cypher('st', 'CREATE (n:Office) SET n += $p', jsonb_build_object('p', r)); END LOOP;
++    FOR r IN SELECT to_jsonb(x) FROM src.equip x LOOP
++        PERFORM og_cypher('st', 'CREATE (n:Equip) SET n += $p', jsonb_build_object('p', r));
++        PERFORM og_cypher('st', 'CREATE (n:Nameless {tid: $p.tid, office_id: $p.office_id})', jsonb_build_object('p', r));
++    END LOOP;
++END $$;
++SELECT og_cypher('st', 'MATCH (a:Equip), (b:Office) WHERE a.office_id = b.id CREATE (a)-[:AT]->(b)');
++SELECT og_cypher('st', 'MATCH (a:Nameless), (b:Office) WHERE a.office_id = b.id CREATE (a)-[:NAT]->(b)');
++SELECT og_cypher('st', 'MATCH (a:Office), (b:Office) WHERE a.upper_id = b.id CREATE (a)-[:UPPER]->(b)');
++
++-- `want`: the values of column x, in order, as a JSON list
++CREATE FUNCTION pg_temp.expect(q text, want text, params jsonb DEFAULT '{}') RETURNS void LANGUAGE plpgsql AS $$
++DECLARE g text; got jsonb;
++BEGIN
++    FOREACH g IN ARRAY ARRAY['st', 'vi'] LOOP
++        SELECT coalesce(jsonb_agg(r -> 'x' ORDER BY r -> 'x'), '[]') INTO got FROM og_cypher(g, q, params) r;
++        IF got <> want::jsonb THEN RAISE EXCEPTION '% in %: %, expected %', q, g, got, want; END IF;
++    END LOOP;
++END $$;
++
++-- 1. one relationship, once
++SELECT pg_temp.expect('MATCH (a:Equip {id: 10})-[:AT]->(o:Office)<-[:AT]-(b:Equip) RETURN b.id AS x', '[11, 12]');
++SELECT pg_temp.expect('MATCH (a:Equip {id: 10})-[:AT]->(o:Office), (b:Equip)-[:AT]->(o) RETURN b.id AS x', '[11, 12]');
++SELECT pg_temp.expect('MATCH (a:Nameless {tid: "ICN_01"})-[:NAT]->(o:Office)<-[:NAT]-(b:Nameless) RETURN b.tid AS x', '["ICNX02", "ICN_03"]');
++SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]->(b:Office)-[:UPPER]->(c:Office) RETURN a.id AS x', '[2, 3, 4]');
++SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]->(b:Office) RETURN a.id AS x', '[1, 2, 3, 4]');
++SELECT pg_temp.expect('MATCH (a:Equip)-[:AT]->(o:Office)<-[:AT]-(b:Equip) RETURN count(*) AS x', '[12]');
++SELECT pg_temp.expect('MATCH (o:Office)<-[:AT]-(a:Equip), (o)<-[:AT]-(b:Equip), (o)<-[:AT]-(c:Equip) RETURN count(*) AS x', '[12]');
++-- the rule is the clause's: a second MATCH may cross it again
++SELECT pg_temp.expect('MATCH (a:Equip {id: 10})-[:AT]->(o:Office) MATCH (b:Equip)-[:AT]->(o) RETURN b.id AS x', '[10, 11, 12]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE (a)-[:UPPER]->(:Office)-[:UPPER]->(:Office) RETURN a.id AS x', '[2, 3, 4]');
++-- optional: the self pair goes, and a row left with no match keeps its nulls
++SELECT pg_temp.expect('MATCH (a:Equip) WHERE a.id IN [10, 13] OPTIONAL MATCH (a)-[:AT]->(o:Office)<-[:AT]-(b:Equip) RETURN [a.id, b.id] AS x',
++                      '[[10, 11], [10, 12], [13, 14], [13, 15]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 1}) OPTIONAL MATCH (a)-[:UPPER]->(b:Office)-[:UPPER]->(c:Office) RETURN [a.id, c.id] AS x', '[[1, null]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 3}) OPTIONAL MATCH (a)-[:UPPER]->(b:Office) OPTIONAL MATCH (c:Office)-[:UPPER]->(b) RETURN c.id AS x', '[3, 4]');
++
++-- told apart by the source's key column, so the condition goes to the source with the join
++DO $$
++DECLARE s text := og_cypher_sql('vi', 'MATCH (a:Equip {id: 10})-[:AT]->(o:Office)<-[:AT]-(b:Equip) RETURN b.id AS x');
++BEGIN
++    IF s !~ 'n\d+\.p_id <> n\d+\.p_id' THEN RAISE EXCEPTION 'not compared by the key column: %', s; END IF;
++END $$;
++
++-- 2. `_`, `%` and `\` are characters
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid STARTS WITH "ICN_" RETURN e.id AS x', '[10, 12]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE NOT e.tid STARTS WITH "ICN_" RETURN e.id AS x', '[11, 13, 14, 15]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid STARTS WITH "SEL%" RETURN e.id AS x', '[13]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid STARTS WITH "A\\" RETURN e.id AS x', '[15]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid STARTS WITH "" RETURN count(e) AS x', '[6]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid ENDS WITH "_02" RETURN e.id AS x', '[]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid ENDS WITH "%1" RETURN e.id AS x', '[14]');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid STARTS WITH $p RETURN e.id AS x', '[10, 12]', '{"p": "ICN_"}');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid ENDS WITH $p RETURN e.id AS x', '[]', '{"p": "_02"}');
++SELECT pg_temp.expect('MATCH (e:Equip) WHERE e.tid STARTS WITH e.pre RETURN e.id AS x', '[10, 13, 15]');
++SELECT pg_temp.expect('UNWIND ["ICN_", "SEL%"] AS p MATCH (e:Equip) WHERE e.tid STARTS WITH p RETURN e.id AS x', '[10, 12, 13]');
++SELECT 'OG_TEST_END';

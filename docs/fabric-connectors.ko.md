@@ -55,6 +55,9 @@
 - **조인**(`pushdown.rs`, 2026-12-04 이식): 같은 서버 테이블끼리의 JOIN(INNER·LEFT·RIGHT·FULL, EXISTS·NOT EXISTS)과 그 위의
   GROUP BY·집계·HAVING·ORDER BY·LIMIT 을 **한 문장**으로. 대상: MySQL/MariaDB·SQL Server·SQLite·Snowflake·BigQuery.
 - 원칙: **원천의 답이 PostgreSQL 과 다를 수 있으면 넘기지 않는다** — 답은 넘김과 무관하고 전송량만 달라진다.
+  - `LIKE` 의 이스케이프(`\_`, 2026-12-29): 역슬래시가 든 패턴은 `Dialect::LIKE_ESCAPE` 를 따른다. Cypher `STARTS WITH 'A_1'` 이 이 형태로 온다.
+    MySQL·ClickHouse 는 그대로, SQLite·Elasticsearch 는 `ESCAPE '\'` 를 붙여 보내고, Snowflake·BigQuery·OpenSearch 는 보내지 않는다
+    (Snowflake 는 기본 이스케이프가 없고, BigQuery 는 에뮬레이터로만 시험했다). SQL Server 는 원래 `LIKE` 를 보내지 않는다.
   - MySQL·SQL Server 기본 콜레이션은 대소문자·뒤 공백을 무시한다(`'Switch-03' = 'SWITCH-03'`, `'서울' = '서울 '` 이 참).
     단일 테이블에서는 텍스트 `=`·`IN` 을 거르는 용도로만 보내고(PostgreSQL 이 재검사), `<>`·텍스트 DISTINCT 는 보내지 않는다.
     조인째 넘길 때는 재검사가 없으므로 이진 비교로 보낸다:

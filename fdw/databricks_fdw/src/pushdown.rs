@@ -433,6 +433,24 @@ impl Dp {
                 };
                 Some(format!("{name}({}, {n}, {fill})", self.expr(args[0])?))
             }
+            // a pattern made of a column's text (`a LIKE replace(b, '_', '\_') || '%'`)
+            ("replace", 3) if text_result => {
+                let constant = |x: *mut pg_sys::Node| {
+                    let x = strip(x);
+                    if !is_a(x, pg_sys::NodeTag::T_Const) {
+                        return None;
+                    }
+                    let c = x as *mut pg_sys::Const;
+                    match Cell::from_polymorphic_datum((*c).constvalue, (*c).constisnull, (*c).consttype)? {
+                        Cell::String(v) => Some(v),
+                        _ => None,
+                    }
+                };
+                let (from, to) = (constant(args[1])?, constant(args[2])?);
+                // an empty search string: nothing to replace here, every position there
+                (!from.is_empty()).then_some(())?;
+                Some(format!("replace({}, {}, {})", self.expr(args[0])?, literal(&Cell::String(from))?, literal(&Cell::String(to))?))
+            }
             // characters, not bytes, on both
             ("char_length" | "character_length" | "length", 1) if (*f).funcresulttype == pg_sys::INT4OID => {
                 Some(format!("char_length({})", self.expr(args[0])?))

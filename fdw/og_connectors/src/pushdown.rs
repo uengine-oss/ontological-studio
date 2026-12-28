@@ -382,7 +382,7 @@ impl<D: Dialect> Dp<D> {
                     };
                 }
                 if op == "~~" || op == "!~~" {
-                    // LIKE where the source's is PostgreSQL's (and no escapes, whose defaults differ)
+                    // LIKE where the source's is PostgreSQL's
                     if D::LIKE != Some(true) || !D::TEXT_EXACT || kind(ta) != Kind::Text || kind(tb) != Kind::Text {
                         return None;
                     }
@@ -392,11 +392,9 @@ impl<D: Dialect> Dp<D> {
                     }
                     let c = p as *mut pg_sys::Const;
                     let pat = String::from_datum((*c).constvalue, (*c).constisnull)?;
-                    if pat.contains('\\') {
-                        return None;
-                    }
+                    let escape = crate::sql::like_escape::<D>(&pat)?;
                     let not = if op == "!~~" { "NOT " } else { "" };
-                    return Some(format!("({} {not}LIKE {})", self.value(args[0])?, self.value(args[1])?));
+                    return Some(format!("({} {not}LIKE {}{escape})", self.value(args[0])?, self.value(args[1])?));
                 }
                 None
             }

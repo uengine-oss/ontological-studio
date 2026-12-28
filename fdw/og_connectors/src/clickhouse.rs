@@ -52,6 +52,7 @@ impl Dialect for ClickHouse {
             _ => return None,
         })
     }
+    const LIKE_ESCAPE: Option<&'static str> = Some("");
     // outer joins fill missing columns with defaults, not NULL (join_use_nulls), and correlated
     // EXISTS is not there: joins stay in PostgreSQL for now
     const JOIN: bool = false;

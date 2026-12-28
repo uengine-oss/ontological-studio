@@ -6,6 +6,7 @@ ontological-db `main` (`patch -p1 --forward`, in file-name order).
 | patch | what |
 |---|---|
 | 0017 | Datasources leave the engine for the `og_fabric` extension (`fdw/og_fabric`; ADR-030 in ontological-db, branch `work/fabric-split`, not upstream yet). A project database is moved when Studio opens it: `resources/migrations/ontological-0006-datasources-to-og-fabric.sql`, `src/main/postgres.js` `migrateFabric` |
+| 0018 | One MATCH crosses a relationship once — two hops of a virtual relationship, and of an OPTIONAL MATCH, did not check it; `STARTS WITH`/`ENDS WITH` take `_` and `%` as characters. No change to a project database |
 
 Patches 0001–0016 (fabric statements and engines, one FDW server per
 connection, Bolt reconnect, temporal and string functions, plain columns in projections, …) went

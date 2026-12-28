@@ -29,6 +29,11 @@ pub trait Dialect {
     /// `LIKE` at the source: None (not sent), Some(true) answers exactly as PostgreSQL, Some(false)
     /// answers a superset (only sent to cut transfer).
     const LIKE: Option<bool> = Some(true);
+    /// What follows a `LIKE` pattern in which `\` escapes, as it does in PostgreSQL: nothing where
+    /// that is the source's default too, an `ESCAPE` clause where it has none. None: such a pattern is
+    /// not sent (Snowflake reads a bare `\_` as a backslash and any character; BigQuery's emulator, the
+    /// only one tested here, does too).
+    const LIKE_ESCAPE: Option<&'static str> = None;
     /// `ORDER BY … NULLS FIRST|LAST` understood.
     const SORT: bool = true;
     /// COUNT/SUM/AVG/MIN/MAX (+ GROUP BY) at the source.
@@ -153,6 +158,11 @@ pub trait Source: Sized {
 
 const OPS: &[&str] = &["=", "<>", "!=", "<", ">", "<=", ">="];
 
+/// What to write after the `LIKE` pattern `p` (`Dialect::LIKE_ESCAPE`), None when it cannot go.
+pub fn like_escape<D: Dialect>(p: &str) -> Option<&'static str> {
+    if p.contains('\\') { D::LIKE_ESCAPE } else { Some("") }
+}
+
 /// `cond` at the source and whether the source answers it exactly.
 pub fn deparse_qual<D: Dialect>(q: &Qual, names: &Names) -> Option<(String, bool)> {
     if !names.pushable(&q.field) {
@@ -171,12 +181,12 @@ pub fn deparse_qual<D: Dialect>(q: &Qual, names: &Names) -> Option<(String, bool
             },
             "~~" | "!~~" => {
                 let exact = D::LIKE?;
-                let Cell::String(_) = &c else { return None };
+                let Cell::String(p) = &c else { return None };
                 if q.operator == "!~~" && !exact {
                     return None; // NOT of a superset is a subset
                 }
                 let not = if q.operator == "!~~" { "NOT " } else { "" };
-                Some((format!("{field} {not}LIKE {}", D::literal(&c)?), exact))
+                Some((format!("{field} {not}LIKE {}{}", D::literal(&c)?, like_escape::<D>(p)?), exact))
             }
             op if OPS.contains(&op) => {
                 let text = matches!(c, Cell::String(_));

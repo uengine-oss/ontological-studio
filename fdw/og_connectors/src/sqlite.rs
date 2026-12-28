@@ -39,6 +39,7 @@ impl Dialect for Sqlite {
         })
     }
     const LIKE: Option<bool> = Some(false);
+    const LIKE_ESCAPE: Option<&'static str> = Some(" ESCAPE '\\'");
     fn comparable(c: &Cell) -> bool {
         // booleans may be stored as 0/1 or as 'true'/'false' text
         !matches!(c, Cell::Bool(_) | Cell::Numeric(_) | Cell::Date(_) | Cell::Timestamp(_) | Cell::Timestamptz(_) | Cell::Time(_))

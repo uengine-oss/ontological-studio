@@ -50,6 +50,8 @@ impl<const OS: bool> Dialect for Elastic<OS> {
             _ => return None,
         })
     }
+    // OpenSearch's SQL has no ESCAPE
+    const LIKE_ESCAPE: Option<&'static str> = if OS { None } else { Some(" ESCAPE '\\'") };
     const DISTINCT_EXACT: bool = false;
     // OpenSearch's paged (cursor) queries run on its older SQL engine, which takes no NULLS FIRST/LAST
     const SORT: bool = !OS;

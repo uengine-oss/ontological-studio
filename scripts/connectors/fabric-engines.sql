@@ -49,6 +49,21 @@ SELECT * FROM og_cypher('conn', 'MATCH (e:OsEquipment) RETURN count(e) AS n') r;
 SELECT * FROM og_cypher('conn', 'MATCH (e:BqEquipment) WHERE e.installed < date(''2024-01-01'') RETURN e.name ORDER BY e.name') r;
 SELECT * FROM og_cypher('conn', 'MATCH (e:SfEquipment) WHERE e.site = ''서울'' RETURN e.name ORDER BY e.name') r;
 
+-- `_` in STARTS WITH / ENDS WITH is a character at every source: 'ups_04' is found, and 'Switch-03' does
+-- not end with '_03' (LIKE escapes differ: SQLite, Snowflake and Elasticsearch have none by default)
+DO $$
+DECLARE l text; n text;
+BEGIN
+  FOREACH l IN ARRAY ARRAY['Lite', 'Mongo', 'Ch', 'Es', 'Os', 'Bq', 'My', 'Ms', 'Sf'] LOOP
+    SELECT string_agg(r ->> 'n', ',') INTO n FROM og_cypher('conn', format('MATCH (e:%sEquipment) WHERE e.name STARTS WITH ''ups_'' RETURN e.name AS n', l)) r;
+    IF n IS DISTINCT FROM 'ups_04' THEN RAISE EXCEPTION '%: STARTS WITH ups_ → %', l, n; END IF;
+    SELECT string_agg(r ->> 'n', ',') INTO n FROM og_cypher('conn', format('MATCH (e:%sEquipment) WHERE e.name ENDS WITH ''_03'' RETURN e.name AS n', l)) r;
+    IF n IS NOT NULL THEN RAISE EXCEPTION '%: ENDS WITH _03 → %', l, n; END IF;
+  END LOOP;
+  SELECT string_agg(name, ',') INTO n FROM t_mdb.equipment WHERE name LIKE 'ups\_%' OR name LIKE '%\_03';
+  IF n IS DISTINCT FROM 'ups_04' THEN RAISE EXCEPTION 'mariadb: %', n; END IF;
+END $$;
+
 -- MySQL types PostgreSQL has no name for (YEAR, SET, TINYBLOB) and SQL Server's legacy DATETIME
 SELECT made, tags, thumb, big FROM t_my.equipment WHERE id = 1;
 SELECT made, tags, thumb FROM t_mdb.equipment WHERE id = 1;

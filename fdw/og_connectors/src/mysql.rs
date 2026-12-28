@@ -51,6 +51,7 @@ impl Dialect for MySql {
         })
     }
     const LIKE: Option<bool> = Some(false);
+    const LIKE_ESCAPE: Option<&'static str> = Some("");
     const TEXT_EXACT: bool = false;
     fn order_item(expr: &str, desc: bool, nulls_first: bool) -> String {
         // no NULLS FIRST/LAST: order by "is null" first (false < true)

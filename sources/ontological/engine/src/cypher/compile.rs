@@ -165,6 +165,15 @@ pub enum Bind {
     Scalar { sql: String },
 }
 
+/// The relationships one MATCH clause has crossed, one hop each.
+#[derive(Default)]
+struct Hops {
+    /// Edge-id expressions of the stored ones.
+    edges: Vec<String>,
+    /// The virtual ones: type, source node alias, target node alias.
+    joins: Vec<(i32, String, String)>,
+}
+
 pub struct Compiler {
     pub graph: String,
     pub gid: i32,
@@ -173,9 +182,9 @@ pub struct Compiler {
     wheres: Vec<String>,
     ctes: Vec<String>,
     n: usize,
-    /// Edge-id expressions of the single hops joined so far in the current
-    /// MATCH clause — see `begin_match_clause`.
-    rel_ids: Vec<String>,
+    /// The single hops joined so far in the current MATCH clause — see
+    /// `begin_match_clause`.
+    hops: Hops,
     /// Emitted for EXPLAIN-style diagnostics and the agent surface (spec 008).
     pub notes: Vec<String>,
     /// Set while an OPTIONAL MATCH is being compiled. See `OptionalScope`.
@@ -588,7 +597,7 @@ impl Compiler {
             wheres: Vec::new(),
             ctes: Vec::new(),
             n: 0,
-            rel_ids: Vec::new(),
+            hops: Hops::default(),
             notes: Vec::new(),
             optional: None,
             reachability_only: false,
@@ -1560,7 +1569,7 @@ impl Compiler {
         let from_mark = self.from.len();
         let where_mark = self.wheres.len();
         let saved_binds = self.binds.clone();
-        let saved_rel_ids = std::mem::take(&mut self.rel_ids);
+        let saved_hops = std::mem::take(&mut self.hops);
         // Inside a predicate nothing is optional, and the enclosing OPTIONAL
         // scope must not swallow these predicates.
         let saved_optional = self.optional.take();
@@ -1570,7 +1579,7 @@ impl Compiler {
         let new_from: Vec<String> = self.from.drain(from_mark..).collect();
         let new_wheres: Vec<String> = self.wheres.drain(where_mark..).collect();
         self.binds = saved_binds;
-        self.rel_ids = saved_rel_ids;
+        self.hops = saved_hops;
         self.optional = saved_optional;
         res?;
 
@@ -1614,7 +1623,7 @@ impl Compiler {
         let from_mark = self.from.len();
         let where_mark = self.wheres.len();
         let saved_binds = self.binds.clone();
-        let saved_rel_ids = std::mem::take(&mut self.rel_ids);
+        let saved_hops = std::mem::take(&mut self.hops);
         let saved_optional = self.optional.take();
 
         let res = self.compile_pattern(pat, false);
@@ -1645,7 +1654,7 @@ impl Compiler {
         let new_from: Vec<String> = self.from.drain(from_mark..).collect();
         let mut new_wheres: Vec<String> = self.wheres.drain(where_mark..).collect();
         self.binds = saved_binds;
-        self.rel_ids = saved_rel_ids;
+        self.hops = saved_hops;
         self.optional = saved_optional;
         res?;
         let proj_sql = proj_sql?;
@@ -1710,7 +1719,7 @@ impl Compiler {
     /// co-actor. The rule is scoped to the clause, so the set of hops resets
     /// here. Variable-length hops are excluded: `og_vlp` already walks trails.
     pub fn begin_match_clause(&mut self) {
-        self.rel_ids.clear();
+        self.hops = Hops::default();
     }
 
     fn fresh(&mut self, p: &str) -> String {
@@ -1909,7 +1918,7 @@ impl Compiler {
 
         self.from = vec![format!("({}) AS {alias}({})", inner.sql, quoted.join(", "))];
         self.wheres.clear();
-        self.rel_ids.clear();
+        self.hops = Hops::default();
         self.binds = cols
             .iter()
             .zip(&quoted)
@@ -2901,6 +2910,25 @@ impl Compiler {
         self.notes.push(format!(
             "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
         ));
+        // It has no id to compare: between two nodes there is one relationship
+        // of the type at most, so two hops are the same one when both their
+        // ends are.
+        for (t, s, d) in std::mem::take(&mut self.hops.joins) {
+            if t == rtid {
+                let apart: Vec<String> = [(s.as_str(), s_alias), (d.as_str(), d_alias)]
+                    .iter()
+                    .filter(|(a, b)| a != b)
+                    .map(|(a, b)| self.nodes_differ(a, b))
+                    .collect();
+                self.constrain(match apart.len() {
+                    0 => "false".into(),
+                    1 => apart[0].clone(),
+                    _ => format!("({})", apart.join(" OR ")),
+                });
+            }
+            self.hops.joins.push((t, s, d));
+        }
+        self.hops.joins.push((rtid, s_alias.to_string(), d_alias.to_string()));
 
         let rel_json = format!(
             "jsonb_build_object('_id', og_make_id(0, {rtid}, \
@@ -2913,6 +2941,27 @@ impl Compiler {
             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
         }
         Ok(rel_json)
+    }
+
+    /// `a` and `b` are not the same node. Two rows of one virtual type are told
+    /// apart by the source's key column, which goes to the source with the join;
+    /// their ids are made here, and comparing those would keep the join here too.
+    fn nodes_differ(&self, a: &str, b: &str) -> String {
+        let tid = |x: &str| self.alias_tid.get(x).copied().flatten();
+        let key = match (tid(a), tid(b)) {
+            (Some(t), Some(u)) if t == u && self.subtypes_of(t).len() == 1 => {
+                crate::fabric::key_property(t).map(|p| (t, p))
+            }
+            _ => None,
+        };
+        if let Some((t, p)) = key {
+            let (ka, ty) = self.prop_sql(a, Some(t), &p);
+            // a type every key value keeps its difference in
+            if matches!(ty.as_deref(), Some("int2" | "int4" | "int8" | "numeric" | "text")) {
+                return format!("{ka} <> {}", self.prop_sql(b, Some(t), &p).0);
+            }
+        }
+        format!("{a}.id <> {b}.id")
     }
 
     fn push_prop_filters(
@@ -3230,7 +3279,11 @@ impl Compiler {
         // join_collapse_limit (8: a 3-hop chain is 10) the planner plans the
         // pieces apart, and the third hop became a seq scan of all of og_adj
         // and a hash join (1M edges: 78 ms vs 19 ms, D26).
-        let fence = if self.hop_fence { " OFFSET 0" } else { "" };
+        // The same for a further hop of an OPTIONAL MATCH: comparing its
+        // relationship with the ones before (below) gave the planner a join of
+        // the two hops to start from, and it read all of og_adj for each row.
+        let further = optional && !self.hops.edges.is_empty();
+        let fence = if self.hop_fence || further { " OFFSET 0" } else { "" };
         if temporal_rels.is_empty() {
             let vis_pred = if optional { self.move_visibility_to_hop(to_alias) } else { String::new() };
             self.from.push(format!(
@@ -3273,13 +3326,14 @@ impl Compiler {
         self.note_optional_join(&u);
         self.constrain(format!("{to_alias}.id = {u}.nbr"));
 
-        if !optional {
-            for other in std::mem::take(&mut self.rel_ids) {
-                self.constrain(format!("{u}.eid <> {other}"));
-                self.rel_ids.push(other);
-            }
-            self.rel_ids.push(format!("{u}.eid"));
+        // Inside an OPTIONAL MATCH the condition is part of the optional match,
+        // like every other one (`constrain`): a row it leaves without a match
+        // keeps its nulls.
+        for other in std::mem::take(&mut self.hops.edges) {
+            self.constrain(format!("{u}.eid <> {other}"));
+            self.hops.edges.push(other);
         }
+        self.hops.edges.push(format!("{u}.eid"));
 
         if let Some(v) = &rel.var {
             let rtid = if rel.types.len() == 1 {
@@ -4683,8 +4737,8 @@ impl Compiler {
             let ls = self.expr(l, Some("text"))?;
             let rs = self.expr(r, Some("text"))?;
             return Ok(match op {
-                BinOp::StartsWith => format!("(({ls})::text LIKE ({rs})::text || '%')"),
-                BinOp::EndsWith => format!("(({ls})::text LIKE '%' || ({rs})::text)"),
+                BinOp::StartsWith => format!("(({ls})::text LIKE {} || '%')", like_literal(r, &rs)),
+                BinOp::EndsWith => format!("(({ls})::text LIKE '%' || {})", like_literal(r, &rs)),
                 BinOp::Contains => format!("(strpos(({ls})::text, ({rs})::text) > 0)"),
                 BinOp::Regex => format!("(({ls})::text ~ ({rs})::text)"),
                 _ => format!("(({ls})::text || ({rs})::text)"),
@@ -7563,6 +7617,21 @@ enum Out {
     Float,
     IntPart,
     FloatPart,
+}
+
+/// The text `rs` (the compiled `r`) as a LIKE pattern that matches just itself:
+/// `STARTS WITH 'A_1'` is not "A, any character, 1". Still a LIKE, not
+/// `starts_with()`: an index and a foreign source both answer it.
+fn like_literal(r: &Expr, rs: &str) -> String {
+    match r {
+        Expr::Lit(Lit::Str(s)) if s.contains(['\\', '%', '_']) => {
+            let p = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            format!("({})::text", sql_str(&p))
+        }
+        Expr::Lit(_) => format!("({rs})::text"),
+        // a constant once the parameters are known, and folded into one
+        _ => format!(r"replace(replace(replace(({rs})::text, '\', '\\'), '%', '\%'), '_', '\_')"),
+    }
 }
 
 pub fn sql_str(s: &str) -> String {
