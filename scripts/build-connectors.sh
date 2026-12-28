@@ -2,7 +2,8 @@
 # The Rust data-fabric connectors, on Linux, macOS and Windows alike:
 #   og_connectors    SQLite, MongoDB, InfluxDB, ClickHouse, Snowflake, BigQuery, Elasticsearch, OpenSearch
 #   databricks_fdw   Databricks SQL warehouses
-# Both are pgrx extensions on the patched supabase-wrappers 0.2.4 (fdw/vendor/supabase-wrappers-0.2.4.patch).
+#   og_fabric        the fabric itself: datasources, their tables and the statements that manage them (needs no graph engine)
+# The first two are pgrx extensions on the patched supabase-wrappers 0.2.4 (fdw/vendor/supabase-wrappers-0.2.4.patch).
 # Pure Rust apart from SQLite (bundled C, compiled by cc) — TLS is rustls, so no OpenSSL or client
 # library goes with them, and nothing is looked up at run time.
 #
@@ -23,7 +24,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1 ;; *) WIN= ;; esac
 # paths handed to Windows programs (curl.exe, cargo): C:/… form there — build-windows.sh sets MSYS_NO_PATHCONV,
 # so Git Bash no longer rewrites /d/a/… for them
 P() { if [ -n "$WIN" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
-CRATES="og_connectors databricks_fdw"
+CRATES="${CRATES:-og_connectors databricks_fdw og_fabric}"   # CRATES=og_fabric … stage: only that one
 OUT="$CACHE/connectors"                     # staged: <crate>/<files as pgrx package lays them out>
 VENDOR="$ROOT/fdw/vendor/supabase-wrappers-0.2.4"
 mkdir -p "$CACHE/dl" "$OUT"
@@ -83,7 +84,7 @@ install() {
     [ -d "$ROOT/fdw/$c/sql" ] && find "$ROOT/fdw/$c/sql" -name "$c--*--*.sql" -exec cp -f {} "$ext/" \;
     echo "== $c  $(ls -la "$dst" | awk '{print $5}') bytes"
   done
-  ls "$ext" | grep -E "^(og_connectors|databricks_fdw)" | sed 's/^/  /'
+  ls "$ext" | grep -E "^(og_connectors|databricks_fdw|og_fabric)" | sed 's/^/  /'
 }
 
 case "$MODE" in

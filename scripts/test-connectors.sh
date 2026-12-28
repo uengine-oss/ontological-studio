@@ -4,6 +4,8 @@
 # source read with Cypher, a relationship across two sources, REFRESH, DROP.
 #
 #   bash scripts/test-connectors.sh          start/seed the servers (once), then run the check
+#   bash scripts/test-connectors.sh --fabric the same servers and Oracle through og_fabric alone, on a PostgreSQL without
+#                                            the graph engine (scripts/test-og-fabric.sh, connectors/og-fabric-engines.sql)
 #   bash scripts/test-connectors.sh --down   remove the test containers
 #
 # Sources: SQLite (a file), TimescaleDB, MongoDB 7, InfluxDB 2.7, ClickHouse 24.8, Elasticsearch 8,
@@ -12,13 +14,16 @@
 # (through og_connectors' pure-Rust wrappers when mysql_fdw/tds_fdw are absent; with them, through those).
 # The check runs on a scratch PostgreSQL (port 27499, data in .cache/connectors-test) made from runtime/pg —
 # the app's own database is not touched. Containers are named lite-conn-*.
+# TS_PORT=<port>: TimescaleDB's port when 15433 is taken on this machine.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
+TS_PORT="${TS_PORT:-15433}"
 T="$CACHE/connectors-test"; C="$ROOT/scripts/connectors"; PORT=27499
-NAMES="timescale mongo influx clickhouse elastic opensearch bigquery mysql mariadb mssql"
+NAMES="timescale mongo influx clickhouse elastic opensearch bigquery mysql mariadb mssql oracle"
+FABRIC=""; [ "${1:-}" = "--fabric" ] && FABRIC=1
 if [ "${1:-}" = "--down" ]; then
   for n in $NAMES; do docker rm -f "lite-conn-$n" >/dev/null 2>&1 || true; done
-  [ -f "$T/pg.pid" ] && "$PG_PREFIX/bin/pg_ctl" -D "$T/pg" stop -m fast >/dev/null 2>&1 || true
+  [ -f "$T/pg/postmaster.pid" ] && "$PG_PREFIX/bin/pg_ctl" -D "$T/pg" stop -m fast >/dev/null 2>&1 || true
   pkill -f "snowflake-mock.py 19443" 2>/dev/null || true
   echo removed; exit 0
 fi
@@ -30,7 +35,7 @@ OSPW="Os${PW}Aa1!"; MSPW="Ms${PW}Aa1!"
 up() { docker ps -a --format '{{.Names}}' | grep -qx "lite-conn-$1" && { docker start "lite-conn-$1" >/dev/null; return 0; }; return 1; }
 fresh=""
 run() { local n=$1; shift; up "$n" || { docker run -d --name "lite-conn-$n" "$@" >/dev/null; fresh="$fresh $n"; }; }
-run timescale -p 127.0.0.1:15433:5432 -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=telemetry timescale/timescaledb:latest-pg16
+run timescale -p "127.0.0.1:$TS_PORT:5432" -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=telemetry timescale/timescaledb:latest-pg16
 run mongo -p 127.0.0.1:27018:27017 -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD="$PW" mongo:7
 run influx -p 127.0.0.1:18087:8086 -e DOCKER_INFLUXDB_INIT_MODE=setup -e DOCKER_INFLUXDB_INIT_USERNAME=admin -e DOCKER_INFLUXDB_INIT_PASSWORD="$PW" \
   -e DOCKER_INFLUXDB_INIT_ORG=og -e DOCKER_INFLUXDB_INIT_BUCKET=telemetry -e DOCKER_INFLUXDB_INIT_ADMIN_TOKEN="tok$PW" influxdb:2.7
@@ -46,6 +51,8 @@ run mysql -p 127.0.0.1:13306:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE
 run mariadb -p 127.0.0.1:13307:3306 -e MARIADB_ROOT_PASSWORD="$PW" -e MARIADB_DATABASE=plant mariadb:11.4
 run mssql -p 127.0.0.1:11433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSPW" mcr.microsoft.com/mssql/server:2022-latest
 
+[ -z "$FABRIC" ] || run oracle -p 127.0.0.1:15210:1521 -e ORACLE_PASSWORD="$PW" -e APP_USER=qms -e APP_USER_PASSWORD="$PW" gvenzl/oracle-free:23-slim
+
 wait_for() { local what=$1; shift; for _ in $(seq 1 90); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; echo "$what did not come up" >&2; exit 1; }
 echo "waiting for the servers…"
 wait_for timescale docker exec lite-conn-timescale pg_isready -U postgres
@@ -58,6 +65,8 @@ wait_for bigquery curl -sf http://127.0.0.1:19050/bigquery/v2/projects/testproj/
 wait_for mysql docker exec lite-conn-mysql mysql -uroot -p"$PW" -e 'SELECT 1' plant
 wait_for mariadb docker exec lite-conn-mariadb mariadb -uroot -p"$PW" -e 'SELECT 1' plant
 wait_for mssql docker exec lite-conn-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$MSPW" -Q 'SELECT 1'
+
+[ -z "$FABRIC" ] || wait_for oracle sh -c 'docker logs lite-conn-oracle 2>&1 | grep -q "DATABASE IS READY TO USE"'
 
 # seed only what was just created (a container that already ran keeps its data)
 for n in $fresh; do
@@ -85,6 +94,7 @@ for n in $fresh; do
     # MariaDB's recursion limit has another name
     mariadb) sed 's/cte_max_recursion_depth/max_recursive_iterations/' "$C/seed-mysql.sql" | docker exec -i lite-conn-mariadb mariadb -uroot -p"$PW" --default-character-set=utf8mb4 plant ;;
     mssql) docker exec -i lite-conn-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$MSPW" -b < "$C/seed-sqlserver.sql" >/dev/null ;;
+    oracle) docker exec -i -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 lite-conn-oracle sqlplus -s "qms/$PW@//localhost/FREEPDB1" < "$ROOT/scripts/fabric-engines/oracle.sql" >/dev/null ;;
   esac
 done
 [ -f "$T/plant.db" ] || python3 "$C/seed.py" sqlite "$T/plant.db"
@@ -95,6 +105,15 @@ pkill -f "snowflake-mock.py 19443" 2>/dev/null || true
 python3 "$C/snowflake-mock.py" 19443 "pat$PW" "$T/sf_pub.pem" > "$T/snowflake-mock.log" 2>&1 &
 trap 'kill %1 2>/dev/null || true' EXIT
 
+if [ -n "$FABRIC" ]; then
+  OG_FABRIC_KEEP=1 bash "$ROOT/scripts/test-og-fabric.sh"
+  F="$CACHE/og-fabric-test"; P=("$F/pg/bin/psql" -X -q -h 127.0.0.1 -p 27498 -U postgres)
+  trap 'kill %1 2>/dev/null || true; "$F/pg/bin/pg_ctl" -D "$F/data" stop -m fast >/dev/null 2>&1 || true' EXIT
+  "${P[@]}" -c "CREATE DATABASE conn"
+  "${P[@]}" -d conn -v pw="$PW" -v tsport="$TS_PORT" -v mspw="$MSPW" -v sqlite="$T/plant.db" -v sfkey="$(cat "$T/sf_key.pem")" -f "$C/og-fabric-engines.sql"
+  exit
+fi
+
 # scratch PostgreSQL from runtime/pg (TCP only: a Unix socket path under this folder can be too long)
 if [ ! -d "$T/pg" ]; then
   "$PG_PREFIX/bin/initdb" -D "$T/pg" -U postgres -A trust -E UTF8 --no-locale >/dev/null
@@ -104,4 +123,4 @@ fi
 P=("$PG_PREFIX/bin/psql" -X -q -h 127.0.0.1 -p $PORT -U postgres)
 "${P[@]}" -c "DROP DATABASE IF EXISTS conn" -c "CREATE DATABASE conn"
 "${P[@]}" -d conn -c "CREATE EXTENSION ontological CASCADE"
-"${P[@]}" -d conn -v pw="$PW" -v mspw="$MSPW" -v sqlite="$T/plant.db" -v sfkey="$(cat "$T/sf_key.pem")" -f "$C/fabric-engines.sql"
+"${P[@]}" -d conn -v pw="$PW" -v tsport="$TS_PORT" -v mspw="$MSPW" -v sqlite="$T/plant.db" -v sfkey="$(cat "$T/sf_key.pem")" -f "$C/fabric-engines.sql"

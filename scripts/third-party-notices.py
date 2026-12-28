@@ -431,7 +431,7 @@ def rust():
     pg16 = ["--no-default-features", "--features", "pg16"]
     parts = [(os.path.join(og, "engine"), "extension", pg16), (os.path.join(og, "bolt"), "bolt", [])]
     # the data fabric's Rust connectors (scripts/build-connectors.sh), each its own extension module
-    for c in ("og_connectors", "databricks_fdw"):
+    for c in ("og_connectors", "databricks_fdw", "og_fabric"):
         if os.path.isfile(os.path.join(ROOT, "fdw", c, "Cargo.lock")):
             parts.append((os.path.join(ROOT, "fdw", c), c, pg16))
     for d, label, extra in parts:

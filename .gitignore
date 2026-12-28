@@ -22,6 +22,7 @@ src/renderer/i18n/*.lock
 # generated from the build by scripts/third-party-notices.py (THIRD_PARTY_NOTICES.md is kept)
 /legal/third-party/
 fdw/databricks_fdw/target/
+fdw/og_fabric/target/
 __pycache__/
 *.orig
 # raw screen recordings of a demo take (capture-<take>/)

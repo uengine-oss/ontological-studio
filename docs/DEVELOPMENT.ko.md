@@ -377,6 +377,8 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
   조인+ORDER BY LIMIT 10 44~46 / 45~48 / 273~294. 원천의 실행 계획이 나쁘면(인덱스 없는 조건) 작은 표에서 넘김이 더 느린 경우도 있다(26→95).
   Cypher(같은 MySQL 원천 안 관계 + 조건, 4만 행): 넘김 203~212 ms / 끔 305~321 ms. Cypher 의 `count(r)` 집계는 엔진이 계산해 넘김과 무관(1.2~1.6 s).
   빌드: `bash scripts/build-connectors.sh [stage|install]`(모든 OS 공통, `build-all.sh` 가 부른다). 엔진 분기는 `patches/ontological/0011`.
+- **og_fabric 시험**: `CRATES=og_fabric bash scripts/build-connectors.sh stage` 뒤 `bash scripts/test-og-fabric.sh`(다른 서버 불필요, 덤프·복원 포함),
+  `bash scripts/test-connectors.sh --fabric`(원천 13종 실제 서버, 정답 대조). 둘 다 runtime/pg 에서 `ontological` 을 뺀 사본(:27498, `.cache/og-fabric-test`)에서 돈다.
 - 다시 재기(새 엔진): `bash scripts/test-connectors.sh` — 컨테이너 `lite-conn-*` 를 띄워 데이터를 넣고, runtime/pg 로 만든 임시 PostgreSQL(:27499,
   `.cache/connectors-test`)에서 `scripts/connectors/fabric-engines.sql`(엔진마다 CREATE DATASOURCE·SHOW·가상 노드·Cypher·원천 간 관계·REFRESH·DROP)을 돌린다.
   앱의 DB 는 건드리지 않는다. `--down` 은 컨테이너 삭제.
@@ -650,9 +652,14 @@ patches/studio-backend/   Studio 백엔드 변경 (0001 스키마 속성·보드
                           0009 대화 턴을 SSE 연결과 떼어 서버에서 돌림: 이벤트 버퍼·/api/stream/attach?from=n·/api/agent/runs·/api/agent/stop(CLI 종료),
                           0011 동기 도구를 루프 밖에서 + 진행 알림, 추출 모델 호출 동시 실행,
                           0017 행동 실행 도구 ontology_invoke_behavior · 한 Databricks 서버만 쓰는 SQL 을 원천에서 통째로
-                          실행(ontology/remote_sql.py, sqlglot) · 보조 테이블 범위 검사 · 시간 초과 메시지 · 질의 안내문)
+                          실행(ontology/remote_sql.py, sqlglot) · 보조 테이블 범위 검사 · 시간 초과 메시지 · 질의 안내문,
+                          0024 적재 클래스 entity_fetch 의 범위 조건·묶음·없는 속성 오류,
+                          0025 entity_search(MCP ontology_list_entities 의 criteria)도 같은 조건·행 수. 검사: npm test 의 backend-materialized-fetch)
 fdw/databricks_fdw/       Databricks 커넥터(pgrx). pushdown.rs 조인·단일 테이블 OR 조건 넘김, remote.rs 원격 1문장 실행 함수
                           databricks_fdw_remote_query(0.2.0, sql/ 의 갱신 스크립트), fdw/vendor 는 supabase-wrappers 패치본
+fdw/og_fabric/            데이터 패브릭 확장(pgrx, 모든 객체가 `fabric` 스키마). 데이터소스 등록·가져오기·갱신·삭제, 쓰기 거부,
+                          CREATE/DROP/REFRESH DATASOURCE · SHOW DATASOURCES/TABLES/COLUMNS/ROWS 문장(fabric.run · fabric.translate).
+                          그래프 엔진(ontological) 없이 설치·동작한다. 아직 Studio 는 쓰지 않는다(docs/plan-fabric-split-neo4j.ko.md)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py

@@ -15,7 +15,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) X=.exe; DATA_ARG="$(cygpath -m "$DAT
 "$BIN/pg_ctl$X" -D "$DATA_ARG" -o "-p $PORT -c listen_addresses=127.0.0.1" -w -l "$DATA_ARG/../pg.log" start >/dev/null
 trap '"$BIN/pg_ctl$X" -D "$DATA_ARG" -m fast stop >/dev/null || true' EXIT
 fail=0; n=0
-for c in postgres_fdw og_connectors databricks_fdw mysql_fdw oracle_fdw tds_fdw; do
+for c in postgres_fdw og_connectors databricks_fdw og_fabric mysql_fdw oracle_fdw tds_fdw; do
   [ -f "$EXT/$c.control" ] || { echo "-  $c (not in this package)"; continue; }
   n=$((n+1))
   if out=$("$BIN/psql$X" -h 127.0.0.1 -p $PORT -U postgres -d postgres -v ON_ERROR_STOP=1 -qAt \

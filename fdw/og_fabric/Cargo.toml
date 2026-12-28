@@ -1,0 +1,27 @@
+[package]
+name = "og_fabric"
+version = "0.1.0"
+edition = "2021"
+description = "Data fabric for PostgreSQL: external databases as read-only local tables, managed with datasource statements"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg16"]
+pg16 = ["pgrx/pg16"]
+pg_test = []
+
+[dependencies]
+pgrx = "=0.19.2"
+serde_json = "1"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+panic = "unwind"

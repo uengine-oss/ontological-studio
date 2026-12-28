@@ -1,14 +1,14 @@
 -- The data fabric's statements against every connector engine (scripts/test-connectors.sh):
 -- CREATE DATASOURCE … WITH ENGINE, SHOW TABLES, SHOW COLUMNS, a virtual node per source read
 -- through Cypher, a virtual relationship across two sources, REFRESH and DROP.
--- psql variables: pw (test password), mspw (SQL Server's), sqlite (the SQLite file), sfkey (Snowflake PKCS#8 key).
+-- psql variables: pw (test password), tsport (TimescaleDB's port), mspw (SQL Server's), sqlite (the SQLite file), sfkey (Snowflake PKCS#8 key).
 \set ON_ERROR_STOP 1
 \timing on
 SET timezone = 'UTC';
 SELECT og_create_graph('conn') WHERE NOT EXISTS (SELECT 1 FROM og_catalog.graph WHERE name = 'conn');
 
 SELECT og_fabric('CREATE DATASOURCE t_lite WITH ENGINE = ''sqlite'', PARAMETERS = {"database": "' || :'sqlite' || '"}');
-SELECT og_fabric('CREATE DATASOURCE t_ts WITH ENGINE = ''timescaledb'', PARAMETERS = {"host": "127.0.0.1", "port": 15433, "database": "telemetry", "schema": "metrics", "user": "postgres", "password": "' || :'pw' || '"}');
+SELECT og_fabric('CREATE DATASOURCE t_ts WITH ENGINE = ''timescaledb'', PARAMETERS = {"host": "127.0.0.1", "port": ' || :'tsport' || ', "database": "telemetry", "schema": "metrics", "user": "postgres", "password": "' || :'pw' || '"}');
 SELECT og_fabric('CREATE DATASOURCE t_mongo WITH ENGINE = ''mongodb'', PARAMETERS = {"host": "127.0.0.1", "port": 27018, "database": "plant", "user": "root", "password": "' || :'pw' || '"}');
 SELECT og_fabric('CREATE DATASOURCE t_influx WITH ENGINE = ''influxdb'', PARAMETERS = {"host": "127.0.0.1", "port": 18087, "database": "telemetry", "user": "token", "password": "tok' || :'pw' || '"}');
 SELECT og_fabric('CREATE DATASOURCE t_ch WITH ENGINE = ''clickhouse'', PARAMETERS = {"host": "127.0.0.1", "port": 18123, "database": "plant", "user": "fabric", "password": "' || :'pw' || '"}');
