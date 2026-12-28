@@ -4,7 +4,7 @@
 const fs = require('fs')
 const path = require('path')
 const procs = require('./procs')
-const { SUPERUSER, GRAPH_DB, GRAPH } = require('./postgres')
+const { SUPERUSER, GRAPH_DB, GRAPH, moveFabricPort } = require('./postgres')
 
 function startBolt(rt, ports) {
   procs.start('bolt', path.join(rt.bin, process.platform === 'win32' ? 'ontological-bolt.exe' : 'ontological-bolt'), [], {
@@ -266,7 +266,8 @@ async function seedFabric(rt, dirs, ports, sec, driver, log) {
         const r = await session.run(q, { pw: sec.fabricPassword, port: require('neo4j-driver').int(ports.pg) })
         log(`fabric: ${r.records[0] ? JSON.stringify(r.records[0].toObject()) : q.slice(0, 60)}`)
       } catch (e) {
-        if (!/already exists/i.test(String(e.message))) throw e
+        // "is read by": og_fabric does not replace a datasource under a view someone made on it
+        if (!/already exists|is read by/i.test(String(e.message))) throw e
         log(`fabric: skip (exists) ${q.slice(0, 60)}`)
       }
     }
@@ -279,11 +280,11 @@ async function seedFabric(rt, dirs, ports, sec, driver, log) {
 /**
  * Data sources remember the PostgreSQL port they were created with (the FDW loops
  * back to this same instance). The port is sticky (ports.json), so this only runs
- * when the preferred port was taken by something else. Re-registering is done with
- * fabric statements over Bolt: drop the sample's virtual types, drop the data
- * sources, and seed again.
+ * when the preferred port was taken by something else. With og_fabric the registrations
+ * follow in place (moveFabricPort); an engine from before it re-registers with fabric
+ * statements over Bolt: drop the sample's virtual types, drop the data sources, and seed again.
  */
-async function repointFabric(ports, sec, driver, log, dirs) {
+async function repointFabric(rt, ports, sec, driver, log, dirs) {
   const f = path.join(dirs.dataDir, '.ontology-lite-fabric-port')
   const prev = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : ports.pg
   // The new port is recorded only once the work is done — a run that fails half-way
@@ -292,7 +293,7 @@ async function repointFabric(ports, sec, driver, log, dirs) {
     fs.writeFileSync(f, String(ports.pg))
     return
   }
-  await resetSampleFabric(driver, log, dirs, `PostgreSQL 포트가 ${prev} → ${ports.pg} 로 바뀌어 예제 데이터소스를 다시 등록합니다`)
+  if (!await moveFabricPort(rt, ports.pg, sec, prev, log)) await resetSampleFabric(driver, log, dirs, `PostgreSQL 포트가 ${prev} → ${ports.pg} 로 바뀌어 예제 데이터소스를 다시 등록합니다`)
   fs.writeFileSync(f, String(ports.pg))
 }
 

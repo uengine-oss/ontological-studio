@@ -1,0 +1,2780 @@
+diff --git a/engine/sql/bootstrap.sql b/engine/sql/bootstrap.sql
+index a884aff..3f51d37 100644
+--- a/engine/sql/bootstrap.sql
++++ b/engine/sql/bootstrap.sql
+@@ -395,31 +395,10 @@ CREATE TABLE og_catalog.mapping (
+ );
+ 
+ -- ---------------------------------------------------------------------------
+--- Virtual fabric (experiment): external data sources and key-join relationships.
+---
+--- A datasource is a foreign server. Its credentials live in a user mapping,
+--- which only a superuser can read; this table records what is safe to show.
++-- Virtual fabric (experiment): key-join relationships between node types whose
++-- rows live elsewhere. The datasources they are read from are the og_fabric
++-- extension's (schema `fabric`, ADR-030).
+ -- ---------------------------------------------------------------------------
+-CREATE TABLE og_catalog.datasource (
+-    name        text PRIMARY KEY,
+-    engine      text NOT NULL,          -- 'postgres' | 'mysql' | 'mindsdb'
+-    server_name text NOT NULL,
+-    options     jsonb NOT NULL DEFAULT '{}'::jsonb,
+-    created_at  timestamptz NOT NULL DEFAULT now()
+-);
+-
+--- The fabric reads sources; it does not write to them. A foreign table would
+--- pass an INSERT, UPDATE, DELETE or TRUNCATE on to its source if the source
+--- account allowed it, so every table a datasource brings in carries a trigger
+--- that refuses first. This holds for plain SQL as well as for Cypher.
+-CREATE FUNCTION og_catalog.og_refuse_source_write() RETURNS trigger
+-LANGUAGE plpgsql AS $$
+-BEGIN
+-    RAISE EXCEPTION 'datasource table %.% is read-only: the fabric does not write to source systems',
+-        TG_TABLE_SCHEMA, TG_TABLE_NAME
+-        USING HINT = 'Write through the source system itself, or MATERIALIZE the node type and write to the copy.';
+-END $$;
+-
+ -- A virtual relationship is a join predicate, not stored adjacency:
+ -- (a:src_type)-[:R]->(b:dst_type) holds when a.src_prop = b.dst_prop.
+ CREATE TABLE og_catalog.virtual_rel (
+@@ -575,7 +554,6 @@ SELECT pg_catalog.pg_extension_config_dump('og_catalog.embedding', '');
+ SELECT pg_catalog.pg_extension_config_dump('og_catalog.compat_index', '');
+ SELECT pg_catalog.pg_extension_config_dump('og_catalog.prefix', '');
+ SELECT pg_catalog.pg_extension_config_dump('og_catalog.mapping', '');
+-SELECT pg_catalog.pg_extension_config_dump('og_catalog.datasource', '');
+ SELECT pg_catalog.pg_extension_config_dump('og_catalog.virtual_rel', '');
+ SELECT pg_catalog.pg_extension_config_dump('og_catalog.agent_role', '');
+ SELECT pg_catalog.pg_extension_config_dump('og_catalog.typeql_function', '');
+diff --git a/engine/src/catalog/evolution.rs b/engine/src/catalog/evolution.rs
+index 1e06e87..a85b314 100644
+--- a/engine/src/catalog/evolution.rs
++++ b/engine/src/catalog/evolution.rs
+@@ -1040,6 +1040,7 @@ fn contract(c: &mut Change) {
+             if let Some(table) = types::storage_table(tid) {
+                 types::ensure_alias_view(tid, &new, &table);
+             }
++            crate::fabric::label_views(tid);
+             Spi::run_with_args(
+                 "UPDATE og_catalog.compat_index SET type_name = $3 WHERE graph_id = $1 AND type_name = $2",
+                 &[c.gid.into(), old.as_str().into(), new.as_str().into()],
+diff --git a/engine/src/catalog/privileges.rs b/engine/src/catalog/privileges.rs
+index afbe5b2..f5701d7 100644
+--- a/engine/src/catalog/privileges.rs
++++ b/engine/src/catalog/privileges.rs
+@@ -168,6 +168,11 @@ fn og_grant(
+     // not a GRANT.
+     Spi::run(&format!("GRANT SELECT ON ALL TABLES IN SCHEMA og_catalog TO {r}"))
+         .unwrap_or_else(|e| error!("catalog select grant failed: {e}"));
++    // Which datasources there are, and which one a table is read from (`EXPLAIN FABRIC`,
++    // `SHOW DATASOURCES`): what the catalog told a reader before og_fabric held it.
++    for p in crate::fabric::source::reader_privileges() {
++        Spi::run(&format!("GRANT {p} TO {r}")).unwrap_or_else(|e| error!("datasource grant failed: {e}"));
++    }
+     if graph == ALL_GRAPHS {
+         Spi::run(&format!("GRANT SELECT ON ALL TABLES IN SCHEMA og_data TO {r}"))
+             .unwrap_or_else(|e| error!("select grant failed: {e}"));
+@@ -288,6 +293,9 @@ fn og_revoke(role: &str, graph: default!(&str, "'*'")) {
+     ] {
+         Spi::run(&stmt).unwrap_or_else(|e| error!("revoke failed: {e}"));
+     }
++    for p in crate::fabric::source::reader_privileges() {
++        Spi::run(&format!("REVOKE {p} FROM {r}")).unwrap_or_else(|e| error!("revoke failed: {e}"));
++    }
+     Spi::run_with_args("DELETE FROM og_catalog.grantee WHERE role = $1", &[role.into()])
+         .unwrap_or_else(|e| error!("could not clear the grant record: {e}"));
+     Spi::run_with_args("DELETE FROM og_catalog.write_grant WHERE role = $1", &[role.into()])
+diff --git a/engine/src/cypher/mod.rs b/engine/src/cypher/mod.rs
+index ff50a49..3ae515a 100644
+--- a/engine/src/cypher/mod.rs
++++ b/engine/src/cypher/mod.rs
+@@ -2513,6 +2513,7 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> Option<(String, String)> {
+     if let Some(table) = crate::catalog::types::storage_table(old_id) {
+         crate::catalog::types::ensure_alias_view(old_id, new, &table);
+     }
++    crate::fabric::label_views(old_id);
+     // Named indexes point at the label by name. Leaving them behind would keep
+     // the name resolvable while what it names no longer exists.
+     Spi::run_with_args(
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index 3b667b5..bab5652 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -11,14 +11,16 @@
+ //! are then pushed to the source by the FDW, which already knows how, and the
+ //! cross-source joins nobody can push run in PostgreSQL's own executor.
+ //!
+-//! Three objects, mirroring MindsDB's surface:
++//! Two objects, laid over tables this module does not manage:
+ //!
+ //! | MindsDB                                   | here                       |
+ //! |-------------------------------------------|----------------------------|
+-//! | `CREATE DATABASE erp WITH ENGINE=postgres`| `og_create_datasource`     |
+-//! | a table of that database                  | `og_map_virtual` → a label |
++//! | a table of a connected database           | `og_map_relation` → a label |
+ //! | `CREATE VIEW … JOIN …` across databases   | `og_create_virtual_rel`    |
+ //!
++//! Connecting the database itself — `CREATE DATASOURCE`, its foreign tables, their protection —
++//! is the `og_fabric` extension's (`source.rs`, ADR-030).
++//!
+ //! The last row is where the two differ. MindsDB federates by letting the user
+ //! write the join; here the join is declared once, as a relationship type, and
+ //! every Cypher hop over it becomes that join.
+@@ -29,6 +31,7 @@ use pgrx::pg_sys::panic::CaughtError;
+ use pgrx::prelude::*;
+ use std::panic::AssertUnwindSafe;
+ 
++pub mod source;
+ pub mod sqlish;
+ use pgrx::JsonB;
+ use serde_json::{json, Map, Value};
+@@ -36,1065 +39,6 @@ use serde_json::{json, Map, Value};
+ /// 36 bits: the local part of a node identifier (see `id.rs`).
+ const LOCAL_MASK: i64 = (1_i64 << 36) - 1;
+ 
+-fn sanitize(s: &str) -> String {
+-    s.chars()
+-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+-        .collect()
+-}
+-
+-/// One FDW server per distinct connection — engine, server options and the PUBLIC user mapping —
+-/// shared by every datasource registered with that connection. PostgreSQL offers a join to the
+-/// FDW (to run at the source) only when both tables are on the same server object, so
+-/// `kr_oss` and `kr_ran` registered separately against one warehouse were joined here, after
+-/// fetching both. Datasources stay what they were (a name, a local schema of tables); only
+-/// the server underneath is shared, named `og_src_<hash of the connection>`.
+-///
+-/// The server options are read back from the catalog as `k=v` (sorted); the mapping's are
+-/// given in the same form, so `og_fabric_share_servers` — which reads both from the catalog —
+-/// arrives at the same name for servers made before this.
+-const SRV_OPTS_SQL: &str =
+-    "coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM unnest(s.srvoptions) o), '')";
+-
+-fn attach_server(ds: &str, fdw: &str, server_opts: &str, mapping_opts: &str, mapping_key: &str) -> String {
+-    let tmp = format!("og_new_{}", sanitize(ds));
+-    Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&tmp))).ok();
+-    Spi::run(&format!("CREATE SERVER {} FOREIGN DATA WRAPPER {fdw} OPTIONS ({server_opts})", ident(&tmp)))
+-        .unwrap_or_else(|e| error!("failed to create server for '{ds}': {e}"));
+-    let srv = one::<String>(
+-        &format!(
+-            "SELECT 'og_src_' || left(md5(s.srvfdw::text || '|' || {SRV_OPTS_SQL} || '|' || $2), 12)
+-               FROM pg_foreign_server s WHERE s.srvname = $1"
+-        ),
+-        &[tmp.as_str().into(), mapping_key.into()],
+-    )
+-    .ok()
+-    .flatten()
+-    .unwrap_or_else(|| error!("failed to name the server of '{ds}'"));
+-    let exists = one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_foreign_server WHERE srvname = $1)", &[srv.as_str().into()])
+-        .ok()
+-        .flatten()
+-        .unwrap_or(false);
+-    if exists {
+-        Spi::run(&format!("DROP SERVER {} CASCADE", ident(&tmp))).expect("drop provisional server");
+-    } else {
+-        Spi::run(&format!("ALTER SERVER {} RENAME TO {}", ident(&tmp), ident(&srv))).expect("rename server");
+-        Spi::run(&format!("CREATE USER MAPPING FOR PUBLIC SERVER {} OPTIONS ({mapping_opts})", ident(&srv)))
+-            .unwrap_or_else(|e| error!("failed to create user mapping for '{ds}': {e}"));
+-    }
+-    srv
+-}
+-
+-/// `k=v` pairs as `pg_user_mapping.umoptions` holds them, sorted and joined — the mapping's part
+-/// of the connection key.
+-fn mapping_key(pairs: &[(&str, &str)]) -> String {
+-    let mut kv: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+-    kv.sort();
+-    kv.join(",")
+-}
+-
+-fn like_ext(d: &str) -> String {
+-    format!("('og\\_ext\\_' || replace({d}, '_', '\\_') || '\\_\\_%')")
+-}
+-
+-/// SQL: schema `nsp` holds tables of datasource `d` (both SQL expressions) — the datasource's own
+-/// schema, or one of its single-table import schemas `og_ext_<d>__<remote schema>` (when one
+-/// datasource name extends another, the longer one owns it). A server is no longer one
+-/// datasource's (see `attach_server`), so ownership is by schema.
+-pub(crate) fn owns_sql(d: &str, nsp: &str) -> String {
+-    format!(
+-        "({nsp} = {d} OR ({nsp} LIKE {} AND NOT EXISTS (SELECT 1 FROM og_catalog.datasource d2
+-                 WHERE length(d2.name) > length({d}) AND {nsp} LIKE {})))",
+-        like_ext(d),
+-        like_ext("d2.name")
+-    )
+-}
+-
+-/// The datasource's foreign tables, qualified.
+-fn owned_tables(ds: &str) -> Vec<String> {
+-    Spi::connect(|c| {
+-        c.select(
+-            &format!(
+-                "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+-                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-                  WHERE {}",
+-                owns_sql("$1", "n.nspname")
+-            ),
+-            None,
+-            &[ds.into()],
+-        )
+-        .expect("foreign table scan failed")
+-        .filter_map(|r| r.get::<String>(1).ok().flatten())
+-        .collect()
+-    })
+-}
+-
+-/// Drop the datasource's foreign tables (and what was built on them, as dropping its own
+-/// server used to). The server stays: other datasources may share it.
+-fn drop_owned_tables(ds: &str) {
+-    for t in owned_tables(ds) {
+-        Spi::run(&format!("DROP FOREIGN TABLE IF EXISTS {t} CASCADE"))
+-            .unwrap_or_else(|e| error!("failed to drop {t}: {e}"));
+-    }
+-}
+-
+-/// Fabric servers no datasource names and no foreign table uses any more.
+-fn drop_unused_servers() {
+-    let unused: Vec<String> = Spi::connect(|c| {
+-        c.select(
+-            "SELECT s.srvname::text FROM pg_foreign_server s
+-              WHERE (s.srvname LIKE 'og\\_src\\_%' OR s.srvname LIKE 'og\\_ds\\_%' OR s.srvname LIKE 'og\\_new\\_%')
+-                AND NOT EXISTS (SELECT 1 FROM og_catalog.datasource d WHERE d.server_name = s.srvname)
+-                AND NOT EXISTS (SELECT 1 FROM pg_foreign_table ft WHERE ft.ftserver = s.oid)",
+-            None,
+-            &[],
+-        )
+-        .expect("server scan failed")
+-        .filter_map(|r| r.get::<String>(1).ok().flatten())
+-        .collect()
+-    });
+-    for s in unused {
+-        Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&s))).ok();
+-    }
+-}
+-
+-fn foreign_table_count(schema: &str) -> i64 {
+-    one::<i64>(
+-        "SELECT count(*) FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid
+-           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
+-        &[schema.into()],
+-    )
+-    .ok()
+-    .flatten()
+-    .unwrap_or(0)
+-}
+-
+-/// Move the datasources registered before servers were shared onto one server per connection
+-/// (see `attach_server`). Tables are re-pointed in the catalog — PostgreSQL has no `ALTER
+-/// FOREIGN TABLE … SERVER` — so the views, virtual types and grants built on them stay as they
+-/// are. Superuser only (it writes `pg_foreign_table`). Safe to run again: a database already
+-/// shared reports no moves.
+-#[pg_extern]
+-fn og_fabric_share_servers() -> JsonB {
+-    if !unsafe { pg_sys::superuser() } {
+-        error!("og_fabric_share_servers: superuser only");
+-    }
+-    let rows: Vec<(String, String)> = Spi::connect(|c| {
+-        c.select(
+-            &format!(
+-                "SELECT s.srvname::text, 'og_src_' || left(md5(s.srvfdw::text || '|' || {SRV_OPTS_SQL} || '|' ||
+-                        coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM pg_user_mapping m, unnest(m.umoptions) o
+-                                   WHERE m.umserver = s.oid AND m.umuser = 0), '')), 12)
+-                   FROM pg_foreign_server s
+-                  WHERE s.srvname IN (SELECT server_name FROM og_catalog.datasource)
+-                  ORDER BY 1"
+-            ),
+-            None,
+-            &[],
+-        )
+-        .expect("server scan failed")
+-        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+-        .collect()
+-    });
+-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+-    for (srv, target) in rows {
+-        match groups.iter_mut().find(|(t, _)| *t == target) {
+-            Some((_, m)) => m.push(srv),
+-            None => groups.push((target, vec![srv])),
+-        }
+-    }
+-    let mut report = Map::new();
+-    for (target, members) in groups {
+-        let exists = |n: &str| {
+-            one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_foreign_server WHERE srvname = $1)", &[n.into()])
+-                .ok()
+-                .flatten()
+-                .unwrap_or(false)
+-        };
+-        if !exists(&target) {
+-            Spi::run(&format!("ALTER SERVER {} RENAME TO {}", ident(&members[0]), ident(&target))).expect("rename server");
+-            Spi::run_with_args(
+-                "UPDATE og_catalog.datasource SET server_name = $2 WHERE server_name = $1",
+-                &[members[0].as_str().into(), target.as_str().into()],
+-            )
+-            .expect("datasource update");
+-        }
+-        let to = one::<pg_sys::Oid>("SELECT oid FROM pg_foreign_server WHERE srvname = $1", &[target.as_str().into()])
+-            .ok()
+-            .flatten()
+-            .unwrap_or_else(|| error!("server {target} vanished"));
+-        let mut moved = 0i64;
+-        for m in members.iter().filter(|m| **m != target && exists(m)) {
+-            let from = one::<pg_sys::Oid>("SELECT oid FROM pg_foreign_server WHERE srvname = $1", &[m.as_str().into()])
+-                .ok()
+-                .flatten()
+-                .unwrap_or_else(|| error!("server {m} vanished"));
+-            let tables: Vec<pg_sys::Oid> = Spi::connect_mut(|c| {
+-                c.update(
+-                    "UPDATE pg_foreign_table SET ftserver = $2 WHERE ftserver = $1 RETURNING ftrelid",
+-                    None,
+-                    &[from.into(), to.into()],
+-                )
+-                .expect("re-point foreign tables")
+-                .filter_map(|r| r.get::<pg_sys::Oid>(1).ok().flatten())
+-                .collect()
+-            });
+-            Spi::run_with_args(
+-                "UPDATE pg_depend SET refobjid = $2
+-                  WHERE classid = 'pg_class'::regclass AND refclassid = 'pg_foreign_server'::regclass AND refobjid = $1",
+-                &[from.into(), to.into()],
+-            )
+-            .expect("re-point dependencies");
+-            for t in &tables {
+-                // plans and relcache entries naming the old server
+-                unsafe { pg_sys::CacheInvalidateRelcacheByRelid(*t) };
+-            }
+-            moved += tables.len() as i64;
+-            Spi::run_with_args(
+-                "UPDATE og_catalog.datasource SET server_name = $2 WHERE server_name = $1",
+-                &[m.as_str().into(), target.as_str().into()],
+-            )
+-            .expect("datasource update");
+-            Spi::run(&format!("DROP SERVER {} CASCADE", ident(m))).expect("drop merged server");
+-        }
+-        let names: Vec<Value> = Spi::connect(|c| {
+-            c.select("SELECT name FROM og_catalog.datasource WHERE server_name = $1 ORDER BY 1", None, &[target.as_str().into()])
+-                .expect("datasource scan")
+-                .filter_map(|r| r.get::<String>(1).ok().flatten().map(Value::String))
+-                .collect()
+-        });
+-        report.insert(target, json!({ "datasources": names, "tables_moved": moved }));
+-    }
+-    JsonB(Value::Object(report))
+-}
+-
+-fn param(params: &Map<String, Value>, k: &str) -> Option<String> {
+-    params.get(k).map(|v| match v {
+-        Value::String(s) => s.clone(),
+-        other => other.to_string(),
+-    })
+-}
+-
+-fn need(params: &Map<String, Value>, k: &str) -> String {
+-    param(params, k).unwrap_or_else(|| error!("datasource parameter '{k}' is required"))
+-}
+-
+-/// The connector family of an engine name: aliases and wire-compatible engines read the same way.
+-pub(crate) fn family(engine: &str) -> &'static str {
+-    match engine {
+-        "postgres" | "postgresql" | "timescaledb" | "timescale" => "postgres",
+-        "mysql" | "mariadb" | "mindsdb" => "mysql",
+-        "oracle" => "oracle",
+-        "sqlserver" | "mssql" => "sqlserver",
+-        "databricks" => "databricks",
+-        "sqlite" => "sqlite",
+-        "mongodb" | "mongo" => "mongodb",
+-        "influxdb" | "influx" => "influxdb",
+-        "clickhouse" => "clickhouse",
+-        "snowflake" => "snowflake",
+-        "bigquery" => "bigquery",
+-        "elasticsearch" | "elastic" | "opensearch" => "elasticsearch",
+-        _ => "",
+-    }
+-}
+-
+-/// Whether this installation carries an extension (its control file is there).
+-fn extension_available(name: &str) -> bool {
+-    one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = $1)", &[name.into()])
+-        .ok()
+-        .flatten()
+-        .unwrap_or(false)
+-}
+-
+-/// Server options taken over as they are from the datasource parameters, when given.
+-fn push_opts(opts: &mut Vec<String>, p: &Map<String, Value>, keys: &[&str]) {
+-    for k in keys {
+-        if let Some(v) = param(p, k).filter(|v| !v.is_empty()) {
+-            opts.push(format!("{k} {}", lit(&v)));
+-        }
+-    }
+-}
+-
+-/// Register an external database. `engine` is `postgres` (`timescaledb`), `mysql` (or `mariadb`;
+-/// og_connectors' og_mysql_fdw, else mysql_fdw), `databricks`, `mindsdb` (MindsDB's MySQL wire
+-/// endpoint, so that MindsDB itself can be the thing a virtual type points at), `oracle`
+-/// (oracle_fdw + Oracle Instant Client), `sqlserver` (og_sqlserver_fdw, else tds_fdw + FreeTDS),
+-/// or one of the og_connectors extension's: `sqlite`,
+-/// `mongodb`, `influxdb`, `clickhouse`, `snowflake`, `bigquery`, `elasticsearch` (`opensearch`).
+-///
+-/// `params`: `host`, `port`, `user`, `password`, and per engine `database` +
+-/// `schema` (postgres, sqlserver), `database` (mysql), `service` + `schema` (oracle),
+-/// `database` (sqlite: the file; mongodb, influxdb, clickhouse), `account` + `warehouse` +
+-/// `database` + `schema` (snowflake), `project` + `dataset` (bigquery), `index` (elasticsearch).
+-/// The password goes into a user mapping and nowhere else.
+-#[pg_extern]
+-fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
+-    let Value::Object(p) = params.0 else { error!("params must be a JSON object") };
+-    check_datasource_name(name);
+-    if let Some(types) = dependent_types(name) {
+-        error!(
+-            "datasource '{name}' backs virtual types ({types}); replacing it would drop them. \
+-             Drop those first, or materialize them"
+-        );
+-    }
+-    let engine = engine.to_ascii_lowercase();
+-    let fam = family(&engine);
+-    // a file (sqlite) or a cloud account/project has no host; a key or token may be the only credential
+-    let host = match fam {
+-        "sqlite" | "bigquery" | "snowflake" => param(&p, "host").unwrap_or_default(),
+-        _ => need(&p, "host"),
+-    };
+-    let user = match fam {
+-        "postgres" | "mysql" | "oracle" | "sqlserver" | "databricks" => need(&p, "user"),
+-        _ => param(&p, "user").unwrap_or_default(),
+-    };
+-    let password = param(&p, "password").unwrap_or_default();
+-    // The zone the source's zone-less date-times (MySQL DATETIME, PostgreSQL timestamp) are in;
+-    // without it they are read in this server's zone (UTC here), hours off from the source's clock.
+-    if let Some(tz) = param(&p, "timezone") {
+-        let known = one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)", &[tz.as_str().into()])
+-            .ok()
+-            .flatten()
+-            .unwrap_or(false);
+-        if !known {
+-            error!("unknown timezone '{tz}': use a name such as 'Asia/Seoul' or 'UTC'");
+-        }
+-    }
+-
+-    let (fdw, server_opts, mapping_pairs): (&str, String, Vec<(&str, String)>) = match fam {
+-        "postgres" => {
+-            let port = param(&p, "port").unwrap_or_else(|| "5432".into());
+-            let db = need(&p, "database");
+-            (
+-                "postgres_fdw",
+-                format!(
+-                    "host {}, port {}, dbname {}, use_remote_estimate 'true', fetch_size '1000'",
+-                    lit(&host), lit(&port), lit(&db)
+-                ),
+-                vec![("user", user.clone()), ("password", password.clone())],
+-            )
+-        }
+-        // `mariadb` 는 MySQL 과 같은 통신 규약이고 `mysql_fdw` 가 그대로 붙는다.
+-        // 이름이 없어서 화면이 고르게 해 둔 `mariadb` 가 "unsupported" 로
+-        // 떨어지고 있었다(ISS-70 · 2026-10-29).
+-        // og_connectors' pure-Rust wrapper wherever it is installed (every OS the same: text
+-        // compared byte for byte as PostgreSQL does, joins and GROUP BY sent along); mysql_fdw only
+-        // without it — and for MindsDB's MySQL endpoint, which mysql_fdw is known to read.
+-        "mysql" if extension_available("og_connectors") && (engine != "mindsdb" || !extension_available("mysql_fdw")) => {
+-            let mut opts = vec![format!("host {}", lit(&host))];
+-            push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
+-            if engine == "mindsdb" && param(&p, "port").is_none() {
+-                opts.push("port '47335'".into());
+-            }
+-            ("og_mysql_fdw", opts.join(", "), vec![("username", user.clone()), ("password", password.clone())])
+-        }
+-        "mysql" => {
+-            let port = param(&p, "port")
+-                .unwrap_or_else(|| if engine == "mindsdb" { "47335".into() } else { "3306".into() });
+-            (
+-                "mysql_fdw",
+-                // the connection's character set; mysql_fdw's default ("auto") follows the server
+-                // process locale, which is C here — Korean text would come back as '?'
+-                format!("host {}, port {}, character_set 'utf8mb4'", lit(&host), lit(&port)),
+-                vec![("username", user.clone()), ("password", password.clone())],
+-            )
+-        }
+-        // Oracle: an Easy Connect string. The schema is the owner, in Oracle's own case (usually upper).
+-        "oracle" => {
+-            let port = param(&p, "port").unwrap_or_else(|| "1521".into());
+-            let service = param(&p, "service")
+-                .or_else(|| param(&p, "database"))
+-                .unwrap_or_else(|| error!("datasource parameter 'service' is required"));
+-            (
+-                "oracle_fdw",
+-                format!("dbserver {}", lit(&format!("//{host}:{port}/{service}"))),
+-                vec![("user", user.clone()), ("password", password.clone())],
+-            )
+-        }
+-        // SQL Server (and Azure SQL) over TDS 7.2. With 7.3+ the server sends DATE/TIME/DATETIME2 as
+-        // native types that DB-Library turns into text like "Sep 30 2026 12:00:00:AM", which a
+-        // PostgreSQL date column cannot read (FreeTDS' format comes from a compiled-in locales.conf
+-        // path). Under 7.2 the server sends them as ISO strings. SQL Server 2005+ and Azure SQL speak 7.2.
+-        // og_connectors' pure-Rust TDS client wherever it is installed (as for mysql); tds_fdw only without it
+-        "sqlserver" if extension_available("og_connectors") => {
+-            let db = need(&p, "database");
+-            let mut opts = vec![format!("servername {}", lit(&host)), format!("database {}", lit(&db))];
+-            push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
+-            ("og_sqlserver_fdw", opts.join(", "), vec![("username", user.clone()), ("password", password.clone())])
+-        }
+-        "sqlserver" => {
+-            let port = param(&p, "port").unwrap_or_else(|| "1433".into());
+-            let db = need(&p, "database");
+-            (
+-                "tds_fdw",
+-                format!(
+-                    // FreeTDS converts to ISO-8859-1 unless told otherwise
+-                    "servername {}, port {}, database {}, tds_version '7.2', character_set 'UTF-8'",
+-                    lit(&host), lit(&port), lit(&db)
+-                ),
+-                vec![("username", user.clone()), ("password", password.clone())],
+-            )
+-        }
+-        // Databricks SQL warehouse over its Statement Execution API (databricks_fdw, HTTPS + token).
+-        // `host` is the workspace host (or a full http(s):// base URL), `warehouse_id` (or `http_path`)
+-        // the SQL warehouse, `catalog` the Unity Catalog catalog; `user` is 'token', `password` the PAT.
+-        "databricks" => {
+-            let mut opts = vec![format!("host {}", lit(&host))];
+-            if let Some(port) = param(&p, "port") {
+-                opts.push(format!("port {}", lit(&port)));
+-            }
+-            match (param(&p, "warehouse_id"), param(&p, "http_path")) {
+-                (Some(w), _) => opts.push(format!("warehouse_id {}", lit(&w))),
+-                (None, Some(h)) => opts.push(format!("http_path {}", lit(&h))),
+-                _ => error!("datasource parameter 'warehouse_id' (or 'http_path') is required"),
+-            }
+-            if let Some(c) = param(&p, "catalog") {
+-                opts.push(format!("catalog {}", lit(&c)));
+-            }
+-            ("databricks_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        // og_connectors: one extension, a wrapper per source (no client library needed)
+-        "sqlite" => {
+-            let file = param(&p, "database")
+-                .or_else(|| param(&p, "file"))
+-                .unwrap_or_else(|| error!("datasource parameter 'database' (the SQLite file) is required"));
+-            ("og_sqlite_fdw", format!("database {}", lit(&file)), vec![("user", user.clone())])
+-        }
+-        "mongodb" => {
+-            let mut opts = vec![format!("host {}", lit(&host))];
+-            push_opts(&mut opts, &p, &["port", "database", "auth_source", "tls", "sample"]);
+-            ("og_mongodb_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        "influxdb" => {
+-            let mut opts = vec![format!("host {}", lit(&host))];
+-            push_opts(&mut opts, &p, &["port", "database", "ssl", "tls_verify"]);
+-            ("og_influxdb_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        "clickhouse" => {
+-            let mut opts = vec![format!("host {}", lit(&host))];
+-            push_opts(&mut opts, &p, &["port", "database", "ssl", "tls_verify"]);
+-            ("og_clickhouse_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        // Snowflake SQL API: `account` (or `host`), `warehouse`, `database`, `role`; `password` is a
+-        // programmatic access token or a PKCS#8 private key (key-pair JWT)
+-        "snowflake" => {
+-            if param(&p, "account").is_none() && host.is_empty() {
+-                error!("datasource parameter 'account' is required");
+-            }
+-            let mut opts = Vec::new();
+-            if !host.is_empty() {
+-                opts.push(format!("host {}", lit(&host)));
+-            }
+-            push_opts(&mut opts, &p, &["account", "port", "warehouse", "database", "role", "auth", "ssl", "tls_verify"]);
+-            ("og_snowflake_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        // BigQuery REST API: `project`, `location`; `password` is a service account key (JSON) or an
+-        // access token; `host` only for an emulator
+-        "bigquery" => {
+-            let mut opts = Vec::new();
+-            if !host.is_empty() {
+-                opts.push(format!("host {}", lit(&host)));
+-            }
+-            push_opts(&mut opts, &p, &["project", "location", "billing_project", "port", "ssl"]);
+-            ("og_bigquery_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        // Elasticsearch SQL / OpenSearch SQL (each its own wrapper: their SQL quotes names differently)
+-        "elasticsearch" => {
+-            let mut opts = vec![format!("host {}", lit(&host))];
+-            push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
+-            let fdw = if engine == "opensearch" { "og_opensearch_fdw" } else { "og_elastic_fdw" };
+-            (fdw, opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+-        }
+-        _ => error!(
+-            "unsupported datasource engine '{engine}': postgres, timescaledb, mysql, mariadb, mindsdb, oracle, sqlserver, \
+-             databricks, sqlite, mongodb, influxdb, clickhouse, snowflake, bigquery, elasticsearch, opensearch"
+-        ),
+-    };
+-
+-    // the og_* wrappers all come with one extension
+-    let extension = if fdw.starts_with("og_") { "og_connectors" } else { fdw };
+-    Spi::run(&format!("CREATE EXTENSION IF NOT EXISTS {extension}"))
+-        .unwrap_or_else(|e| error!("{extension} is not available: {e}"));
+-    // registered again: its old tables go (as they went with its own server before), the
+-    // server stays for whoever else shares it
+-    drop_owned_tables(name);
+-    let mapping_opts =
+-        mapping_pairs.iter().map(|(k, v)| format!("{k} {}", lit(v))).collect::<Vec<_>>().join(", ");
+-    let key = mapping_key(&mapping_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+-    let srv = attach_server(name, fdw, &server_opts, &mapping_opts, &key);
+-
+-    let mut shown = p.clone();
+-    shown.remove("password");
+-    Spi::run_with_args(
+-        "INSERT INTO og_catalog.datasource (name, engine, server_name, options)
+-         VALUES ($1, $2, $3, $4)
+-         ON CONFLICT (name) DO UPDATE SET engine = EXCLUDED.engine,
+-             server_name = EXCLUDED.server_name, options = EXCLUDED.options",
+-        &[name.into(), engine.as_str().into(), srv.as_str().into(), JsonB(Value::Object(shown)).into()],
+-    )
+-    .expect("datasource registration failed");
+-    drop_unused_servers();
+-
+-    // A datasource that names its schema (PostgreSQL) or database (MySQL) is
+-    // imported whole, into a local schema of the datasource's own name — so its
+-    // tables read as `erp.supplier`, the way MindsDB addresses them.
+-    let imported = match default_remote_schema(&engine, &p) {
+-        Some(remote) => {
+-            let local = ident(name);
+-            let ours = one::<bool>(
+-                "SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+-                                     WHERE n.nspname = $1 AND c.relkind <> 'f')",
+-                &[name.into()],
+-            )
+-            .ok()
+-            .flatten()
+-            .unwrap_or(false);
+-            if !ours {
+-                error!("a schema named '{name}' already holds local tables; choose another datasource name");
+-            }
+-            Spi::run(&format!("CREATE SCHEMA IF NOT EXISTS {local}")).expect("schema");
+-            import_schema(&engine, &srv, &remote, "", name)
+-                .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
+-            protect_tables(name);
+-            Some(foreign_table_count(name))
+-        }
+-        None => None,
+-    };
+-    match imported {
+-        Some(n) => format!("datasource {name} ({engine}): {n} tables as {name}.*"),
+-        None => format!("datasource {name} ({engine}): no schema named, import tables with og_import_foreign"),
+-    }
+-}
+-
+-/// Give every foreign table of a datasource the trigger that refuses writes, where
+-/// it does not have it yet.
+-fn protect_tables(ds: &str) {
+-    let tables: Vec<String> = Spi::connect(|c| {
+-        c.select(
+-            &format!(
+-                "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+-                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-                  WHERE {}
+-                    AND NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgname = 'og_read_only')",
+-                owns_sql("$1", "n.nspname")
+-            ),
+-            None,
+-            &[ds.into()],
+-        )
+-        .expect("foreign table scan failed")
+-        .filter_map(|r| r.get::<String>(1).ok().flatten())
+-        .collect()
+-    });
+-    for t in tables {
+-        Spi::run(&format!(
+-            "CREATE TRIGGER og_read_only BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON {t} \
+-             FOR EACH STATEMENT EXECUTE FUNCTION og_catalog.og_refuse_source_write()"
+-        ))
+-        .unwrap_or_else(|e| error!("failed to protect {t}: {e}"));
+-    }
+-}
+-
+-/// postgres_fdw copies each column's collation by default, which means reading the remote
+-/// `pg_collation` catalog — and read-only accounts on locked-down servers may not see it
+-/// ("permission denied for table pg_collation"). Reading through the fabric does not need
+-/// the remote collations, so they are not imported.
+-///
+-/// mysql_fdw would map each MySQL ENUM column to a PostgreSQL enum type it expects to exist
+-/// already ("type … does not exist"); read them as text.
+-fn import_options(engine: &str) -> &'static str {
+-    match family(engine) {
+-        "postgres" => " OPTIONS (import_collate 'false')",
+-        "mysql" => " OPTIONS (import_enum_as_text 'true')",
+-        _ => "",
+-    }
+-}
+-
+-/// MySQL column types mysql_fdw's IMPORT writes under their MySQL names, which are no PostgreSQL
+-/// types (or the wrong ones: `point`, `polygon`) — "type linestring does not exist", "type year
+-/// does not exist" — with the type each is read as. Spatial values are MySQL's internal form, a
+-/// 4-byte SRID followed by WKB.
+-const MYSQL_SHIMS: &[(&str, &str)] = &[
+-    ("geometry", "bytea"), ("point", "bytea"), ("linestring", "bytea"), ("polygon", "bytea"),
+-    ("multipoint", "bytea"), ("multilinestring", "bytea"), ("multipolygon", "bytea"),
+-    ("geometrycollection", "bytea"), ("geomcollection", "bytea"),
+-    ("year", "smallint"), ("set", "text"), ("tinyblob", "bytea"),
+-];
+-
+-/// `IMPORT FOREIGN SCHEMA` for one remote schema, taking the column types a plain import refuses:
+-///
+-/// - MySQL types with no PostgreSQL namesake (`MYSQL_SHIMS`): placeholder domains in `pg_temp`
+-///   (searched first for type names) let the import through; the columns then get their real type.
+-/// - PostgreSQL enums: postgres_fdw writes such a column as `remote_schema.enum_name`, a type that
+-///   does not exist here ("schema … does not exist"). A placeholder domain of that name lets the
+-///   import through; the column then gets a local enum with the remote labels, in the datasource's
+-///   schema. Comparisons on it run here, since postgres_fdw only ships built-in types — shipping
+-///   the column as text would send `enum = text` to the source, which it rejects.
+-///
+-/// `clause` is the `LIMIT TO (…)` / `EXCEPT (…)` part, `local` the (unquoted) local schema.
+-fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &str) -> Result<(), String> {
+-    let mysql = family(engine) == "mysql";
+-    let enums = if family(engine) == "postgres" { remote_enums(srv) } else { Vec::new() };
+-    if mysql {
+-        for (t, to) in MYSQL_SHIMS {
+-            Spi::run(&format!("DROP DOMAIN IF EXISTS pg_temp.{t}; CREATE DOMAIN pg_temp.{t} AS {to}")).expect("shim");
+-        }
+-    }
+-    // remote enums with no local type of that name: (shim type, created its schema, remote schema, name, labels)
+-    let mut shims = Vec::new();
+-    for (nsp, typ, labels) in enums {
+-        let qualified = format!("{}.{}", ident(&nsp), ident(&typ));
+-        if one::<bool>("SELECT to_regtype($1) IS NOT NULL", &[qualified.as_str().into()]).ok().flatten().unwrap_or(false) {
+-            continue;
+-        }
+-        let new_schema = !one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)", &[nsp.as_str().into()])
+-            .ok()
+-            .flatten()
+-            .unwrap_or(false);
+-        if new_schema {
+-            Spi::run(&format!("CREATE SCHEMA {}", ident(&nsp))).expect("shim schema");
+-        }
+-        Spi::run(&format!("CREATE DOMAIN {qualified} AS text")).expect("shim");
+-        shims.push((qualified, new_schema, nsp, typ, labels));
+-    }
+-
+-    Spi::run(&format!(
+-        "IMPORT FOREIGN SCHEMA {}{clause} FROM SERVER {} INTO {}{}",
+-        ident(remote), ident(srv), ident(local), import_options(engine)
+-    ))
+-    .map_err(|e| e.to_string())?;
+-
+-    if mysql {
+-        for (t, to) in MYSQL_SHIMS {
+-            let shim = format!("pg_temp.{t}");
+-            for (table, column, _) in typed_columns(local, &format!("t.oid = {}::regtype", lit(&shim))) {
+-                Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE {to}", ident(&column))).expect("retype");
+-            }
+-            Spi::run(&format!("DROP DOMAIN IF EXISTS {shim}")).ok();
+-        }
+-    }
+-    for (qualified, new_schema, nsp, typ, labels) in shims {
+-        let cols = typed_columns(local, &format!("t.oid = {}::regtype", lit(&qualified)));
+-        // off the placeholder first: the local enum may want its name (datasource named like the remote schema)
+-        for (table, column, array) in &cols {
+-            let to = if *array { "text[]" } else { "text" };
+-            Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE {to}", ident(column))).expect("retype");
+-        }
+-        Spi::run(&format!("DROP DOMAIN {qualified}")).expect("shim");
+-        if new_schema {
+-            Spi::run(&format!("DROP SCHEMA {} RESTRICT", ident(&nsp))).ok();
+-        }
+-        if cols.is_empty() {
+-            continue;
+-        }
+-        let name = if nsp == remote { typ.clone() } else { format!("{nsp}__{typ}") };
+-        let local_type = format!("{}.{}", ident(local), ident(&name));
+-        let exists = one::<bool>("SELECT to_regtype($1) IS NOT NULL", &[local_type.as_str().into()]).ok().flatten().unwrap_or(false);
+-        if !exists {
+-            let list = labels.iter().map(|l| lit(l)).collect::<Vec<_>>().join(", ");
+-            Spi::run(&format!("CREATE TYPE {local_type} AS ENUM ({list})")).expect("local enum");
+-            Spi::run(&format!("COMMENT ON TYPE {local_type} IS {}", lit(&format!("og_fabric: enum {nsp}.{typ} of the source"))))
+-                .expect("local enum");
+-        }
+-        for (table, column, array) in &cols {
+-            let to = if *array { format!("{local_type}[]") } else { local_type.clone() };
+-            // a foreign table's column type is only a declaration: no rewrite, no cast needed
+-            Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE {to}", ident(column))).expect("retype");
+-        }
+-    }
+-    Ok(())
+-}
+-
+-/// Columns of the foreign tables in local schema `local` whose type (or element type) matches
+-/// `cond` on `pg_type t`: (qualified table, column, is it the array type). By schema, not server:
+-/// a server is shared by the datasources of one connection.
+-fn typed_columns(local: &str, cond: &str) -> Vec<(String, String, bool)> {
+-    Spi::connect(|c| {
+-        c.select(
+-            &format!(
+-                "SELECT format('%I.%I', n.nspname, cl.relname), a.attname::text, a.atttypid = t.typarray
+-                   FROM pg_foreign_table ft
+-                   JOIN pg_class cl ON cl.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
+-                   JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum > 0 AND NOT a.attisdropped
+-                   JOIN pg_type t ON a.atttypid IN (t.oid, t.typarray)
+-                  WHERE n.nspname = $1 AND {cond}"
+-            ),
+-            None,
+-            &[local.into()],
+-        )
+-        .expect("column scan failed")
+-        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<bool>(3).ok()??)))
+-        .collect()
+-    })
+-}
+-
+-/// The source's enum types (outside its system schemas), read through the server itself:
+-/// (schema, name, labels in order).
+-fn remote_enums(srv: &str) -> Vec<(String, String, Vec<String>)> {
+-    let scan = "og_fabric_scan";
+-    Spi::run(&format!(
+-        "DROP SCHEMA IF EXISTS {scan} CASCADE; CREATE SCHEMA {scan};
+-         CREATE FOREIGN TABLE {scan}.t (oid oid, typname name, typnamespace oid, typtype \"char\") SERVER {s}
+-           OPTIONS (schema_name 'pg_catalog', table_name 'pg_type');
+-         CREATE FOREIGN TABLE {scan}.n (oid oid, nspname name) SERVER {s}
+-           OPTIONS (schema_name 'pg_catalog', table_name 'pg_namespace');
+-         CREATE FOREIGN TABLE {scan}.e (enumtypid oid, enumsortorder real, enumlabel name) SERVER {s}
+-           OPTIONS (schema_name 'pg_catalog', table_name 'pg_enum')",
+-        s = ident(srv)
+-    ))
+-    .expect("enum scan");
+-    let found: Vec<(String, String, String)> = Spi::connect(|c| {
+-        c.select(
+-            &format!(
+-                "SELECT n.nspname::text, t.typname::text, json_agg(e.enumlabel::text ORDER BY e.enumsortorder)::text
+-                   FROM {scan}.t t JOIN {scan}.n n ON n.oid = t.typnamespace JOIN {scan}.e e ON e.enumtypid = t.oid
+-                  WHERE t.typtype = 'e' AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+-                  GROUP BY 1, 2"
+-            ),
+-            None,
+-            &[],
+-        )
+-        .map(|rows| {
+-            rows.filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<String>(3).ok()??)))
+-                .collect()
+-        })
+-        .unwrap_or_default()
+-    });
+-    Spi::run(&format!("DROP SCHEMA {scan} CASCADE")).expect("enum scan");
+-    found
+-        .into_iter()
+-        .map(|(n, t, l)| (n, t, serde_json::from_str(&l).unwrap_or_default()))
+-        .collect()
+-}
+-
+-/// The remote schema a datasource is about, if its parameters name one.
+-fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
+-    match family(engine) {
+-        "postgres" => param(p, "schema"),
+-        "mysql" => param(p, "database"),
+-        "oracle" => param(p, "schema"),
+-        "sqlserver" => Some(param(p, "schema").unwrap_or_else(|| "dbo".into())),
+-        // `schema` alone (the server's `catalog` is used) or `catalog.schema`
+-        "databricks" => param(p, "schema"),
+-        "sqlite" => Some("main".into()),
+-        "mongodb" | "influxdb" => param(p, "database"),
+-        "clickhouse" => Some(param(p, "database").unwrap_or_else(|| "default".into())),
+-        // `schema` (of the server's `database`) or `database.schema`
+-        "snowflake" => param(p, "schema"),
+-        // `dataset` (of `project`) or `project.dataset`
+-        "bigquery" => param(p, "dataset").or_else(|| param(p, "schema")),
+-        // an index pattern; all indices when none is named
+-        "elasticsearch" => Some(param(p, "index").or_else(|| param(p, "schema")).unwrap_or_else(|| "*".into())),
+-        _ => None,
+-    }
+-}
+-
+-fn check_datasource_name(name: &str) {
+-    let ok = !name.is_empty()
+-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+-        && !name.starts_with(|c: char| c.is_ascii_digit());
+-    let reserved = ["public", "og_catalog", "og_data", "information_schema"];
+-    if !ok || reserved.contains(&name) || name.starts_with("pg_") || name.starts_with("og_") {
+-        error!("'{name}' cannot name a datasource: use lower-case letters, digits and '_', and not a system schema");
+-    }
+-}
+-
+-/// Virtual types whose storage reads this datasource's foreign tables — directly, or
+-/// through views built on them. Dropping the tables would take them along.
+-fn dependent_types(ds: &str) -> Option<String> {
+-    one::<String>(
+-        &format!("WITH RECURSIVE dep(oid) AS (
+-             SELECT ft.ftrelid FROM pg_foreign_table ft
+-               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-              WHERE {}
+-             UNION
+-             SELECT r.ev_class FROM dep
+-               JOIN pg_depend d ON d.refobjid = dep.oid AND d.classid = 'pg_rewrite'::regclass
+-               JOIN pg_rewrite r ON r.oid = d.objid)
+-         SELECT string_agg(DISTINCT t.name, ', ' ORDER BY t.name)
+-           FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind = 'v'
+-           JOIN pg_namespace n ON n.oid = c.relnamespace
+-           JOIN og_catalog.type t ON t.storage_table = n.nspname || '.' || c.relname", owns_sql("$1", "n.nspname")),
+-        &[ds.into()],
+-    )
+-    .ok()
+-    .flatten()
+-}
+-
+-/// Forget a datasource: its server, its foreign tables and its local schema.
+-/// Refused while virtual types still read from it.
+-#[pg_extern]
+-fn og_drop_datasource(name: &str) -> String {
+-    one::<String>("SELECT server_name FROM og_catalog.datasource WHERE name = $1", &[name.into()])
+-        .ok()
+-        .flatten()
+-        .unwrap_or_else(|| error!("datasource '{name}' is not registered"));
+-    if let Some(types) = dependent_types(name) {
+-        error!("datasource '{name}' still backs virtual types ({types}); drop or materialize them first");
+-    }
+-    let ext_schemas: Vec<String> = Spi::connect(|c| {
+-        c.select(
+-            &format!("SELECT n.nspname::text FROM pg_namespace n WHERE n.nspname <> $1 AND {}", owns_sql("$1", "n.nspname")),
+-            None,
+-            &[name.into()],
+-        )
+-        .expect("schema scan failed")
+-        .filter_map(|r| r.get::<String>(1).ok().flatten())
+-        .collect()
+-    });
+-    drop_owned_tables(name);
+-    // Only ever held foreign tables, dropped just now, and the enums made for them
+-    // (import_schema) — those of the og_ext_* schemas of single imports too.
+-    let enums: Vec<String> = Spi::connect(|c| {
+-        c.select(
+-            "SELECT format('%I.%I', n.nspname, t.typname) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+-              WHERE t.typtype = 'e' AND obj_description(t.oid, 'pg_type') LIKE 'og_fabric:%'
+-                AND (n.nspname = $1 OR n.nspname LIKE 'og\\_ext\\_' || $2 || '\\_\\_%')",
+-            None,
+-            &[name.into(), sanitize(name).into()],
+-        )
+-        .expect("enum scan failed")
+-        .filter_map(|r| r.get::<String>(1).ok().flatten())
+-        .collect()
+-    });
+-    for t in enums {
+-        Spi::run(&format!("DROP TYPE IF EXISTS {t}")).ok();
+-    }
+-    Spi::run(&format!("DROP SCHEMA IF EXISTS {} RESTRICT", ident(name))).ok();
+-    for s in ext_schemas {
+-        Spi::run(&format!("DROP SCHEMA IF EXISTS {} RESTRICT", ident(&s))).ok();
+-    }
+-    Spi::run_with_args("DELETE FROM og_catalog.datasource WHERE name = $1", &[name.into()])
+-        .expect("datasource removal failed");
+-    // the server goes with the last datasource on it
+-    drop_unused_servers();
+-    format!("datasource {name} dropped")
+-}
+-
+-/// Pick up tables added at the source since the datasource was created, and
+-/// warn about virtual types reading tables or columns it has since lost.
+-#[pg_extern]
+-fn og_refresh_datasource(name: &str) -> String {
+-    let (srv, engine, opts) = Spi::connect(|c| {
+-        c.select("SELECT server_name, engine, options FROM og_catalog.datasource WHERE name = $1", Some(1), &[name.into()])
+-            .ok()?
+-            .next()
+-            .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<JsonB>(3).ok()??)))
+-    })
+-    .unwrap_or_else(|| error!("datasource '{name}' is not registered"));
+-    let Value::Object(p) = opts.0 else { error!("datasource options are not an object") };
+-    let remote = default_remote_schema(&engine, &p)
+-        .unwrap_or_else(|| error!("datasource '{name}' names no schema to refresh"));
+-    let have: Vec<String> = Spi::connect(|c| {
+-        c.select(
+-            "SELECT c.relname::text FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid
+-               JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
+-            None,
+-            &[name.into()],
+-        )
+-        .expect("foreign table scan failed")
+-        .filter_map(|r| r.get::<String>(1).ok().flatten())
+-        .collect()
+-    });
+-    let except = if have.is_empty() {
+-        String::new()
+-    } else {
+-        format!(" EXCEPT ({})", have.iter().map(|t| ident(t)).collect::<Vec<_>>().join(", "))
+-    };
+-    import_schema(&engine, &srv, &remote, &except, name)
+-        .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
+-    protect_tables(name);
+-    let now = foreign_table_count(name);
+-    report_vanished(name, &srv);
+-    format!("datasource {name}: {} new tables, {now} in all", now - have.len() as i64)
+-}
+-
+-/// Warn about virtual types that read a table or a column the source no
+-/// longer has. Nothing is dropped or remapped: whether the type should go,
+-/// point elsewhere, or wait for the source to come back is the user's call.
+-///
+-/// The local foreign tables cannot answer this. They are definitions taken at
+-/// import time, and a refresh only adds tables (`EXCEPT` the ones it has), so a
+-/// column dropped at the source is still a column here — until a query sends
+-/// it and the source refuses. The source's present shape is what a fresh
+-/// `IMPORT FOREIGN SCHEMA` produces, so each remote schema is imported again,
+-/// limited to the tables we have, into a scratch schema that is dropped
+-/// straight after. That reads only the source's catalog, never its rows, and
+-/// it works the same through postgres_fdw and mysql_fdw.
+-///
+-/// Which types are hit is read from the dependencies PostgreSQL recorded for
+-/// the views: a view depends on exactly the columns it reads, so a type is
+-/// reported only for a column it actually uses — through a mapping view
+-/// directly, or through a view (a query-defined node) in between.
+-fn report_vanished(ds: &str, srv: &str) {
+-    // (local foreign table, remote schema, remote table), the remote names as
+-    // the FDW will use them: its options when set, otherwise the local names
+-    // (postgres_fdw's own defaults). `dbname` is mysql_fdw's schema.
+-    let tables: Vec<(String, String, String)> = Spi::connect(|c| {
+-        c.select(
+-            "SELECT format('%I.%I', n.nspname, c.relname),
+-                    coalesce((SELECT substr(o, 13) FROM unnest(ft.ftoptions) o WHERE left(o, 12) = 'schema_name='),
+-                             (SELECT substr(o, 8) FROM unnest(ft.ftoptions) o WHERE left(o, 7) = 'dbname='),
+-                             n.nspname::text),
+-                    coalesce((SELECT substr(o, 12) FROM unnest(ft.ftoptions) o WHERE left(o, 11) = 'table_name='),
+-                             c.relname::text)
+-               FROM pg_foreign_table ft
+-               JOIN pg_foreign_server s ON s.oid = ft.ftserver
+-               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-              WHERE s.srvname = $1 AND n.nspname = $2
+-              ORDER BY 2, 3",
+-            None,
+-            &[srv.into(), ds.into()],
+-        )
+-        .expect("foreign table scan failed")
+-        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<String>(3).ok()??)))
+-        .collect()
+-    });
+-    let mut schemas: Vec<&str> = tables.iter().map(|(_, s, _)| s.as_str()).collect();
+-    schemas.dedup(); // sorted by the query
+-
+-    for (i, rschema) in schemas.into_iter().enumerate() {
+-        let group: Vec<&(String, String, String)> = tables.iter().filter(|(_, s, _)| s == rschema).collect();
+-        // Per backend, so two sessions refreshing at once cannot collide.
+-        let stage = format!("og_refresh_{}_{i}", std::process::id());
+-        // The import reaches the source and the comparison runs DDL; either
+-        // failing must cost only this check, not the refresh that already
+-        // succeeded. The subtransaction also takes the scratch schema with it.
+-        let found = in_subtransaction(|| {
+-            Spi::run(&format!("CREATE SCHEMA {}", ident(&stage))).map_err(|e| e.to_string())?;
+-            let limit = group.iter().map(|(_, _, t)| ident(t)).collect::<Vec<_>>().join(", ");
+-            Spi::run(&format!(
+-                "IMPORT FOREIGN SCHEMA {} LIMIT TO ({limit}) FROM SERVER {} INTO {}",
+-                ident(rschema), ident(srv), ident(&stage)
+-            ))
+-            .map_err(|e| e.to_string())?;
+-            let mut found = Vec::new();
+-            for (local, _, rtable) in &group {
+-                let fresh = format!("{}.{}", ident(&stage), ident(rtable));
+-                if let Some(hit) = vanished_in(local, &fresh) {
+-                    found.push((local.clone(), hit));
+-                }
+-            }
+-            Spi::run(&format!("DROP SCHEMA {} CASCADE", ident(&stage))).map_err(|e| e.to_string())?;
+-            Ok::<_, String>(found)
+-        })
+-        .and_then(|r| r);
+-
+-        match found {
+-            Err(why) => warning!(
+-                "datasource {ds}: could not check schema '{rschema}' at the source for tables or columns \
+-                 that have gone: {why}"
+-            ),
+-            Ok(found) => {
+-                for (local, (table_gone, users)) in found {
+-                    for (ty, cols) in users {
+-                        if table_gone {
+-                            warning!(
+-                                "datasource {ds}: virtual type {ty} reads {local}, which the source no longer \
+-                                 has. Every query over {ty} will fail until the table is back or the type \
+-                                 is remapped or dropped"
+-                            );
+-                        } else {
+-                            warning!(
+-                                "datasource {ds}: virtual type {ty} reads column(s) {cols} of {local}, which \
+-                                 the source no longer has. Queries that read them will fail until they are \
+-                                 back or the type is remapped"
+-                            );
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    }
+-}
+-
+-/// What `local` has that the freshly imported `fresh` does not, and which
+-/// virtual types read it: `(whole table gone, [(graph.type, columns)])`, or
+-/// `None` when nothing a type reads has gone.
+-///
+-/// Columns are matched by their remote name (`column_name` option, else the
+-/// local name), which is what the FDW sends.
+-fn vanished_in(local: &str, fresh: &str) -> Option<(bool, Vec<(String, String)>)> {
+-    let table_gone = one::<bool>("SELECT to_regclass($1) IS NULL", &[fresh.into()])
+-        .ok()
+-        .flatten()
+-        .unwrap_or(false);
+-    let (attnums, names): (Vec<i32>, Vec<String>) = Spi::connect(|c| {
+-        c.select(
+-            "WITH remote_name AS (
+-                 SELECT a.attrelid, a.attnum, a.attname::text AS attname,
+-                        coalesce((SELECT substr(o, 13) FROM unnest(a.attfdwoptions) o
+-                                   WHERE left(o, 12) = 'column_name='), a.attname::text) AS rname
+-                   FROM pg_attribute a WHERE a.attnum > 0 AND NOT a.attisdropped)
+-             SELECT l.attnum::int4, l.attname FROM remote_name l
+-              WHERE l.attrelid = $1::regclass
+-                AND ($3 OR l.rname NOT IN (SELECT f.rname FROM remote_name f
+-                                             WHERE f.attrelid = to_regclass($2)))
+-              ORDER BY l.attnum",
+-            None,
+-            &[local.into(), fresh.into(), table_gone.into()],
+-        )
+-        .expect("column comparison failed")
+-        .filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)))
+-        .unzip()
+-    });
+-    if attnums.is_empty() {
+-        return None;
+-    }
+-    // A view's rewrite rule depends on each column it reads (`refobjsubid`), or
+-    // on the whole row (0). From there, anything built on such a view fails
+-    // with it, so the walk upward follows every dependency.
+-    let users: Vec<(String, String)> = Spi::connect(|c| {
+-        c.select(
+-            "WITH RECURSIVE gone(attnum, col) AS (
+-                 SELECT * FROM unnest($2::int4[], $3::text[])),
+-             dep(oid, col) AS (
+-                 SELECT r.ev_class, g.col FROM gone g
+-                   JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass
+-                                   AND d.classid = 'pg_rewrite'::regclass
+-                                   AND d.refobjsubid IN (g.attnum, 0)
+-                   JOIN pg_rewrite r ON r.oid = d.objid
+-                 UNION
+-                 SELECT r.ev_class, dep.col FROM dep
+-                   JOIN pg_depend d ON d.refobjid = dep.oid AND d.classid = 'pg_rewrite'::regclass
+-                   JOIN pg_rewrite r ON r.oid = d.objid)
+-             SELECT g.name || '.' || t.name, string_agg(DISTINCT dep.col, ', ' ORDER BY dep.col)
+-               FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind = 'v'
+-               JOIN pg_namespace n ON n.oid = c.relnamespace
+-               JOIN og_catalog.type t ON t.storage_table = n.nspname || '.' || c.relname
+-               JOIN og_catalog.graph g ON g.graph_id = t.graph_id
+-              GROUP BY 1 ORDER BY 1",
+-            None,
+-            &[local.into(), attnums.into(), names.into()],
+-        )
+-        .expect("dependent type lookup failed")
+-        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+-        .collect()
+-    });
+-    if users.is_empty() {
+-        None
+-    } else {
+-        Some((table_gone, users))
+-    }
+-}
+-
+-
+-/// Local schema that holds the foreign tables of one remote schema.
+-fn local_schema(ds: &str, remote_schema: &str) -> String {
+-    let default = Spi::connect(|c| {
+-        c.select("SELECT engine, options FROM og_catalog.datasource WHERE name = $1", Some(1), &[ds.into()])
+-            .ok()?
+-            .next()
+-            .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<JsonB>(2).ok()??)))
+-    })
+-    .and_then(|(engine, opts)| match opts.0 {
+-        Value::Object(p) => default_remote_schema(&engine, &p),
+-        _ => None,
+-    });
+-    if default.as_deref() == Some(remote_schema) {
+-        return ds.to_string();
+-    }
+-    format!("og_ext_{}__{}", sanitize(ds), sanitize(remote_schema))
+-}
+-
+ /// The ontology type a remote column type maps to, and the cast to apply.
+ fn og_type_of(pg_type: &str) -> &'static str {
+     match pg_type {
+@@ -1130,51 +74,6 @@ fn foreign_columns(schema: &str, table: &str) -> Vec<(String, String)> {
+     })
+ }
+ 
+-/// Bring one remote table in as a foreign table, columns and types read from
+-/// the source, and return its local name. Building block for views that give a
+-/// remote table a key it lacks, or join several (see `og_map_relation`).
+-#[pg_extern]
+-fn og_import_foreign(datasource: &str, remote: &str) -> String {
+-    let (s, t) = import_foreign(datasource, remote);
+-    format!("{s}.{t}")
+-}
+-
+-fn import_foreign(datasource: &str, remote: &str) -> (String, String) {
+-    let srv = one::<String>(
+-        "SELECT server_name FROM og_catalog.datasource WHERE name = $1",
+-        &[datasource.into()],
+-    )
+-    .ok()
+-    .flatten()
+-    .unwrap_or_else(|| error!("datasource '{datasource}' is not registered"));
+-    let (rschema, rtable) = remote
+-        .split_once('.')
+-        .unwrap_or_else(|| error!("remote must be 'schema.table', got '{remote}'"));
+-
+-    let lschema = local_schema(datasource, rschema);
+-    Spi::run(&format!("CREATE SCHEMA IF NOT EXISTS {}", ident(&lschema))).expect("schema");
+-    // Already imported: keep it. Views built on it (og_map_relation) depend on
+-    // it, and dropping it would take them along.
+-    let exists = one::<bool>(
+-        "SELECT to_regclass($1) IS NOT NULL",
+-        &[format!("{}.{}", ident(&lschema), ident(rtable)).into()],
+-    )
+-    .ok()
+-    .flatten()
+-    .unwrap_or(false);
+-    if exists {
+-        return (lschema, rtable.to_string());
+-    }
+-    let engine = one::<String>("SELECT engine FROM og_catalog.datasource WHERE name = $1", &[datasource.into()])
+-        .ok()
+-        .flatten()
+-        .unwrap_or_default();
+-    import_schema(&engine, &srv, rschema, &format!(" LIMIT TO ({})", ident(rtable)), &lschema)
+-        .unwrap_or_else(|e| error!("failed to import {remote} from '{datasource}': {e}"));
+-    protect_tables(datasource);
+-    (lschema, rtable.to_string())
+-}
+-
+ /// Expose a remote table as a node type.
+ ///
+ /// `remote` is `schema.table` (for MySQL the schema is the database). The type
+@@ -1194,7 +93,7 @@ fn og_map_virtual(
+     key_column: &str,
+     property_map: default!(Option<JsonB>, "NULL"),
+ ) -> JsonB {
+-    let (lschema, rtable) = import_foreign(datasource, remote);
++    let (lschema, rtable) = source::import(datasource, remote);
+     let mut out = map_relation(graph, type_name, &lschema, &rtable, key_column, property_map);
+     if let Value::Object(m) = &mut out.0 {
+         m.insert("datasource".into(), Value::String(datasource.into()));
+@@ -1286,11 +185,7 @@ pub(crate) fn map_relation(
+     };
+     let mut select = vec![format!("{id_expr} AS id")];
+     // a datetime property is timestamptz: a zone-less source column is placed in the datasource's zone
+-    let tz = datasource_of(&format!("{}.{}", ident(lschema), ident(rtable))).and_then(|d| {
+-        one::<String>("SELECT options->>'timezone' FROM og_catalog.datasource WHERE name = $1", &[d.as_str().into()])
+-            .ok()
+-            .flatten()
+-    });
++    let tz = source::timezone(&ftable);
+     for (prop, col, rtype) in &picks {
+         let dtype = one::<String>(
+             "SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2",
+@@ -1348,6 +243,7 @@ pub(crate) fn map_relation(
+         &[tid.into(), ftable.as_str().into(), key_column.into(), JsonB(Value::Object(pmap.clone())).into()],
+     )
+     .expect("mapping registration failed");
++    label_views(tid);
+     crate::catalog::labeling::record_schema_version(gid, &format!("virtual type {type_name} → {remote}"));
+     crate::cypher::views::refresh_views(&views);
+ 
+@@ -1570,8 +466,7 @@ fn og_fabric_catalog(graph: &str) -> JsonB {
+     let gid = types::graph_id(graph);
+     let v = one::<JsonB>(
+         "SELECT jsonb_build_object(
+-            'datasources', (SELECT coalesce(jsonb_agg(jsonb_build_object('name', name, 'engine', engine,
+-                                    'options', options)), '[]') FROM og_catalog.datasource),
++            'datasources', $2::jsonb,
+             'virtual_types', (SELECT coalesce(jsonb_agg(jsonb_build_object('type', t.name,
+                                     'source', m.source_table, 'key', m.id_column)), '[]')
+                                 FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+@@ -1589,13 +484,40 @@ fn og_fabric_catalog(graph: &str) -> JsonB {
+                                JOIN og_catalog.type s ON s.type_id = v.src_type
+                                JOIN og_catalog.type d ON d.type_id = v.dst_type
+                               WHERE r.graph_id = $1))",
+-        &[gid.into()],
++        &[gid.into(), JsonB(source::list()).into()],
+     )
+     .ok()
+     .flatten();
+     v.unwrap_or(JsonB(json!({})))
+ }
+ 
++/// Write on a mapped type's view, and on the query's view of a node defined by one, which node type
++/// it is: `og_data.n_12` says nothing to someone who is told that it still reads a table. Nothing
++/// reads the comment back; `og_fabric` shows it when it refuses to drop a datasource.
++pub fn label_views(tid: i32) {
++    let views: Vec<(String, String)> = Spi::connect(|c| {
++        c.select(
++            "SELECT x.view, x.what || g.name || '.' || t.name FROM og_catalog.type t
++               JOIN og_catalog.graph g USING (graph_id) JOIN og_catalog.mapping m USING (type_id)
++              CROSS JOIN LATERAL (VALUES (t.storage_table, 'node type '),
++                    (m.source_table, 'query of node type ')) x(view, what)
++               JOIN pg_class c ON c.oid = to_regclass(x.view) AND c.relkind = 'v'
++               JOIN pg_namespace n ON n.oid = c.relnamespace
++              WHERE t.type_id = $1 AND (x.view = t.storage_table OR n.nspname = 'og_views')",
++            None,
++            &[tid.into()],
++        )
++        .map(|rows| {
++            rows.filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??))).collect()
++        })
++        .unwrap_or_default()
++    });
++    for (view, what) in views {
++        Spi::run(&format!("COMMENT ON VIEW {view} IS {}", lit(&what)))
++            .unwrap_or_else(|e| error!("could not label {view}: {e}"));
++    }
++}
++
+ /// Where a virtual type's rows live, if `tid` is one: its storage is a view
+ /// laid over a mapped relation rather than a table of its own.
+ pub fn virtual_source(tid: i32) -> Option<String> {
+@@ -1610,42 +532,6 @@ pub fn virtual_source(tid: i32) -> Option<String> {
+     .flatten()
+ }
+ 
+-/// The datasource a foreign table belongs to, by its local name.
+-///
+-/// postgres_fdw names the local foreign table in a plan; mysql_fdw names the
+-/// remote `database.table`, so that is tried second, against the table options.
+-fn datasource_of(relation: &str) -> Option<String> {
+-    let by_local = one::<String>(
+-        &format!(
+-            "SELECT d.name FROM pg_foreign_table ft
+-               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-               JOIN og_catalog.datasource d ON {}
+-              WHERE ft.ftrelid = to_regclass($1)",
+-            owns_sql("d.name", "n.nspname")
+-        ),
+-        &[relation.into()],
+-    )
+-    .ok()
+-    .flatten();
+-    if by_local.is_some() {
+-        return by_local;
+-    }
+-    let (db, table) = relation.split_once('.')?;
+-    one::<String>(
+-        &format!(
+-            "SELECT d.name FROM pg_foreign_table ft
+-               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-               JOIN og_catalog.datasource d ON {}
+-              WHERE ft.ftoptions @> ARRAY['dbname=' || $1, 'table_name=' || $2]
+-              ORDER BY d.name LIMIT 1",
+-            owns_sql("d.name", "n.nspname")
+-        ),
+-        &[db.into(), table.into()],
+-    )
+-    .ok()
+-    .flatten()
+-}
+-
+ /// What a Cypher query sends to each source, and what is left to do here.
+ ///
+ /// One row per step of the plan that matters to federation: a `remote` step is
+@@ -1709,7 +595,7 @@ fn og_fabric_explain(
+                 }
+                 _ => (None, "scan"),
+             };
+-            let ds = rel.as_deref().and_then(datasource_of).unwrap_or_else(|| "?".into());
++            let ds = rel.as_deref().and_then(source::place_of).unwrap_or_else(|| "?".into());
+             // A condition the source could not be given is applied here, to
+             // rows that have already crossed the wire.
+             let detail = match text("Filter") {
+diff --git a/engine/src/fabric/source.rs b/engine/src/fabric/source.rs
+new file mode 100644
+index 0000000..009c679
+--- /dev/null
++++ b/engine/src/fabric/source.rs
+@@ -0,0 +1,140 @@
++//! Datasources, as far as the graph needs them.
++//!
++//! Registering an external database, importing its tables, keeping them read-only and dropping
++//! them again is the `og_fabric` extension's work, in its schema `fabric`. The graph lays virtual
++//! nodes over tables by name and does not care where a table came from, so that extension is
++//! optional: a foreign table made by hand, or an ordinary one, does as well.
++//!
++//! What the two share is this module: the name of the extension, `fabric.source_table` (which
++//! datasource a table belongs to, and its time zone), `fabric.datasource` for listing them,
++//! `fabric.import_table`, and `fabric.run` / `fabric.translate` for the statements.
++
++use crate::spiu::{one, one_mut};
++use pgrx::prelude::*;
++use pgrx::JsonB;
++use serde_json::{json, Value};
++
++fn installed() -> bool {
++    one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'og_fabric')", &[])
++        .ok()
++        .flatten()
++        .unwrap_or(false)
++}
++
++/// `Err` says what is missing, for a statement or function that is about datasources.
++pub fn require() -> Result<(), String> {
++    if installed() {
++        return Ok(());
++    }
++    Err("datasources are kept by the og_fabric extension, which this database does not have: \
++         CREATE EXTENSION og_fabric"
++        .into())
++}
++
++/// Installed, and this role may ask it about tables (`og_grant` lets a reader).
++fn readable() -> bool {
++    // CASE, because looking a table up in a schema one may not use is itself an error
++    installed()
++        && one::<bool>(
++            "SELECT CASE WHEN has_schema_privilege('fabric', 'USAGE')
++                         THEN has_table_privilege('fabric.source_table', 'SELECT') ELSE false END",
++            &[],
++        )
++        .ok()
++        .flatten()
++        .unwrap_or(false)
++}
++
++/// What a role needs to look at datasources and at what a query reads from them; nothing that
++/// changes one. Empty without the extension, or when it is not the caller's to grant.
++pub fn reader_privileges() -> Vec<&'static str> {
++    let ours = one::<bool>(
++        "SELECT pg_has_role(current_user, n.nspowner, 'USAGE') FROM pg_extension e
++           JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'og_fabric'",
++        &[],
++    )
++    .ok()
++    .flatten()
++    .unwrap_or(false);
++    if ours {
++        vec!["USAGE ON SCHEMA fabric", "SELECT ON fabric.datasource, fabric.source_table"]
++    } else {
++        Vec::new()
++    }
++}
++
++/// Bring one table of a datasource in as a foreign table; its local schema and name.
++pub fn import(datasource: &str, remote: &str) -> (String, String) {
++    require().unwrap_or_else(|e| error!("{e}"));
++    let local = one_mut::<String>("SELECT fabric.import_table($1, $2)", &[datasource.into(), remote.into()])
++        .unwrap_or_else(|e| error!("{e}"))
++        .unwrap_or_else(|| error!("'{remote}' of '{datasource}' was not imported"));
++    match local.split_once('.') {
++        Some((s, t)) => (s.to_string(), t.to_string()),
++        None => error!("fabric.import_table returned '{local}', not schema.table"),
++    }
++}
++
++/// The zone a source's zone-less date-times are in, when its datasource says so.
++pub fn timezone(table: &str) -> Option<String> {
++    if !readable() {
++        return None;
++    }
++    one::<String>("SELECT timezone FROM fabric.source_table WHERE relation = to_regclass($1)", &[table.into()])
++        .ok()
++        .flatten()
++}
++
++/// Every datasource, without anything secret (`fabric.datasource` holds none).
++pub fn list() -> Value {
++    if !readable() {
++        return json!([]);
++    }
++    one::<JsonB>(
++        "SELECT coalesce(jsonb_agg(jsonb_build_object('name', name, 'engine', engine, 'options', options)
++                         ORDER BY name), '[]') FROM fabric.datasource",
++        &[],
++    )
++    .ok()
++    .flatten()
++    .map_or_else(|| json!([]), |j| j.0)
++}
++
++/// Where a foreign table named in a plan is read from: its datasource, or its server's name when
++/// no datasource holds it (or this role may not ask).
++///
++/// postgres_fdw names the local foreign table in a plan; mysql_fdw names the remote
++/// `database.table`, so that is tried second, against the table options.
++pub fn place_of(relation: &str) -> Option<String> {
++    let mut table = one::<pg_sys::Oid>(
++        "SELECT ftrelid FROM pg_foreign_table WHERE ftrelid = to_regclass($1)",
++        &[relation.into()],
++    )
++    .ok()
++    .flatten();
++    if table.is_none() {
++        let (db, name) = relation.split_once('.')?;
++        table = one::<pg_sys::Oid>(
++            "SELECT ftrelid FROM pg_foreign_table
++              WHERE ftoptions @> ARRAY['dbname=' || $1, 'table_name=' || $2]
++              ORDER BY ftrelid::regclass::text LIMIT 1",
++            &[db.into(), name.into()],
++        )
++        .ok()
++        .flatten();
++    }
++    let table = table?;
++    if readable() {
++        let ds = one::<String>("SELECT datasource FROM fabric.source_table WHERE relation = $1::regclass", &[table.into()]);
++        if let Some(ds) = ds.ok().flatten() {
++            return Some(ds);
++        }
++    }
++    one::<String>(
++        "SELECT s.srvname::text FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
++          WHERE ft.ftrelid = $1",
++        &[table.into()],
++    )
++    .ok()
++    .flatten()
++}
+diff --git a/engine/src/fabric/sqlish.rs b/engine/src/fabric/sqlish.rs
+index dca8e78..1b79ef4 100644
+--- a/engine/src/fabric/sqlish.rs
++++ b/engine/src/fabric/sqlish.rs
+@@ -12,6 +12,9 @@
+ //! suite covers it, and the gateway stays a relay that knows only which
+ //! statements to ask about.
+ //!
++//! Statements about datasources are recognised here and handed to the `og_fabric` extension, which
++//! holds their grammar (ADR-030); the rest is the graph's.
++//!
+ //! ```text
+ //! CREATE DATASOURCE erp WITH ENGINE = 'postgres', PARAMETERS = {"host": …, "schema": "erp"}
+ //! DROP DATASOURCE erp            REFRESH DATASOURCE erp
+@@ -45,8 +48,6 @@ enum Tok {
+     Word(String),
+     Str(String),
+     Sym(char),
+-    /// A `{ … }` block, kept verbatim: datasource parameters are JSON.
+-    Json(String),
+ }
+ 
+ fn tokenize(src: &str) -> R<Vec<Tok>> {
+@@ -86,28 +87,6 @@ fn tokenize(src: &str) -> R<Vec<Tok>> {
+             let end = cs[i + 1..].iter().position(|&x| x == '"').ok_or("unterminated quoted identifier")?;
+             out.push(Tok::Word(cs[i + 1..i + 1 + end].iter().collect()));
+             i += end + 2;
+-        } else if c == '{' {
+-            // Balanced braces, minding strings inside the block.
+-            let (start, mut depth, mut in_str, mut quote) = (i, 0i32, false, '"');
+-            loop {
+-                match cs.get(i) {
+-                    None => return Err("unterminated { … } block".into()),
+-                    Some('\\') if in_str => i += 1,
+-                    Some(q @ ('"' | '\'')) if !in_str => {
+-                        in_str = true;
+-                        quote = *q;
+-                    }
+-                    Some(q) if in_str && *q == quote => in_str = false,
+-                    Some('{') if !in_str => depth += 1,
+-                    Some('}') if !in_str => depth -= 1,
+-                    _ => {}
+-                }
+-                i += 1;
+-                if depth == 0 {
+-                    break;
+-                }
+-            }
+-            out.push(Tok::Json(cs[start..i].iter().collect()));
+         } else if c.is_alphanumeric() || c == '_' {
+             let start = i;
+             while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+@@ -127,7 +106,6 @@ struct P<'a> {
+     i: usize,
+     /// The graph the caller is in (`og_cypher`'s argument), when there is one.
+     graph: Option<&'a str>,
+-    params: &'a Map<String, Value>,
+ }
+ 
+ impl P<'_> {
+@@ -186,7 +164,6 @@ impl P<'_> {
+             Some(Tok::Word(w)) => format!(", found '{w}'"),
+             Some(Tok::Str(s)) => format!(", found '{s}'"),
+             Some(Tok::Sym(c)) => format!(", found '{c}'"),
+-            Some(Tok::Json(_)) => ", found a { … } block".into(),
+         }
+     }
+     fn end(&self) -> R<()> {
+@@ -258,79 +235,6 @@ fn dq(s: &str) -> String {
+     }
+ }
+ 
+-/// A `PARAMETERS` block as strict JSON. It may be written as JSON or as a
+-/// Cypher map — bare keys, single-quoted strings — and may name query
+-/// parameters (`password: $pw`), which is how a secret stays out of the
+-/// statement text and so out of logs and query history.
+-fn resolve_block(raw: &str, params: &Map<String, Value>) -> R<String> {
+-    let cs: Vec<char> = raw.chars().collect();
+-    let mut out = String::with_capacity(raw.len());
+-    let mut i = 0;
+-    while i < cs.len() {
+-        let c = cs[i];
+-        if c == '"' {
+-            let start = i;
+-            i += 1;
+-            while i < cs.len() && cs[i] != '"' {
+-                if cs[i] == '\\' {
+-                    i += 1;
+-                }
+-                i += 1;
+-            }
+-            i += 1;
+-            out.extend(&cs[start..i.min(cs.len())]);
+-        } else if c == '\'' {
+-            let mut v = String::new();
+-            i += 1;
+-            loop {
+-                match cs.get(i) {
+-                    None => return Err("unterminated string in the parameter block".into()),
+-                    Some('\'') if cs.get(i + 1) == Some(&'\'') => {
+-                        v.push('\'');
+-                        i += 2;
+-                    }
+-                    Some('\'') => {
+-                        i += 1;
+-                        break;
+-                    }
+-                    Some(ch) => {
+-                        v.push(*ch);
+-                        i += 1;
+-                    }
+-                }
+-            }
+-            out.push_str(&Value::String(v).to_string());
+-        } else if c == '$' {
+-            let start = i + 1;
+-            i += 1;
+-            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+-                i += 1;
+-            }
+-            let name: String = cs[start..i].iter().collect();
+-            let v = params.get(&name).ok_or(format!("parameter ${name} was not supplied"))?;
+-            out.push_str(&v.to_string());
+-        } else if c.is_alphabetic() || c == '_' {
+-            let start = i;
+-            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+-                i += 1;
+-            }
+-            let word: String = cs[start..i].iter().collect();
+-            let is_key = cs[i..].iter().find(|x| !x.is_whitespace()) == Some(&':');
+-            if is_key {
+-                out.push_str(&Value::String(word).to_string());
+-            } else {
+-                out.push_str(&word); // true, false, null
+-            }
+-        } else {
+-            out.push(c);
+-            i += 1;
+-        }
+-    }
+-    serde_json::from_str::<Map<String, Value>>(&out)
+-        .map_err(|e| format!("the parameter block is not a map of settings: {e}"))?;
+-    Ok(out)
+-}
+-
+ /// The statement with its parameter block blanked — what is safe to keep in an
+ /// audit trail or to show back.
+ pub fn redacted(stmt: &str) -> String {
+@@ -461,17 +365,72 @@ fn split_as_query(s: &str) -> Option<(&str, &str)> {
+     None
+ }
+ 
++/// A statement about datasources: what is registered, its tables, rows of them.
++fn is_datasource_statement(s: &str) -> bool {
++    let w = first_words(s, 2);
++    matches!(
++        (w.first().map(String::as_str), w.get(1).map(String::as_str)),
++        (Some("CREATE"), Some("DATASOURCE" | "DATABASE"))
++            | (Some("DROP" | "REFRESH"), Some("DATASOURCE"))
++            | (Some("SHOW"), Some("DATASOURCES" | "TABLES" | "COLUMNS" | "ROWS"))
++    )
++}
++
++/// The SQL that hands a datasource statement to `og_fabric`, which owns their grammar. Where the
++/// answer lists tables or columns, what the graph knows about them is added: which node type reads
++/// a table, which column is its key.
++fn datasource_sql(s: &str, params: &Map<String, Value>, bound: &mut Vec<String>) -> R<String> {
++    super::source::require()?;
++    let w = first_words(s, 2);
++    if w[0] == "CREATE" {
++        // The source's password may be in the statement as well as in the parameters.
++        *bound = vec![s.to_string(), Value::Object(params.clone()).to_string()];
++        return Ok("SELECT r->>'result' AS result FROM fabric.run($1, $2::jsonb) r".into());
++    }
++    if w[0] != "SHOW" {
++        return Ok(format!("SELECT r->>'result' AS result FROM fabric.run({}) r", dq(s)));
++    }
++    let sql = one::<String>("SELECT fabric.translate($1)", &[s.into()])
++        .map_err(|e| e.to_string())?
++        .ok_or("fabric.translate returned nothing")?;
++    Ok(match w[1].as_str() {
++        "TABLES" => format!(
++            "SELECT t.\"table\", t.columns, v.nodes AS virtual_node FROM ({sql}) t \
++               LEFT JOIN (SELECT n.nspname || '.' || c.relname AS rel, string_agg(ty.name, ', ' ORDER BY ty.name) AS nodes \
++                            FROM og_catalog.mapping m JOIN og_catalog.type ty USING (type_id) \
++                            JOIN pg_class c ON c.oid = to_regclass(m.source_table) \
++                            JOIN pg_namespace n ON n.oid = c.relnamespace GROUP BY 1) v ON v.rel = t.\"table\" \
++              ORDER BY 1"
++        ),
++        "COLUMNS" => {
++            // SHOW COLUMNS FROM <datasource>.<table>, which og_fabric has just found to be right
++            let mut p = P { t: tokenize(s)?, i: 3, graph: None };
++            let table = p.qualified("a datasource table")?;
++            let (ds, rel) = table.split_once('.').ok_or("expected <datasource>.<table>")?;
++            format!(
++                "SELECT t.\"column\", t.type, t.nullable, \
++                        EXISTS (SELECT 1 FROM og_catalog.mapping m \
++                                  JOIN fabric.source_table s ON s.relation = to_regclass(m.source_table) \
++                                 WHERE s.datasource = {} AND s.name = {} AND m.id_column = t.\"column\") AS key \
++                   FROM ({sql}) t",
++                lit(ds),
++                lit(rel)
++            )
++        }
++        _ => sql,
++    })
++}
++
+ /// 문장을 SQL 로 옮긴다.
+ ///
+-/// ⚠ `bound` 는 **문장에 박으면 안 되는 값**이 나가는 길이다. 지금은
+-/// `CREATE DATASOURCE` 의 파라미터 블록 하나뿐이다 — 거기에 원천 DB 의
+-/// 비밀번호가 들어 있고, 박아 넣으면 postgres 가 **실패한 문장을 서버 로그에
+-/// 그대로 기록**한다(ISS-68). 돌려받은 쪽이 `$1` 로 바인드한다.
++/// ⚠ `bound` 는 **문장에 박으면 안 되는 값**이 나가는 길이다. 지금은 `CREATE DATASOURCE`
++/// 문장과 그 매개변수뿐이다 — 거기에 원천 DB 의 비밀번호가 들어 있고, 박아 넣으면 postgres 가
++/// **실패한 문장을 서버 로그에 그대로 기록**한다(ISS-68). 돌려받은 쪽이 `$1`, `$2` 로 바인드한다.
+ fn translate(
+     stmt: &str,
+     graph: Option<&str>,
+     params: &Map<String, Value>,
+-    bound: &mut Option<String>,
++    bound: &mut Vec<String>,
+ ) -> R<String> {
+     let s = trim_statement(stmt);
+     if s.is_empty() {
+@@ -480,9 +439,12 @@ fn translate(
+     if is_cypher(s) {
+         return cypher_sql(&default_graph(graph)?, s);
+     }
++    if is_datasource_statement(s) {
++        return datasource_sql(s, params, bound);
++    }
+     if let Some((head, query)) = split_as_query(s) {
+         // CREATE VIRTUAL NODE <Type> [IN g] KEY <col> AS <query>
+-        let mut p = P { t: tokenize(head)?, i: 3, graph, params };
++        let mut p = P { t: tokenize(head)?, i: 3, graph };
+         let ty = p.word("a node type name")?;
+         let g = p.graph()?;
+         p.expect_kw("KEY")?;
+@@ -505,7 +467,7 @@ fn translate(
+         ));
+     }
+ 
+-    let mut p = P { t: tokenize(s)?, i: 0, graph, params };
++    let mut p = P { t: tokenize(s)?, i: 0, graph };
+     let sql = if p.kw("CREATE") {
+         if p.kw("GRAPH") {
+             let name = p.word("a graph name")?;
+@@ -515,35 +477,6 @@ fn translate(
+                  FROM og_create_graph({n}), set_config('og.graph', {n}, false)",
+                 n = lit(&name)
+             )
+-        } else if p.kw("DATASOURCE") || p.kw("DATABASE") {
+-            let name = p.word("a datasource name")?;
+-            p.kw("WITH");
+-            p.expect_kw("ENGINE")?;
+-            p.sym('=');
+-            let engine = match p.t.get(p.i) {
+-                Some(Tok::Str(e)) | Some(Tok::Word(e)) => e.clone(),
+-                _ => return Err(format!("expected an engine name{}", p.near())),
+-            };
+-            p.i += 1;
+-            p.sym(',');
+-            if !(p.kw("PARAMETERS") || p.kw("OPTIONS")) {
+-                return Err(format!("expected PARAMETERS = {{ … }}{}", p.near()));
+-            }
+-            p.sym('=');
+-            let json = match p.t.get(p.i) {
+-                Some(Tok::Json(j)) => resolve_block(j, p.params)?,
+-                _ => return Err(format!("expected PARAMETERS = {{ … }}{}", p.near())),
+-            };
+-            p.i += 1;
+-            // ⚠ **여기에 비밀번호가 있다.** 박지 않고 `$1` 로 넘긴다 —
+-            //    기본값에서 postgres 는 바인드 값을 오류 로그에 적지 않는다
+-            //    (`log_parameter_max_length_on_error` 가 0).
+-            //    이름과 엔진은 이미 식별자로 검사된 값이라 그대로 둔다.
+-            *bound = Some(json);
+-            format!(
+-                "SELECT og_create_datasource({}, {}, $1::jsonb) AS result",
+-                lit(&name), lit(&engine)
+-            )
+         } else if p.kw("VIRTUAL") {
+             if p.kw("NODE") {
+                 let ty = p.word("a node type name")?;
+@@ -596,10 +529,7 @@ fn translate(
+             return Err("not a fabric statement".into());
+         }
+     } else if p.kw("DROP") {
+-        if p.kw("DATASOURCE") {
+-            let name = p.word("a datasource name")?;
+-            format!("SELECT og_drop_datasource({}) AS result", lit(&name))
+-        } else if p.kw("VIRTUAL") {
++        if p.kw("VIRTUAL") {
+             if p.kw("NODE") {
+                 let ty = p.word("a node type name")?;
+                 let graph = p.graph()?;
+@@ -614,10 +544,6 @@ fn translate(
+         } else {
+             return Err("not a fabric statement".into());
+         }
+-    } else if p.kw("REFRESH") {
+-        p.expect_kw("DATASOURCE")?;
+-        let name = p.word("a datasource name")?;
+-        format!("SELECT og_refresh_datasource({}) AS result", lit(&name))
+     } else if p.kw("MATERIALIZE") {
+         p.kw("VIRTUAL");
+         p.expect_kw("NODE")?;
+@@ -637,104 +563,6 @@ fn translate(
+             "SELECT g.name AS graph, (SELECT count(*) FROM og_catalog.type t WHERE t.graph_id = g.graph_id) AS types \
+                FROM og_catalog.graph g ORDER BY 1"
+                 .to_string()
+-        } else if p.kw("DATASOURCES") {
+-            format!(
+-                "SELECT d.name, d.engine, d.options->>'host' AS host, \
+-                        (SELECT count(*) FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid \
+-                           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {}) AS tables \
+-                   FROM og_catalog.datasource d ORDER BY d.name",
+-                super::owns_sql("d.name", "n.nspname")
+-            )
+-        } else if p.kw("TABLES") {
+-            if !(p.kw("FROM") || p.kw("IN")) {
+-                return Err(format!("expected FROM <datasource>{}", p.near()));
+-            }
+-            let ds = p.word("a datasource name")?;
+-            let known = one::<bool>("SELECT true FROM og_catalog.datasource WHERE name = $1", &[ds.as_str().into()])
+-                .ok()
+-                .flatten()
+-                .unwrap_or(false);
+-            if !known {
+-                return Err(format!("datasource '{ds}' is not registered"));
+-            }
+-            // Which node type, if any, reads each table directly.
+-            format!(
+-                "SELECT n.nspname || '.' || c.relname AS \"table\", \
+-                        (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 \
+-                            AND NOT a.attisdropped) AS columns, \
+-                        (SELECT string_agg(t.name, ', ' ORDER BY t.name) FROM og_catalog.mapping m \
+-                           JOIN og_catalog.type t USING (type_id) \
+-                          WHERE to_regclass(m.source_table) = c.oid) AS virtual_node \
+-                   FROM pg_foreign_table ft \
+-                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+-                   JOIN og_catalog.datasource d ON {} \
+-                  WHERE d.name = {} ORDER BY 1",
+-                super::owns_sql("d.name", "n.nspname"),
+-                lit(&ds)
+-            )
+-        } else if p.kw("COLUMNS") {
+-            if !(p.kw("FROM") || p.kw("IN")) {
+-                return Err(format!("expected FROM <datasource>.<table>{}", p.near()));
+-            }
+-            let table = p.qualified("a datasource table")?;
+-            let Some((ds, rel)) = table.split_once('.') else {
+-                return Err(format!("expected <datasource>.<table>, found '{table}'"));
+-            };
+-            let known = one::<bool>("SELECT true FROM og_catalog.datasource WHERE name = $1", &[ds.into()])
+-                .ok()
+-                .flatten()
+-                .unwrap_or(false);
+-            if !known {
+-                return Err(format!("datasource '{ds}' is not registered"));
+-            }
+-            // The foreign table's own columns, as IMPORT FOREIGN SCHEMA brought them
+-            // in (types and NOT NULL come from the source). `key` marks the column a
+-            // virtual node over this table uses as its id.
+-            format!(
+-                "SELECT a.attname AS \"column\", format_type(a.atttypid, a.atttypmod) AS type, \
+-                        NOT a.attnotnull AS nullable, \
+-                        EXISTS (SELECT 1 FROM og_catalog.mapping m \
+-                                 WHERE to_regclass(m.source_table) = c.oid AND m.id_column = a.attname) AS key \
+-                   FROM pg_foreign_table ft \
+-                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+-                   JOIN og_catalog.datasource d ON {} \
+-                   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+-                  WHERE d.name = {} AND c.relname = {} ORDER BY a.attnum",
+-                super::owns_sql("d.name", "n.nspname"),
+-                lit(ds),
+-                lit(rel)
+-            )
+-        } else if p.kw("ROWS") {
+-            // SHOW ROWS FROM <datasource>.<table> [LIMIT n] — a few rows of a source table as it is,
+-            // before any node type reads it (a node type needs a key, chosen after looking).
+-            if !(p.kw("FROM") || p.kw("IN")) {
+-                return Err(format!("expected FROM <datasource>.<table>{}", p.near()));
+-            }
+-            let table = p.qualified("a datasource table")?;
+-            let Some((ds, rel)) = table.split_once('.') else {
+-                return Err(format!("expected <datasource>.<table>, found '{table}'"));
+-            };
+-            let limit = if p.kw("LIMIT") {
+-                let n = p.word("a row count")?;
+-                n.parse::<u32>().map_err(|_| format!("LIMIT expects a number, found '{n}'"))?
+-            } else {
+-                10
+-            };
+-            let local = one::<String>(
+-                &format!(
+-                    "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+-                       JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+-                       JOIN og_catalog.datasource d ON {}
+-                      WHERE d.name = $1 AND c.relname = $2
+-                      ORDER BY n.nspname = d.name DESC LIMIT 1",
+-                    super::owns_sql("d.name", "n.nspname")
+-                ),
+-                &[ds.into(), rel.into()],
+-            )
+-            .ok()
+-            .flatten()
+-            .ok_or_else(|| format!("'{ds}.{rel}' is not a table of a registered datasource"))?;
+-            format!("SELECT to_jsonb(t) AS row FROM {local} t LIMIT {}", limit.clamp(1, 200))
+         } else if p.kw("VIRTUAL") {
+             if p.kw("NODES") {
+                 let graph = p.graph()?;
+@@ -791,7 +619,7 @@ fn og_fabric_translate(statement: &str, params: default!(JsonB, "'{}'")) -> Stri
+         _ => Map::new(),
+     };
+     // 보여 주기만 한다 — 가려야 할 값은 `$1` 로 남아 문장에 안 들어간다.
+-    let mut bound = None;
++    let mut bound = Vec::new();
+     translate(statement, None, &p, &mut bound).unwrap_or_else(|e| error!("fabric statement: {e}"))
+ }
+ 
+@@ -824,7 +652,7 @@ pub fn run(statement: &str, graph: Option<&str>, params: &Map<String, Value>) ->
+         )
+         .ok();
+     };
+-    let mut bound: Option<String> = None;
++    let mut bound: Vec<String> = Vec::new();
+     let sql = match translate(statement, graph, params, &mut bound) {
+         Ok(sql) => sql,
+         Err(e) => {
+@@ -834,11 +662,9 @@ pub fn run(statement: &str, graph: Option<&str>, params: &Map<String, Value>) ->
+     };
+     let rows: Vec<Value> = Spi::connect_mut(|client| {
+         let q = format!("SELECT to_jsonb(t) FROM ({sql}) t");
+-        // ⚠ 가려야 할 값은 **바인드로만** 간다(ISS-68). 문장에는 `$1` 만 있다.
+-        let result = match bound.as_deref() {
+-            Some(value) => client.update(&q, None, &[value.into()]),
+-            None => client.update(&q, None, &[]),
+-        };
++        // ⚠ 가려야 할 값은 **바인드로만** 간다(ISS-68). 문장에는 `$1`, `$2` 만 있다.
++        let args: Vec<_> = bound.iter().map(|v| v.as_str().into()).collect();
++        let result = client.update(&q, None, &args);
+         result
+             .unwrap_or_else(|e| error!("{e}"))
+             .filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0))
+@@ -854,11 +680,11 @@ pub fn shown_sql(statement: &str, graph: &str) -> R<String> {
+     if first_words(trim_statement(statement), 2).get(1).map(String::as_str) == Some("DATASOURCE")
+         && first_words(statement, 1).first().map(String::as_str) == Some("CREATE")
+     {
+-        return Ok("-- CREATE DATASOURCE runs og_create_datasource(name, engine, parameters); \
+-                   the parameters are not shown"
++        return Ok("-- CREATE DATASOURCE runs fabric.run(statement, parameters) of the og_fabric \
++                   extension; the parameters are not shown"
+             .to_string());
+     }
+-    let mut bound = None;
++    let mut bound = Vec::new();
+     translate(statement, Some(graph), &Map::new(), &mut bound)
+ }
+ 
+diff --git a/engine/src/interop/mod.rs b/engine/src/interop/mod.rs
+index eeac916..7266ee5 100644
+--- a/engine/src/interop/mod.rs
++++ b/engine/src/interop/mod.rs
+@@ -265,6 +265,7 @@ fn og_map_table(
+     // A new schema version: the Cypher plan cache is keyed on it, and a cached
+     // plan still names the old storage. The views are rebuilt over the new
+     // storage in place.
++    crate::fabric::label_views(tid);
+     crate::catalog::labeling::record_schema_version(gid, &format!("map table onto {type_name}"));
+     crate::cypher::views::refresh_views(&views);
+ }
+diff --git a/engine/tests/sql/13_virtual_fabric.sql b/engine/tests/sql/13_virtual_fabric.sql
+index 5cddaef..0f307b7 100644
+--- a/engine/tests/sql/13_virtual_fabric.sql
++++ b/engine/tests/sql/13_virtual_fabric.sql
+@@ -13,11 +13,18 @@ INSERT INTO src.supplier VALUES ('S1','Acme','KR'), ('S2','Bolt','CN'), ('S3','C
+ INSERT INTO src.purchase VALUES ('P1','S1',100), ('P2','S1',300), ('P3','S2',50), ('P4','S9',10);
+ 
+ SELECT og_create_graph('fab');
+-SELECT og_create_datasource('loop', 'postgres', jsonb_build_object(
+-    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
+-    'user', current_user, 'password', ''));
+-SELECT og_map_virtual('fab', 'Supplier', 'loop', 'src.supplier', 'code');
+-SELECT og_map_virtual('fab', 'Purchase', 'loop', 'src.purchase', 'po_no');
++-- The foreign tables are made by hand here: virtual nodes need tables, not the
++-- og_fabric extension that keeps datasources (64 and 65 are about the two together).
++CREATE EXTENSION IF NOT EXISTS postgres_fdw;
++CREATE SCHEMA loop;
++DO $$ BEGIN
++    EXECUTE format('CREATE SERVER loop_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''localhost'', port %L, dbname %L)',
++                   current_setting('port'), current_database());
++    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER loop_srv OPTIONS (user %L, password '''')', current_user);
++END $$;
++IMPORT FOREIGN SCHEMA src FROM SERVER loop_srv INTO loop;
++SELECT og_map_relation('fab', 'Supplier', 'loop.supplier', 'code');
++SELECT og_map_relation('fab', 'Purchase', 'loop.purchase', 'po_no');
+ SELECT og_create_virtual_rel('fab', 'FROM_SUPPLIER', 'Purchase', 'supplier_code', 'Supplier', 'code');
+ 
+ -- A native type that points at virtual rows by key.
+@@ -68,10 +75,11 @@ BEGIN
+     SELECT count(*) INTO n FROM og_cypher('fab', 'MATCH (r:Risk)-[:WATCHES]->(s:Supplier) RETURN s.name');
+     IF n <> 1 THEN RAISE EXCEPTION 'stored edge onto a virtual node: expected 1, got %', n; END IF;
+ 
+-    -- What reached the source is reported, per step.
++    -- What reached the source is reported, per step. No datasource holds these
++    -- tables, so the step names their server.
+     SELECT count(*) INTO n FROM og_fabric_explain('fab',
+         'MATCH (p:Purchase)-[:FROM_SUPPLIER]->(s:Supplier) WHERE s.country = ''KR'' RETURN p.po_no', true)
+-     WHERE place = 'remote:loop' AND detail LIKE '%JOIN%';
++     WHERE place = 'remote:loop_srv' AND detail LIKE '%JOIN%';
+     IF n <> 1 THEN RAISE EXCEPTION 'same-server hop should be one pushed-down join, got % such steps', n; END IF;
+ 
+     -- Equality against a constant is plain `=`: null = 'x' is null, so a
+@@ -83,6 +91,12 @@ BEGIN
+     SELECT og_cypher_sql('fab', 'MATCH (s:Supplier) WHERE s.country IN [''KR'',''CN''] RETURN s.code') INTO sql;
+     EXECUTE 'EXPLAIN (VERBOSE, COSTS OFF) ' || sql;
+     IF sql NOT LIKE '%IN (%' THEN RAISE EXCEPTION 'IN over literals should compile to SQL IN: %', sql; END IF;
++
++    -- The generated views say which node type they are.
++    IF (SELECT string_agg(obj_description(to_regclass(t.storage_table), 'pg_class'), ', ' ORDER BY t.name)
++          FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)) IS DISTINCT FROM 'node type fab.Purchase, node type fab.Supplier' THEN
++        RAISE EXCEPTION 'comments on the views of virtual nodes';
++    END IF;
+ END
+ $$;
+ 
+@@ -100,6 +114,16 @@ SELECT 1 / (SELECT count(*) FILTER (WHERE code = 'S3' AND name = 'Core') FROM sr
+ -- EXPECT_ERROR: a virtual relationship is a join, so it has no variable-length form yet.
+ SELECT og_cypher('fab', 'MATCH (p:Purchase)-[:FROM_SUPPLIER*1..2]->(s:Supplier) RETURN s');
+ 
++-- EXPECT_ERROR: a remote table is brought in by og_fabric, which is not here; the error names it.
++SELECT og_map_virtual('fab', 'Other', 'loop', 'src.supplier', 'code');
++
++-- The view of a renamed node type says the new name, whichever way it was renamed.
++SELECT og_cypher('fab', 'MATCH (n:Supplier) SET n:Vendor REMOVE n:Supplier RETURN count(n) AS c');
++SELECT 1 / (obj_description(to_regclass(storage_table), 'pg_class') = 'node type fab.Vendor')::int AS renamed_by_cypher FROM og_catalog.type WHERE name = 'Vendor';
++SELECT og_schema_apply('fab', '{"kind":"rename_type","type":"Vendor","new_name":"Supplier"}');
++SELECT 1 / (obj_description(to_regclass(storage_table), 'pg_class') = 'node type fab.Supplier')::int AS renamed_by_schema_change FROM og_catalog.type WHERE name = 'Supplier';
++SELECT 1 / (count(*) = 2)::int AS both_renames_were_checked FROM og_catalog.type WHERE name IN ('Supplier', 'Purchase');
++
+ -- The suite counts a file as run only if this prints: a file that dies on its
+ -- first statement produces one error and stops, which by count alone looks the
+ -- same as a file that reached its one expected error (tests/run.sh).
+diff --git a/engine/tests/sql/14_fabric_statements.sql b/engine/tests/sql/14_fabric_statements.sql
+index 358164d..6bc2e14 100644
+--- a/engine/tests/sql/14_fabric_statements.sql
++++ b/engine/tests/sql/14_fabric_statements.sql
+@@ -2,7 +2,8 @@
+ --
+ -- `og_fabric(text)` translates and runs one statement, so the grammar is
+ -- tested without a gateway in front of it. The source is this database again,
+--- through a postgres_fdw loopback, as in 07.
++-- through a postgres_fdw loopback, as in 13. Statements about datasources are
++-- og_fabric's and are tested with it in 64.
+ \set ON_ERROR_STOP on
+ 
+ CREATE SCHEMA src;
+@@ -13,34 +14,24 @@ INSERT INTO src.purchase VALUES ('P1','S1',100), ('P2','S1',300), ('P3','S2',50)
+ 
+ SELECT og_fabric('CREATE GRAPH fab');
+ 
+--- The parameters are JSON; build them, since port and database vary by run.
+-SELECT og_fabric(format(
+-  'CREATE DATASOURCE loop WITH ENGINE = ''postgres'', PARAMETERS = %s',
+-  jsonb_build_object('host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
+-                     'schema', 'src', 'user', current_user, 'password', '')));
++-- The foreign tables are made by hand here: virtual nodes need tables, not the
++-- og_fabric extension that keeps datasources (64 and 65 are about the two together).
++CREATE EXTENSION IF NOT EXISTS postgres_fdw;
++CREATE SCHEMA loop;
++DO $$ BEGIN
++    EXECUTE format('CREATE SERVER loop_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''localhost'', port %L, dbname %L)',
++                   current_setting('port'), current_database());
++    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER loop_srv OPTIONS (user %L, password '''')', current_user);
++END $$;
++IMPORT FOREIGN SCHEMA src FROM SERVER loop_srv INTO loop;
+ 
+ DO $$
+ DECLARE n int; got jsonb; sql text;
+ BEGIN
+-    -- The datasource's tables are local relations under its own name.
+-    SELECT count(*) INTO n FROM loop.supplier;
+-    IF n <> 2 THEN RAISE EXCEPTION 'loop.supplier should read the source: got % rows', n; END IF;
+-    SELECT count(*) INTO n FROM og_fabric('SHOW TABLES FROM loop');
+-    IF n <> 2 THEN RAISE EXCEPTION 'SHOW TABLES: expected 2, got %', n; END IF;
+-
+     PERFORM og_fabric('CREATE VIRTUAL NODE Supplier FROM loop.supplier KEY code');
+     PERFORM og_fabric('create virtual node Purchase from loop.purchase key po_no properties (po_no, supplier_code, amount AS total);');
+     PERFORM og_fabric('CREATE VIRTUAL RELATIONSHIP FROM_SUPPLIER FROM Purchase(supplier_code) TO Supplier(code)');
+ 
+-    -- Columns of a source table, with the source's types and NOT NULL; `key` is
+-    -- the column a virtual node over the table uses as its id.
+-    SELECT count(*) INTO n FROM og_fabric('SHOW COLUMNS FROM loop.purchase');
+-    IF n <> 3 THEN RAISE EXCEPTION 'SHOW COLUMNS: expected 3, got %', n; END IF;
+-    SELECT jsonb_agg(r ORDER BY r->>'column') INTO got FROM og_fabric('show columns from loop.supplier;') r WHERE (r->>'key')::boolean;
+-    IF got->0->>'column' <> 'code' OR got->0->>'type' <> 'text' OR (got->0->>'nullable')::boolean OR jsonb_array_length(got) <> 1 THEN
+-        RAISE EXCEPTION 'SHOW COLUMNS key column: %', got;
+-    END IF;
+-
+     SELECT og_fabric('SHOW VIRTUAL RELATIONSHIPS') INTO got;
+     IF got->>'from' <> 'Purchase.supplier_code' OR got->>'to' <> 'Supplier.code' THEN
+         RAISE EXCEPTION 'SHOW VIRTUAL RELATIONSHIPS: %', got;
+@@ -59,11 +50,11 @@ BEGIN
+     END IF;
+ 
+     -- Leading comments and a trailing semicolon are not part of the statement.
+-    SELECT count(*) INTO n FROM og_fabric(E'-- which sources?\n  SHOW DATASOURCES ;');
+-    IF n <> 1 THEN RAISE EXCEPTION 'SHOW DATASOURCES: expected 1, got %', n; END IF;
++    SELECT count(*) INTO n FROM og_fabric(E'-- which graphs?\n  SHOW GRAPHS ;');
++    IF n <> 1 THEN RAISE EXCEPTION 'SHOW GRAPHS: expected 1, got %', n; END IF;
+ 
+     SELECT count(*) INTO n FROM og_fabric('EXPLAIN FABRIC MATCH (p:Purchase)-[:FROM_SUPPLIER]->(s:Supplier) RETURN s.name')
+-     WHERE og_fabric->>'place' = 'remote:loop';
++     WHERE og_fabric->>'place' = 'remote:loop_srv';
+     IF n < 1 THEN RAISE EXCEPTION 'EXPLAIN FABRIC should report a remote step'; END IF;
+ 
+     -- The same statements arrive wherever Cypher does — the Studio and Bolt
+@@ -77,24 +68,10 @@ BEGIN
+         RAISE EXCEPTION 'read/write verdict of fabric statements is wrong';
+     END IF;
+ 
+-    -- Settings as a Cypher map, the password as a parameter. The secret must
+-    -- reach the user mapping and nothing a reader can see.
+-    PERFORM og_cypher('fab', format(
+-        'CREATE DATASOURCE loop2 WITH ENGINE = ''postgres'', PARAMETERS = {host: ''localhost'', port: %s, database: %L, schema: ''src'', user: %L, password: $pw}',
+-        current_setting('port'), current_database(), current_user::text), '{"pw": "sekret-xyz"}');
+-    SELECT count(*) INTO n FROM loop2.purchase;
+-    IF n <> 3 THEN RAISE EXCEPTION 'datasource from a Cypher map: expected 3 rows, got %', n; END IF;
+-    IF EXISTS (SELECT 1 FROM og_data.og_audit WHERE query LIKE '%sekret%')
+-       OR EXISTS (SELECT 1 FROM og_catalog.datasource WHERE options::text LIKE '%sekret%') THEN
+-        RAISE EXCEPTION 'a datasource password leaked into the audit trail or the catalog';
+-    END IF;
+-    IF NOT EXISTS (SELECT 1 FROM og_data.og_audit WHERE lang = 'fabric' AND query LIKE '%CREATE DATASOURCE loop2%{…}%') THEN
+-        RAISE EXCEPTION 'a fabric statement should be audited with its parameter block blanked';
+-    END IF;
++    -- The SQL shown for CREATE DATASOURCE never carries its parameters, with or without og_fabric.
+     IF og_cypher_sql('fab', 'CREATE DATASOURCE z WITH ENGINE = ''mysql'', PARAMETERS = {host: ''h'', user: ''u'', password: ''p''}') LIKE '%''p''%' THEN
+         RAISE EXCEPTION 'the shown SQL of CREATE DATASOURCE must not carry its parameters';
+     END IF;
+-    PERFORM og_cypher('fab', 'DROP DATASOURCE loop2');
+ 
+     -- A node defined by a query: the join and the aggregate, as a label.
+     PERFORM og_cypher('fab', 'CREATE VIRTUAL NODE Spend KEY code AS
+@@ -102,6 +79,9 @@ BEGIN
+     PERFORM og_cypher('fab', 'CREATE VIRTUAL RELATIONSHIP SPEND_OF FROM Spend(code) TO Supplier(code)');
+     SELECT og_cypher('fab', 'MATCH (x:Spend)-[:SPEND_OF]->(s:Supplier {code: ''S1''}) RETURN x.total AS total') INTO got;
+     IF (got->>'total')::numeric <> 400 THEN RAISE EXCEPTION 'query-defined node: expected 400, got %', got; END IF;
++    IF obj_description('og_views.fab__spend'::regclass, 'pg_class') IS DISTINCT FROM 'query of node type fab.Spend' THEN
++        RAISE EXCEPTION 'the view of a query-defined node should say whose it is';
++    END IF;
+     PERFORM og_cypher('fab', 'DROP VIRTUAL RELATIONSHIP SPEND_OF');
+     PERFORM og_cypher('fab', 'DROP VIRTUAL NODE Spend');
+     IF to_regclass('og_views.fab__spend') IS NOT NULL THEN RAISE EXCEPTION 'the view of a dropped query-defined node remains'; END IF;
+@@ -118,9 +98,9 @@ $$;
+ -- What must be refused, each reached in turn.
+ \set ON_ERROR_STOP off
+ 
+--- EXPECT_ERROR: a datasource that virtual types still read cannot be dropped.
+-SELECT og_fabric('DROP DATASOURCE loop');
+--- EXPECT_ERROR: nor a node type that a relationship still joins on.
++-- EXPECT_ERROR: datasources are og_fabric's; without it the statement says what to install.
++SELECT og_fabric('SHOW DATASOURCES');
++-- EXPECT_ERROR: a node type that a relationship still joins on cannot be dropped.
+ SELECT og_fabric('DROP VIRTUAL NODE Purchase');
+ -- EXPECT_ERROR: a statement that stops short says what it expected.
+ SELECT og_fabric('CREATE VIRTUAL NODE X FROM loop.supplier');
+@@ -128,52 +108,10 @@ SELECT og_fabric('CREATE VIRTUAL NODE X FROM loop.supplier');
+ SELECT og_fabric('SELECT 1');
+ -- EXPECT_ERROR: the query of a node is one SELECT; nothing may ride behind it.
+ SELECT og_cypher('fab', 'CREATE VIRTUAL NODE Sneaky KEY code AS SELECT 1 AS code; DROP TABLE src.purchase');
+--- The fabric does not write to sources. The loopback account is a superuser
+--- that *could*, which is the case this has to hold in — for plain SQL too.
+--- EXPECT_ERROR: DELETE through a datasource table.
+-DELETE FROM loop.purchase;
+--- EXPECT_ERROR: UPDATE.
+-UPDATE loop.purchase SET amount = 0;
+--- EXPECT_ERROR: INSERT.
+-INSERT INTO loop.purchase VALUES ('P9', 'S1', 1);
+--- EXPECT_ERROR: TRUNCATE.
+-TRUNCATE loop.purchase;
+-SELECT 1 / (SELECT (count(*) = 3 AND sum(amount) = 450)::int FROM src.purchase) AS source_untouched;
+-
+--- EXPECT_ERROR: a datasource may not take a system schema's name.
+-SELECT og_fabric('CREATE DATASOURCE public WITH ENGINE = ''mysql'', PARAMETERS = {"host":"h","user":"u"}');
+-
+--- Engines beyond the SQL databases (og_connectors) ask for what each needs:
+--- a file needs no host, a document store no user.
+--- EXPECT_ERROR: an unknown engine names the ones there are.
+-SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''cassandra'', PARAMETERS = {"host":"h"}');
+--- EXPECT_ERROR: sqlite needs the file.
+-SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {}');
+--- EXPECT_ERROR: mongodb needs a host.
+-SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''mongodb'', PARAMETERS = {"database":"plant"}');
+-DO $$
+-BEGIN
+-    -- With the connectors installed, a missing file is the source's error, reported as such,
+-    -- and nothing of the attempt stays behind.
+-    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'og_connectors') THEN
+-        BEGIN
+-            PERFORM og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {"database":"/nonexistent/og-test.db"}');
+-            RAISE EXCEPTION 'a missing SQLite file should fail';
+-        EXCEPTION WHEN OTHERS THEN
+-            IF SQLERRM NOT LIKE '%og_connectors%' THEN RAISE; END IF;
+-        END;
+-        IF to_regnamespace('z') IS NOT NULL OR EXISTS (SELECT 1 FROM og_fabric('SHOW DATASOURCES') r WHERE r->>'name' = 'z') THEN
+-            RAISE EXCEPTION 'a failed CREATE DATASOURCE left its schema or catalog row';
+-        END IF;
+-    END IF;
+-END $$;
+-
+ -- And in the right order it all comes apart cleanly.
+ SELECT og_fabric('DROP VIRTUAL RELATIONSHIP FROM_SUPPLIER');
+ SELECT og_fabric('DROP VIRTUAL NODE Purchase');
+-SELECT og_fabric('DROP DATASOURCE loop');
+-SELECT 1 / (SELECT (count(*) = 0)::int FROM og_fabric('SHOW DATASOURCES')) AS no_datasource_left;
+-SELECT 1 / (to_regnamespace('loop') IS NULL)::int AS schema_gone;
++SELECT 1 / (SELECT (count(*) = 0)::int FROM og_fabric('SHOW VIRTUAL RELATIONSHIPS')) AS no_relationship_left;
+ 
+ -- The suite counts a file as run only if this prints: a file that dies on its
+ -- first statement produces one error and stops, which by count alone looks the
+diff --git a/engine/tests/sql/18_fabric_validation.sql b/engine/tests/sql/18_fabric_validation.sql
+index f03108f..0006f02 100644
+--- a/engine/tests/sql/18_fabric_validation.sql
++++ b/engine/tests/sql/18_fabric_validation.sql
+@@ -1,8 +1,8 @@
+--- Virtual fabric checks: what og_create_virtual_rel refuses or warns about,
+--- and what og_refresh_datasource notices has gone from a source.
++-- Virtual fabric checks: what og_create_virtual_rel refuses or warns about.
++-- (What a refresh notices has gone from a source is og_fabric's: 65.)
+ --
+ -- The source is this database again, through a postgres_fdw loopback, as in
+--- 13 and 14. A source that is "down" is a second datasource whose server is
++-- 13 and 14. A source that is "down" is a second server
+ -- pointed at a port nothing listens on.
+ --
+ -- What this file cannot assert: the NOTICEs and WARNINGs themselves. PL/pgSQL
+@@ -25,29 +25,36 @@ INSERT INTO src.stock VALUES (1,10), (2,20), (9,90);
+ INSERT INTO src.memo VALUES ('M1','x'), ('M2','y');
+ 
+ SELECT og_create_graph('fab');
+-SELECT og_create_datasource('loop', 'postgres', jsonb_build_object(
+-    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
+-    'schema', 'src', 'user', current_user, 'password', ''));
+--- Another address for the same server: datasources with one connection share one
+--- FDW server (Studio patch 0010), and flaky must break alone.
+-SELECT og_create_datasource('flaky', 'postgres', jsonb_build_object(
+-    'host', '127.0.0.1', 'port', current_setting('port'), 'database', current_database(),
+-    'schema', 'src', 'user', current_user, 'password', ''));
++-- The foreign tables are made by hand here: virtual nodes need tables, not the
++-- og_fabric extension that keeps datasources (64 and 65 are about the two together).
++CREATE EXTENSION IF NOT EXISTS postgres_fdw;
++CREATE SCHEMA loop;
++DO $$ BEGIN
++    EXECUTE format('CREATE SERVER loop_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''localhost'', port %L, dbname %L)',
++                   current_setting('port'), current_database());
++    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER loop_srv OPTIONS (user %L, password '''')', current_user);
++END $$;
++IMPORT FOREIGN SCHEMA src FROM SERVER loop_srv INTO loop;
++-- The second source is a server of its own, so that it can break alone.
++CREATE SCHEMA flaky;
++DO $$ BEGIN
++    EXECUTE format('CREATE SERVER flaky_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)',
++                   current_setting('port'), current_database());
++    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER flaky_srv OPTIONS (user %L, password '''')', current_user);
++END $$;
++IMPORT FOREIGN SCHEMA src LIMIT TO (supplier) FROM SERVER flaky_srv INTO flaky;
+ 
+-SELECT og_map_virtual('fab', 'Supplier', 'loop', 'src.supplier', 'code');
+-SELECT og_map_virtual('fab', 'Purchase', 'loop', 'src.purchase', 'po_no');
+-SELECT og_map_virtual('fab', 'Item',     'loop', 'src.item', 'id');
+-SELECT og_map_virtual('fab', 'Stock',    'loop', 'src.stock', 'sku');
++SELECT og_map_relation('fab', 'Supplier', 'loop.supplier', 'code');
++SELECT og_map_relation('fab', 'Purchase', 'loop.purchase', 'po_no');
++SELECT og_map_relation('fab', 'Item',     'loop.item', 'id');
++SELECT og_map_relation('fab', 'Stock',    'loop.stock', 'sku');
+ -- Memo leaves `body` unmapped, so losing it at the source touches no type.
+-SELECT og_map_virtual('fab', 'Memo',     'loop', 'src.memo', 'memo_id', '{"memo_id": "memo_id"}');
+-SELECT og_map_virtual('fab', 'FlakySupplier', 'flaky', 'src.supplier', 'code');
++SELECT og_map_relation('fab', 'Memo',     'loop.memo', 'memo_id', '{"memo_id": "memo_id"}');
++SELECT og_map_relation('fab', 'FlakySupplier', 'flaky.supplier', 'code');
+ 
+ -- The flaky source goes away. postgres_fdw drops its cached connection when
+ -- the server's options change, so the next use really tries port 1.
+-DO $$ BEGIN
+-    EXECUTE format('ALTER SERVER %I OPTIONS (SET port %L)',
+-                   (SELECT server_name FROM og_catalog.datasource WHERE name = 'flaky'), '1');
+-END $$;
++ALTER SERVER flaky_srv OPTIONS (SET port '1');
+ 
+ DO $$
+ DECLARE n int; got jsonb;
+@@ -79,46 +86,8 @@ BEGIN
+ END
+ $$;
+ 
+--- The source changes under the datasource.
+-ALTER TABLE src.purchase DROP COLUMN note;  -- Purchase reads it: WARNING
+-ALTER TABLE src.memo DROP COLUMN body;      -- nothing reads it: no warning
+-DROP TABLE src.item;                        -- Item reads it: WARNING
+-CREATE TABLE src.region (code text PRIMARY KEY);
+-
+-DO $$
+-DECLARE msg text; n int;
+-BEGIN
+-    -- The refresh still does its job: one new table, and the vanished one is
+-    -- not counted away (its local definition is still there).
+-    SELECT og_refresh_datasource('loop') INTO msg;
+-    IF msg <> 'datasource loop: 1 new tables, 6 in all' THEN
+-        RAISE EXCEPTION 'refresh result: %', msg;
+-    END IF;
+-
+-    -- Detection only: no type dropped, no mapping rewritten, no foreign table altered.
+-    SELECT count(*) INTO n FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+-     WHERE t.name IN ('Item', 'Purchase', 'Memo');
+-    IF n <> 3 THEN RAISE EXCEPTION 'refresh should leave the mappings alone, % left', n; END IF;
+-    IF NOT EXISTS (SELECT 1 FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+-                    WHERE t.name = 'Purchase' AND m.property_map ? 'note') THEN
+-        RAISE EXCEPTION 'refresh should not rewrite a mapping';
+-    END IF;
+-    IF to_regclass('loop.item') IS NULL THEN RAISE EXCEPTION 'refresh should not drop a foreign table'; END IF;
+-    IF NOT EXISTS (SELECT 1 FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
+-                    WHERE t.name = 'STOCK_OF') THEN
+-        RAISE EXCEPTION 'refresh should not drop a relationship over a vanished table';
+-    END IF;
+-
+-    -- The scratch schema the source was re-read into is gone.
+-    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname LIKE 'og\_refresh\_%') THEN
+-        RAISE EXCEPTION 'refresh left its scratch schema behind';
+-    END IF;
+-
+-    -- A type whose columns are all still there keeps answering.
+-    SELECT count(*) INTO n FROM og_cypher('fab', 'MATCH (m:Memo) RETURN m.memo_id');
+-    IF n <> 2 THEN RAISE EXCEPTION 'Memo should still read: got % rows', n; END IF;
+-END
+-$$;
++-- The source drops a column a node type reads.
++ALTER TABLE src.purchase DROP COLUMN note;
+ 
+ -- The two refusals are caught here rather than left to the suite's error
+ -- count: an expected error that does not happen and an unexpected one that
+@@ -139,7 +108,7 @@ BEGIN
+         RAISE EXCEPTION 'a refused relationship left its type behind';
+     END IF;
+ 
+-    -- What the refresh warned about: the source refuses the dropped column.
++    -- A column the source has dropped is the source's refusal.
+     refused := false;
+     BEGIN
+         PERFORM og_cypher('fab', 'MATCH (p:Purchase) RETURN p.note');
+diff --git a/engine/tests/sql/64_fabric_datasources.sql b/engine/tests/sql/64_fabric_datasources.sql
+new file mode 100644
+index 0000000..38ffcd7
+--- /dev/null
++++ b/engine/tests/sql/64_fabric_datasources.sql
+@@ -0,0 +1,231 @@
++-- The graph and og_fabric together: datasource statements through og_cypher and
++-- og_fabric(text), virtual nodes over a datasource's tables, and the refusals that
++-- need both. 14 has the statements that are the graph's alone.
++-- REQUIRES_EXTENSION: og_fabric
++--
++-- `og_fabric(text)` translates and runs one statement, so the grammar is
++-- tested without a gateway in front of it. The source is this database again,
++-- through a postgres_fdw loopback, as in 07.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src;
++CREATE TABLE src.supplier (code text PRIMARY KEY, name text, country text);
++CREATE TABLE src.purchase (po_no text PRIMARY KEY, supplier_code text, amount numeric);
++INSERT INTO src.supplier VALUES ('S1','Acme','KR'), ('S2','Bolt','CN');
++INSERT INTO src.purchase VALUES ('P1','S1',100), ('P2','S1',300), ('P3','S2',50);
++
++SELECT og_fabric('CREATE GRAPH fab');
++
++-- The parameters are JSON; build them, since port and database vary by run.
++SELECT og_fabric(format(
++  'CREATE DATASOURCE loop WITH ENGINE = ''postgres'', PARAMETERS = %s',
++  jsonb_build_object('host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++                     'schema', 'src', 'user', current_user, 'password', '')));
++
++DO $$
++DECLARE n int; got jsonb; sql text;
++BEGIN
++    -- The datasource's tables are local relations under its own name.
++    SELECT count(*) INTO n FROM loop.supplier;
++    IF n <> 2 THEN RAISE EXCEPTION 'loop.supplier should read the source: got % rows', n; END IF;
++    SELECT count(*) INTO n FROM og_fabric('SHOW TABLES FROM loop');
++    IF n <> 2 THEN RAISE EXCEPTION 'SHOW TABLES: expected 2, got %', n; END IF;
++
++    PERFORM og_fabric('CREATE VIRTUAL NODE Supplier FROM loop.supplier KEY code');
++    PERFORM og_fabric('create virtual node Purchase from loop.purchase key po_no properties (po_no, supplier_code, amount AS total);');
++    PERFORM og_fabric('CREATE VIRTUAL RELATIONSHIP FROM_SUPPLIER FROM Purchase(supplier_code) TO Supplier(code)');
++
++    -- Columns of a source table, with the source's types and NOT NULL; `key` is
++    -- the column a virtual node over the table uses as its id.
++    SELECT count(*) INTO n FROM og_fabric('SHOW COLUMNS FROM loop.purchase');
++    IF n <> 3 THEN RAISE EXCEPTION 'SHOW COLUMNS: expected 3, got %', n; END IF;
++    SELECT jsonb_agg(r ORDER BY r->>'column') INTO got FROM og_fabric('show columns from loop.supplier;') r WHERE (r->>'key')::boolean;
++    IF got->0->>'column' <> 'code' OR got->0->>'type' <> 'text' OR (got->0->>'nullable')::boolean OR jsonb_array_length(got) <> 1 THEN
++        RAISE EXCEPTION 'SHOW COLUMNS key column: %', got;
++    END IF;
++
++    -- Which node type reads each table is added to og_fabric's answer.
++    SELECT jsonb_object_agg(r->>'table', r->'virtual_node') INTO got FROM og_fabric('SHOW TABLES FROM loop') r;
++    IF got <> '{"loop.supplier": "Supplier", "loop.purchase": "Purchase"}' THEN RAISE EXCEPTION 'SHOW TABLES virtual_node: %', got; END IF;
++    FOR sql IN SELECT s FROM unnest(ARRAY['SHOW DATASOURCES', 'SHOW TABLES FROM loop', 'SHOW COLUMNS FROM loop.purchase', 'SHOW ROWS FROM loop.purchase']) s LOOP
++        IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys((SELECT og_fabric(sql) LIMIT 1)) k)
++           IS DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM unnest(og_cypher_columns(sql)) k) THEN
++            RAISE EXCEPTION '%: the columns are not the ones announced', sql;
++        END IF;
++    END LOOP;
++    SELECT og_fabric_catalog('fab')->'datasources' INTO got;
++    IF got->0->>'name' <> 'loop' OR got::text LIKE '%password%' THEN RAISE EXCEPTION 'og_fabric_catalog datasources: %', got; END IF;
++
++    SELECT og_fabric('SHOW VIRTUAL RELATIONSHIPS') INTO got;
++    IF got->>'from' <> 'Purchase.supplier_code' OR got->>'to' <> 'Supplier.code' THEN
++        RAISE EXCEPTION 'SHOW VIRTUAL RELATIONSHIPS: %', got;
++    END IF;
++
++    -- A Cypher query is a statement too; PROPERTIES renamed a column.
++    SELECT og_fabric('MATCH (p:Purchase)-[:FROM_SUPPLIER]->(s:Supplier {code: ''S1''}) RETURN s.name AS supplier, sum(p.total) AS total') INTO got;
++    IF got->>'supplier' <> 'Acme' OR (got->>'total')::numeric <> 400 THEN
++        RAISE EXCEPTION 'Cypher through og_fabric: %', got;
++    END IF;
++
++    -- The translation is plain SQL with one column per RETURN item, in order.
++    sql := og_fabric_translate('MATCH (s:Supplier) RETURN s.name, count(*) AS n');
++    IF sql NOT LIKE 'SELECT r ->> ''s.name'' AS "s.name", r ->> ''n'' AS "n" FROM og_cypher(%' THEN
++        RAISE EXCEPTION 'translation shape: %', sql;
++    END IF;
++
++    -- Leading comments and a trailing semicolon are not part of the statement.
++    SELECT count(*) INTO n FROM og_fabric(E'-- which sources?\n  SHOW DATASOURCES ;');
++    IF n <> 1 THEN RAISE EXCEPTION 'SHOW DATASOURCES: expected 1, got %', n; END IF;
++
++    SELECT count(*) INTO n FROM og_fabric('EXPLAIN FABRIC MATCH (p:Purchase)-[:FROM_SUPPLIER]->(s:Supplier) RETURN s.name')
++     WHERE og_fabric->>'place' = 'remote:loop';
++    IF n < 1 THEN RAISE EXCEPTION 'EXPLAIN FABRIC should report a remote step'; END IF;
++
++    -- The same statements arrive wherever Cypher does — the Studio and Bolt
++    -- both call og_cypher — with the caller's graph and its parameters.
++    SELECT count(*) INTO n FROM og_cypher('fab', 'SHOW VIRTUAL NODES');
++    IF n <> 2 THEN RAISE EXCEPTION 'SHOW VIRTUAL NODES through og_cypher: expected 2, got %', n; END IF;
++    IF og_cypher_columns('SHOW DATASOURCES') <> ARRAY['name','engine','host','tables'] THEN
++        RAISE EXCEPTION 'column order of a fabric statement: %', og_cypher_columns('SHOW DATASOURCES');
++    END IF;
++    IF (og_cypher_check('SHOW DATASOURCES')->>'write')::bool OR NOT (og_cypher_check('DROP DATASOURCE x')->>'write')::bool THEN
++        RAISE EXCEPTION 'read/write verdict of fabric statements is wrong';
++    END IF;
++
++    -- Settings as a Cypher map, the password as a parameter. The secret must
++    -- reach the user mapping and nothing a reader can see.
++    PERFORM og_cypher('fab', format(
++        'CREATE DATASOURCE loop2 WITH ENGINE = ''postgres'', PARAMETERS = {host: ''localhost'', port: %s, database: %L, schema: ''src'', user: %L, password: $pw}',
++        current_setting('port'), current_database(), current_user::text), '{"pw": "sekret-xyz"}');
++    SELECT count(*) INTO n FROM loop2.purchase;
++    IF n <> 3 THEN RAISE EXCEPTION 'datasource from a Cypher map: expected 3 rows, got %', n; END IF;
++    IF EXISTS (SELECT 1 FROM og_data.og_audit WHERE query LIKE '%sekret%')
++       OR EXISTS (SELECT 1 FROM fabric.datasource WHERE options::text LIKE '%sekret%') THEN
++        RAISE EXCEPTION 'a datasource password leaked into the audit trail or the catalog';
++    END IF;
++    IF NOT EXISTS (SELECT 1 FROM og_data.og_audit WHERE lang = 'fabric' AND query LIKE '%CREATE DATASOURCE loop2%{…}%') THEN
++        RAISE EXCEPTION 'a fabric statement should be audited with its parameter block blanked';
++    END IF;
++    IF og_cypher_sql('fab', 'CREATE DATASOURCE z WITH ENGINE = ''mysql'', PARAMETERS = {host: ''h'', user: ''u'', password: ''p''}') LIKE '%''p''%' THEN
++        RAISE EXCEPTION 'the shown SQL of CREATE DATASOURCE must not carry its parameters';
++    END IF;
++    PERFORM og_cypher('fab', 'DROP DATASOURCE loop2');
++
++    -- A node defined by a query: the join and the aggregate, as a label.
++    PERFORM og_cypher('fab', 'CREATE VIRTUAL NODE Spend KEY code AS
++        SELECT s.code, sum(p.amount) AS total FROM loop.supplier s JOIN loop.purchase p ON p.supplier_code = s.code GROUP BY s.code');
++    PERFORM og_cypher('fab', 'CREATE VIRTUAL RELATIONSHIP SPEND_OF FROM Spend(code) TO Supplier(code)');
++    SELECT og_cypher('fab', 'MATCH (x:Spend)-[:SPEND_OF]->(s:Supplier {code: ''S1''}) RETURN x.total AS total') INTO got;
++    IF (got->>'total')::numeric <> 400 THEN RAISE EXCEPTION 'query-defined node: expected 400, got %', got; END IF;
++    PERFORM og_cypher('fab', 'DROP VIRTUAL RELATIONSHIP SPEND_OF');
++    PERFORM og_cypher('fab', 'DROP VIRTUAL NODE Spend');
++    IF to_regclass('og_views.fab__spend') IS NOT NULL THEN RAISE EXCEPTION 'the view of a dropped query-defined node remains'; END IF;
++
++    -- Materialized, a node type is listed as such and can be written.
++    PERFORM og_fabric('MATERIALIZE VIRTUAL NODE Supplier');
++    SELECT og_fabric('SHOW VIRTUAL NODES') INTO got;  -- first row: Purchase, still virtual
++    SELECT count(*) INTO n FROM og_fabric('SHOW VIRTUAL NODES') r WHERE r->>'storage' = 'materialized';
++    IF n <> 1 THEN RAISE EXCEPTION 'one node type should be materialized, got %', n; END IF;
++    PERFORM og_fabric('MATCH (s:Supplier {code: ''S2''}) SET s.name = ''Bolt Ltd''');
++END
++$$;
++
++-- A table outside the datasource's own schema, imported and mapped in one step, and
++-- its zone-less times read in the datasource's zone.
++CREATE SCHEMA other;
++CREATE TABLE other.shift (shift_no int PRIMARY KEY, starts timestamp);
++INSERT INTO other.shift VALUES (1, '2026-01-02 09:00');
++SELECT og_fabric(format('CREATE DATASOURCE seoul WITH ENGINE = ''postgres'', PARAMETERS = {host: ''localhost'', port: %s, database: %L, schema: ''src'', user: %L, password: '''', timezone: ''Asia/Seoul''}',
++                        current_setting('port'), current_database(), current_user));
++SELECT og_map_virtual('fab', 'Shift', 'seoul', 'other.shift', 'shift_no');
++SELECT 1 / ((og_cypher('fab', 'MATCH (s:Shift) RETURN s.starts AS t')->>'t')::timestamptz = '2026-01-02 00:00+00')::int AS placed_in_the_sources_zone;
++
++-- A role og_grant lets read sees the datasources and can change none; og_revoke takes that back.
++CREATE ROLE og_test_fabric_reader;
++SELECT og_grant('og_test_fabric_reader', 'read');
++SET ROLE og_test_fabric_reader;
++DO $$ BEGIN
++    IF (SELECT count(*) FROM og_cypher('fab', 'SHOW DATASOURCES')) <> 2 THEN RAISE EXCEPTION 'a reader should see the datasources'; END IF;
++    BEGIN
++        PERFORM og_cypher('fab', 'DROP DATASOURCE seoul');
++        RAISE EXCEPTION 'a reader dropped a datasource';
++    EXCEPTION WHEN insufficient_privilege THEN NULL;
++    END;
++END $$;
++RESET ROLE;
++SELECT og_revoke('og_test_fabric_reader');
++SELECT 1 / (NOT has_schema_privilege('og_test_fabric_reader', 'fabric', 'USAGE'))::int AS revoked;
++DROP OWNED BY og_test_fabric_reader; DROP ROLE og_test_fabric_reader;
++SELECT og_fabric('DROP VIRTUAL NODE Shift');
++SELECT og_fabric('DROP DATASOURCE seoul');
++
++-- What must be refused, each reached in turn.
++\set ON_ERROR_STOP off
++
++-- EXPECT_ERROR: a datasource that virtual types still read cannot be dropped.
++SELECT og_fabric('DROP DATASOURCE loop');
++-- The refusal names the node type, not only its generated view.
++DO $$ BEGIN
++    PERFORM og_fabric('DROP DATASOURCE loop');
++EXCEPTION WHEN OTHERS THEN
++    IF SQLERRM NOT LIKE '%(node type fab.Purchase)%' THEN RAISE EXCEPTION 'refusal without the node type: %', SQLERRM; END IF;
++END $$;
++-- EXPECT_ERROR: nor a node type that a relationship still joins on.
++SELECT og_fabric('DROP VIRTUAL NODE Purchase');
++-- EXPECT_ERROR: a statement that stops short says what it expected.
++SELECT og_fabric('CREATE VIRTUAL NODE X FROM loop.supplier');
++-- EXPECT_ERROR: ordinary SQL is not the translator's to run.
++SELECT og_fabric('SELECT 1');
++-- EXPECT_ERROR: the query of a node is one SELECT; nothing may ride behind it.
++SELECT og_cypher('fab', 'CREATE VIRTUAL NODE Sneaky KEY code AS SELECT 1 AS code; DROP TABLE src.purchase');
++-- The fabric does not write to sources. The loopback account is a superuser
++-- that *could*, which is the case this has to hold in — for plain SQL too.
++-- EXPECT_ERROR: DELETE through a datasource table.
++DELETE FROM loop.purchase;
++-- EXPECT_ERROR: UPDATE.
++UPDATE loop.purchase SET amount = 0;
++-- EXPECT_ERROR: INSERT.
++INSERT INTO loop.purchase VALUES ('P9', 'S1', 1);
++-- EXPECT_ERROR: TRUNCATE.
++TRUNCATE loop.purchase;
++SELECT 1 / (SELECT (count(*) = 3 AND sum(amount) = 450)::int FROM src.purchase) AS source_untouched;
++
++-- EXPECT_ERROR: a datasource may not take a system schema's name.
++SELECT og_fabric('CREATE DATASOURCE public WITH ENGINE = ''mysql'', PARAMETERS = {"host":"h","user":"u"}');
++
++-- Engines beyond the SQL databases (og_connectors) ask for what each needs:
++-- a file needs no host, a document store no user.
++-- EXPECT_ERROR: an unknown engine names the ones there are.
++SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''cassandra'', PARAMETERS = {"host":"h"}');
++-- EXPECT_ERROR: sqlite needs the file.
++SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {}');
++-- EXPECT_ERROR: mongodb needs a host.
++SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''mongodb'', PARAMETERS = {"database":"plant"}');
++DO $$
++BEGIN
++    -- With the connectors installed, a missing file is the source's error, reported as such,
++    -- and nothing of the attempt stays behind.
++    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'og_connectors') THEN
++        BEGIN
++            PERFORM og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {"database":"/nonexistent/og-test.db"}');
++            RAISE EXCEPTION 'a missing SQLite file should fail';
++        EXCEPTION WHEN OTHERS THEN
++            IF SQLERRM NOT LIKE '%og_connectors%' THEN RAISE; END IF;
++        END;
++        IF to_regnamespace('z') IS NOT NULL OR EXISTS (SELECT 1 FROM og_fabric('SHOW DATASOURCES') r WHERE r->>'name' = 'z') THEN
++            RAISE EXCEPTION 'a failed CREATE DATASOURCE left its schema or catalog row';
++        END IF;
++    END IF;
++END $$;
++
++-- And in the right order it all comes apart cleanly.
++SELECT og_fabric('DROP VIRTUAL RELATIONSHIP FROM_SUPPLIER');
++SELECT og_fabric('DROP VIRTUAL NODE Purchase');
++SELECT og_fabric('DROP DATASOURCE loop');
++SELECT 1 / (SELECT (count(*) = 0)::int FROM og_fabric('SHOW DATASOURCES')) AS no_datasource_left;
++SELECT 1 / (to_regnamespace('loop') IS NULL)::int AS schema_gone;
++
++-- The suite counts a file as run only if this prints: a file that dies on its
++-- first statement produces one error and stops, which by count alone looks the
++-- same as a file that reached its one expected error (tests/run.sh).
++\echo 'OG_TEST_END'
+diff --git a/engine/tests/sql/65_fabric_source_changes.sql b/engine/tests/sql/65_fabric_source_changes.sql
+new file mode 100644
+index 0000000..e533fde
+--- /dev/null
++++ b/engine/tests/sql/65_fabric_source_changes.sql
+@@ -0,0 +1,159 @@
++-- Virtual nodes over og_fabric's datasources when a source is down or has changed:
++-- what a relationship says, and what a refresh notices and leaves alone.
++-- REQUIRES_EXTENSION: og_fabric
++--
++-- The source is this database again, through a postgres_fdw loopback, as in
++-- 13 and 14. A source that is "down" is a second datasource whose server is
++-- pointed at a port nothing listens on.
++--
++-- What this file cannot assert: the NOTICEs and WARNINGs themselves. PL/pgSQL
++-- has no way to catch a message below ERROR, and run.sh only counts errors.
++-- They show up in the output for a reader; the asserts below pin down the
++-- parts that are state — what was created, refused, left alone, cleaned up —
++-- and that a failed probe does not leave the transaction unusable.
++\set ON_ERROR_STOP on
++
++CREATE SCHEMA src;
++CREATE TABLE src.supplier (code text PRIMARY KEY, name text);
++CREATE TABLE src.purchase (po_no text PRIMARY KEY, supplier_code text, amount numeric, note text);
++CREATE TABLE src.item (id integer PRIMARY KEY, name text);
++CREATE TABLE src.stock (sku bigint PRIMARY KEY, qty integer);
++CREATE TABLE src.memo (memo_id text PRIMARY KEY, body text);
++INSERT INTO src.supplier VALUES ('S1','Acme'), ('S2','Bolt');
++INSERT INTO src.purchase VALUES ('P1','S1',100,'a'), ('P2','S2',50,'b');
++INSERT INTO src.item VALUES (1,'bolt'), (2,'nut');
++INSERT INTO src.stock VALUES (1,10), (2,20), (9,90);
++INSERT INTO src.memo VALUES ('M1','x'), ('M2','y');
++
++SELECT og_create_graph('fab');
++SELECT fabric.create_datasource('loop', 'postgres', jsonb_build_object(
++    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
++    'schema', 'src', 'user', current_user, 'password', ''));
++-- Another address for the same server: datasources with one connection share one
++-- FDW server (Studio patch 0010), and flaky must break alone.
++SELECT fabric.create_datasource('flaky', 'postgres', jsonb_build_object(
++    'host', '127.0.0.1', 'port', current_setting('port'), 'database', current_database(),
++    'schema', 'src', 'user', current_user, 'password', ''));
++
++SELECT og_map_virtual('fab', 'Supplier', 'loop', 'src.supplier', 'code');
++SELECT og_map_virtual('fab', 'Purchase', 'loop', 'src.purchase', 'po_no');
++SELECT og_map_virtual('fab', 'Item',     'loop', 'src.item', 'id');
++SELECT og_map_virtual('fab', 'Stock',    'loop', 'src.stock', 'sku');
++-- Memo leaves `body` unmapped, so losing it at the source touches no type.
++SELECT og_map_virtual('fab', 'Memo',     'loop', 'src.memo', 'memo_id', '{"memo_id": "memo_id"}');
++SELECT og_map_virtual('fab', 'FlakySupplier', 'flaky', 'src.supplier', 'code');
++
++-- The flaky source goes away. postgres_fdw drops its cached connection when
++-- the server's options change, so the next use really tries port 1.
++DO $$ BEGIN
++    EXECUTE format('ALTER SERVER %I OPTIONS (SET port %L)',
++                   (SELECT server_name FROM fabric.datasource WHERE name = 'flaky'), '1');
++END $$;
++
++DO $$
++DECLARE n int; got jsonb;
++BEGIN
++    -- Types PostgreSQL can compare without a cast stay accepted: int8 against int4.
++    PERFORM og_create_virtual_rel('fab', 'STOCK_OF', 'Stock', 'sku', 'Item', 'id');
++    SELECT count(*) INTO n FROM og_cypher('fab', 'MATCH (s:Stock)-[:STOCK_OF]->(i:Item) RETURN s.sku');
++    IF n <> 2 THEN RAISE EXCEPTION 'int8 = int4 relationship: expected 2 rows, got %', n; END IF;
++
++    -- A relationship that joins nothing is still created; it only draws a NOTICE.
++    PERFORM og_create_virtual_rel('fab', 'MEMO_OF', 'Memo', 'memo_id', 'Supplier', 'code');
++    IF NOT EXISTS (SELECT 1 FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
++                    WHERE t.name = 'MEMO_OF') THEN
++        RAISE EXCEPTION 'a relationship that joins no rows should still be created';
++    END IF;
++
++    -- A source that cannot be reached does not stop the definition: the probe
++    -- fails in its own subtransaction and becomes a WARNING.
++    PERFORM og_create_virtual_rel('fab', 'FLAKY_OF', 'Purchase', 'supplier_code', 'FlakySupplier', 'code');
++    IF NOT EXISTS (SELECT 1 FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
++                    WHERE t.name = 'FLAKY_OF') THEN
++        RAISE EXCEPTION 'an unreachable source should not prevent the relationship';
++    END IF;
++
++    -- ...and the same transaction carries on, through the healthy source too.
++    PERFORM og_create_virtual_rel('fab', 'FROM_SUPPLIER', 'Purchase', 'supplier_code', 'Supplier', 'code');
++    SELECT og_cypher('fab', 'MATCH (p:Purchase)-[:FROM_SUPPLIER]->(s:Supplier {code: ''S1''}) RETURN sum(p.amount) AS t') INTO got;
++    IF (got->>'t')::numeric <> 100 THEN RAISE EXCEPTION 'query after a failed probe: %', got; END IF;
++END
++$$;
++
++-- The source changes under the datasource.
++ALTER TABLE src.purchase DROP COLUMN note;  -- Purchase reads it: WARNING
++ALTER TABLE src.memo DROP COLUMN body;      -- nothing reads it: no warning
++DROP TABLE src.item;                        -- Item reads it: WARNING
++CREATE TABLE src.region (code text PRIMARY KEY);
++
++DO $$
++DECLARE msg text; n int;
++BEGIN
++    -- The refresh still does its job: one new table, and the vanished one is
++    -- not counted away (its local definition is still there).
++    SELECT fabric.refresh_datasource('loop') INTO msg;
++    IF msg <> 'datasource loop: 1 new tables, 6 in all' THEN
++        RAISE EXCEPTION 'refresh result: %', msg;
++    END IF;
++
++    -- Detection only: no type dropped, no mapping rewritten, no foreign table altered.
++    SELECT count(*) INTO n FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
++     WHERE t.name IN ('Item', 'Purchase', 'Memo');
++    IF n <> 3 THEN RAISE EXCEPTION 'refresh should leave the mappings alone, % left', n; END IF;
++    IF NOT EXISTS (SELECT 1 FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
++                    WHERE t.name = 'Purchase' AND m.property_map ? 'note') THEN
++        RAISE EXCEPTION 'refresh should not rewrite a mapping';
++    END IF;
++    IF to_regclass('loop.item') IS NULL THEN RAISE EXCEPTION 'refresh should not drop a foreign table'; END IF;
++    IF NOT EXISTS (SELECT 1 FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
++                    WHERE t.name = 'STOCK_OF') THEN
++        RAISE EXCEPTION 'refresh should not drop a relationship over a vanished table';
++    END IF;
++
++    -- The scratch schema the source was re-read into is gone.
++    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname LIKE 'og\_refresh\_%') THEN
++        RAISE EXCEPTION 'refresh left its scratch schema behind';
++    END IF;
++
++    -- A type whose columns are all still there keeps answering.
++    SELECT count(*) INTO n FROM og_cypher('fab', 'MATCH (m:Memo) RETURN m.memo_id');
++    IF n <> 2 THEN RAISE EXCEPTION 'Memo should still read: got % rows', n; END IF;
++END
++$$;
++
++-- The two refusals are caught here rather than left to the suite's error
++-- count: an expected error that does not happen and an unexpected one that
++-- does add up to the same count, and the file would pass either way.
++DO $$
++DECLARE refused bool := false;
++BEGIN
++    -- No `=` between numeric and text: refused before anything is created.
++    BEGIN
++        PERFORM og_create_virtual_rel('fab', 'BAD', 'Purchase', 'amount', 'Supplier', 'code');
++    EXCEPTION WHEN OTHERS THEN
++        refused := true;
++    END;
++    IF NOT refused THEN
++        RAISE EXCEPTION 'a relationship joining numeric to text was accepted';
++    END IF;
++    IF EXISTS (SELECT 1 FROM og_catalog.type WHERE name = 'BAD') THEN
++        RAISE EXCEPTION 'a refused relationship left its type behind';
++    END IF;
++
++    -- What the refresh warned about: the source refuses the dropped column.
++    refused := false;
++    BEGIN
++        PERFORM og_cypher('fab', 'MATCH (p:Purchase) RETURN p.note');
++    EXCEPTION WHEN OTHERS THEN
++        refused := true;
++    END;
++    IF NOT refused THEN
++        RAISE EXCEPTION 'reading a column the source dropped should fail';
++    END IF;
++END
++$$;
++
++-- The suite counts a file as run only if this prints: a file that dies on its
++-- first statement produces one error and stops, which by count alone looks the
++-- same as a file that reached its one expected error (tests/run.sh).
++\echo 'OG_TEST_END'

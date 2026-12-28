@@ -115,13 +115,14 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
       progress('bootstrap', '첫 실행 — Ontological 확장과 예제 DB 준비')
       await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log); mark('bootstrap')
     }
+    await pg.migrateFabric(rt, ports.pg, sec, log)
     const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
 
     progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
     await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
     s.driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
     const driver = s.driver
-    await services.repointFabric(ports, sec, driver, log, dirs)
+    await services.repointFabric(rt, ports, sec, driver, log, dirs)
     // the services added columns (wms.shipment.priority) the existing foreign tables do not have
     if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
     if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')

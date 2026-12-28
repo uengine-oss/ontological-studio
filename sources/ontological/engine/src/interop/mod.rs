@@ -265,6 +265,7 @@ fn og_map_table(
     // A new schema version: the Cypher plan cache is keyed on it, and a cached
     // plan still names the old storage. The views are rebuilt over the new
     // storage in place.
+    crate::fabric::label_views(tid);
     crate::catalog::labeling::record_schema_version(gid, &format!("map table onto {type_name}"));
     crate::cypher::views::refresh_views(&views);
 }

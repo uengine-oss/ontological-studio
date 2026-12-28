@@ -475,6 +475,7 @@
 |---|---|---|
 | Ontological 엔진·Bolt·포털 | `uengine-oss/ontological-db` (`ONTOLOGICAL_DB_SRC`) | `main` @ `42bb77b` (2026-11-10 갱신 — virtual fabric 과 Neo4j 호환 수정이 상류에 합쳐짐. 예전 기준 `exp/virtual-fabric@9df7acc + 9b88b3a`) |
 | 엔진 카탈로그 이전 | `scripts/migrations/ontological-*.sql` | 확장 버전이 0.1.0 그대로라 설치된 DB 는 스스로 바뀌지 않는다. 새 `.so` 를 넣고 한 번 실행 |
+| 데이터소스 등록 정보 이전(자동) | `resources/migrations/ontological-0006-*.sql` | `og_catalog.datasource` → `fabric.datasource`. 새 엔진이 설치되어 있으면 프로젝트를 열 때 Studio 가 실행한다(`src/main/postgres.js` `migrateFabric`). 한 트랜잭션, 실패하면 변경 없이 다음 시작에 재시도 |
 | 이 패키지의 Ontological 변경 | `patches/ontological/*.patch` | SHOW COLUMNS + `engine/tests/sql/14_fabric_statements.sql` 검사 |
 | Ontology Studio (backend·frontend·skills·cliagents) | `/Users/uengine/ontologic/ontology-studio` | `feat/kinetic-action-layer` @ `4d6844d` |
 | 이 패키지의 Studio SPA 변경 | `overlay/studio-frontend/` (새 파일), `patches/studio-frontend/*.patch` (AppShell.vue·main.js) | `scripts/build-frontend.sh` 가 얹는다. 패치가 안 맞으면 빌드가 멈춘다 |

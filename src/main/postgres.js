@@ -187,6 +187,66 @@ async function bootstrap(rt, dataDir, port, sec, log) {
 }
 
 /**
+ * Does the installed engine leave datasources to the og_fabric extension? An engine that keeps them
+ * itself makes og_catalog.datasource in its install script. Asked of the files, not of the database:
+ * a database keeps what it was created with until migrateFabric() moves it.
+ */
+function engineUsesOgFabric(rt) {
+  const ext = [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
+    .find((d) => fs.existsSync(path.join(d, 'ontological.control')))
+  if (!ext || !fs.existsSync(path.join(ext, 'og_fabric.control'))) return false
+  const scripts = fs.readdirSync(ext).filter((f) => /^ontological--[\d.]+\.sql$/.test(f))
+  return scripts.length > 0 && !scripts.some((f) => /CREATE TABLE og_catalog\.datasource\b/.test(fs.readFileSync(path.join(ext, f), 'utf8')))
+}
+
+/**
+ * Datasource registrations: from the engine's catalog (og_catalog.datasource) to og_fabric's
+ * (fabric.datasource), in the same database — resources/migrations/ontological-0006-….sql. Runs at
+ * the start of a project whose database is from before the engine gave datasources up, and creates
+ * the extension in a new one. What to do is read from the database, so a restored backup is moved too.
+ * One transaction: when it fails nothing has changed, the graph and the virtual nodes still work, and
+ * the next start tries again — only statements about datasources fail until then.
+ */
+async function migrateFabric(rt, port, sec, log) {
+  if (!engineUsesOgFabric(rt)) return false
+  const pw = sec.pgPassword
+  const todo = await scalar(rt, port, pw, GRAPH_DB, `SELECT CASE WHEN to_regclass('og_catalog.datasource') IS NOT NULL THEN 'move'
+    WHEN NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'og_fabric') THEN 'create' END`)
+  if (!todo) return false
+  const t0 = Date.now()
+  try {
+    await psql(rt, port, pw, GRAPH_DB, path.join(rt.resources, 'migrations', 'ontological-0006-datasources-to-og-fabric.sql'), { file: true })
+  } catch (e) {
+    log(`데이터소스 등록 정보를 og_fabric 으로 옮기지 못했습니다(변경 없음, 다음 시작에 다시 시도): ${e.message}`)
+    return false
+  }
+  if (todo === 'move') {
+    const n = await scalar(rt, port, pw, GRAPH_DB, 'SELECT count(*) FROM fabric.datasource')
+    log(`데이터소스 등록 정보 ${n}건을 og_fabric 으로 옮겼습니다 (${Date.now() - t0} ms)`)
+  }
+  return true
+}
+
+/**
+ * This server's port changed: datasources that read its own sample database follow, in place — the
+ * tables, and the virtual nodes and views over them, stay. share_servers() then renames the server
+ * after its new connection. False when og_fabric does not hold the registrations.
+ */
+async function moveFabricPort(rt, port, sec, prev, log) {
+  if (await scalar(rt, port, sec.pgPassword, GRAPH_DB, `SELECT to_regclass('fabric.datasource') IS NOT NULL`) !== 't') return false
+  await psql(rt, port, sec.pgPassword, GRAPH_DB, `DO $$ DECLARE s text; BEGIN
+    FOR s IN SELECT DISTINCT server_name FROM fabric.datasource
+              WHERE engine = 'postgres' AND options->>'host' = '127.0.0.1' AND options->>'port' = '${Number(prev)}' AND options->>'database' = '${SAMPLE_DB}' LOOP
+      EXECUTE format('ALTER SERVER %I OPTIONS (SET port %L)', s, '${Number(port)}');
+      UPDATE fabric.datasource SET options = jsonb_set(options, '{port}', '${Number(port)}') WHERE server_name = s;
+    END LOOP;
+    PERFORM fabric.share_servers();
+  END $$`)
+  log(`PostgreSQL 포트가 ${prev} → ${port} 로 바뀌어 예제 데이터소스의 접속 포트를 바꿨습니다`)
+  return true
+}
+
+/**
  * The sample microservices' tables and account (resources/sample/services.sql). Runs once per
  * data folder — on a new one right after bootstrap, on an older one at its next start.
  * Returns true when it ran, so the caller can refresh the fabric's view of those schemas.
@@ -211,4 +271,4 @@ async function stopFast(rt, dataDir) {
   await run(bin(rt, 'pg_ctl'), ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '20']).catch(() => {})
 }
 
-module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, migrateServices, stopFast }
+module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, engineUsesOgFabric, migrateFabric, moveFabricPort, migrateServices, stopFast }

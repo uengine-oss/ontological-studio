@@ -72,9 +72,11 @@ function createFabricSql({ pg, host, port, database, superuser, superPassword, p
     if (!ready) ready = setup().catch((e) => { ready = null; throw e })
     await ready
     if (!force && Date.now() - catalog.at < 30000) return catalog
+    // og_fabric's registrations; an engine from before it keeps them in its own catalog (postgres.js migrateFabric)
+    const registry = (await admin.query(`SELECT to_regclass('fabric.datasource') IS NOT NULL AS own`)).rows[0].own ? 'fabric' : 'og_catalog'
     const { rows } = await admin.query(
       `SELECT n.nspname AS schema FROM pg_namespace n
-        WHERE n.nspname IN (SELECT name FROM og_catalog.datasource) OR n.nspname LIKE 'og\\_ext\\_%'
+        WHERE n.nspname IN (SELECT name FROM ${registry}.datasource) OR n.nspname LIKE 'og\\_ext\\_%'
         ORDER BY 1`)
     const schemas = rows.map((r) => r.schema)
     for (const s of schemas) {
@@ -150,8 +152,10 @@ function createFabricSql({ pg, host, port, database, superuser, superPassword, p
   function bad(message) { return Object.assign(new Error(message), { status: 400 }) }
 
   async function prepare(text, datasource) {
-    const cat = await refresh(false)
+    let cat = await refresh(false)
     const u = unwrap(text, datasource)
+    // registered since the list was read (it is kept for 30 s): read it again before saying it is not there
+    if (u.datasource && u.datasource !== VIEWS && !cat.schemas.includes(u.datasource)) cat = await refresh(true)
     const ds = u.datasource && u.datasource !== VIEWS && cat.schemas.includes(u.datasource) ? u.datasource : ''
     if (u.datasource && u.datasource !== VIEWS && !ds) throw bad(`datasource '${u.datasource}' is not registered in the fabric`)
     const norm = normalize(u.sql, cat.names)

@@ -1,6 +1,7 @@
 """Studio 프로젝트 엔진의 데이터 패브릭 정의 읽기 — 클래스 바인딩이 쓰는 것만.
 
-읽는 곳(모두 읽기 전용 트랜잭션): og_catalog.datasource(접속 옵션, 비밀번호 없음 — FDW 사용자 매핑에 따로) ·
+읽는 곳(모두 읽기 전용 트랜잭션): fabric.datasource(접속 옵션, 비밀번호 없음 — FDW 사용자 매핑에 따로. og_fabric 이전의 엔진은
+og_catalog.datasource) ·
 og_catalog.mapping/type/graph(가상 노드) · og_catalog.virtual_rel(가상 관계) · pg_views schema mindsdb(뷰).
 바인딩의 datasource: 데이터 소스 이름(SQL) · 'mindsdb'(뷰) · 'fabric:<그래프>'(가상 노드를 Cypher 로).
 그리고 기본 그래프(ontology)에서 클래스와 같은 이름의 가상 노드 — Studio 가 원천 연결 클래스를 Cypher 로 읽게(액션 실행기가
@@ -49,9 +50,10 @@ def _split_table(source_table: str) -> tuple[str, str]:
 def read_fabric(port: int, password: str, bindings: list[dict], classes: set[str] = frozenset()) -> dict:
     """{datasources, graphs, views, unsupported} — bindings 가 쓰는 것과 그것들이 읽는 데이터 소스.
     classes: 기본 그래프에서 가져올 가상 노드 이름(원천 연결 클래스) — 다른 이름의 가상 노드는 Studio 작업용이라 뺀다."""
+    registry = "fabric" if psql_json(port, password, "SELECT to_json(to_regclass('fabric.datasource') IS NOT NULL)") else "og_catalog"
     all_ds = {d["name"]: d for d in psql_json(port, password,
               "SELECT coalesce(json_agg(json_build_object('name', name, 'engine', engine, 'options', options) ORDER BY name), '[]') "
-              "FROM og_catalog.datasource") or []}
+              f"FROM {registry}.datasource") or []}
     need_ds: set[str] = set()
     need_graphs: set[str] = set()
     need_views: set[str] = set()

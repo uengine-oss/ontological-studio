@@ -661,7 +661,8 @@ fdw/databricks_fdw/       Databricks 커넥터(pgrx). pushdown.rs 조인·단일
 fdw/og_fabric/            데이터 패브릭 확장(pgrx, 모든 객체가 `fabric` 스키마). 데이터소스 등록·가져오기·갱신·삭제, 쓰기 거부,
                           CREATE/DROP/REFRESH DATASOURCE · SHOW DATASOURCES/TABLES/COLUMNS/ROWS 문장(fabric.run · fabric.translate).
                           다른 확장은 fabric.source_table(테이블 → 데이터소스·시간대)로 읽는다.
-                          그래프 엔진(ontological) 없이 설치·동작한다. 아직 Studio 는 쓰지 않는다(docs/plan-fabric-split-neo4j.ko.md)
+                          그래프 엔진(ontological) 없이 설치·동작한다. 엔진 패치 0017 부터 데이터소스는 이 확장이 맡고,
+                          기존 프로젝트 DB 의 등록 정보는 프로젝트를 열 때 옮긴다(src/main/postgres.js migrateFabric)
 patches/ontological/      Ontological 엔진 변경 (0001 SHOW COLUMNS + 회귀 테스트, 0002 원천 가져오기 옵션, 0003 oracle·sqlserver 엔진·문자셋)
 resources/studio.env.example
 scripts/                  build-*.sh (build-frontend.sh = SPA 만, build-fdw.sh = 바깥 DB 커넥터), fix-dylibs.sh, e2e.js, measure.py, make-icon.js, make-brand.py

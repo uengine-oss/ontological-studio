@@ -1040,6 +1040,7 @@ fn contract(c: &mut Change) {
             if let Some(table) = types::storage_table(tid) {
                 types::ensure_alias_view(tid, &new, &table);
             }
+            crate::fabric::label_views(tid);
             Spi::run_with_args(
                 "UPDATE og_catalog.compat_index SET type_name = $3 WHERE graph_id = $1 AND type_name = $2",
                 &[c.gid.into(), old.as_str().into(), new.as_str().into()],

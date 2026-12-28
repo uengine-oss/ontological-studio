@@ -168,6 +168,11 @@ fn og_grant(
     // not a GRANT.
     Spi::run(&format!("GRANT SELECT ON ALL TABLES IN SCHEMA og_catalog TO {r}"))
         .unwrap_or_else(|e| error!("catalog select grant failed: {e}"));
+    // Which datasources there are, and which one a table is read from (`EXPLAIN FABRIC`,
+    // `SHOW DATASOURCES`): what the catalog told a reader before og_fabric held it.
+    for p in crate::fabric::source::reader_privileges() {
+        Spi::run(&format!("GRANT {p} TO {r}")).unwrap_or_else(|e| error!("datasource grant failed: {e}"));
+    }
     if graph == ALL_GRAPHS {
         Spi::run(&format!("GRANT SELECT ON ALL TABLES IN SCHEMA og_data TO {r}"))
             .unwrap_or_else(|e| error!("select grant failed: {e}"));
@@ -287,6 +292,9 @@ fn og_revoke(role: &str, graph: default!(&str, "'*'")) {
         format!("REVOKE USAGE ON SCHEMA og_catalog, og_data FROM {r}"),
     ] {
         Spi::run(&stmt).unwrap_or_else(|e| error!("revoke failed: {e}"));
+    }
+    for p in crate::fabric::source::reader_privileges() {
+        Spi::run(&format!("REVOKE {p} FROM {r}")).unwrap_or_else(|e| error!("revoke failed: {e}"));
     }
     Spi::run_with_args("DELETE FROM og_catalog.grantee WHERE role = $1", &[role.into()])
         .unwrap_or_else(|e| error!("could not clear the grant record: {e}"));

@@ -2513,6 +2513,7 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> Option<(String, String)> {
     if let Some(table) = crate::catalog::types::storage_table(old_id) {
         crate::catalog::types::ensure_alias_view(old_id, new, &table);
     }
+    crate::fabric::label_views(old_id);
     // Named indexes point at the label by name. Leaving them behind would keep
     // the name resolvable while what it names no longer exists.
     Spi::run_with_args(

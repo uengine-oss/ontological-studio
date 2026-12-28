@@ -2,7 +2,8 @@
 --
 -- `og_fabric(text)` translates and runs one statement, so the grammar is
 -- tested without a gateway in front of it. The source is this database again,
--- through a postgres_fdw loopback, as in 07.
+-- through a postgres_fdw loopback, as in 13. Statements about datasources are
+-- og_fabric's and are tested with it in 64.
 \set ON_ERROR_STOP on
 
 CREATE SCHEMA src;
@@ -13,33 +14,23 @@ INSERT INTO src.purchase VALUES ('P1','S1',100), ('P2','S1',300), ('P3','S2',50)
 
 SELECT og_fabric('CREATE GRAPH fab');
 
--- The parameters are JSON; build them, since port and database vary by run.
-SELECT og_fabric(format(
-  'CREATE DATASOURCE loop WITH ENGINE = ''postgres'', PARAMETERS = %s',
-  jsonb_build_object('host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
-                     'schema', 'src', 'user', current_user, 'password', '')));
+-- The foreign tables are made by hand here: virtual nodes need tables, not the
+-- og_fabric extension that keeps datasources (64 and 65 are about the two together).
+CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+CREATE SCHEMA loop;
+DO $$ BEGIN
+    EXECUTE format('CREATE SERVER loop_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''localhost'', port %L, dbname %L)',
+                   current_setting('port'), current_database());
+    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER loop_srv OPTIONS (user %L, password '''')', current_user);
+END $$;
+IMPORT FOREIGN SCHEMA src FROM SERVER loop_srv INTO loop;
 
 DO $$
 DECLARE n int; got jsonb; sql text;
 BEGIN
-    -- The datasource's tables are local relations under its own name.
-    SELECT count(*) INTO n FROM loop.supplier;
-    IF n <> 2 THEN RAISE EXCEPTION 'loop.supplier should read the source: got % rows', n; END IF;
-    SELECT count(*) INTO n FROM og_fabric('SHOW TABLES FROM loop');
-    IF n <> 2 THEN RAISE EXCEPTION 'SHOW TABLES: expected 2, got %', n; END IF;
-
     PERFORM og_fabric('CREATE VIRTUAL NODE Supplier FROM loop.supplier KEY code');
     PERFORM og_fabric('create virtual node Purchase from loop.purchase key po_no properties (po_no, supplier_code, amount AS total);');
     PERFORM og_fabric('CREATE VIRTUAL RELATIONSHIP FROM_SUPPLIER FROM Purchase(supplier_code) TO Supplier(code)');
-
-    -- Columns of a source table, with the source's types and NOT NULL; `key` is
-    -- the column a virtual node over the table uses as its id.
-    SELECT count(*) INTO n FROM og_fabric('SHOW COLUMNS FROM loop.purchase');
-    IF n <> 3 THEN RAISE EXCEPTION 'SHOW COLUMNS: expected 3, got %', n; END IF;
-    SELECT jsonb_agg(r ORDER BY r->>'column') INTO got FROM og_fabric('show columns from loop.supplier;') r WHERE (r->>'key')::boolean;
-    IF got->0->>'column' <> 'code' OR got->0->>'type' <> 'text' OR (got->0->>'nullable')::boolean OR jsonb_array_length(got) <> 1 THEN
-        RAISE EXCEPTION 'SHOW COLUMNS key column: %', got;
-    END IF;
 
     SELECT og_fabric('SHOW VIRTUAL RELATIONSHIPS') INTO got;
     IF got->>'from' <> 'Purchase.supplier_code' OR got->>'to' <> 'Supplier.code' THEN
@@ -59,11 +50,11 @@ BEGIN
     END IF;
 
     -- Leading comments and a trailing semicolon are not part of the statement.
-    SELECT count(*) INTO n FROM og_fabric(E'-- which sources?\n  SHOW DATASOURCES ;');
-    IF n <> 1 THEN RAISE EXCEPTION 'SHOW DATASOURCES: expected 1, got %', n; END IF;
+    SELECT count(*) INTO n FROM og_fabric(E'-- which graphs?\n  SHOW GRAPHS ;');
+    IF n <> 1 THEN RAISE EXCEPTION 'SHOW GRAPHS: expected 1, got %', n; END IF;
 
     SELECT count(*) INTO n FROM og_fabric('EXPLAIN FABRIC MATCH (p:Purchase)-[:FROM_SUPPLIER]->(s:Supplier) RETURN s.name')
-     WHERE og_fabric->>'place' = 'remote:loop';
+     WHERE og_fabric->>'place' = 'remote:loop_srv';
     IF n < 1 THEN RAISE EXCEPTION 'EXPLAIN FABRIC should report a remote step'; END IF;
 
     -- The same statements arrive wherever Cypher does — the Studio and Bolt
@@ -77,24 +68,10 @@ BEGIN
         RAISE EXCEPTION 'read/write verdict of fabric statements is wrong';
     END IF;
 
-    -- Settings as a Cypher map, the password as a parameter. The secret must
-    -- reach the user mapping and nothing a reader can see.
-    PERFORM og_cypher('fab', format(
-        'CREATE DATASOURCE loop2 WITH ENGINE = ''postgres'', PARAMETERS = {host: ''localhost'', port: %s, database: %L, schema: ''src'', user: %L, password: $pw}',
-        current_setting('port'), current_database(), current_user::text), '{"pw": "sekret-xyz"}');
-    SELECT count(*) INTO n FROM loop2.purchase;
-    IF n <> 3 THEN RAISE EXCEPTION 'datasource from a Cypher map: expected 3 rows, got %', n; END IF;
-    IF EXISTS (SELECT 1 FROM og_data.og_audit WHERE query LIKE '%sekret%')
-       OR EXISTS (SELECT 1 FROM og_catalog.datasource WHERE options::text LIKE '%sekret%') THEN
-        RAISE EXCEPTION 'a datasource password leaked into the audit trail or the catalog';
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM og_data.og_audit WHERE lang = 'fabric' AND query LIKE '%CREATE DATASOURCE loop2%{…}%') THEN
-        RAISE EXCEPTION 'a fabric statement should be audited with its parameter block blanked';
-    END IF;
+    -- The SQL shown for CREATE DATASOURCE never carries its parameters, with or without og_fabric.
     IF og_cypher_sql('fab', 'CREATE DATASOURCE z WITH ENGINE = ''mysql'', PARAMETERS = {host: ''h'', user: ''u'', password: ''p''}') LIKE '%''p''%' THEN
         RAISE EXCEPTION 'the shown SQL of CREATE DATASOURCE must not carry its parameters';
     END IF;
-    PERFORM og_cypher('fab', 'DROP DATASOURCE loop2');
 
     -- A node defined by a query: the join and the aggregate, as a label.
     PERFORM og_cypher('fab', 'CREATE VIRTUAL NODE Spend KEY code AS
@@ -102,6 +79,9 @@ BEGIN
     PERFORM og_cypher('fab', 'CREATE VIRTUAL RELATIONSHIP SPEND_OF FROM Spend(code) TO Supplier(code)');
     SELECT og_cypher('fab', 'MATCH (x:Spend)-[:SPEND_OF]->(s:Supplier {code: ''S1''}) RETURN x.total AS total') INTO got;
     IF (got->>'total')::numeric <> 400 THEN RAISE EXCEPTION 'query-defined node: expected 400, got %', got; END IF;
+    IF obj_description('og_views.fab__spend'::regclass, 'pg_class') IS DISTINCT FROM 'query of node type fab.Spend' THEN
+        RAISE EXCEPTION 'the view of a query-defined node should say whose it is';
+    END IF;
     PERFORM og_cypher('fab', 'DROP VIRTUAL RELATIONSHIP SPEND_OF');
     PERFORM og_cypher('fab', 'DROP VIRTUAL NODE Spend');
     IF to_regclass('og_views.fab__spend') IS NOT NULL THEN RAISE EXCEPTION 'the view of a dropped query-defined node remains'; END IF;
@@ -118,9 +98,9 @@ $$;
 -- What must be refused, each reached in turn.
 \set ON_ERROR_STOP off
 
--- EXPECT_ERROR: a datasource that virtual types still read cannot be dropped.
-SELECT og_fabric('DROP DATASOURCE loop');
--- EXPECT_ERROR: nor a node type that a relationship still joins on.
+-- EXPECT_ERROR: datasources are og_fabric's; without it the statement says what to install.
+SELECT og_fabric('SHOW DATASOURCES');
+-- EXPECT_ERROR: a node type that a relationship still joins on cannot be dropped.
 SELECT og_fabric('DROP VIRTUAL NODE Purchase');
 -- EXPECT_ERROR: a statement that stops short says what it expected.
 SELECT og_fabric('CREATE VIRTUAL NODE X FROM loop.supplier');
@@ -128,52 +108,10 @@ SELECT og_fabric('CREATE VIRTUAL NODE X FROM loop.supplier');
 SELECT og_fabric('SELECT 1');
 -- EXPECT_ERROR: the query of a node is one SELECT; nothing may ride behind it.
 SELECT og_cypher('fab', 'CREATE VIRTUAL NODE Sneaky KEY code AS SELECT 1 AS code; DROP TABLE src.purchase');
--- The fabric does not write to sources. The loopback account is a superuser
--- that *could*, which is the case this has to hold in — for plain SQL too.
--- EXPECT_ERROR: DELETE through a datasource table.
-DELETE FROM loop.purchase;
--- EXPECT_ERROR: UPDATE.
-UPDATE loop.purchase SET amount = 0;
--- EXPECT_ERROR: INSERT.
-INSERT INTO loop.purchase VALUES ('P9', 'S1', 1);
--- EXPECT_ERROR: TRUNCATE.
-TRUNCATE loop.purchase;
-SELECT 1 / (SELECT (count(*) = 3 AND sum(amount) = 450)::int FROM src.purchase) AS source_untouched;
-
--- EXPECT_ERROR: a datasource may not take a system schema's name.
-SELECT og_fabric('CREATE DATASOURCE public WITH ENGINE = ''mysql'', PARAMETERS = {"host":"h","user":"u"}');
-
--- Engines beyond the SQL databases (og_connectors) ask for what each needs:
--- a file needs no host, a document store no user.
--- EXPECT_ERROR: an unknown engine names the ones there are.
-SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''cassandra'', PARAMETERS = {"host":"h"}');
--- EXPECT_ERROR: sqlite needs the file.
-SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {}');
--- EXPECT_ERROR: mongodb needs a host.
-SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''mongodb'', PARAMETERS = {"database":"plant"}');
-DO $$
-BEGIN
-    -- With the connectors installed, a missing file is the source's error, reported as such,
-    -- and nothing of the attempt stays behind.
-    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'og_connectors') THEN
-        BEGIN
-            PERFORM og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {"database":"/nonexistent/og-test.db"}');
-            RAISE EXCEPTION 'a missing SQLite file should fail';
-        EXCEPTION WHEN OTHERS THEN
-            IF SQLERRM NOT LIKE '%og_connectors%' THEN RAISE; END IF;
-        END;
-        IF to_regnamespace('z') IS NOT NULL OR EXISTS (SELECT 1 FROM og_fabric('SHOW DATASOURCES') r WHERE r->>'name' = 'z') THEN
-            RAISE EXCEPTION 'a failed CREATE DATASOURCE left its schema or catalog row';
-        END IF;
-    END IF;
-END $$;
-
 -- And in the right order it all comes apart cleanly.
 SELECT og_fabric('DROP VIRTUAL RELATIONSHIP FROM_SUPPLIER');
 SELECT og_fabric('DROP VIRTUAL NODE Purchase');
-SELECT og_fabric('DROP DATASOURCE loop');
-SELECT 1 / (SELECT (count(*) = 0)::int FROM og_fabric('SHOW DATASOURCES')) AS no_datasource_left;
-SELECT 1 / (to_regnamespace('loop') IS NULL)::int AS schema_gone;
+SELECT 1 / (SELECT (count(*) = 0)::int FROM og_fabric('SHOW VIRTUAL RELATIONSHIPS')) AS no_relationship_left;
 
 -- The suite counts a file as run only if this prints: a file that dies on its
 -- first statement produces one error and stops, which by count alone looks the

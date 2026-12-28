@@ -395,31 +395,10 @@ CREATE TABLE og_catalog.mapping (
 );
 
 -- ---------------------------------------------------------------------------
--- Virtual fabric (experiment): external data sources and key-join relationships.
---
--- A datasource is a foreign server. Its credentials live in a user mapping,
--- which only a superuser can read; this table records what is safe to show.
+-- Virtual fabric (experiment): key-join relationships between node types whose
+-- rows live elsewhere. The datasources they are read from are the og_fabric
+-- extension's (schema `fabric`, ADR-030).
 -- ---------------------------------------------------------------------------
-CREATE TABLE og_catalog.datasource (
-    name        text PRIMARY KEY,
-    engine      text NOT NULL,          -- 'postgres' | 'mysql' | 'mindsdb'
-    server_name text NOT NULL,
-    options     jsonb NOT NULL DEFAULT '{}'::jsonb,
-    created_at  timestamptz NOT NULL DEFAULT now()
-);
-
--- The fabric reads sources; it does not write to them. A foreign table would
--- pass an INSERT, UPDATE, DELETE or TRUNCATE on to its source if the source
--- account allowed it, so every table a datasource brings in carries a trigger
--- that refuses first. This holds for plain SQL as well as for Cypher.
-CREATE FUNCTION og_catalog.og_refuse_source_write() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    RAISE EXCEPTION 'datasource table %.% is read-only: the fabric does not write to source systems',
-        TG_TABLE_SCHEMA, TG_TABLE_NAME
-        USING HINT = 'Write through the source system itself, or MATERIALIZE the node type and write to the copy.';
-END $$;
-
 -- A virtual relationship is a join predicate, not stored adjacency:
 -- (a:src_type)-[:R]->(b:dst_type) holds when a.src_prop = b.dst_prop.
 CREATE TABLE og_catalog.virtual_rel (
@@ -575,7 +554,6 @@ SELECT pg_catalog.pg_extension_config_dump('og_catalog.embedding', '');
 SELECT pg_catalog.pg_extension_config_dump('og_catalog.compat_index', '');
 SELECT pg_catalog.pg_extension_config_dump('og_catalog.prefix', '');
 SELECT pg_catalog.pg_extension_config_dump('og_catalog.mapping', '');
-SELECT pg_catalog.pg_extension_config_dump('og_catalog.datasource', '');
 SELECT pg_catalog.pg_extension_config_dump('og_catalog.virtual_rel', '');
 SELECT pg_catalog.pg_extension_config_dump('og_catalog.agent_role', '');
 SELECT pg_catalog.pg_extension_config_dump('og_catalog.typeql_function', '');
