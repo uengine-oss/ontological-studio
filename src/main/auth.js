@@ -199,23 +199,39 @@ a.btn{display:block;text-align:center;background:var(--accent);color:#fff;text-d
   <h1>Ontological Studio</h1>
   <p>Process GPT 계정으로 로그인합니다. Process GPT 에 이미 로그인되어 있으면 바로 들어갑니다.</p>
   <p id="msg">${esc(REASONS[reason] || '')}</p>
-  <a class="btn" href="${esc(login)}" target="_blank" rel="noopener">Process GPT 로그인 열기</a>
-  <p class="small">로그인을 마치면 이 화면이 저절로 넘어갑니다.</p>
+  <a class="btn" id="go" href="${esc(login)}" target="_blank" rel="noopener">Process GPT 로그인 열기</a>
+  <p class="small">로그인 창이 새로 열립니다. 로그인을 마치면 그 창은 저절로 닫히고 이 화면이 원래 보던 곳으로 넘어갑니다.</p>
 </div>
 <script>
 const next = ${JSON.stringify(next).replace(/</g, '\\u003c')}
 const reasons = ${JSON.stringify(REASONS).replace(/</g, '\\u003c')}
+// 로그인 창은 팝업으로 연다 — 이 화면이 창 핸들을 쥐고 있어야 로그인이 끝났을 때 그 창을 닫을 수 있다.
+// (Process GPT 의 로그인 후 이동은 자기 사이트 안의 경로만 받아서 Studio 로 돌려보낼 수 없다.)
+let popup = null, timer = null
+document.getElementById('go').addEventListener('click', (e) => {
+  const w = 480, h = 720
+  popup = window.open(e.currentTarget.href, 'pgpt_login',
+    'popup,width=' + w + ',height=' + h + ',left=' + Math.max(0, (screen.availWidth - w) / 2) + ',top=' + Math.max(0, (screen.availHeight - h) / 2))
+  if (!popup) return            // 팝업이 막히면 링크대로 새 탭(이때는 그 탭을 직접 닫는다)
+  e.preventDefault()
+  popup.focus()
+  check()
+})
 async function check() {
+  clearTimeout(timer)
   try {
     const r = await fetch('/auth/session', { credentials: 'same-origin', cache: 'no-store' })
-    if (r.ok) return location.replace(next)
+    if (r.ok) {
+      try { if (popup && !popup.closed) popup.close() } catch {}
+      return location.replace(next)
+    }
     const j = await r.json().catch(() => ({}))
-    if (j.reason) document.getElementById('msg').textContent = reasons[j.reason] || ''
+    if (j.reason) document.getElementById('msg').textContent = popup && j.reason === 'no-token' ? '로그인 창에서 로그인을 마쳐 주세요…' : (reasons[j.reason] || '')
   } catch {}
-  setTimeout(check, 2000)
+  timer = setTimeout(check, popup ? 1200 : 2000)
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) check() })
-setTimeout(check, 2000)
+timer = setTimeout(check, 2000)
 </script></html>`)
   }
 
