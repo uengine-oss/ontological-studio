@@ -1,0 +1,135 @@
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -549,8 +549,12 @@
+         )
+ 
+ 
+-def entity_search(class_name: str, search_criteria: str) -> str:
+-    """Search existing entities by class and property filters."""
++def entity_search(class_name: str, search_criteria: str, limit: int = 10) -> str:
++    """Search existing entities by class and property filters.
++
++    `search_criteria` is a JSON object with the conditions `entity_fetch` takes (a value, a list,
++    a range `{"gte": …}`), `property:value` pairs, or a bare name to look for in `name`.
++    """
+ 
+     try:
+         raw_criteria = (search_criteria or "").strip()
+@@ -579,24 +583,16 @@
+         if not criteria:
+             return json.dumps([], ensure_ascii=False)
+ 
+-        conditions = []
+-        for key in criteria:
+-            if use_contains_for_name and key == "name":
+-                conditions.append(f"n.{key} CONTAINS ${key}")
+-            else:
+-                conditions.append(f"n.{key} = ${key}")
+-        query = f"""
+-        MATCH (n:_Entity:{class_name})
+-        WHERE {' AND '.join(conditions)}
+-        RETURN n
+-        LIMIT 10
+-        """
+-        rows = _run_query(query, criteria)
+-        entities = []
+-        for row in rows:
+-            node = row["n"]
+-            entities.append(_node_to_dict(node))
+-        return json.dumps(entities, ensure_ascii=False, default=str)
++        if not use_contains_for_name:
++            found = json.loads(_materialized_fetch(class_name, criteria, limit))
++            return json.dumps(found if found.get("error") else found["entities"], ensure_ascii=False)
++
++        label = str(class_name).replace("`", "")
++        rows = _run_query(
++            f"MATCH (n:_Entity:`{label}`) WHERE n.name CONTAINS $name RETURN n LIMIT {max(1, min(int(limit), 1000))}",
++            criteria,
++        )
++        return json.dumps([_node_to_dict(row["n"]) for row in rows], ensure_ascii=False, default=str)
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+@@ -2549,10 +2545,12 @@
+     if isinstance(stored, (int, float)):
+         if isinstance(value, (int, float)):
+             return value
+-        try:
+-            return float(value)
+-        except ValueError:
+-            raise ValueError(f"'{key}' 은 숫자 속성입니다. 비교할 수 없는 값입니다: {value}") from None
++        for number in (int, float):
++            try:
++                return number(value)
++            except ValueError:
++                continue
++        raise ValueError(f"'{key}' 은 숫자 속성입니다. 비교할 수 없는 값입니다: {value}")
+     if isinstance(stored, str):
+         if isinstance(value, str):
+             return value
+@@ -2574,6 +2572,15 @@
+     return value
+ 
+ 
++def _same_operand(key: str, value: Any, stored: Any) -> Any:
++    """A value to compare for equality, in the stored type where it converts ("5" on a number)."""
++
++    try:
++        return _range_operand(key, value, stored)
++    except ValueError:
++        return value
++
++
+ def _materialized_fetch(
+     class_name: str, filters, limit, order_by: str = "", descending: bool = False, group_by: str = "",
+ ) -> str:
+@@ -2647,8 +2654,10 @@
+             if isinstance(value, dict):
+                 for op, bound in value.items():
+                     compare(key, _RANGE_OPS[op], _range_operand(key, bound, stored[key]))
++            elif isinstance(value, list):
++                compare(key, "IN", [_same_operand(key, item, stored[key]) for item in value])
+             else:
+-                compare(key, "IN" if isinstance(value, list) else "=", value)
++                compare(key, "=", _same_operand(key, value, stored[key]))
+ 
+         query = match
+         if conditions:
+--- a/backend/src/modules/ontology_mcp/adapters.py
++++ b/backend/src/modules/ontology_mcp/adapters.py
+@@ -398,7 +398,8 @@
+     elif class_name and class_name.strip():
+         if criteria and criteria.strip():
+             # Filtered lookup within the class.
+-            parsed = _load_json(entity_search(class_name.strip(), criteria.strip()))
++            # One more than asked for, so `truncated` tells when there are others.
++            parsed = _load_json(entity_search(class_name.strip(), criteria.strip(), effective_limit + 1))
+             mode = "class"
+         else:
+             # No filter -> return the whole class as a bundle.
+@@ -419,7 +420,7 @@
+         }
+ 
+     if isinstance(parsed, dict) and "error" in parsed:
+-        return {"error": parsed["error"]}
++        return {key: parsed[key] for key in ("error", "available_properties") if key in parsed}
+     if not isinstance(parsed, list):
+         return {"error": "unexpected tool output", "mode": mode}
+ 
+--- a/backend/src/modules/ontology_mcp/server.py
++++ b/backend/src/modules/ontology_mcp/server.py
+@@ -174,9 +174,11 @@
+         """Retrieve a bundle (list) of entity nodes.
+ 
+         Provide one selector: ``semantic_query`` (semantic search),
+-        ``class_name`` (+ optional ``criteria`` like ``name:foo``), or
+-        ``schema_name`` (all entities in a schema group). Entities carry their
+-        properties including ``_source_id`` provenance.
++        ``class_name`` (+ optional ``criteria``: ``name:foo``, or a JSON object
++        whose values are a value, a list, or a range
++        ``{"price": {"gte": 10, "lt": 20}}``), or ``schema_name`` (all entities
++        in a schema group). Entities carry their properties including
++        ``_source_id`` provenance; ``truncated`` means there are more.
+         """
+ 
+         return await _scoped(

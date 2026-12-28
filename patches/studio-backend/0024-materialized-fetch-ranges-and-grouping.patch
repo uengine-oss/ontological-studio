@@ -1,0 +1,210 @@
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -2515,12 +2515,75 @@
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+ 
+ 
+-def _materialized_fetch(class_name: str, filters, limit, order_by: str = "", descending: bool = False) -> str:
+-    """`entity_fetch` for a class whose instances are graph nodes: equality filters
+-    (a list value means "one of"), optional sort, capped row count."""
++#: range conditions of `entity_fetch`: `{"gte": …}` → a comparison
++_RANGE_OPS = {"gte": ">=", "gt": ">", "lte": "<=", "lt": "<"}
++
++
++def _declared_properties(class_name: str) -> set[str]:
++    """Property names the ontology declares for a class, over every schema group."""
++
++    from ..agent_session.session_store import list_schemas
++
++    return {
++        str(prop["name"])
++        for schema in list_schemas()
++        for cls in schema.get("classes") or []
++        if cls.get("class_name") == class_name
++        for prop in cls.get("properties") or []
++        if isinstance(prop, dict) and prop.get("name")
++    }
++
++
++def _range_operand(key: str, value: Any, stored: Any) -> Any:
++    """A range bound in the type the graph stores for this property.
++
++    Cypher compares values of different types to null, so a wrong type answers "0 rows"
++    instead of failing. `stored` is one stored value (None when no node has the property).
++    Raises ValueError with a message for the caller.
++    """
++
++    if value is None or isinstance(value, (bool, list, dict)):
++        raise ValueError(f"범위 조건의 값은 숫자나 문자열이어야 합니다: {key}")
++    if stored is None or isinstance(stored, bool):
++        return value
++    if isinstance(stored, (int, float)):
++        if isinstance(value, (int, float)):
++            return value
++        try:
++            return float(value)
++        except ValueError:
++            raise ValueError(f"'{key}' 은 숫자 속성입니다. 비교할 수 없는 값입니다: {value}") from None
++    if isinstance(stored, str):
++        if isinstance(value, str):
++            return value
++        raise ValueError(f"'{key}' 은 문자로 저장된 속성입니다(예: '{stored[:40]}'). 비교할 값도 문자열로 주세요.")
++    if hasattr(stored, "iso_format"):  # neo4j.time — DateTime · Date · Time
++        from datetime import date, datetime
++
++        try:
++            if hasattr(stored, "hour") and hasattr(stored, "year"):
++                moment = datetime.fromisoformat(str(value))
++                zone = stored.tzinfo
++                if zone is not None and moment.tzinfo is None:
++                    return zone.localize(moment) if hasattr(zone, "localize") else moment.replace(tzinfo=zone)
++                return moment.replace(tzinfo=None) if zone is None else moment
++            if hasattr(stored, "year"):
++                return date.fromisoformat(str(value))
++        except ValueError:
++            raise ValueError(f"'{key}' 은 날짜 속성입니다. 2026-01-31 같은 형식으로 주세요: {value}") from None
++    return value
++
++
++def _materialized_fetch(
++    class_name: str, filters, limit, order_by: str = "", descending: bool = False, group_by: str = "",
++) -> str:
++    """`entity_fetch` for a class whose instances are graph nodes. Takes what a virtual class takes:
++    a value, a list ("one of"), a range `{"gte": …}`; an optional sort; `group_by` for one row per
++    group with its node count in `_count`. A property the class does not have is an error — an
++    empty answer would read as "no such data"."""
+ 
+     try:
+-        crit = json.loads(filters) if isinstance(filters, str) else (filters or {})
++        crit = json.loads(filters) if isinstance(filters, str) and filters.strip() else (filters or {})
+     except (TypeError, ValueError):
+         return json.dumps({"error": "filters 는 JSON 객체여야 합니다."}, ensure_ascii=False)
+     if not isinstance(crit, dict):
+@@ -2529,24 +2592,78 @@
+     def q(name: str) -> str:
+         return "`" + str(name).replace("`", "") + "`"
+ 
+-    params: dict = {}
+-    conditions = []
+-    for i, (key, value) in enumerate(crit.items()):
+-        params[f"p{i}"] = value
+-        conditions.append(f"n.{q(key)} {'IN' if isinstance(value, list) else '='} $p{i}")
++    groups = [g.strip() for g in str(group_by or "").split(",") if g.strip()]
++    order = str(order_by or "").strip()
++    if order == "_count" and not groups:
++        return json.dumps({"error": "_count 정렬은 group_by 와 함께 쓸 수 있습니다."}, ensure_ascii=False)
++    if groups and order and order != "_count" and order not in groups:
++        return json.dumps(
++            {"error": f"묶을 때는 묶음 속성이나 _count 로만 정렬할 수 있습니다: {order}"}, ensure_ascii=False)
++    for key, value in crit.items():
++        bad = [op for op in value if op not in _RANGE_OPS] if isinstance(value, dict) else []
++        if bad or value == {}:
++            return json.dumps(
++                {"error": f"범위 조건은 gte·gt·lte·lt 만 쓸 수 있습니다: {', '.join(bad) or key}"},
++                ensure_ascii=False,
++            )
+     try:
+         cap = max(1, min(int(limit or 50), 1000))
+     except (TypeError, ValueError):
+         cap = 50
+-    query = f"MATCH (n:_Entity:{q(class_name)})"
+-    if conditions:
+-        query += " WHERE " + " AND ".join(conditions)
+-    query += " RETURN n"
+-    if order_by:
+-        query += f" ORDER BY n.{q(order_by)}{' DESC' if descending else ''}"
+-    query += f" LIMIT {cap}"
++    match = f"MATCH (n:_Entity:{q(class_name)})"
++
+     try:
+-        entities = [_node_to_dict(row["n"]) for row in _run_query(query, params)]
++        # One stored value per property the caller names: it tells whether the class has the
++        # property at all, and the type a range bound must have.
++        stored = {}
++        for key in dict.fromkeys([*crit, *groups, *([order] if order and order != "_count" else [])]):
++            found = _run_query(f"{match} WHERE n.{q(key)} IS NOT NULL RETURN n.{q(key)} AS v LIMIT 1")
++            stored[key] = found[0]["v"] if found else None
++        absent = [key for key, value in stored.items() if value is None]
++        if absent:
++            declared = _declared_properties(class_name)
++            unknown = [key for key in absent if key not in declared]
++            sample = _run_query(f"{match} RETURN n LIMIT 1") if unknown else []
++            if unknown and (sample or declared):
++                present = dict(sample[0]["n"]) if sample else {}
++                names = declared | {k for k in present if not k.startswith("_") and k != "embedding"}
++                return json.dumps(
++                    {
++                        "error": f"클래스 '{class_name}'에 없는 속성입니다: {', '.join(unknown)}",
++                        "available_properties": sorted(names),
++                    },
++                    ensure_ascii=False,
++                )
++
++        params: dict = {}
++        conditions = []
++
++        def compare(key: str, operator: str, value: Any) -> None:
++            name = f"p{len(params)}"
++            params[name] = value
++            conditions.append(f"n.{q(key)} {operator} ${name}")
++
++        for key, value in crit.items():
++            if isinstance(value, dict):
++                for op, bound in value.items():
++                    compare(key, _RANGE_OPS[op], _range_operand(key, bound, stored[key]))
++            else:
++                compare(key, "IN" if isinstance(value, list) else "=", value)
++
++        query = match
++        if conditions:
++            query += " WHERE " + " AND ".join(conditions)
++        if groups:
++            query += " RETURN " + ", ".join(f"n.{q(g)} AS {q(g)}" for g in groups) + ", count(*) AS _count"
++        else:
++            query += " RETURN n"
++        if order:
++            query += f" ORDER BY {'_count' if order == '_count' else f'n.{q(order)}'}{' DESC' if descending else ''}"
++        query += f" LIMIT {cap}"
++        rows = _run_query(query, params)
++        entities = [dict(row) for row in rows] if groups else [_node_to_dict(row["n"]) for row in rows]
++    except ValueError as exc:
++        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+     out = {
+@@ -2583,9 +2700,9 @@
+     `pii` are never returned. A filter value may also be a range object
+     `{"gte": …, "gt": …, "lte": …, "lt": …}`, or a list (one of those values).
+ 
+-    Virtual classes only: `order_by` (a property, or `_count` when grouping) +
+-    `descending` sort before the row cap; `group_by` (properties, comma
+-    separated) returns one row per group with its row count in `_count`.
++    `order_by` (a property, or `_count` when grouping) + `descending` sort
++    before the row cap; `group_by` (properties, comma separated) returns one
++    row per group with its row count in `_count`.
+     `preview=False` returns every row up to the cap — the HTTP path for code
+     apps; the agent keeps the short preview.
+     """
+@@ -2600,7 +2717,7 @@
+             # (`entity_search` takes neither `criteria` nor `limit`, and answers nothing
+             # without a filter: calling it made every fetch of a class without a binding
+             # fail with "unexpected keyword argument 'criteria'".)
+-            return _materialized_fetch(class_name, filters, limit, order_by, descending)
++            return _materialized_fetch(class_name, filters, limit, order_by, descending, group_by)
+ 
+         column_map = binding.get("column_map") or []
+         by_property = {str(m.get("property") or m.get("column")): m for m in column_map}
+--- a/skills/ontology-build/references/datasource-binding.md
++++ b/skills/ontology-build/references/datasource-binding.md
+@@ -245,8 +245,9 @@
+ - `behavior_create(...)`: 파라미터화된 조회 행위 정의 (저장 전 실제 실행으로 검증)
+ - `behavior_list(class_name)`: 가상 클래스와 behavior 목록
+ - `behavior_invoke(class_name, behavior_name, arguments)`: 행위 실행 → 실제 행
+-- `entity_fetch(class_name, filters, limit)`: 속성 필터로 인스턴스 조회
+-  (materialized 클래스면 Neo4j 검색으로 자동 위임)
++- `entity_fetch(class_name, filters, limit, order_by, descending, group_by)`: 속성 필터로 인스턴스 조회.
++  필터 값은 하나의 값, 목록, 범위(`{"gte": …, "lt": …}`)이고 `group_by` 는 묶음마다 건수(`_count`)를 준다
++  (materialized 클래스면 같은 조건을 그래프에서 조회)
+ 
+ ## 개인정보
+ 
