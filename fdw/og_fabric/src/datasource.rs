@@ -782,23 +782,30 @@ fn check_datasource_name(name: &str) {
 const VIEW_LABEL_SQL: &str = "n.nspname || '.' || c.relname ||
     coalesce(' (' || nullif(left(split_part(obj_description(c.oid, 'pg_class'), E'\\n', 1), 80), '') || ')', '')";
 
-/// Views and materialized views that read this datasource's foreign tables, directly or through
-/// other views. Dropping the tables would take them along.
+/// What reads this datasource's foreign tables: the views and materialized views laid directly over
+/// them by name, and how many more are built on those. Dropping the tables would take all of them.
 fn dependent_views(ds: &str) -> Option<String> {
     one::<String>(
         &format!(
-            "WITH RECURSIVE dep(oid) AS (
-                 SELECT ft.ftrelid FROM pg_foreign_table ft
+            "WITH RECURSIVE dep(oid, direct) AS (
+                 SELECT ft.ftrelid, NULL::bool FROM pg_foreign_table ft
                    JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
                   WHERE {}
                  UNION
-                 SELECT r.ev_class FROM dep
+                 SELECT r.ev_class, dep.direct IS NULL FROM dep
                    JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = dep.oid
                                    AND d.classid = 'pg_rewrite'::regclass
-                   JOIN pg_rewrite r ON r.oid = d.objid)
-             SELECT string_agg(DISTINCT {VIEW_LABEL_SQL}, ', ')
-               FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind IN ('v', 'm')
-               JOIN pg_namespace n ON n.oid = c.relnamespace",
+                   JOIN pg_rewrite r ON r.oid = d.objid),
+             reader AS (
+                 SELECT {VIEW_LABEL_SQL} AS label, bool_or(dep.direct) AS direct
+                   FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind IN ('v', 'm')
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  GROUP BY c.oid, c.relname, n.nspname)
+             SELECT string_agg(label, ', ' ORDER BY label) FILTER (WHERE direct)
+                    || CASE count(*) FILTER (WHERE NOT direct)
+                            WHEN 0 THEN '' WHEN 1 THEN ' and 1 view built on them'
+                            ELSE format(' and %s views built on them', count(*) FILTER (WHERE NOT direct)) END
+               FROM reader",
             owns_sql("$1", "n.nspname")
         ),
         &[ds.into()],
@@ -1024,26 +1031,30 @@ fn vanished_in(local: &str, fresh: &str) -> Option<(bool, Vec<(String, String)>)
     }
     // A view's rewrite rule depends on each column it reads (`refobjsubid`), or
     // on the whole row (0). From there, anything built on such a view fails
-    // with it, so the walk upward follows every dependency.
+    // with it, so the walk upward follows every dependency; the view that reads
+    // the table is named, and those above it are counted.
     let users: Vec<(String, String)> = Spi::connect(|c| {
         c.select(
             &format!(
             "WITH RECURSIVE gone(attnum, col) AS (
                  SELECT * FROM unnest($2::int4[], $3::text[])),
-             dep(oid, col) AS (
-                 SELECT r.ev_class, g.col FROM gone g
+             dep(root, oid, col) AS (
+                 SELECT r.ev_class, r.ev_class, g.col FROM gone g
                    JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass
                                    AND d.classid = 'pg_rewrite'::regclass
                                    AND d.refobjsubid IN (g.attnum, 0)
                    JOIN pg_rewrite r ON r.oid = d.objid
                  UNION
-                 SELECT r.ev_class, dep.col FROM dep
+                 SELECT dep.root, r.ev_class, dep.col FROM dep
                    JOIN pg_depend d ON d.refobjid = dep.oid AND d.classid = 'pg_rewrite'::regclass
                    JOIN pg_rewrite r ON r.oid = d.objid)
-             SELECT {VIEW_LABEL_SQL}, string_agg(DISTINCT dep.col, ', ' ORDER BY dep.col)
-               FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind IN ('v', 'm')
+             SELECT {VIEW_LABEL_SQL} || CASE count(DISTINCT dep.oid) - 1
+                            WHEN 0 THEN '' WHEN 1 THEN ', with 1 view built on it,'
+                            ELSE format(', with %s views built on it,', count(DISTINCT dep.oid) - 1) END,
+                    string_agg(DISTINCT dep.col, ', ' ORDER BY dep.col)
+               FROM dep JOIN pg_class c ON c.oid = dep.root AND c.relkind IN ('v', 'm')
                JOIN pg_namespace n ON n.oid = c.relnamespace
-              GROUP BY 1 ORDER BY 1"),
+              GROUP BY c.oid, c.relname, n.nspname ORDER BY 1"),
             None,
             &[local.into(), attnums.into(), names.into()],
         )

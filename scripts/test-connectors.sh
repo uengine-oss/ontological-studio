@@ -15,6 +15,8 @@
 # The check runs on a scratch PostgreSQL (port 27499, data in .cache/connectors-test) made from runtime/pg —
 # the app's own database is not touched. Containers are named lite-conn-*.
 # TS_PORT=<port>: TimescaleDB's port when 15433 is taken on this machine.
+# TEST_PG=<prefix>: another PostgreSQL than runtime/pg for the check through the graph engine; og_fabric is
+# created when it has it (an engine that leaves datasources to og_fabric needs it).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 TS_PORT="${TS_PORT:-15433}"
@@ -114,13 +116,15 @@ if [ -n "$FABRIC" ]; then
   exit
 fi
 
+TP="${TEST_PG:-$PG_PREFIX}"
 # scratch PostgreSQL from runtime/pg (TCP only: a Unix socket path under this folder can be too long)
 if [ ! -d "$T/pg" ]; then
-  "$PG_PREFIX/bin/initdb" -D "$T/pg" -U postgres -A trust -E UTF8 --no-locale >/dev/null
+  "$TP/bin/initdb" -D "$T/pg" -U postgres -A trust -E UTF8 --no-locale >/dev/null
 fi
-"$PG_PREFIX/bin/pg_ctl" -D "$T/pg" status >/dev/null 2>&1 || \
-  "$PG_PREFIX/bin/pg_ctl" -D "$T/pg" -o "-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=''" -l "$T/pg.log" -w start >/dev/null
-P=("$PG_PREFIX/bin/psql" -X -q -h 127.0.0.1 -p $PORT -U postgres)
+"$TP/bin/pg_ctl" -D "$T/pg" status >/dev/null 2>&1 || \
+  "$TP/bin/pg_ctl" -D "$T/pg" -o "-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=''" -l "$T/pg.log" -w start >/dev/null
+P=("$TP/bin/psql" -X -q -h 127.0.0.1 -p $PORT -U postgres)
 "${P[@]}" -c "DROP DATABASE IF EXISTS conn" -c "CREATE DATABASE conn"
 "${P[@]}" -d conn -c "CREATE EXTENSION ontological CASCADE"
+"${P[@]}" -d conn -Atc "SELECT 'CREATE EXTENSION og_fabric' FROM pg_available_extensions WHERE name = 'og_fabric'" | "${P[@]}" -d conn
 "${P[@]}" -d conn -v pw="$PW" -v tsport="$TS_PORT" -v mspw="$MSPW" -v sqlite="$T/plant.db" -v sfkey="$(cat "$T/sf_key.pem")" -f "$C/fabric-engines.sql"

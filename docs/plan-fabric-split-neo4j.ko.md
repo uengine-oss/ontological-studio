@@ -1,6 +1,6 @@
 # 데이터 패브릭 분리와 그래프 저장소 선택(Neo4j / Ontological) 계획
 
-작성 2026-12-28, 같은 날 2차 수정(접속만 분리 → **확장까지 분리**). 상태: **1단계 완료**(확장 작성·시험, 미커밋). Studio는 아직 기존 엔진의 패브릭을 쓰고, 2단계는 0.1.5 분기 병합을 먼저 정해야 해서 보류 중이다(§5).
+작성 2026-12-28, 같은 날 2차 수정(접속만 분리 → **확장까지 분리**). 상태: **1·2단계 완료**. 2단계의 엔진은 별도 분기(`ontological-db`의 `work/fabric-split`)에만 있고, Studio는 아직 기존 엔진의 패브릭을 쓴다(3단계에서 교체, §5).
 관련 문서: [저장 구조 검토안](ontological-db-storage-review.ko.md)의 「graph DB와 data fabric 분리」, `ontological-db`의 ADR-029.
 구조 그림과 비교표(한 페이지, 로컬 산출물, git 제외): [데이터 패브릭 분리와 그래프 저장소 선택](../.archify/explainer-fabric-split-20261228-154236/fabric-split.html).
 
@@ -116,32 +116,49 @@ Neo4j 쪽 확인(1차 판): Neo4j 5에서 Studio 대표 질의 22건 통과(APOC
 ### 1단계. `og_fabric` 확장 — 완료(2026-12-28)
 - `fdw/og_fabric`에 추가한다. 커넥터와 같은 빌드 스크립트(`build-connectors.sh`)로 세 OS에서 빌드된다.
 - 데이터소스 계층과 해당 문장 해석을 옮기고, 카탈로그는 `fabric` 스키마에 둔다.
-- 삭제 거부 메시지는 뷰 이름과 그 뷰의 주석을 표시한다. 노드 타입 이름은 2단계에서 엔진이 주석을 남긴 뒤부터 나온다. 지금은 `og_data.n_3`처럼 나온다.
+- 삭제 거부 메시지는 뷰 이름과 그 뷰의 주석을 표시한다. 노드 타입 이름은 2단계 엔진부터 나온다(`og_data.n_3 (node type fab.Item)`). 그 전 엔진에서는 `og_data.n_3`만 나온다.
 - 완료 기준: `ontological` 없는 PostgreSQL에서 커넥터 시험 통과. 기존 `test-fabric-engines.sh`는 가상 노드를 쓰므로, 같은 원천을 SQL로 시험하는 `test-connectors.sh --fabric`을 추가해 확인했다.
 - 결과: 원천 13종(SQLite, TimescaleDB, MongoDB, InfluxDB, ClickHouse, Elasticsearch, OpenSearch, BigQuery 에뮬레이터, MySQL, MariaDB, SQL Server, Oracle, Snowflake 모의 서버) 모두 정답 일치, 쓰기 4종 거부, 원천 4개 조인 9ms. Databricks는 모의 서버에서 등록·조회만 확인했다.
 - 수정하지 않은 `ontological`과 함께 설치: 엔진의 패브릭 시험 3개(13, 14, 18) 통과. 같은 Cypher가 기존 등록 방식과 `og_fabric`에서 모두 약 20ms, 답 일치.
 - 엔진과 다르게 한 것: 일반 뷰와 구체화 뷰가 읽는 데이터소스의 삭제·재등록을 거부한다(엔진은 가상 노드만 확인하고 일반 뷰는 함께 삭제). 감사 기록은 변경 문장만 남긴다. `SHOW`는 읽기 전용 트랜잭션에서도 실행된다.
 - macOS·Windows 빌드는 확인하지 않았다(CI에서 확인).
 
-### 2단계 전 선행 작업: 코드 병합
-- `origin/feat/release-0-1-5-relinfer`(0.1.5, `main`에 미병합)가 이 단계에서 옮길 코드를 크게 바꿨다. `fabric/mod.rs`·`sqlish.rs` 변경과 새 파일 `profile.rs`·`query.rs`를 합쳐 약 2,350줄이다. 병합 전에 분리하면 이 기능이 `og_fabric`에서 빠진다.
-  - 원천 암호를 키체인·Vault 참조로 저장, `ALTER DATASOURCE … SET CREDENTIALS`(3단계에서 추가하려던 접속 정보 변경 기능), `SHOW CREDENTIALS`
+### 0.1.5 분기와의 관계 — 병합하지 않고 `main` 기준으로 진행(2026-12-28 사용자 결정)
+- `origin/feat/release-0-1-5-relinfer`(0.1.5, `main`에 미병합)는 2단계에서 제거한 코드를 크게 바꿨다. `fabric/mod.rs`·`sqlish.rs` 변경과 새 파일 `profile.rs`·`query.rs`를 합쳐 약 2,350줄이다.
+- **나중에 이 분기를 병합할 때 다음 기능은 엔진이 아니라 `og_fabric`으로 옮겨야 한다.**
+  - 원천 암호를 키체인·Vault 참조로 저장, `ALTER DATASOURCE … SET CREDENTIALS`(3단계의 접속 정보 변경 기능), `SHOW CREDENTIALS`
   - `SHOW COLUMN STATS`, `SHOW VALUE OVERLAP`, 읽기 전용 원천 SQL `QUERY FABRIC`, 원천 테이블 종류·기본 키 조회
-- `main`과의 충돌은 11개 파일 83곳이고, 78곳이 엔진과 Bolt다(`cypher/compile.rs` 49곳). `fabric/mod.rs`는 `use` 한 곳뿐이다. Studio 백엔드 패치 번호도 `0018`~`0025`가 겹친다.
-- 병합 뒤 `og_fabric`(1단계)에 위 기능을 옮기고 원천 13종 시험을 다시 실행한다.
+- `main`과의 충돌은 11개 파일 83곳이고, 78곳이 엔진과 Bolt다(`cypher/compile.rs` 49곳). Studio 백엔드 패치 번호도 `0018`~`0025`가 겹친다.
 
-### 2단계. 그래프 엔진 정리 (약 1~1.5시간)
-- `ontological`에서 데이터소스 계층을 제거하고 가상 노드·가상 관계만 남긴다.
-- 기존 `CREATE DATASOURCE` 등의 문장은 `og_fabric`이 있으면 전달하고, 없으면 안내 오류를 낸다.
-- 가상 노드 뷰에 노드 타입 이름을 주석(`COMMENT ON VIEW`)으로 남긴다. `og_fabric`의 삭제 거부 메시지가 이 주석을 표시한다.
-- 시간대 조회와 `EXPLAIN FABRIC`의 데이터소스 이름은 새 카탈로그에서 읽는다.
-- 완료 기준: 엔진 SQL 시험 65개 통과. 패브릭 시험 3개(13, 14, 18)는 두 확장에 맞게 나눈다.
+### 2단계. 그래프 엔진 정리 — 완료(2026-12-28)
+- 위치: `~/ontological-db-fabric-split`, 분기 `work/fabric-split`(기준 상류 `main` `884c94c`). 상류와 Studio에는 반영하지 않았다. 3단계 전에 반영하면 Studio의 데이터소스 기능이 끊긴다.
+- 제거: 데이터소스의 등록·갱신·삭제 함수 5개와 `og_catalog.datasource`. 엔진의 패브릭 코드가 2,684줄에서 1,536줄로 줄었다.
+- 전달: `CREATE DATASOURCE` 등의 문장은 그대로 쓴다. `og_fabric`이 있으면 넘기고, 없으면 `CREATE EXTENSION og_fabric`을 안내하는 오류를 낸다. 결과 열은 이전과 같다(`SHOW TABLES`의 `virtual_node`, `SHOW COLUMNS`의 `key`는 엔진이 덧붙인다). 비밀번호는 바인드 값으로만 넘긴다.
+- 접점은 엔진의 `fabric/source.rs` 파일 하나다. 결정과 접점 목록은 `ontological-db`의 ADR-030에 있다.
+- `og_fabric`에 추가: 뷰 `fabric.source_table`(테이블이 속한 데이터소스와 시간대), 조회만 허용한 역할이 데이터소스를 바꾸지 못하게 하는 권한, 삭제 거부·갱신 경고를 뷰마다 한 줄로 묶은 문구.
+- `og_fabric` 없이도 가상 노드는 동작한다(직접 만든 외부 테이블이나 일반 테이블 위에). 시험 13·14·18을 이 조건으로 바꾸고, 두 확장이 함께 필요한 내용은 64·65로 나눴다.
+- 시험(배포 설정 빌드): 두 확장을 함께 설치하면 SQL 시험 67개 모두 통과, 엔진만 설치하면 66개 통과·2개 건너뜀(백업·복원 시험 포함). 두 확장이 있는 DB의 덤프·복원도 답과 등록 정보가 같다.
+- 실제 원천 12종(컨테이너와 모의 서버) 위에서 두 확장으로 등록, `SHOW`, 가상 노드의 Cypher 조회, 원천 간 관계, 갱신, 삭제가 모두 통과했다(`TEST_PG=<위치> bash scripts/test-connectors.sh`). Databricks와 Oracle은 이 시험에 없다.
+- 응답 시간(PostgreSQL 원천, 5만 건, 25회 중앙값의 2회 측정 범위, 답은 모두 일치):
+
+| 질의 | 수정 전 | 수정 후 |
+|---|---|---|
+| 키 1건 | 0.44~0.55ms | 0.43~0.44ms |
+| 범위 60건 | 0.77~0.78ms | 0.76~0.83ms |
+| 관계 조인 100건 | 2.4~2.8ms | 2.2~2.5ms |
+| 묶음 집계 5만 건 | 11.2~11.5ms | 11.6~11.9ms |
+| `SHOW TABLES` | 0.46ms | 0.64ms |
+| `SHOW COLUMNS` | 0.50~0.54ms | 1.15~1.18ms |
+| `SHOW ROWS` | 0.58ms | 0.61~0.68ms |
+
+- 발견(이전부터 있던 결함, 수정하지 않음): `sql-gateway`를 통한 `CREATE DATASOURCE`는 실패한다(`there is no parameter $1`). Studio는 이 경로를 쓰지 않는다.
 
 ### 3단계. Studio 연결과 기존 DB 이관 (약 1.5~2시간)
 - 패브릭 브리지의 데이터소스 요청을 Bolt 대신 `og_fabric`으로 직접 보낸다. 브리지의 HTTP 형식은 유지하므로 Studio 백엔드는 바뀌지 않는다.
 - `fabric-sql.js`, `postgres.js`, `platform-publish/ogp_export/fabric.py`의 카탈로그 참조를 변경한다.
 - 접속 정보 변경(비밀번호 등)을 재등록 없이 처리하는 문장을 추가한다. `og_fabric`은 뷰가 읽는 데이터소스의 재등록을 거부하므로 필요하다. 현재 엔진은 이때 일반 뷰를 경고 없이 삭제한다.
-- `SHOW TABLES`의 `virtual_node`, `SHOW COLUMNS`의 `key` 열은 그래프 정보이므로 `og_fabric`에 없다. 통합 모드에서는 브리지가 채운다.
+- `SHOW TABLES`의 `virtual_node`, `SHOW COLUMNS`의 `key` 열은 그래프 정보이므로 `og_fabric`에 없다. 통합 모드에서는 엔진을 거치면 덧붙는다(2단계). 브리지가 `og_fabric`을 직접 호출하는 요청에서는 브리지가 채운다.
+- 2단계 엔진을 `patches/ontological`로 가져오고 `runtime/pg`에 두 확장을 함께 넣는다. 엔진 교체와 DB 이관은 같은 시점에 해야 한다.
 - 이관 SQL `ontological-0006`: 데이터소스 목록과 쓰기 거부 트리거를 옮긴다. 외부 테이블, 서버, 가상 노드는 그대로 둔다.
 - 완료 기준: 프로젝트 DB **사본**에서 이관 전후의 답과 응답 시간을 비교한 뒤 실제 DB에 적용.
 

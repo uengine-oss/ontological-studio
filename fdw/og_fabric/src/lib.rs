@@ -13,12 +13,23 @@
 //! | `fabric.translate(statement, params)` | the SQL that statement stands for |
 //! | `fabric.create_datasource`, `drop_…`, `refresh_…`, `import_table` | the same as functions |
 //! | `fabric.datasource`, `fabric.audit` | what is registered, and what changed it |
+//! | `fabric.source_table` | the datasource behind each foreign table — what others build on |
+//!
+//! Only the owner may use the schema. A role that is to look at datasources needs `USAGE` on it and
+//! `SELECT` on `fabric.datasource` and `fabric.source_table`; what changes a datasource stays the owner's.
 
 use pgrx::prelude::*;
 
 ::pgrx::pg_module_magic!(name, version);
 
 extension_sql_file!("../sql/bootstrap.sql", name = "bootstrap", bootstrap);
+// a role let into the schema to look may call run() and translate(), not what changes a datasource
+extension_sql!(
+    "REVOKE EXECUTE ON FUNCTION fabric.create_datasource(text, text, jsonb), fabric.drop_datasource(text),
+         fabric.refresh_datasource(text), fabric.import_table(text, text), fabric.share_servers() FROM PUBLIC;",
+    name = "access",
+    finalize
+);
 
 mod datasource;
 mod spiu;

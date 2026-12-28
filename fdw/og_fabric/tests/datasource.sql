@@ -85,7 +85,9 @@ SELECT pg_temp.eq('shared server', (SELECT count(DISTINCT server_name) FROM fabr
 SELECT pg_temp.eq('listed under its datasource', (SELECT string_agg(r->>'table', ' ') FROM fabric.run('SHOW TABLES FROM loop_c') r), 'og_ext_loop_c__other.memo'),
        pg_temp.eq('not under another', (SELECT count(*) FROM fabric.run('SHOW TABLES FROM loop')), 3::bigint),
        pg_temp.eq('read by its short name', (SELECT r->'row'->>'body' FROM fabric.run('SHOW ROWS FROM loop_c.memo') r), 'hello'),
-       pg_temp.refused('DELETE FROM og_ext_loop_c__other.memo', 'read-only') \g /dev/null
+       pg_temp.refused('DELETE FROM og_ext_loop_c__other.memo', 'read-only'),
+       pg_temp.eq('fabric.source_table says the same as SHOW TABLES', (SELECT string_agg(datasource || ' ' || relation, ',' ORDER BY datasource, relation::text) FROM fabric.source_table),
+                  (SELECT string_agg(d.name || ' ' || (r->>'table'), ',' ORDER BY d.name, r->>'table') FROM fabric.datasource d, fabric.run('SHOW TABLES FROM ' || d.name) r)) \g /dev/null
 SELECT fabric.run('DROP DATASOURCE loop_b'), fabric.run('DROP DATASOURCE loop_c') \g /dev/null
 SELECT pg_temp.eq('others keep their server', (SELECT count(*) FROM loop.supplier), 2::bigint),
        pg_temp.eq('import schema gone', to_regnamespace('og_ext_loop_c__other')::text, NULL),
@@ -96,7 +98,7 @@ CREATE VIEW spend AS SELECT supplier_code, sum(amount) AS total FROM loop.purcha
 CREATE VIEW top_spend AS SELECT * FROM spend WHERE total > 100;
 CREATE MATERIALIZED VIEW items AS SELECT * FROM loop.item;
 COMMENT ON VIEW spend IS E'node type scm.Spend\nsecond line';
-SELECT pg_temp.refused('SELECT fabric.run(''DROP DATASOURCE loop'')', 'public.items, public.spend (node type scm.Spend), public.top_spend'),
+SELECT pg_temp.refused('SELECT fabric.run(''DROP DATASOURCE loop'')', 'still read by public.items, public.spend (node type scm.Spend) and 1 view built on them; drop'),
        pg_temp.refused('SELECT pg_temp.connect(''loop'', ''src'')', 'replacing it would drop them'),
        pg_temp.eq('still there', (SELECT count(*) FROM top_spend), 1::bigint) \g /dev/null
 
@@ -131,6 +133,22 @@ SELECT pg_temp.eq('schema', to_regnamespace('loop')::text, NULL),
        pg_temp.eq('servers', (SELECT string_agg(srvname, ' ') FROM pg_foreign_server), 'og_src_not_ours'),
        pg_temp.eq('source untouched', (SELECT count(*) FROM src.supplier), 2::bigint) \g /dev/null
 
-\echo 9. a dump carries the registration
+\echo 9. a role let in to look can look, and change nothing
 SELECT pg_temp.connect('kept', 'src') \g /dev/null
+CREATE ROLE og_fabric_test_reader;
+SET ROLE og_fabric_test_reader;
+SELECT pg_temp.refused('SELECT fabric.run(''SHOW DATASOURCES'')', 'permission denied for schema fabric') \g /dev/null
+RESET ROLE;
+GRANT USAGE ON SCHEMA fabric TO og_fabric_test_reader; GRANT SELECT ON fabric.datasource, fabric.source_table TO og_fabric_test_reader;
+SET ROLE og_fabric_test_reader;
+SELECT pg_temp.eq('sees them', (SELECT r->>'name' FROM fabric.run('SHOW DATASOURCES') r), 'kept'),
+       pg_temp.eq('and their tables', (SELECT count(*) FROM fabric.source_table WHERE datasource = 'kept'), 3::bigint),
+       pg_temp.refused('SELECT fabric.run(''DROP DATASOURCE kept'')', 'permission denied for function drop_datasource'),
+       pg_temp.refused('SELECT fabric.run(''CREATE DATASOURCE z WITH ENGINE = ''''mysql'''', PARAMETERS = {host: ''''h'''', user: ''''u''''}'')', 'permission denied for function create_datasource'),
+       pg_temp.refused('SELECT fabric.refresh_datasource(''kept'')', 'permission denied for function'),
+       pg_temp.refused('SELECT count(*) FROM fabric.audit', 'permission denied for table audit') \g /dev/null
+RESET ROLE;
+DROP OWNED BY og_fabric_test_reader; DROP ROLE og_fabric_test_reader;
+
+\echo 10. a dump carries the registration
 \echo og_fabric: all checks passed
