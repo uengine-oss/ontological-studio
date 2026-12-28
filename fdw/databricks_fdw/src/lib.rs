@@ -35,6 +35,7 @@ use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::prelude::*;
 use pgrx::{AnyNumeric, IntoDatum, JsonB, PgSqlErrorCode};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fmt;
@@ -257,7 +258,66 @@ struct Client {
     token: String,
     warehouse: String,
     wait: u64,
-    agent: ureq::Agent,
+}
+
+/// How long a connection may sit unused and still be used again. Below the idle limits of the
+/// warehouse front end and of the NAT/firewalls on the way: one of those drops a connection
+/// without telling us, and a request on it would hang until the read timeout.
+const IDLE_MAX: Duration = Duration::from_secs(180);
+
+thread_local! {
+    /// This backend's HTTP agent and when it last finished a request. The agent keeps one
+    /// connection per host open; a new agent per scan paid for TCP + TLS on every statement
+    /// (about half a second to a warehouse abroad), and again for the result store. Nothing of
+    /// a user is in it — the token goes with each request — so roles can share it.
+    static AGENT: RefCell<Option<(ureq::Agent, Instant)>> = const { RefCell::new(None) };
+}
+
+fn new_agent() -> ureq::Agent {
+    let a = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        .build();
+    AGENT.with(|c| *c.borrow_mut() = Some((a.clone(), Instant::now())));
+    a
+}
+
+/// The kept agent, or a new one when there is none or it sat unused too long; true = kept.
+fn agent() -> (ureq::Agent, bool) {
+    let kept = AGENT.with(|c| c.borrow().as_ref().filter(|(_, t)| t.elapsed() < IDLE_MAX).map(|(a, _)| a.clone()));
+    match kept {
+        Some(a) => (a, true),
+        None => (new_agent(), false),
+    }
+}
+
+/// The connection broke before an answer came (not a timeout, not an HTTP status).
+fn broken(r: &Result<ureq::Response, ureq::Error>) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    let Err(ureq::Error::Transport(t)) = r else { return false };
+    t.kind() == ureq::ErrorKind::Io
+        && !t
+            .source()
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .is_some_and(|e| matches!(e.kind(), TimedOut | WouldBlock))
+}
+
+/// One request on the kept connection. If the other side had closed it, once more on a new one:
+/// every statement sent here is read-only, so sending it twice changes nothing.
+fn request(send: impl Fn(&ureq::Agent) -> Result<ureq::Response, ureq::Error>) -> R<Value> {
+    let (a, kept) = agent();
+    let mut r = send(&a);
+    if kept && broken(&r) {
+        r = send(&new_agent());
+    }
+    let v = read(r);
+    AGENT.with(|c| {
+        if let Some((_, t)) = c.borrow_mut().as_mut() {
+            *t = Instant::now();
+        }
+    });
+    v
 }
 
 impl Client {
@@ -283,24 +343,20 @@ impl Client {
             .cloned()
             .unwrap_or_default();
         let wait = o.get("wait_timeout").and_then(|w| w.parse::<u64>().ok()).unwrap_or(30).clamp(5, 50);
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(120))
-            .build();
-        Ok(Client { base, token, warehouse, wait, agent })
+        Ok(Client { base, token, warehouse, wait })
     }
 
     fn post(&self, path: &str, body: Value) -> R<Value> {
-        let r = self.agent.post(&format!("{}{}", self.base, path)).set("Authorization", &format!("Bearer {}", self.token));
-        read(r.send_json(body))
+        let (url, auth) = (format!("{}{}", self.base, path), format!("Bearer {}", self.token));
+        request(|a| a.post(&url).set("Authorization", &auth).send_json(&body))
     }
     fn get(&self, path: &str) -> R<Value> {
-        let r = self.agent.get(&format!("{}{}", self.base, path)).set("Authorization", &format!("Bearer {}", self.token));
-        read(r.call())
+        let (url, auth) = (format!("{}{}", self.base, path), format!("Bearer {}", self.token));
+        request(|a| a.get(&url).set("Authorization", &auth).call())
     }
     /// presigned link: no Authorization header (the cloud store refuses it)
     fn get_external(&self, url: &str) -> R<Value> {
-        read(self.agent.get(url).call())
+        request(|a| a.get(url).call())
     }
 
     /// Runs `sql` and returns the first result page (status SUCCEEDED).

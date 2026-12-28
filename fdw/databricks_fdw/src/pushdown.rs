@@ -169,13 +169,15 @@ impl Dp {
             }
             pg_sys::NodeTag::T_RelabelType => self.expr((*(node as *mut pg_sys::RelabelType)).arg as _),
             pg_sys::NodeTag::T_FuncExpr => {
-                // only casts that cannot change a value: integer widening, integer/float4 → float8
                 let f = node as *mut pg_sys::FuncExpr;
                 let args = items::<pg_sys::Node>((*f).args);
-                if args.len() != 1
-                    || ((*f).funcformat != pg_sys::CoercionForm::COERCE_IMPLICIT_CAST
-                        && (*f).funcformat != pg_sys::CoercionForm::COERCE_EXPLICIT_CAST)
+                if (*f).funcformat != pg_sys::CoercionForm::COERCE_IMPLICIT_CAST
+                    && (*f).funcformat != pg_sys::CoercionForm::COERCE_EXPLICIT_CAST
                 {
+                    return self.string_func(f, &args);
+                }
+                // only casts that cannot change a value: integer widening, integer/float4 → float8
+                if args.len() != 1 {
                     return None;
                 }
                 let from = pg_sys::exprType(args[0]);
@@ -210,6 +212,13 @@ impl Dp {
                         return None;
                     }
                     return Some(format!("({} {op} {})", self.expr(args[0])?, self.expr(args[1])?));
+                }
+                // text || text: NULL if either side is, on both
+                if op == "||" {
+                    if !is_text(pg_sys::exprType(args[0])) || !is_text(pg_sys::exprType(args[1])) || !is_text((*o).opresulttype) {
+                        return None;
+                    }
+                    return Some(format!("({} || {})", self.expr(args[0])?, self.expr(args[1])?));
                 }
                 let sql_op = match op.as_str() {
                     o if COMPARE.contains(&o) => o,
@@ -269,12 +278,26 @@ impl Dp {
                 Some(sql)
             }
             pg_sys::NodeTag::T_CoerceViaIO => {
-                // integer → text prints the same digits on both sides
                 let c = node as *mut pg_sys::CoerceViaIO;
-                if (*c).resulttype != pg_sys::TEXTOID || int_rank(pg_sys::exprType((*c).arg as _)) == 0 {
-                    return None;
+                let from = pg_sys::exprType((*c).arg as _);
+                // integer → text prints the same digits on both sides
+                if (*c).resulttype == pg_sys::TEXTOID && int_rank(from) > 0 {
+                    return Some(format!("CAST({} AS STRING)", self.expr((*c).arg as _)?));
                 }
-                Some(format!("CAST({} AS STRING)", self.expr((*c).arg as _)?))
+                // text → integer: digits with an optional sign and surrounding blanks read the
+                // same; anything else is an error here and (ANSI mode, the SQL warehouse default)
+                // CAST_INVALID_INPUT there — never a different number. (PostgreSQL 16 also reads
+                // '0x1F' and '1_000'; the warehouse refuses those.)
+                if is_text(from) {
+                    let ty = match (*c).resulttype {
+                        pg_sys::INT2OID => "SMALLINT",
+                        pg_sys::INT4OID => "INT",
+                        pg_sys::INT8OID => "BIGINT",
+                        _ => return None,
+                    };
+                    return Some(format!("CAST({} AS {ty})", self.expr((*c).arg as _)?));
+                }
+                None
             }
             pg_sys::NodeTag::T_NullTest => {
                 let n = node as *mut pg_sys::NullTest;
@@ -327,6 +350,92 @@ impl Dp {
                 let arg = self.expr((*args[0]).expr as _)?;
                 let distinct = if (*a).aggdistinct.is_null() { "" } else { "DISTINCT " };
                 Some(format!("{func}({distinct}{arg})"))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn is_text(oid: pg_sys::Oid) -> bool {
+    oid == pg_sys::TEXTOID || oid == pg_sys::VARCHAROID
+}
+
+/// A non-negative integer constant (the node as the planner left it: `1 + 1` is already `2`).
+unsafe fn const_int(node: *mut pg_sys::Node) -> Option<i64> {
+    let n = strip(node);
+    if !is_a(n, pg_sys::NodeTag::T_Const) {
+        return None;
+    }
+    let c = n as *mut pg_sys::Const;
+    if (*c).constisnull {
+        return None;
+    }
+    match Cell::from_polymorphic_datum((*c).constvalue, false, (*c).consttype)? {
+        Cell::I16(v) => Some(v as i64),
+        Cell::I32(v) => Some(v as i64),
+        Cell::I64(v) => Some(v),
+        _ => None,
+    }
+}
+
+impl Dp {
+    /// Built-in string functions that give the same string on the warehouse — a code rebuilt
+    /// to join on it (`'L' || lpad(no::text, 8, '0')`, `substring(ref from 2)::int`) otherwise
+    /// kept the join here, with each side fetched whole. Positions and lengths must be
+    /// constants in the range where both sides agree: PostgreSQL counts a start below 1 and a
+    /// negative length its own way.
+    unsafe fn string_func(&self, f: *mut pg_sys::FuncExpr, args: &[*mut pg_sys::Node]) -> Option<String> {
+        if (*f).funcid.to_u32() >= pg_sys::FirstNormalObjectId || (*f).funcvariadic || (*f).funcretset {
+            return None;
+        }
+        let name = pg_sys::get_func_name((*f).funcid);
+        if name.is_null() || args.is_empty() || !is_text(pg_sys::exprType(args[0])) {
+            return None;
+        }
+        let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+        let text_result = is_text((*f).funcresulttype);
+        match (name.as_str(), args.len()) {
+            ("substring" | "substr", 2 | 3) if text_result => {
+                if pg_sys::exprType(args[1]) != pg_sys::INT4OID || const_int(args[1])? < 1 {
+                    return None;
+                }
+                let s = self.expr(args[0])?;
+                let from = const_int(args[1])?;
+                match args.get(2) {
+                    None => Some(format!("substring({s}, {from})")),
+                    Some(n) if pg_sys::exprType(*n) == pg_sys::INT4OID && const_int(*n)? >= 0 => {
+                        Some(format!("substring({s}, {from}, {})", const_int(*n)?))
+                    }
+                    _ => None,
+                }
+            }
+            ("left" | "right", 2) if text_result => {
+                let n = const_int(args[1])?;
+                (n >= 0).then_some(())?;
+                Some(format!("{name}({}, {n})", self.expr(args[0])?))
+            }
+            ("lpad" | "rpad", 2 | 3) if text_result => {
+                let n = const_int(args[1])?;
+                (n >= 0).then_some(())?;
+                let fill = match args.get(2) {
+                    None => "' '".to_string(),
+                    Some(x) => {
+                        let x = strip(*x);
+                        if !is_a(x, pg_sys::NodeTag::T_Const) || (*(x as *mut pg_sys::Const)).constisnull {
+                            return None;
+                        }
+                        let c = x as *mut pg_sys::Const;
+                        match Cell::from_polymorphic_datum((*c).constvalue, false, (*c).consttype)? {
+                            Cell::String(v) if !v.is_empty() => literal(&Cell::String(v))?,
+                            _ => return None,
+                        }
+                    }
+                };
+                Some(format!("{name}({}, {n}, {fill})", self.expr(args[0])?))
+            }
+            // characters, not bytes, on both
+            ("char_length" | "character_length" | "length", 1) if (*f).funcresulttype == pg_sys::INT4OID => {
+                Some(format!("char_length({})", self.expr(args[0])?))
             }
             _ => None,
         }
