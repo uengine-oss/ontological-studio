@@ -1,0 +1,25 @@
+{
+	"folders": [
+		{
+			"path": "../../process-gpt-vue3"
+		},
+		{
+			"path": ".."
+		},
+		{
+			"path": "../../jin"
+		},
+		{
+			"path": "../../dataset"
+		},
+		{
+			"path": "../../ontologic-platform"
+		},
+		{
+			"path": "../../ontological-db"
+		}
+	],
+    "settings": {
+        "javascript.validate.enable": false
+    }
+}

@@ -1,0 +1,24 @@
+<section id="use-telecom" class="foot">
+<p class="eyebrow">04 활용 · 큰 데이터에서도: 통신 장애 분석</p>
+<h2>장애 티켓 하나에서 IP 링크까지, 10단계 관계 추적</h2>
+<p class="sub">공급망 질문이 3단계였다면, 이번에는 10단계 관계를 따라가야 답할 수 있는 질문입니다</p>
+<div class="spacer"></div>
+<div class="chain">
+<p class="node">장애 티켓</p><p class="ar">→</p><p class="node">서비스 영향</p><p class="ar">→</p><p class="node">서비스 회선</p><p class="ar">→</p><p class="node">경로 홉</p><p class="ar">→</p><p class="node">광케이블</p><p class="ar">→</p><p class="node">경유점</p><p class="ar">→</p>
+<p class="node">맨홀</p><p class="ar">→</p><p class="node">관로 구간</p><p class="ar">→</p><p class="node">같은 관로의 광케이블</p><p class="ar">→</p><p class="node">OCh 트레일</p><p class="ar">→</p><p class="node end">IP 링크</p>
+</div>
+<p class="sm" style="margin-top:20px">예: “이 장애로 영향을 받은 회선이 지나는 관로에, 같이 깔린 케이블은 어떤 IP 링크를 싣고 있나?”</p>
+<div class="spacer"></div>
+<div class="stats">
+<p><span class="sk">원천</span>10억 건 · Databricks에 그대로</p>
+<p><span class="sk">온톨로지 구축</span>581초 · 비용 $3.39</p>
+<p class="on"><span class="sk">1~10홉 자연어 질문 10개</span>모두 정답 · 문항당 약 34초</p>
+</div>
+<p class="source">자체 측정 2026-12-07 · Databricks Serverless Starter Warehouse(2X-Small), telecom_kr_1b. 정답은 별도 SQL로 계산해 대조</p>
+<img class="logo" src="/_blob/3a882647c595857359ab2b7e8d9d4c6d" alt="uEngine">
+<p class="pg">16</p>
+<aside>같은 방식이 큰 데이터에서도 통하는지 확인했습니다.
+통신 장애 데이터입니다. 장애 티켓 하나에서 시작해 서비스 영향, 회선, 경로, 광케이블, 맨홀, 관로를 거쳐 IP 링크까지, 열 단계의 관계를 따라가야 답할 수 있는 질문들입니다. 공급망 질문이 세 단계였다면 이건 열 단계입니다.
+데이터 10억 건을 Databricks에 그대로 두고 연결했습니다. 지도를 만드는 데 581초, 비용은 3.39달러였습니다.
+1단계부터 10단계까지 질문 10개를 자연어로 물었더니 10개 모두 정답이었고, 전체 337.3초, 문항당 약 34초가 걸렸습니다. 정답은 별도 SQL로 계산해서 대조했습니다.</aside>
+</section>

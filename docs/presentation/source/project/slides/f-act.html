@@ -1,0 +1,26 @@
+<section id="f-act">
+<p class="eyebrow">03 주요 기능 ④ 맡기기</p>
+<h2>“긴급 출하 처리해 줘” — 사람이 승인한 것만</h2>
+<p class="sub">AI는 계획만 세우고, 정책 확인과 사람의 승인을 거친 것만 실행하며, 언제든 되돌립니다</p>
+<div class="proc ok">
+<div class="pb rise d1"><p class="pn">계획</p><p class="pt">무엇을 바꿀지</p><p class="pd">WMS 우선순위 URGENT, ERP 납기 독촉 생성</p></div>
+<p class="pa">→</p>
+<div class="pb rise d2"><p class="pn">정책</p><p class="pt">해도 되는지</p><p class="pd">입고가 끝난 선적은 대상에서 제외</p></div>
+<p class="pa">→</p>
+<div class="pb hl rise d3"><p class="pn">승인</p><p class="pt">사람이 결정</p><p class="pd">승인 전에는 아무것도 바뀌지 않음</p></div>
+<p class="pa">→</p>
+<div class="pb rise d4"><p class="pn">실행</p><p class="pt">시스템 반영</p><p class="pd">WMS → ERP 순서로 API 호출</p></div>
+<p class="pa">→</p>
+<div class="pb rise d5"><p class="pn">취소</p><p class="pt">역순 원복</p><p class="pd">독촉 철회 → 우선순위 이전 값으로</p></div>
+</div>
+<div class="spacer"></div>
+<p class="lead">실행 전에 보여 주고, 사람이 승인하고, 되돌릴 수 있고, 기록이 남습니다.</p>
+<img class="logo" src="/_blob/3a882647c595857359ab2b7e8d9d4c6d" alt="uEngine">
+<p class="pg">12</p>
+<aside>답을 받았으니 이제 조치입니다. 담당자가 "두 건 긴급 출하 처리해 줘"라고 합니다.
+Studio는 바로 실행하지 않고 먼저 계획을 보여 줍니다. WMS에서 선적 우선순위를 긴급으로 바꾸고 ERP에 협력사 납기 독촉을 만들겠다는 계획입니다.
+다음으로 정책을 시스템이 확인합니다. 예를 들어 이미 입고가 끝난 선적은 대상에서 빠집니다. 이 판단은 AI가 하지 않고 시스템이 강제합니다.
+그리고 사람이 승인합니다. 승인 전에는 아무것도 바뀌지 않습니다. 승인하면 WMS, ERP 순서로 실제 API가 호출됩니다.
+잘못 처리했다면 취소를 누르면 됩니다. 독촉을 철회하고 우선순위를 이전 값으로 돌리는 역순 원복이 진행됩니다. 모든 단계는 기록으로 남습니다.
+2025년과 2026년에 AI 에이전트가 운영 데이터베이스를 지운 사고가 연이어 보고됐습니다. 두 사고 모두 실행 전 승인과 되돌리기 수단이 없었습니다. Studio는 이 두 가지를 기본 절차로 넣었고, 이는 OWASP 보안 권고와 2026년 시행된 인공지능기본법이 요구하는 사람의 관리·감독과도 통합니다.</aside>
+</section>

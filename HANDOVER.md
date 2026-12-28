@@ -449,6 +449,25 @@
   도구 단계에 `startedAt`·`endedAt` 로 저장돼 새로 고쳐도 남는다. 시각은 서버가 SSE 이벤트마다 넣는 `at`(ms)으로 잰다 — 버퍼를 다시
   받아도(다른 화면에서 돌아옴) 실제 시간이 남는다. 패치 `patches/studio-frontend/0022-chat-shows-reply-and-tool-durations.patch`,
   `patches/studio-backend/0016-sse-events-carry-server-time.patch`. 이전 답(이 패치 전)에는 시간이 없다.
+- **Cypher 문자열 함수 + databricks_fdw 식 조인 넘김 + 집계 넘김 (2026-12-09, 런타임 반영함, 커밋 안 함)**: 통신장애_br_10억의 10홉을 Cypher 로
+  Neo4j Aura Virtual Graph 와 나란히 돌리다 찾은 네 가지(`docs/br-1b-neo4j-virtual-graph-vs-ontological.ko.md`). 9·10홉은 광채널 경로의
+  케이블 번호(`L00003590`)와 케이블 일련번호(3590)를 맞춰야 하는데 Cypher 로 쓸 수 없었다.
+  - ① `left`·`right`·`ltrim`·`rtrim`·`lpad`·`rpad`(+ `apoc.text.lpad/rpad`) 추가. ② `size()`·`length()` 가 문자열에도
+    `jsonb_array_length` 로 컴파일되던 것 → 문자열이면 `char_length`, 실행 때 알 수 있는 jsonb 는 실행 시점에 가림. `type_of` 가 문자열
+    이어 붙이기를 text 로 안다. 패치 `patches/ontological/0015-cypher-string-functions.patch`(상류 미반영), 시험 `engine/tests/sql/23_string_functions.sql`.
+  - ③ `fdw/databricks_fdw/src/pushdown.rs`: `substring`·`left`·`right`·`lpad`·`rpad`·`char_length`·`||`, 문자열 → 정수 변환을 Databricks SQL 로
+    보낸다(위치·길이는 상수, 범위 밖이면 안 보냄). 전에는 식이 낀 조인이 넘어가지 않아 양쪽 테이블을 통째로 받았다(9홉 400초 초과).
+  - ④ 집계 넘김(사용자 결정: 엔진에서 고침): 결과 열을 `to_jsonb(열)` 로 감싸 컴파일해서 묶음 키가 원천 SQL 로 옮겨지지 않았다 — 조인만 넘어가고
+    조인된 행을 모두 받아 여기서 셌다. `build_core` 가 타입이 선언된 속성(text·정수·numeric·실수·bool·date·timestamp(tz)·uuid)을 열 그대로
+    내보낸다(JSON 변환은 한 단계 위의 `jsonb_build_object`·`to_jsonb(t.c)` 가 하므로 결과 동일). `ORDER BY <별칭>`·`DISTINCT` 도 열을 본다.
+    패치 `patches/ontological/0016-cypher-plain-columns-in-projection.patch`, 시험 `engine/tests/sql/24_plain_columns_in_projection.sql`.
+  - 실측(Bolt, 3회 중앙값): 9홉 실행 못 함 → 44.0초(①~③) → 8.8초(④), 10홉 실행 못 함 → 3.9초 → 2.9초, 1~8홉 1.9~2.8초.
+    10홉 합계 30.4초(Neo4j 24.6초, 9홉 8.75초). 웨어하우스 시간은 우리가 같거나 짧고(17.2초 대 20.1초), 남은 차이는 문장당 고정 시간
+    (Statement Execution API 구간 약 1.3초, Neo4j JDBC 약 0.4초). 결과는 그룹별 건수까지 Neo4j 와 일치.
+  - 반영: `runtime/pg/lib/postgresql/ontological.so`·`databricks_fdw.so` 이름 바꾸기 교체(이전 `.cache/ontological.so.bak-20261209-pre0015`,
+    `-pre0016`, `.cache/databricks_fdw.so.bak-20261209`). SQL 객체 변화 없음. 서비스는 재시작하지 않았고 br-10 만 유휴 연결을 끊어 적용.
+    og_connectors 변환기에는 같은 넘김이 없다. Neo4j 쪽 준비물: Databricks 뷰 스키마 `telecom_kr_1b.vg`(`~/dataset/kr/neo4j_vg_views.sql`),
+    절차 `docs/neo4j-virtual-graph-1b-setup.ko.md`.
 
 ## 3. 소스 출처 (재빌드 시 기준)
 

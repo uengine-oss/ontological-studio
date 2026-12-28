@@ -1,0 +1,21 @@
+<section id="adv-proof" class="foot">
+<p class="eyebrow">05 차별점 · 실측</p>
+<h2>전용 그래프 DB와 정답은 같고, 준비는 줄었습니다</h2>
+<p class="sub">앞의 통신 장애 질문 10개를 Neo4j Virtual Graph에서도 똑같이 실행했습니다</p>
+<div class="spacer"></div>
+<table class="tb lg cmp">
+<tr><th>항목</th><th class="good">Ontological Studio</th><th>Neo4j Virtual Graph</th></tr>
+<tr><td>정답</td><td class="good">10 / 10</td><td>10 / 10 · 그룹별 건수까지 결과 동일</td></tr>
+<tr><td>사전 준비</td><td class="good">원본 스키마 6개 그대로 · 뷰 0개</td><td>스키마 1개만 연결 가능 · 뷰 29개 작성</td></tr>
+<tr><td>원천 실행 시간 합계</td><td class="good">17.2초 · 모든 홉에서 같거나 짧음</td><td>20.1초</td></tr>
+</table>
+<div class="spacer"></div>
+<p class="lead">원천을 옮기지 않아도, 정확성과 속도를 잃지 않습니다.</p>
+<p class="source">자체 측정 2026-12-09 · Databricks Serverless Starter Warehouse · 질의마다 3회 실행 중앙값, 결과 캐시 회피 · 원천 실행 시간 = 웨어하우스 안에서 실행된 시간</p>
+<img class="logo" src="/_blob/3a882647c595857359ab2b7e8d9d4c6d" alt="uEngine">
+<p class="pg">18</p>
+<aside>차별점을 실측으로도 확인했습니다. 앞에서 본 통신 장애 질문 10개를 전용 그래프 데이터베이스인 Neo4j의 가상 그래프와 저희 엔진에서 똑같이 실행했습니다.
+정확성은 양쪽 모두 10개 중 10개였고 그룹별 건수까지 결과가 같았습니다. 전용 그래프 데이터베이스와 같은 수준의 답을 냅니다.
+차이는 준비 과정에 있습니다. 비교 대상은 스키마를 하나만 연결할 수 있어서 뷰 29개를 미리 만들어야 했습니다. 저희는 원본 스키마 여섯 개를 손대지 않고 그대로 연결했습니다.
+Databricks 안에서 실제로 실행된 시간의 합계도 17.2초로 비교 대상의 20.1초보다 짧았고, 모든 단계에서 같거나 짧았습니다. 원천을 그대로 두어도 성능을 희생하지 않았습니다.</aside>
+</section>

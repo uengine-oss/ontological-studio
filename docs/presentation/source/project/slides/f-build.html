@@ -1,0 +1,25 @@
+<section id="f-build">
+<p class="eyebrow">03 주요 기능 ① 지도 만들기</p>
+<h2>테이블 이름을 업무 언어로 바꿉니다</h2>
+<p class="sub">구축 에이전트가 문서와 DB로 지도 초안을 만들고, 골든 퀘스천으로 답할 수 있는지 검증합니다</p>
+<div class="spacer"></div>
+<div class="cols" style="gap:64px;align-items:center">
+<div style="flex:0 0 760px">
+<div class="map"><p class="src">wms.shipment</p><p class="to">→</p><p class="cls">선적 Shipment</p></div>
+<div class="map"><p class="src">erp.purchase_order</p><p class="to">→</p><p class="cls">발주 PurchaseOrder</p></div>
+<div class="map"><p class="src">erp.supplier</p><p class="to">→</p><p class="cls">협력사 Supplier</p></div>
+<div class="map"><p class="src">crm.sales_order</p><p class="to">→</p><p class="cls">고객 주문 SalesOrder</p></div>
+<div class="map"><p class="src">관계</p><p class="to">→</p><p class="cls">선적 SHIPS 발주 ORDERED_FROM 협력사</p></div>
+<div class="card hl" style="margin-top:24px;flex:none"><p class="k">골든 퀘스천으로 검증</p><p class="t">“3일 넘게 늦은 선적의 협력사는?” — 이 지도로 답할 수 있는지 구축 에이전트가 확인합니다.</p></div>
+</div>
+<img src="/_blob/8e3f7ed71721fdff40641645d9bf3074" alt="온톨로지 구축 화면: 왼쪽에 문서·데이터소스(crm, erp, wms)·시스템 선택, 오른쪽에 Item, SalesOrder, Customer, Claim, PurchaseOrder, Shipment, Supplier 클래스 그래프" style="width:840px;height:525px;object-fit:contain;background:#F5F7F8;border:2px solid #D7D7D7;border-radius:12px">
+</div>
+<div class="spacer"></div>
+<img class="logo" src="/_blob/3a882647c595857359ab2b7e8d9d4c6d" alt="uEngine">
+<p class="pg">09</p>
+<aside>이제 주요 기능을 네 단계로 보여 드리겠습니다. 설명은 Studio에 예제로 함께 설치되는 공급망 운영 장면으로 하겠습니다. 구매 담당자가 월요일 아침에 "3일 넘게 늦은 선적은 어느 협력사 건인가"를 확인하고 바로 조치하는 상황입니다.
+첫 단계는 지도를 만드는 것입니다.
+왼쪽처럼 WMS의 shipment 테이블은 '선적', ERP의 purchase_order는 '발주', supplier는 '협력사'라는 업무 개념이 됩니다. 그리고 선적이 발주를 싣고, 발주는 협력사에게 낸 것이라는 관계가 정의됩니다.
+이 작업을 사람이 처음부터 다 하지는 않습니다. 문서나 데이터베이스를 고르고 무엇을 하려는지 적으면 구축 에이전트가 초안을 만듭니다. 여기서 '골든 퀘스천'이 중요합니다. 이 지도가 반드시 답해야 하는 질문, 예를 들어 "3일 넘게 늦은 선적의 협력사는?"을 미리 적어 두면 구축 에이전트가 실제로 답이 나오는지 확인합니다.
+오른쪽이 실제 화면이고, 담당자는 이 결과를 검토한 뒤 발행합니다.</aside>
+</section>
