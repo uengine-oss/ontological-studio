@@ -15,6 +15,9 @@
 -- ordered rows, owner and an RLS-limited reader); the compiled SQL is pinned;
 -- a new subtype and a renamed type after the query was compiled and cached
 -- are seen.
+--
+-- One answer was wrong and is corrected (2026-12-29): `exists((n)-[:K]->())` was
+-- true of every node, so hd2 and hp2, which have no :K out, were in it.
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
 
@@ -99,7 +102,7 @@ INSERT INTO cases VALUES
   ($q$MATCH (a {name: 'a1'}) OPTIONAL MATCH (a)-[:K]->(m:Car)-[:K]->(x) RETURN a.name AS a, x.name AS x, x:Dog AS d$q$, '58cff2d0897e', '58cff2d0897e'),
   ($q$MATCH (a:Car) OPTIONAL MATCH (a)-[:K]->(m:Cat) RETURN m:Animal AS a, m IS NULL AS n$q$, 'c667d1cbb93b', 'c667d1cbb93b'),
   ($q$MATCH (n) WHERE (n)-[:K]->(:Dog) RETURN n.name AS n$q$, 'da2efe2f40e5', 'da2efe2f40e5'),
-  ($q$MATCH (n) WHERE exists((n)-[:K]->()) AND n:Animal RETURN n.name AS n$q$, '0dae069494f1', '09c96a3d912a'),
+  ($q$MATCH (n) WHERE exists((n)-[:K]->()) AND n:Animal RETURN n.name AS n$q$, '09c96a3d912a', '09c96a3d912a'),
   ($q$MATCH (n) WITH n WHERE n:Dog RETURN n.name AS n$q$, 'a455973b976d', 'c1d34f8654ff'),
   ($q$MATCH (n) WITH n RETURN n.name AS n, n:Puppy AS p, n:Z3 AS z$q$, 'af288f294b51', '79a0f6e1d81f'),
   ($q$MATCH (n:Animal) WITH n, n.x AS x WHERE n:Pet RETURN n.name AS n, x$q$, '05faa947ab15', 'd90db0249fe6'),

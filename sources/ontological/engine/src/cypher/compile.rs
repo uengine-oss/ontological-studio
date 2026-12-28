@@ -170,8 +170,34 @@ pub enum Bind {
 struct Hops {
     /// Edge-id expressions of the stored ones.
     edges: Vec<String>,
-    /// The virtual ones: type, source node alias, target node alias.
-    joins: Vec<(i32, String, String)>,
+    /// The virtual ones: type, source node, target node.
+    joins: Vec<(i32, End, End)>,
+}
+
+/// One end of a virtual relationship: the node it is.
+#[derive(Clone, PartialEq)]
+enum End {
+    /// This alias.
+    Node(String),
+    /// Crossed without a direction: the first alias where the condition holds,
+    /// the second where it does not.
+    Either(String, String, String),
+}
+
+impl End {
+    fn aliases(&self) -> Vec<&str> {
+        match self {
+            End::Node(a) => vec![a],
+            End::Either(_, a, b) => vec![a, b],
+        }
+    }
+    /// What `f` says of the node.
+    fn sql(&self, f: impl Fn(&str) -> String) -> String {
+        match self {
+            End::Node(a) => f(a),
+            End::Either(c, a, b) => format!("(CASE WHEN {c} THEN {} ELSE {} END)", f(a), f(b)),
+        }
+    }
 }
 
 pub struct Compiler {
@@ -220,6 +246,9 @@ pub struct Compiler {
     have_cut_probe: Option<bool>,
     /// Whether og__trails / og__reach exist; see `have_rls_walkers`.
     have_rls_walkers: Option<bool>,
+    /// Nodes a second relation reads again, and its alias: see
+    /// [`Compiler::limits`].
+    read_again: Vec<(String, String)>,
     /// Unlabelled node patterns read through [`Compiler::unlabelled_union`]:
     /// alias → what the query reads of the node. Filled while the query is
     /// compiled (property reads go through `&self`, hence the cell) and turned
@@ -595,6 +624,7 @@ impl Compiler {
             binds: HashMap::new(),
             from: Vec::new(),
             wheres: Vec::new(),
+            read_again: Vec::new(),
             ctes: Vec::new(),
             n: 0,
             hops: Hops::default(),
@@ -1028,6 +1058,7 @@ impl Compiler {
 
     /// Replace each unlabelled binding's placeholder with its relation.
     fn resolve_unlabelled(&mut self, sql: String) -> String {
+        let sql = self.resolve_limits(sql);
         let pending: Vec<(String, UnlabelledNeeds)> = self
             .unlabelled
             .borrow()
@@ -1041,6 +1072,39 @@ impl Compiler {
             sql = sql.replace(&unlabelled_token(&alias), &rel);
         }
         sql
+    }
+
+    /// Write, for each node read a second time (`join_either_way`), what the
+    /// statement says of it.
+    fn resolve_limits(&self, mut sql: String) -> String {
+        for (a, x) in &self.read_again {
+            let token = limits_token(x);
+            if sql.contains(&token) {
+                sql = sql.replace(&token, &self.limits(a, x));
+            }
+        }
+        sql
+    }
+
+    /// The conditions the statement puts on `a` alone, said of `x`, a second
+    /// reading of the same type: ` AND …`, or nothing. Each already holds of
+    /// every `a` of an answer, so they change no answer; without them the second
+    /// reading is of the whole type, and a source sends all its rows here
+    /// (243,491 offices for the neighbours of three: 9.9 s, 2.8 s with them).
+    fn limits(&self, a: &str, x: &str) -> String {
+        let mut out = String::new();
+        for c in self.wheres.iter().flat_map(|w| conjuncts(w)).filter(|c| is_plain_comparison(c)) {
+            let (mut here, mut elsewhere) = (false, false);
+            let said = map_aliases(&c, |n| {
+                here |= n == a;
+                elsewhere |= n != a;
+                x.to_string()
+            });
+            if here && !elsewhere {
+                out.push_str(&format!(" AND {said}"));
+            }
+        }
+        out
     }
 
     /// An unlabelled node pattern as one `UNION ALL` over the graph's stored
@@ -2885,37 +2949,49 @@ impl Compiler {
         let is = |t: Option<i32>, want: i32| {
             t.map_or(false, |t| t == want || crate::catalog::labeling::og_is_subtype(t, want))
         };
-        let forward = match rel.dir {
-            Dir::Out => true,
-            Dir::In => false,
-            Dir::Both => is(ft, v.src_type) && is(tt, v.dst_type),
-        };
-        let (s_alias, s_tid, d_alias, d_tid) = if forward {
-            (from_alias, ft, to_alias, tt)
-        } else {
-            (to_alias, tt, from_alias, ft)
-        };
-        if s_tid.is_none() || d_tid.is_none() {
+        let runs = |s: Option<i32>, d: Option<i32>| is(s, v.src_type) && is(d, v.dst_type);
+        if ft.is_none() || tt.is_none() {
             return Err(format!(
                 "virtual relationship '{rname}' needs both ends labelled — it is a join on their keys"
             ));
         }
-        if !is(s_tid, v.src_type) || !is(d_tid, v.dst_type) {
-            // Wrong endpoint types: the relationship cannot exist between them.
-            self.constrain("false".into());
-        }
-        let (lhs, _) = self.prop_sql(s_alias, s_tid, &v.src_prop);
-        let (rhs, _) = self.prop_sql(d_alias, d_tid, &v.dst_prop);
-        self.constrain(format!("{lhs} = {rhs}"));
-        self.notes.push(format!(
-            "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
-        ));
+        // `held`: what is not true of a row an OPTIONAL MATCH left without a match
+        let (s, d, held) = if rel.dir == Dir::Both && runs(ft, tt) && runs(tt, ft) {
+            let forward = self.join_either_way(from_alias, to_alias, &v)?;
+            self.notes.push(format!(
+                "'{rname}' is virtual and crossed without a direction: read as two joins, one each way"
+            ));
+            (
+                End::Either(forward.clone(), from_alias.into(), to_alias.into()),
+                End::Either(forward.clone(), to_alias.into(), from_alias.into()),
+                format!("{forward} IS NOT NULL"),
+            )
+        } else {
+            let forward = match rel.dir {
+                Dir::Out => true,
+                Dir::In => false,
+                Dir::Both => runs(ft, tt),
+            };
+            let (s_alias, s_tid, d_alias, d_tid) =
+                if forward { (from_alias, ft, to_alias, tt) } else { (to_alias, tt, from_alias, ft) };
+            if !runs(s_tid, d_tid) {
+                // Wrong endpoint types: the relationship cannot exist between them.
+                self.constrain("false".into());
+            }
+            let (lhs, _) = self.prop_sql(s_alias, s_tid, &v.src_prop);
+            let (rhs, _) = self.prop_sql(d_alias, d_tid, &v.dst_prop);
+            self.constrain(format!("{lhs} = {rhs}"));
+            self.notes.push(format!(
+                "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
+            ));
+            (End::Node(s_alias.into()), End::Node(d_alias.into()), format!("{lhs} = {rhs}"))
+        };
         // It has no id to compare: between two nodes there is one relationship
         // of the type at most, so two hops are the same one when both their
         // ends are.
-        for (t, s, d) in std::mem::take(&mut self.hops.joins) {
+        for (t, s2, d2) in std::mem::take(&mut self.hops.joins) {
             if t == rtid {
-                let apart: Vec<String> = [(s.as_str(), s_alias), (d.as_str(), d_alias)]
+                let apart: Vec<String> = [(&s2, &s), (&d2, &d)]
                     .iter()
                     .filter(|(a, b)| a != b)
                     .map(|(a, b)| self.nodes_differ(a, b))
@@ -2926,42 +3002,103 @@ impl Compiler {
                     _ => format!("({})", apart.join(" OR ")),
                 });
             }
-            self.hops.joins.push((t, s, d));
+            self.hops.joins.push((t, s2, d2));
         }
-        self.hops.joins.push((rtid, s_alias.to_string(), d_alias.to_string()));
+        self.hops.joins.push((rtid, s.clone(), d.clone()));
 
         let rel_json = format!(
             "jsonb_build_object('_id', og_make_id(0, {rtid}, \
-             hashtextextended({s_alias}.id::text || ':' || {d_alias}.id::text, 0) & {mask}), \
-             '_type', {tn}, '_src', {s_alias}.id, '_dst', {d_alias}.id)",
+             hashtextextended({src}::text || ':' || {dst}::text, 0) & {mask}), \
+             '_type', {tn}, '_src', {src}, '_dst', {dst})",
+            src = s.sql(|a| format!("{a}.id")),
+            dst = d.sql(|a| format!("{a}.id")),
             mask = (1_i64 << 36) - 1,
             tn = sql_str(rname),
         );
+        let rel_json = match &self.optional {
+            Some(_) => format!("(CASE WHEN {held} THEN {rel_json} END)"),
+            None => rel_json,
+        };
         if let Some(var) = &rel.var {
             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
         }
         Ok(rel_json)
     }
 
-    /// `a` and `b` are not the same node. Two rows of one virtual type are told
-    /// apart by the source's key column, which goes to the source with the join;
-    /// their ids are made here, and comparing those would keep the join here too.
-    fn nodes_differ(&self, a: &str, b: &str) -> String {
+    /// `a` and `b` are not the same node.
+    fn nodes_differ(&self, a: &End, b: &End) -> String {
+        let aliases: Vec<&str> = a.aliases().into_iter().chain(b.aliases()).collect();
+        let key = self.node_key(&aliases);
+        format!("{} <> {}", a.sql(&key), b.sql(&key))
+    }
+
+    /// What tells these nodes apart. Rows of one virtual type: the source's key
+    /// column, which goes to the source with the join; their ids are made here,
+    /// and comparing those would keep the join here too.
+    fn node_key(&self, aliases: &[&str]) -> impl Fn(&str) -> String {
         let tid = |x: &str| self.alias_tid.get(x).copied().flatten();
-        let key = match (tid(a), tid(b)) {
-            (Some(t), Some(u)) if t == u && self.subtypes_of(t).len() == 1 => {
-                crate::fabric::key_property(t).map(|p| (t, p))
-            }
-            _ => None,
-        };
-        if let Some((t, p)) = key {
-            let (ka, ty) = self.prop_sql(a, Some(t), &p);
+        let col = tid(aliases[0])
+            .filter(|t| aliases.iter().all(|a| tid(a) == Some(*t)) && self.subtypes_of(*t).len() == 1)
+            .and_then(|t| Some((t, crate::fabric::key_property(t)?)))
             // a type every key value keeps its difference in
-            if matches!(ty.as_deref(), Some("int2" | "int4" | "int8" | "numeric" | "text")) {
-                return format!("{ka} <> {}", self.prop_sql(b, Some(t), &p).0);
-            }
+            .and_then(|(t, p)| match self.prop_sql("", Some(t), &p) {
+                (c, Some(ty)) if matches!(ty.as_str(), "int2" | "int4" | "int8" | "numeric" | "text") => Some(c),
+                _ => None,
+            })
+            .unwrap_or_else(|| ".id".into());
+        move |a| format!("{a}{col}")
+    }
+
+    /// Join `a` and `b` over a virtual relationship crossed without a direction,
+    /// where it can run either way (both ends of one type). Returns the
+    /// condition under which a row crossed it from `a` to `b`.
+    ///
+    /// `a.p = b.q OR b.p = a.q` is one row for two nodes that point at each
+    /// other, which have two relationships, and no source joins two large tables
+    /// on an OR. So `b`, when this hop brings it in, is read with the node it was
+    /// reached from: the join one way, then the other, each a join the source can
+    /// make. A node that points at itself has one relationship and is in the first.
+    fn join_either_way(&mut self, a: &str, b: &str, v: &crate::fabric::VirtualRel) -> CResult<String> {
+        let (at, bt) = (self.alias_tid[a], self.alias_tid[b]);
+        let link = |slf: &Self, s: &str, st: Option<i32>, d: &str, dt: Option<i32>| {
+            format!("{} = {}", slf.prop_sql(s, st, &v.src_prop).0, slf.prop_sql(d, dt, &v.dst_prop).0)
+        };
+        let key = self.node_key(&[a, b]);
+        let (Some(av), Some(bv)) = (at, bt) else { return Err("both ends need a type".into()) };
+        let (av, bv) = (views::ensure_view(av, false), views::ensure_view(bv, false));
+        let entry = format!("{bv} {b}");
+        let last = self.from.len() - 1;
+        let brought_in = self.optional.as_ref().map_or(true, |s| s.joins.iter().any(|(x, i)| x == b && *i == last));
+        let whole = [entry.clone(), format!("CROSS JOIN {entry}"), format!("LEFT JOIN {entry} ON true")];
+        if a != b && brought_in && whole.contains(&self.from[last]) {
+            let (x, y) = (self.fresh("vx"), self.fresh("vy"));
+            let read = format!(
+                "(SELECT {y}.*, {xk} AS _from, true AS _out FROM {av} {x} JOIN {bv} {y} ON {out}{lim} \
+                  UNION ALL SELECT {y}.*, {xk}, false FROM {av} {x} JOIN {bv} {y} ON {back}{lim} WHERE {xk} <> {yk}) {b}",
+                lim = limits_token(&x),
+                xk = key(&x),
+                yk = key(&y),
+                out = link(self, &x, at, &y, bt),
+                back = link(self, &y, bt, &x, at),
+            );
+            self.from[last] = self.from[last].replace(&entry, &read);
+            self.read_again.push((a.to_string(), x));
+            self.constrain(format!("{} = {b}._from", key(a)));
+            return Ok(format!("{b}._out"));
         }
-        format!("{a}.id <> {b}.id")
+        // Both are there already: the ways it runs between the two.
+        let u = self.fresh("vu");
+        let ways = format!(
+            "LATERAL (SELECT true AS _out WHERE {} UNION ALL SELECT false WHERE {} AND {} <> {}) {u}",
+            link(self, a, at, b, bt),
+            link(self, b, bt, a, at),
+            key(a),
+            key(b),
+        );
+        let optional = self.optional.is_some();
+        self.from.push(if optional { format!("LEFT JOIN {ways} ON true") } else { format!("CROSS JOIN {ways}") });
+        self.note_optional_join(&u);
+        Ok(format!("{u}._out"))
     }
 
     fn push_prop_filters(
@@ -3269,7 +3406,9 @@ impl Compiler {
             None => String::new(),
         };
         let dir_pred = match rel.dir {
-            Dir::Both => format!("{a}.dir IN ('o','i')"),
+            // A relationship from a node to itself is listed both ways; without
+            // a direction it is still one match.
+            Dir::Both => format!("{a}.dir IN ('o','i') AND ({a}.dir = 'o' OR u.nbr <> {a}.src)"),
             _ => format!("{a}.dir = {dir_lit}::\"char\""),
         };
         // From an anchored start, `OFFSET 0` keeps the hop a subquery the
@@ -6540,6 +6679,9 @@ impl Compiler {
             // path's `toFloat('NaN')` is (D44; it came out as the string "NaN").
             "tofloat" => format!("NULLIF(NULLIF(NULLIF(({})::float8, 'NaN'), 'Infinity'), '-Infinity')", a[0]),
             "timestamp" => "extract(epoch from now())::int8".into(),
+            // `exists((a)-[:R]->())` asks for a match: the pattern compiles to
+            // that test, true or false, and neither is null.
+            "exists" if matches!(args, [Expr::PatternPred(_)]) => a[0].clone(),
             "exists" => format!("({} IS NOT NULL)", a[0]),
             // A node's or relationship's property names, not the identity
             // fields its value carries (D38: `_id` and `_type` were listed).
@@ -6697,6 +6839,108 @@ pub(crate) fn schema_changed_in_this_transaction(gid: i32) -> bool {
 /// Stand-in for an unlabelled binding's relation until the statement is
 /// assembled (`Compiler::resolve_unlabelled`). A comment, so nothing that
 /// inspects FROM entries for alias references mistakes it for one.
+/// Where [`Compiler::limits`] go for `x`, until the statement is whole.
+fn limits_token(x: &str) -> String {
+    format!("/*limits of {x}*/")
+}
+
+/// `sql` in parts: the text between quotes, and quoted text with its quotes.
+fn quoted_parts(sql: &str) -> Vec<(bool, &str)> {
+    let (mut out, mut start, mut quote) = (Vec::new(), 0, None);
+    for (i, c) in sql.char_indices() {
+        match quote {
+            None if c == '\'' || c == '"' => {
+                out.push((false, &sql[start..i]));
+                (start, quote) = (i, Some(c));
+            }
+            Some(q) if c == q => {
+                out.push((true, &sql[start..i + 1]));
+                (start, quote) = (i + 1, None);
+            }
+            _ => {}
+        }
+    }
+    out.push((quote.is_some(), &sql[start..]));
+    out
+}
+
+/// `sql` with each relation alias (`n1` of `n1.p_id`) replaced by what `f` says.
+fn map_aliases(sql: &str, mut f: impl FnMut(&str) -> String) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(sql.len());
+    for (quoted, part) in quoted_parts(sql) {
+        let mut rest = part;
+        while let (false, Some(i)) = (quoted, rest.find('.')) {
+            let at = rest[..i].rfind(|c| !word(c)).map_or(0, |k| k + rest[k..].chars().next().map_or(1, char::len_utf8));
+            let name = &rest[at..i];
+            out.push_str(&rest[..at]);
+            if name.starts_with(|c: char| c.is_ascii_alphabetic()) && !out.ends_with('.') {
+                out.push_str(&f(name));
+            } else {
+                out.push_str(name);
+            }
+            out.push('.');
+            rest = &rest[i + 1..];
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// The conditions `sql` is an AND of.
+fn conjuncts(sql: &str) -> Vec<String> {
+    let mut flat = String::with_capacity(sql.len());
+    for (quoted, part) in quoted_parts(sql) {
+        // the same length, with nothing in it to take for syntax
+        if quoted { flat.extend(std::iter::repeat('q').take(part.len())) } else { flat.push_str(part) }
+    }
+    let (b, mut depth, mut cuts) = (flat.as_bytes(), 0i32, vec![]);
+    let mut whole = flat.starts_with('(') && flat.ends_with(')');
+    for i in 0..b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                whole &= depth > 0 || i == b.len() - 1;
+            }
+            b' ' if depth == 0 && flat.is_char_boundary(i) && flat[i..].starts_with(" AND ") => cuts.push(i),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return vec![sql.to_string()];
+    }
+    if whole {
+        return conjuncts(&sql[1..sql.len() - 1]);
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    for c in cuts.into_iter().chain([sql.len()]) {
+        let one = &sql[from..c];
+        if from == 0 && c == sql.len() {
+            return vec![one.to_string()];
+        }
+        out.extend(conjuncts(one));
+        from = (c + " AND ".len()).min(sql.len());
+    }
+    out
+}
+
+/// Columns, values and operators only: no function, so nothing that gives
+/// another answer when asked twice, and no subquery.
+fn is_plain_comparison(sql: &str) -> bool {
+    let parts = quoted_parts(sql);
+    let bare: String = parts.iter().map(|(q, s)| if *q { "''" } else { *s }).collect();
+    if sql.contains("E'") || bare.contains("SELECT") || bare.contains("CASE") || bare.contains("BETWEEN") || bare.contains("/*") {
+        return false;
+    }
+    bare.match_indices('(').all(|(i, _)| {
+        let before = bare[..i].trim_end();
+        let at = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '"')).map_or(0, |k| k + 1);
+        matches!(before.get(at..), Some("" | "IN" | "ANY" | "AND" | "OR" | "NOT" | "LIKE"))
+    })
+}
+
 fn unlabelled_token(alias: &str) -> String {
     format!("/*og_unlabelled {alias}*/")
 }
@@ -7638,6 +7882,38 @@ pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+
+#[cfg(test)]
+mod limits_tests {
+    use super::{conjuncts, is_plain_comparison, map_aliases};
+
+    #[test]
+    fn a_condition_is_taken_apart_outside_quotes() {
+        assert_eq!(conjuncts("((a.x = 1) AND (a.y = ' AND (') AND (b.z > 2 OR b.z IS NULL))"),
+                   ["a.x = 1", "a.y = ' AND ('", "b.z > 2 OR b.z IS NULL"]);
+        assert_eq!(conjuncts("(a.x = 1) OR (a.y = 2)"), ["(a.x = 1) OR (a.y = 2)"]);
+        assert_eq!(conjuncts("NOT (a.x = 1 AND a.y = 2)"), ["NOT (a.x = 1 AND a.y = 2)"]);
+        assert_eq!(conjuncts("a.\"p_국사\" = '가)' AND a.x = 1"), ["a.\"p_국사\" = '가)'", "a.x = 1"]);
+    }
+
+    #[test]
+    fn aliases_are_renamed_outside_quotes() {
+        let f = |s: &str| map_aliases(s, |n| format!("{n}z"));
+        assert_eq!(f("n1.p_id = n2.\"p_이름.n3.x\""), "n1z.p_id = n2z.\"p_이름.n3.x\"");
+        assert_eq!(f("n1.p = 'n2.x' AND n1.q > 1.5"), "n1z.p = 'n2.x' AND n1z.q > 1.5");
+        assert_eq!(f("n1.p = 'it''s n2.x'"), "n1z.p = 'it''s n2.x'");
+    }
+
+    #[test]
+    fn only_plain_comparisons_are_repeated() {
+        for yes in ["n1.p_id = 10", "n1.p_id IN (1, 2)", "n1.p_id = ($1 ->> 'p')::int8", "(n1.p_nm)::text LIKE ('f(x)')::text || '%'"] {
+            assert!(is_plain_comparison(yes), "{yes}");
+        }
+        for no in ["random() < 0.5", "n1.p = lower(n1.q)", "EXISTS (SELECT 1)", "(CASE WHEN n1._out THEN 1 END) = 1", "n1.p = E'a'"] {
+            assert!(!is_plain_comparison(no), "{no}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod long_literal_tests {
