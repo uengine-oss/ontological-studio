@@ -33,6 +33,13 @@ function createMappings({ query }) {
     return r.rows[0]
   }
 
+  /** class → { schema, table } its table is at now; null when it is not there. */
+  async function relations(id) {
+    const r = await asked(`SELECT t.class, n.nspname AS schema, c.relname AS "table" FROM fabric.mapped_table t
+      LEFT JOIN pg_catalog.pg_class c ON c.oid = t.relation LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE t.mapping = $1`, [id])
+    return Object.fromEntries(r.rows.map((x) => [x.class, x.table ? { schema: x.schema, table: x.table } : null]))
+  }
+
   async function put(doc) {
     if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw bad('JSON 문서가 필요합니다.')
     return (await asked('SELECT fabric.put_mapping($1) AS r', [JSON.stringify(doc)])).rows[0].r
@@ -40,7 +47,7 @@ function createMappings({ query }) {
 
   const drop = async (id) => ({ mapping: id, dropped: (await asked('SELECT fabric.drop_mapping($1) AS r', [id])).rows[0].r })
 
-  return { list, document, put, drop, MAX_BODY }
+  return { list, document, relations, put, drop, MAX_BODY }
 }
 
 module.exports = { createMappings }

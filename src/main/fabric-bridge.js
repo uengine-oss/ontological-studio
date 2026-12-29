@@ -58,7 +58,7 @@ const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null, mappings = null } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null, mappings = null, virtuals = null } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     if (fabric) return fabric.run(cypher, plain(params))
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
@@ -69,14 +69,18 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     if (fabric) return []
     return (await q('SHOW GRAPHS')).map((r) => r.graph)
   }
+  // What is made from the ontologies' mappings (fabric-virtual.js) is not a person's: it is not offered as
+  // something to bind a class to (it would be bound to itself) and does not stand for its table here.
+  const made = (g) => !!virtuals && virtuals.isMade(g)
+  const ownGraphs = async () => (await graphs()).filter((g) => !made(g))
   async function virtualNodes() {
     const out = []
-    for (const g of await graphs()) for (const n of await q(`SHOW VIRTUAL NODES IN ${ident(g)}`)) out.push({ ...n, graph: g })
+    for (const g of await ownGraphs()) for (const n of await q(`SHOW VIRTUAL NODES IN ${ident(g)}`)) out.push({ ...n, graph: g })
     return out
   }
   async function virtualRelationships() {
     const out = []
-    for (const g of await graphs()) for (const r of await q(`SHOW VIRTUAL RELATIONSHIPS IN ${ident(g)}`)) out.push({ ...r, graph: g })
+    for (const g of await ownGraphs()) for (const r of await q(`SHOW VIRTUAL RELATIONSHIPS IN ${ident(g)}`)) out.push({ ...r, graph: g })
     return out
   }
 
@@ -84,7 +88,13 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     return (await q('SHOW DATASOURCES')).map((d) => ({ name: d.name, engine: d.engine, display_name: d.name, database: d.name, host: d.host, table_count: d.tables }))
   }
   async function tables(ds) {
-    return (await q(`SHOW TABLES FROM ${ident(ds, '데이터소스 이름')}`)).map((t) => ({
+    const rows = await q(`SHOW TABLES FROM ${ident(ds, '데이터소스 이름')}`)
+    // the engine names every node type of a table, whichever graph it is in
+    if (virtuals && rows.some((t) => t.virtual_node)) {
+      const own = await virtualNodes()
+      for (const t of rows) if (t.virtual_node) t.virtual_node = [...new Set(own.filter((n) => n.source === t.table).map((n) => n.node))].join(', ') || null
+    }
+    return rows.map((t) => ({
       name: String(t.table).replace(`${ds}.`, ''), schema: ds, column_count: t.columns, virtual_node: t.virtual_node, description: t.virtual_node ? `가상 노드 :${t.virtual_node}` : '',
     }))
   }
@@ -135,8 +145,8 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     }
   }
   async function overview() {
-    const [ds, gs, nodes, rels] = await Promise.all([datasources(), graphs(), virtualNodes(), virtualRelationships()])
-    return { graph, sample_graph: sampleGraph, graphs: gs, datasources: ds, virtual_nodes: nodes, virtual_relationships: rels, ...(fabric ? { store: 'neo4j' } : {}) }
+    const [ds, gs, nodes, rels] = await Promise.all([datasources(), ownGraphs(), virtualNodes(), virtualRelationships()])
+    return { graph, sample_graph: sampleGraph, graphs: gs, datasources: ds, virtual_nodes: nodes, virtual_relationships: rels, ...(virtuals ? { made: virtuals.made() } : {}), ...(fabric ? { store: 'neo4j' } : {}) }
   }
   const graphOf = (b) => ident(b.graph || sampleGraph, '그래프 이름')
 
@@ -236,11 +246,16 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     const st = statements[kind](body || {})
     const shown = st.shown || st.text
     if (body && body.dry) return { statement: shown }
+    const datasource = virtuals && /Datasource$/.test(kind)
     try {
-      const rows = await run(st.text, st.params || {}, 'WRITE')
+      // a datasource is neither dropped nor registered anew under a node that reads it; a refresh only adds tables
+      const work = () => run(st.text, st.params || {}, 'WRITE')
+      const rows = await (datasource && kind !== 'refreshDatasource' ? virtuals.without(body.name, work) : work())
       return { statement: shown, result: rows[0] ? rows[0].result ?? rows[0] : null }
     } catch (e) {
       throw Object.assign(bad(engineMessage(e), 422), { statement: shown })
+    } finally {
+      if (datasource) virtuals.schedule()
     }
   }
 
@@ -263,14 +278,17 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     [/^\/fabric\/datasources\/([^/]+)\/tables\/([^/]+)\/columns$/, async (m) => ({ columns: await columns(m[1], m[2]) })],
     [/^\/fabric\/datasources\/([^/]+)\/tables\/([^/]+)\/preview$/, async (m, u) => sample(m[1], m[2], Number(u.searchParams.get('limit') || 20))],
   ]
+  // the ontologies' mappings, and after a change of one the virtual nodes made from it — in the background
+  const remade = async (r) => { const x = await r; if (virtuals) virtuals.schedule(); return x }
   if (mappings) {
+    if (virtuals) GET.push([/^\/fabric\/mapped-nodes$/, async () => ({ graphs: virtuals.made() })])
     GET.push([/^\/fabric\/mappings$/, async () => ({ mappings: await mappings.list() })],
       [/^\/fabric\/mappings\/([^/]+)$/, async (m) => mappings.document(m[1])])
   }
   const WRITE = [
     ...(mappings ? [
-      ['PUT', /^\/fabric\/mappings$/, (m, b) => mappings.put(b), mappings.MAX_BODY],
-      ['DELETE', /^\/fabric\/mappings\/([^/]+)$/, (m) => mappings.drop(m[1])],
+      ['PUT', /^\/fabric\/mappings$/, (m, b) => remade(mappings.put(b)), mappings.MAX_BODY],
+      ['DELETE', /^\/fabric\/mappings\/([^/]+)$/, (m) => remade(mappings.drop(m[1]))],
     ] : []),
     ['POST', /^\/fabric\/datasources$/, (m, b) => write('createDatasource', b)],
     ['DELETE', /^\/fabric\/datasources\/([^/]+)$/, (m, b) => write('dropDatasource', { ...b, name: m[1] })],
@@ -327,7 +345,9 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     if (sql && req.method === 'POST' && u.pathname === '/api/query') {
       try {
         const b = await readBody(req)
-        return send(200, await sql.statement(b.query))
+        // Studio changes a view by dropping it and making it again: refused while a node made here reads it
+        if (!virtuals) return send(200, await sql.statement(b.query))
+        try { return send(200, await virtuals.without('mindsdb', () => sql.statement(b.query))) } finally { virtuals.schedule() }
       } catch (e) { return send(e.status === 501 || e.status === 413 ? e.status : 200, { type: 'error', error: engineMessage(e) }) }
     }
     send(501, { status: 'error', type: 'error', error: sql ? '이 경로는 브리지에 없습니다.' : fabric ? '원천 데이터 조회가 studio.env 의 FABRIC_BRIDGE_SQL=false 로 중지되어 있습니다.' : '이 패키지에서는 원천 DB에 임의 SQL을 보내지 않습니다. Ontological 데이터 패브릭의 가상 노드(Cypher)로 조회하세요. (Studio 의 SQL 기능이 필요하면 studio.env 에 FABRIC_BRIDGE_SQL=true)' })

@@ -21,7 +21,30 @@ function createFabricDirect({ pg, host, port, database, user, password, log = ()
   /** A query on what og_fabric keeps itself (fabric.mapping …); the pg result. */
   const query = (text, params = []) => pool.query(text, params)
 
-  return { run, query, close: () => pool.end().catch(() => {}) }
+  /**
+   * One statement of the graph engine (og_fabric(), its entry for callers without the Bolt gateway), given
+   * `ms` at most: { rows, notices }. Making a virtual relationship looks for one row at the source, which over
+   * a view that aggregates a table reads all of it. The engine takes the timeout for "could not be checked"
+   * and makes the relationship; any other statement fails with it.
+   */
+  async function engine(statement, ms) {
+    const c = await pool.connect(), notices = []
+    const heard = (n) => notices.push(String(n.message)), lost = () => {}
+    c.on('notice', heard); c.on('error', lost) // a checked-out client that is cut off emits 'error' too
+    let broken = false
+    try {
+      await c.query('BEGIN')
+      await c.query(`SET LOCAL statement_timeout = ${Math.max(1, Number(ms) | 0)}`)
+      const r = await c.query('SELECT og_fabric($1) AS row', [statement])
+      await c.query('COMMIT')
+      return { rows: r.rows.map((x) => x.row), notices }
+    } catch (e) {
+      await c.query('ROLLBACK').catch(() => { broken = true })
+      throw e
+    } finally { c.off('notice', heard); c.off('error', lost); c.release(broken) }
+  }
+
+  return { run, query, engine, close: () => pool.end().catch(() => {}) }
 }
 
 module.exports = { createFabricDirect }

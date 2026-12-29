@@ -308,7 +308,7 @@ async function seedFabric(rt, dirs, ports, sec, driver, log, fabric = null) {
  * follow in place (moveFabricPort); an engine from before it re-registers with fabric
  * statements over Bolt: drop the sample's virtual types, drop the data sources, and seed again.
  */
-async function repointFabric(rt, ports, sec, driver, log, dirs) {
+async function repointFabric(rt, ports, sec, driver, log, dirs, without) {
   const f = path.join(dirs.dataDir, '.ontology-lite-fabric-port')
   const prev = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : ports.pg
   // The new port is recorded only once the work is done — a run that fails half-way
@@ -317,7 +317,7 @@ async function repointFabric(rt, ports, sec, driver, log, dirs) {
     fs.writeFileSync(f, String(ports.pg))
     return
   }
-  if (!await moveFabricPort(rt, ports.pg, sec, prev, log)) await resetSampleFabric(driver, log, dirs, `PostgreSQL 포트가 ${prev} → ${ports.pg} 로 바뀌어 예제 데이터소스를 다시 등록합니다`)
+  if (!await moveFabricPort(rt, ports.pg, sec, prev, log)) await resetSampleFabric(driver, log, dirs, `PostgreSQL 포트가 ${prev} → ${ports.pg} 로 바뀌어 예제 데이터소스를 다시 등록합니다`, without)
   fs.writeFileSync(f, String(ports.pg))
 }
 
@@ -326,14 +326,15 @@ async function repointFabric(rt, ports, sec, driver, log, dirs) {
  * Used when the sample DB moved (port) or its tables changed: a foreign table keeps the
  * columns it was imported with, and REFRESH DATASOURCE only picks up new tables.
  */
-async function resetSampleFabric(driver, log, dirs, why) {
+async function resetSampleFabric(driver, log, dirs, why, without = (ds, work) => work()) {
   // with a Neo4j the sample's tables never change under the registrations: they are made after services.sql, and a port change moves them in place
   if (dirs.store || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-fabric'))) return
   log(why)
   const session = driver.session({ database: GRAPH })
   try {
     for (const g of [SAMPLE_GRAPH, GRAPH]) await dropSampleTypes(session, g)
-    for (const ds of SAMPLE_SOURCES) await session.run(`DROP DATASOURCE ${ds}`).catch(() => {})
+    // a node made from an ontology's mapping (fabric-virtual.js) would keep the datasource from being dropped
+    for (const ds of SAMPLE_SOURCES) await without(ds, () => session.run(`DROP DATASOURCE ${ds}`)).catch(() => {})
   } finally { await session.close() }
   fs.rmSync(path.join(dirs.dataDir, '.ontology-lite-fabric'), { force: true })
   fs.rmSync(path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph'), { force: true })

@@ -17,6 +17,7 @@ const { createBridge } = require('./fabric-bridge')
 const { createFabricSql } = require('./fabric-sql')
 const { createFabricDirect } = require('./fabric-direct')
 const { createMappings } = require('./fabric-mapping')
+const { createVirtuals } = require('./fabric-virtual')
 const graphStore = require('./graph-store')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
@@ -86,6 +87,7 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
     ports: null, driver: null, server: null, handler: null, sec: null,
     fabricDirect: null, // og_fabric itself (fabric-direct.js): the ontologies' mappings
     fabric: null, // the same, for datasource statements too: with a Neo4j there is no Bolt in front of it
+    virtuals: null, // virtual nodes made from the ontologies' mappings (fabric-virtual.js), with Ontological DB
     neo4jVersion: null,
     agent: null, // who runs Studio's agent turns — services.resolveAgent
     kineticEnv: null, // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
@@ -151,22 +153,33 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
       s.driver = neo4j.driver(conn.uri, neo4j.auth.basic(conn.user, conn.password), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
     }
     const driver = s.driver
-    await services.repointFabric(rt, ports, sec, driver, log, dirs)
+    const userEnv = services.readUserEnv(dirs.userEnv)
+    const mappings = createMappings(s.fabricDirect)
+    if (!store) {
+      const off = /^(0|false|no|off)$/i.test(userEnv.FABRIC_MAPPED_NODES || '')
+      s.virtuals = createVirtuals({
+        engine: s.fabricDirect.engine,
+        mappings: off ? { ...mappings, list: async () => [] } : mappings, // off: what was made is dropped
+        dropGraph: (g) => s.fabricDirect.query('SELECT og_drop_graph($1)', [g]),
+        file: path.join(dirs.dataDir, '.ontology-lite-mapped-nodes.json'), log,
+      })
+    }
+    const without = s.virtuals ? s.virtuals.without : undefined
+    await services.repointFabric(rt, ports, sec, driver, log, dirs, without)
     // the services added columns (wms.shipment.priority) the existing foreign tables do not have
-    if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
+    if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다', without)
     if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log, s.fabric)) mark('fabricSeed')
 
     progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
     // Studio's SQL features over the fabric (fabric-sql.js) — off unless studio.env says FABRIC_BRIDGE_SQL=true.
     // With a Neo4j they are the only way to a source's rows (no virtual nodes): on unless studio.env says false.
-    const userEnv = services.readUserEnv(dirs.userEnv)
     if (/^(1|true|yes|on)$/i.test(userEnv.FABRIC_BRIDGE_SQL || (store ? 'true' : ''))) {
       if (!sec.fabricSqlPassword) { sec.fabricSqlPassword = require('crypto').randomBytes(18).toString('base64url'); pg.saveSecrets(dirs.userData, sec) }
       s.fabricSql = createFabricSql({ pg: pgModule, host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB,
         superuser: pg.SUPERUSER, superPassword: sec.pgPassword, password: sec.fabricSqlPassword, timezone: userEnv.FABRIC_BRIDGE_SQL_TIMEZONE || 'UTC', log })
       log('fabric bridge: SQL 허용 (FABRIC_BRIDGE_SQL) — 읽기 전용 역할 og_fabric_sql')
     }
-    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric, mappings: createMappings(s.fabricDirect) })
+    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric, mappings, virtuals: s.virtuals })
     const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
     // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
     s.codeapps = createCodeApps({
@@ -206,6 +219,7 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
     logAgent()
     if (sample && await kineticStart) await seedSampleOntology()
 
+    if (s.virtuals) s.virtuals.schedule()
     s.phase = 'ready'
     progress('ready', '준비 완료')
     if (hooks.afterReady) { await hooks.afterReady(); mark('uiLoaded') }
@@ -320,9 +334,11 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
       try { if (s.platformPublish) s.platformPublish.stopAll() } catch {}
       // the next project's runtime listens on the same port (project switch): drop open keep-alives too
       try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
+      // a node being made is given a moment; one cut off is recorded as unsure and settled at the next start
+      try { if (s.virtuals) await Promise.race([s.virtuals.close(), new Promise((r) => setTimeout(r, 2000))]) } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
       try { if (s.fabricSql) await s.fabricSql.close() } catch {}
-      try { if (s.fabricDirect) await s.fabricDirect.close() } catch {}
+      try { if (s.fabricDirect) await Promise.race([s.fabricDirect.close(), new Promise((r) => setTimeout(r, 1000))]) } catch {}
       // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
       await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
         ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])

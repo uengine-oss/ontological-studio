@@ -376,6 +376,20 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 - 원천 엔진: PostgreSQL · MySQL/MariaDB · Oracle · SQL Server(아래 「바깥 데이터베이스」). 연결 폼은 엔진마다 필요한 칸을 바꾼다
   (Oracle 은 서비스 이름·소유자 스키마). 데이터소스 이름은 엔진 규칙대로 영문 소문자·숫자·밑줄.
 
+### 온톨로지의 연결 정보와 가상 노드 자동 생성
+발행한 온톨로지의 연결 정보(클래스↔테이블, 속성↔열, 관계의 조인 열)를 `og_fabric`에도 저장한다. 기준은 그래프의 발행본이고,
+패브릭은 사본이다. 설계와 형식은 [계획 문서](plan-fabric-split-neo4j.ko.md) §10.
+
+| 구성 요소 | 하는 일 |
+|---|---|
+| `backend/…/ontology/fabric_mapping.py` | 발행·발행 취소·「전체 삭제」 직후와 백엔드 시작 때 발행 번호를 비교해 다른 것만 저장 |
+| `src/main/fabric-mapping.js` | 저장·조회 경로 `GET/PUT/DELETE /fabric/mappings`. `og_fabric` 0.2.0의 함수를 호출 |
+| `src/main/fabric-virtual.js` | Ontological DB에서만. 연결 정보로 그래프 `src_<온톨로지 ID>`에 가상 노드·관계를 생성. 목록과 제외 사유는 `GET /fabric/mapped-nodes` |
+
+- 새 버전을 설치하면 프로젝트를 시작할 때 `ALTER EXTENSION og_fabric UPDATE`를 실행한다. 실패해도 기존 기능은 동작하고 다음 시작에 다시 시도한다.
+- 데이터소스나 `mindsdb` 뷰를 바꾸는 경로를 추가할 때는 `virtuals.without(<데이터소스>, 작업)`으로 실행하고 `virtuals.schedule()`을 호출한다. 그러지 않으면 자동 생성된 노드가 변경을 막는다.
+- 시험: `node --test test/fabric-virtual.test.js test/backend-fabric-mapping.test.js`, 확장은 `bash scripts/test-og-fabric.sh`.
+
 ### 바깥 데이터베이스 — 데이터 패브릭 엔진
 데이터 패브릭은 원천을 복사하지 않고 그 자리에서 읽는다. 원천이 어디 있든(같은 PC·사내망·인터넷) 접속만 되면 된다.
 | 엔진 (`ENGINE =`) | 커넥터 · 클라이언트 | 매개변수 | 실측 (2026-10-24) |
