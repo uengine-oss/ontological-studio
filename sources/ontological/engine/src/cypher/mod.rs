@@ -307,6 +307,9 @@ fn run_read(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec
         Ok(v) => v,
         Err(e) => error!("cypher error: {e}"),
     };
+    if let Some((_, cut)) = sql.rsplit_once(compile::WALK_CUT) {
+        crate::storage::traverse::report_virtual_cut(cut.trim_end_matches(" */"));
+    }
     match cap {
         // The compiled statement yields one column, `row`. Capping it in SQL
         // means a large result is never built just to be thrown away.
@@ -430,7 +433,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                     }
                 }
                 Clause::Match { patterns, optional, where_ } => {
-                    c.begin_match_clause();
+                    c.begin_match_clause(patterns);
                     for p in patterns {
                         if let Err(e) = c.compile_pattern(p, *optional) {
                             error!("cypher error: {e}");
@@ -2931,7 +2934,11 @@ fn describe(elems: &[PatElem]) -> String {
         .iter()
         .map(|e| match e {
             PatElem::Node(n) => {
-                let l = if n.labels.is_empty() { String::new() } else { format!(":{}", n.labels.join(":")) };
+                let l = match (n.labels.is_empty(), n.any.is_empty()) {
+                    (false, _) => format!(":{}", n.labels.join(":")),
+                    (_, false) => format!(":{}", n.any.join("|")),
+                    _ => String::new(),
+                };
                 format!("({}{})", n.var.clone().unwrap_or_default(), l)
             }
             PatElem::Rel(r) => {

@@ -10,7 +10,10 @@ pub enum Dir {
 #[derive(Debug, Clone)]
 pub struct NodePat {
     pub var: Option<String>,
+    /// All of these: `(n:A:B)`, `(n:A&B)`.
     pub labels: Vec<String>,
+    /// One of these: `(n:A|B)`. Empty where the pattern has no `|`.
+    pub any: Vec<String>,
     pub props: Vec<(String, Expr)>,
 }
 
@@ -27,6 +30,9 @@ pub struct RelPat {
     /// Which relationships it may cross, once decided (`compile/ways.rs`).
     pub way: Way,
 }
+
+/// Between the parts of a name the compiler made up, which no query shows.
+pub const HIDDEN: char = '\u{b7}';
 
 /// What `ways.rs` decided about a hop that could be crossed in several ways.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

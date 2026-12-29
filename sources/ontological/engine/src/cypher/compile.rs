@@ -134,6 +134,19 @@ struct Anchor {
     hops: i32,
 }
 
+/// Starts the comment by which the SQL of a query says that it follows a `*` with
+/// no upper bound over virtual relationships only so far: `og_cypher` reports it.
+pub const WALK_CUT: &str = "/* og.max_var_length = ";
+
+/// Whether an expression is a list as it is written, or a list and something added.
+fn a_list(e: &Expr) -> bool {
+    match e {
+        Expr::List(_) | Expr::ListComp { .. } | Expr::PatternComp { .. } => true,
+        Expr::Binary(BinOp::Add, l, r) => a_list(l) || a_list(r),
+        _ => false,
+    }
+}
+
 /// Aggregates whose value does not change when a row is duplicated, provided
 /// their argument is spelled `DISTINCT`. `min`/`max` need no such qualifier.
 fn blind_expr(e: &Expr) -> bool {
@@ -171,8 +184,13 @@ pub enum Bind {
 /// The relationships one MATCH clause has crossed, one hop each.
 #[derive(Default)]
 struct Hops {
-    /// Edge-id expressions of the stored ones.
-    edges: Vec<String>,
+    /// The relationship types of every stored hop the clause has, compiled or not
+    /// yet. `None`: any.
+    clause: Vec<Option<Vec<i32>>>,
+    /// Edge-id expressions of the stored ones, and their types.
+    edges: Vec<(String, Option<Vec<i32>>)>,
+    /// The variable-length ones: the array of the edge ids walked.
+    walks: Vec<(String, Option<Vec<i32>>)>,
     /// The virtual ones: type, source node, target node.
     joins: Vec<(i32, End, End)>,
 }
@@ -209,7 +227,6 @@ pub struct Compiler {
     binds: HashMap<String, Bind>,
     from: Vec<String>,
     wheres: Vec<String>,
-    ctes: Vec<String>,
     n: usize,
     /// The single hops joined so far in the current MATCH clause — see
     /// `begin_match_clause`.
@@ -261,6 +278,22 @@ pub struct Compiler {
     /// What the last `WITH` made of the clauses before it: the SQL, and the
     /// alias and columns the clauses after it read it by.
     horizon: Option<(String, String)>,
+    /// Common table expressions this statement starts with: name, SQL.
+    ctes: Vec<(String, String)>,
+    /// The one the horizon was made, where it is read more than once.
+    horizon_cte: Option<String>,
+    /// Aliases that are a node a `WITH` handed on, read from its value: the value,
+    /// and whether it is certain to be of the alias' type.
+    handed: HashMap<String, (String, bool)>,
+    /// The type a label of a later pattern says a node bound without one is of.
+    said_tid: HashMap<String, i32>,
+    /// What variables were before an OPTIONAL MATCH bound a node to them.
+    lent: Vec<(String, Bind)>,
+    /// The most ways a pattern is compiled in — see `ways.rs`.
+    most: std::cell::Cell<usize>,
+    /// Hops at which a walk over virtual relationships was cut, the query having
+    /// given no end.
+    walk_cut: std::cell::Cell<Option<u32>>,
     /// Nodes a second relation reads again, and its alias: see
     /// [`Compiler::limits`].
     read_again: Vec<(String, String)>,
@@ -663,6 +696,12 @@ impl Compiler {
             virtual_values: HashMap::new(),
             carried_types: HashMap::new(),
             horizon: None,
+            horizon_cte: None,
+            handed: HashMap::new(),
+            said_tid: HashMap::new(),
+            lent: Vec::new(),
+            most: std::cell::Cell::new(0),
+            walk_cut: std::cell::Cell::new(None),
             n: 0,
             hops: Hops::default(),
             notes: Vec::new(),
@@ -1001,7 +1040,7 @@ impl Compiler {
         np: &NodePat,
         pre_bound: &[String],
     ) -> bool {
-        if !np.labels.is_empty() {
+        if !np.labels.is_empty() || !np.any.is_empty() {
             return false;
         }
         let pinned = |n: &NodePat| {
@@ -1014,6 +1053,7 @@ impl Compiler {
         p.elems.iter().enumerate().any(|(j, e)| match e {
             PatElem::Node(o) if j != idx => {
                 !o.labels.is_empty()
+                    || !o.any.is_empty()
                     || !o.props.is_empty()
                     || pinned(o)
                     || o.var.as_ref().is_some_and(|v| pre_bound.contains(v))
@@ -1236,7 +1276,7 @@ impl Compiler {
         optional: bool,
         where_: Option<&Expr>,
     ) -> CResult<()> {
-        self.begin_match_clause();
+        self.begin_match_clause(patterns);
         if optional {
             self.optional = Some(OptionalScope::default());
             // A leading OPTIONAL MATCH has nothing to be optional against: give
@@ -1263,6 +1303,10 @@ impl Compiler {
         })(self);
         if optional {
             self.close_optional();
+            // What the clause did not match keeps what it had.
+            for (v, was) in std::mem::take(&mut self.lent) {
+                self.binds.insert(v, was);
+            }
         }
         result
     }
@@ -1679,7 +1723,7 @@ impl Compiler {
         let saved_anchored = self.anchored_vars.clone();
 
         let res = blocks.iter().try_for_each(|(patterns, where_)| {
-            self.begin_match_clause();
+            self.begin_match_clause(patterns);
             if let Some(w) = where_ {
                 self.pinned_vars = id_pinned_vars(w);
             }
@@ -1750,6 +1794,7 @@ impl Compiler {
         let saved_optional = self.optional.take();
         let saved_anchored = self.anchored_vars.clone();
 
+        self.begin_match_clause(std::slice::from_ref(pat));
         let res = self.compile_pattern(pat, false);
 
         // Compile the projection and filter here, inside the pattern's scope.
@@ -1842,9 +1887,38 @@ impl Compiler {
     /// traverse the same relationship twice, which is what stops
     /// `(a)-[:ACTED_IN]->(m)<-[:ACTED_IN]-(b)` from returning `a` as their own
     /// co-actor. The rule is scoped to the clause, so the set of hops resets
-    /// here. Variable-length hops are excluded: `og_vlp` already walks trails.
-    pub fn begin_match_clause(&mut self) {
+    /// here. Within a variable-length hop, `og_vlp` walks trails; between it and
+    /// the other hops of the clause — `patterns` — the rule is `join_rel`'s.
+    pub fn begin_match_clause(&mut self, patterns: &[Pattern]) {
         self.hops = Hops::default();
+        let rels = patterns.iter().flat_map(|p| &p.elems).filter_map(|e| match e {
+            PatElem::Rel(r) => Some(r),
+            _ => None,
+        });
+        for r in rels {
+            let types = self.hop_types(r);
+            self.hops.clause.push(types);
+        }
+    }
+
+    /// The ids of the relationship types a stored hop crosses. `None`: any.
+    fn hop_types(&mut self, rel: &RelPat) -> Option<Vec<i32>> {
+        if rel.types.is_empty() {
+            return None;
+        }
+        // A relationship type nobody has written yet simply contributes no
+        // ids; the hop then finds no neighbours. That keeps an inner MATCH
+        // empty and leaves an OPTIONAL MATCH with its NULLs, which is what
+        // Cypher does — and is why this must not push a global `false`.
+        let mut ids = Vec::new();
+        for t in &rel.types {
+            if let Some(tid) = types::try_type_id(self.gid, t) {
+                ids.extend(self.subtypes_of(tid));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
     }
 
     fn fresh(&mut self, p: &str) -> String {
@@ -1973,9 +2047,10 @@ impl Compiler {
 
     fn compile_branch(&mut self, q: &Query) -> CResult<Compiled> {
         self.reachability_only = Self::multiplicity_blind(q);
+        let clauses = self.plainer(&q.clauses);
 
         // One part at a time: the clauses up to a WITH or the RETURN, and it.
-        for part in q.clauses.split_inclusive(|c| matches!(c, Clause::With { .. } | Clause::Return(_))) {
+        for part in clauses.split_inclusive(|c| matches!(c, Clause::With { .. } | Clause::Return(_))) {
             let (last, body) = part.split_last().ok_or("an empty query")?;
             if !part.iter().all(|c| {
                 matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::Call { .. } | Clause::With { .. } | Clause::Return(_))
@@ -1997,7 +2072,13 @@ impl Compiler {
                 }
             };
             match last {
-                Clause::Return(_) => return self.build_select(&proj),
+                Clause::Return(_) => {
+                    let mut out = self.build_select(&proj)?;
+                    if let Some(max) = self.walk_cut.get() {
+                        out.sql.push_str(&format!("\n{WALK_CUT}{max} */"));
+                    }
+                    return Ok(out);
+                }
                 _ => self.compile_with(&proj, where_)?,
             }
         }
@@ -2089,6 +2170,8 @@ impl Compiler {
         let read_as = format!("{alias}({})", quoted.join(", "));
         self.from = vec![format!("({sql}) AS {read_as}")];
         self.horizon = Some((sql, read_as));
+        self.horizon_cte = None;
+        self.ctes.clear();
         self.wheres.clear();
         self.hops = Hops::default();
         self.binds = cols
@@ -2199,7 +2282,7 @@ impl Compiler {
 
         for (i, item) in proj.items.iter().enumerate() {
             if matches!(item.expr, Expr::Star) {
-                let vars: Vec<String> = self.binds.keys().cloned().collect();
+                let vars: Vec<String> = self.binds.keys().filter(|v| !v.contains(HIDDEN)).cloned().collect();
                 for v in vars {
                     let sql = match self.path_carried_sql(&v) {
                         Some(c) => {
@@ -2443,7 +2526,8 @@ impl Compiler {
         let with = if self.ctes.is_empty() {
             String::new()
         } else {
-            format!("WITH RECURSIVE {}\n", self.ctes.join(",\n"))
+            let each: Vec<String> = self.ctes.iter().map(|(n, sql)| format!("{n} AS MATERIALIZED ({sql})")).collect();
+            format!("WITH {}\n", each.join(",\n"))
         };
 
         // Sorting on keys over a fenced column and keeping a few rows: sort
@@ -2780,6 +2864,31 @@ impl Compiler {
     /// compiles as `(n:C)`. Several such types: the first label's type, kept
     /// to the list. None: nothing matches. The hierarchy is part of the schema
     /// version the compiled SQL is cached under.
+    /// [`Compiler::resolve_label_match`] for a node pattern: also `(n:A|B)`, a
+    /// node of any type under one of them.
+    fn node_label_match(&mut self, np: &NodePat) -> CResult<(Option<i32>, bool, Option<Vec<i32>>)> {
+        if np.any.is_empty() {
+            return self.resolve_label_match(&np.labels);
+        }
+        let mut ids = Vec::new();
+        for l in &np.any {
+            match self.resolve_label_match(std::slice::from_ref(l))? {
+                (_, _, Some(only)) => ids.extend(only),
+                (Some(t), ..) => ids.extend(self.subtypes_of(t)),
+                _ => {}
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if let Some(t) = ids.iter().find(|t| self.virtuals().nodes.contains_key(t)) {
+            return Err(format!(
+                "'{}' is virtual: here a node pattern takes one label, not a choice of them",
+                types::try_type_name(*t).unwrap_or_default()
+            ));
+        }
+        Ok((None, !ids.is_empty(), Some(ids)))
+    }
+
     fn common_subtypes(&self, ids: &[i32]) -> (Option<i32>, bool, Option<Vec<i32>>) {
         let common: Vec<i32> = self
             .subtypes_of(ids[0])
@@ -2825,6 +2934,7 @@ impl Compiler {
         if let Some(v) = &np.var {
             if let Some(Bind::Scalar { sql }) = self.binds.get(v).cloned() {
                 let alias = self.fresh("n");
+                let handed = self.node_of_value(&alias, &sql, np)?;
                 // The id is computed in a fenced subquery of its own: written
                 // as `_n.id = ((p) ->> '_id')::int8` it is not leakproof, so
                 // under `og_node`'s row-level policy it could not be an index
@@ -2840,7 +2950,9 @@ impl Compiler {
                 // policy). The type is the identifier's (`id::id_type`, a
                 // node cannot change type). A null node (an OPTIONAL MATCH
                 // that found nothing) still gives no row.
-                let rel = if self.carried_nodes.contains(&sql) {
+                let rel = if let Some((rel, _)) = &handed {
+                    rel.clone()
+                } else if self.carried_nodes.contains(&sql) {
                     format!(
                         "(SELECT _k.id, {} AS type_id \
                           FROM (SELECT (({sql}) ->> '_id')::int8 AS id OFFSET 0) _k \
@@ -2875,24 +2987,37 @@ impl Compiler {
                 } else {
                     self.from.push(format!("CROSS JOIN LATERAL {rel}"));
                 }
-                self.guard_untyped_nodes();
-                self.binds.insert(v.clone(), Bind::Node { alias: alias.clone(), tid: None });
-                if !np.labels.is_empty() {
-                    let (want, matchable, only) = self.resolve_label_match(&np.labels)?;
+                let tid = handed.map(|(_, t)| t);
+                if tid.is_none() {
+                    self.guard_untyped_nodes();
+                }
+                // (A virtual node is not in `og_node`: looked up it is null.)
+                if self.optional.is_some() && !self.virtuals().nodes.is_empty() {
+                    self.lent.push((v.clone(), Bind::Scalar { sql: sql.clone() }));
+                }
+                self.alias_tid.insert(alias.clone(), tid);
+                self.binds.insert(v.clone(), Bind::Node { alias: alias.clone(), tid });
+                if tid.is_some() && self.handed.get(&alias).map_or(true, |(_, certain)| *certain) {
+                    // read as that type, or looked up in it
+                    self.push_prop_filters(&alias, tid, &np.props)?;
+                    return Ok(alias);
+                }
+                if !np.labels.is_empty() || !np.any.is_empty() {
+                    let (want, matchable, only) = self.node_label_match(np)?;
                     if !matchable {
                         self.constrain("false".into());
-                    } else if let Some(w) = want {
+                    } else if want.is_some() || only.is_some() {
                         // The type and its descendants, listed now: per row,
                         // `og_is_subtype` is a catalog query (about 70 µs —
                         // 1.5 s of a 20,000-row re-match). The hierarchy is
                         // part of the schema version the compiled SQL is
                         // cached under.
-                        let ids = only.unwrap_or_else(|| self.subtypes_of(w));
+                        let ids = only.unwrap_or_else(|| want.map(|w| self.subtypes_of(w)).unwrap_or_default());
                         let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
                         self.constrain(format!("{alias}.type_id = ANY('{{{list}}}'::int4[])"));
                     }
                 }
-                self.push_prop_filters(&alias, None, &np.props)?;
+                self.push_prop_filters(&alias, tid, &np.props)?;
                 return Ok(alias);
             }
         }
@@ -2900,11 +3025,14 @@ impl Compiler {
         // Re-using an existing variable: reuse its alias, do not join again.
         if let Some(v) = &np.var {
             if let Some(Bind::Node { alias, tid }) = self.binds.get(v).cloned() {
-                if !np.labels.is_empty() {
-                    let (want, matchable, only) = self.resolve_label_match(&np.labels)?;
+                if !np.labels.is_empty() || !np.any.is_empty() {
+                    let (want, matchable, only) = self.node_label_match(np)?;
+                    if let (None, Some(t)) = (tid, want) {
+                        self.said_tid.insert(alias.clone(), t);
+                    }
                     if !matchable {
                         self.constrain("false".into());
-                    } else if let Some(w) = want {
+                    } else if want.is_some() || only.is_some() {
                         // Nothing to check when the node's type is under the
                         // labels already. Else its type must be one that is:
                         // a subtype (`MATCH (n:A) MATCH (n:B)`, B under A),
@@ -2913,10 +3041,10 @@ impl Compiler {
                         // unlabelled node was not checked at all).
                         let covered = tid.is_some_and(|t| match &only {
                             Some(ids) => ids.contains(&t),
-                            None => self.is_subtype_of(t, w),
+                            None => want.is_some_and(|w| self.is_subtype_of(t, w)),
                         });
                         if !covered {
-                            let ids = only.unwrap_or_else(|| self.subtypes_of(w));
+                            let ids = only.unwrap_or_else(|| want.map(|w| self.subtypes_of(w)).unwrap_or_default());
                             if ids.is_empty() {
                                 self.constrain("false".into());
                             } else {
@@ -2931,7 +3059,7 @@ impl Compiler {
             }
         }
 
-        let (tid, matchable, only) = self.resolve_label_match(&np.labels)?;
+        let (tid, matchable, only) = self.node_label_match(np)?;
         let alias = self.fresh("n");
         let rel = match tid {
             Some(t) => views::ensure_view(t, false),
@@ -3034,7 +3162,7 @@ impl Compiler {
     /// virtual hop has only one type it can be, and without that type there are
     /// no columns to join on. Stored adjacency does not need this; a join does.
     fn infer_virtual_label(&self, p: &Pattern, idx: usize, np: &NodePat) -> Option<NodePat> {
-        if !np.labels.is_empty() {
+        if !np.labels.is_empty() || !np.any.is_empty() {
             return None;
         }
         if let Some(v) = &np.var {
@@ -3083,8 +3211,8 @@ impl Compiler {
         if !rel.props.is_empty() {
             return Err(format!("virtual relationship '{rname}' has no properties to match"));
         }
-        let ft = self.alias_tid.get(from_alias).copied().flatten();
-        let tt = self.alias_tid.get(to_alias).copied().flatten();
+        let end = |a: &str| self.alias_tid.get(a).copied().flatten().or_else(|| self.said_tid.get(a).copied());
+        let (ft, tt) = (end(from_alias), end(to_alias));
         let is = |t: Option<i32>, want: i32| {
             t.map_or(false, |t| t == want || crate::catalog::labeling::og_is_subtype(t, want))
         };
@@ -3096,7 +3224,7 @@ impl Compiler {
         }
         // `held`: what is not true of a row an OPTIONAL MATCH left without a match
         let (s, d, held) = if rel.dir == Dir::Both && runs(ft, tt) && runs(tt, ft) {
-            let forward = self.join_either_way(from_alias, to_alias, &v)?;
+            let forward = self.join_either_way((from_alias, ft), (to_alias, tt), &v)?;
             self.notes.push(format!(
                 "'{rname}' is virtual and crossed without a direction: read as two joins, one each way"
             ));
@@ -3117,12 +3245,14 @@ impl Compiler {
                 // Wrong endpoint types: the relationship cannot exist between them.
                 self.constrain("false".into());
             }
-            let (lhs, _) = self.prop_sql(s_alias, s_tid, &v.src_prop);
-            let (rhs, _) = self.prop_sql(d_alias, d_tid, &v.dst_prop);
+            let lhs = self.key_sql(s_alias, s_tid, &v.src_prop);
+            let rhs = self.key_sql(d_alias, d_tid, &v.dst_prop);
             self.constrain(format!("{lhs} = {rhs}"));
             self.notes.push(format!(
                 "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
             ));
+            self.only_keys_of((s_alias, s_tid, &v.src_prop), (d_alias, d_tid, &rhs));
+            self.only_keys_of((d_alias, d_tid, &v.dst_prop), (s_alias, s_tid, &lhs));
             if rel.way == Way::Back {
                 let apart = self.nodes_differ(&End::Node(s_alias.into()), &End::Node(d_alias.into()));
                 self.constrain(apart);
@@ -3179,6 +3309,120 @@ impl Compiler {
     /// What tells these nodes apart. Rows of one virtual type: the source's key
     /// column, which goes to the source with the join; their ids are made here,
     /// and comparing those would keep the join here too.
+    /// The key `prop` of a node of type `tid` at an end of a virtual relationship.
+    fn key_sql(&self, alias: &str, tid: Option<i32>, prop: &str) -> String {
+        let bound = self.alias_tid.get(alias).copied().flatten();
+        let (sql, _) = self.prop_sql(alias, bound, prop);
+        match (bound, tid) {
+            // Read without a type, it is text, and of another type anything.
+            (None, Some(t)) => {
+                let ty = self.type_props(t).get(prop).map(|(_, ty)| ty.clone()).unwrap_or_else(|| "text".into());
+                let ids = self.subtypes_of(t).iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                format!("(CASE WHEN {alias}.type_id = ANY('{{{ids}}}'::int4[]) THEN ({sql})::{ty} END)")
+            }
+            _ => sql,
+        }
+    }
+
+    /// A node that is a value — handed on by a `WITH`, or an element of a list —
+    /// as a relation with the columns of its type `np` says, in a graph with
+    /// virtual types: a virtual relationship is a join on those columns, and
+    /// `og_node` has no virtual node to look up. None: it is looked up as ever.
+    fn node_of_value(&mut self, alias: &str, sql: &str, np: &NodePat) -> CResult<Option<(String, i32)>> {
+        let virtuals = self.virtuals();
+        if np.labels.is_empty() || (virtuals.rels.is_empty() && virtuals.nodes.is_empty()) {
+            return Ok(None);
+        }
+        let (Some(t), true, None) = self.resolve_label_match(&np.labels)? else { return Ok(None) };
+        if !self.carried_nodes.contains(sql) {
+            // Not one this statement read: its type's own rows say what it is.
+            let view = views::ensure_view(t, false);
+            let key = virtuals.nodes.get(&t).cloned().flatten().and_then(|p| self.type_props(t).get(&p).map(|(c, _)| c.clone()));
+            let by_key = match key {
+                Some(c) => format!(" AND _n.{c} = (_k.id & {})", crate::id::LOCAL_MASK),
+                None => String::new(),
+            };
+            return Ok(Some((
+                format!(
+                    "(SELECT _n.* FROM (SELECT (({sql}) ->> '_id')::int8 AS id OFFSET 0) _k JOIN {view} _n ON _n.id = _k.id{by_key}) {alias}"
+                ),
+                t,
+            )));
+        }
+        // Its properties are in the row already.
+        let certain = self.carried_types.get(sql).is_some_and(|u| self.is_subtype_of(*u, t));
+        let props = self.type_props(t);
+        let mut cols = vec![
+            format!("(({sql}) ->> '_id')::int8 AS id"),
+            format!("{} AS type_id", types::id_type_sql(&format!("(({sql}) ->> '_id')::int8"))),
+        ];
+        for (p, (c, _)) in props.iter() {
+            cols.push(format!("{} AS {c}", self.value_column(sql, t, p, certain)));
+        }
+        let declared: Vec<String> = props.keys().map(|p| sql_str(p)).chain(["'_id'".into(), "'_type'".into()]).collect();
+        cols.push(format!("({sql}) - ARRAY[{}]::text[] AS __ext", declared.join(", ")));
+        self.handed.insert(alias.to_string(), (sql.to_string(), certain));
+        Ok(Some((format!("(SELECT {} WHERE (({sql}) ->> '_id') IS NOT NULL) {alias}", cols.join(", ")), t)))
+    }
+
+    /// The column of property `prop` of type `t`, out of the jsonb of a node.
+    fn value_column(&self, sql: &str, t: i32, prop: &str, certain: bool) -> String {
+        let ty = self.type_props(t).get(prop).map(|(_, ty)| ty.clone()).unwrap_or_else(|| "text".into());
+        let p = sql_str(prop);
+        let read = match ty.as_str() {
+            "jsonb" | "json" => format!("(({sql}) -> {p})::{ty}"),
+            ty if ty.ends_with("[]") => format!(
+                "(CASE jsonb_typeof(({sql}) -> {p}) WHEN 'array' THEN ARRAY(SELECT jsonb_array_elements_text(({sql}) -> {p})) END)::{ty}"
+            ),
+            ty => format!("(({sql}) ->> {p})::{ty}"),
+        };
+        if certain {
+            return read;
+        }
+        // Of another type the property of that name can be anything.
+        let ids = self.subtypes_of(t).iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+        let of = types::id_type_sql(&format!("(({sql}) ->> '_id')::int8"));
+        format!("(CASE WHEN {of} = ANY('{{{ids}}}'::int4[]) THEN {read} END)")
+    }
+
+    /// `other`'s side of a virtual relationship, `theirs`, is one of the keys the
+    /// nodes handed on have: said on its own, so that a source is asked for those
+    /// rows and not for the table. (The join above it is made here.) Not said when
+    /// there are too many of them for one statement.
+    fn only_keys_of(&mut self, (alias, tid, prop): (&str, Option<i32>, &str), (other, of, theirs): (&str, Option<i32>, &str)) {
+        const MOST_KEYS: usize = 200_000;
+        if self.handed.contains_key(other) || !of.is_some_and(|t| self.virtuals().asked_by_key.contains(&t)) {
+            return;
+        }
+        let (Some(t), Some((sql, certain))) = (tid, self.handed.get(alias).cloned()) else { return };
+        let Some((name, read_as)) = self.horizon_as_cte() else { return };
+        let of_horizon = read_as.split_once('(').is_some_and(|(w, _)| sql.starts_with(&format!("{w}.")));
+        if of_horizon {
+            let key = self.value_column(&sql, t, prop, certain);
+            let keys = self.fresh("s");
+            self.ctes.push((keys.clone(), format!("SELECT DISTINCT {key} AS k FROM {name} AS {read_as} LIMIT {}", MOST_KEYS + 1)));
+            self.constrain(format!(
+                "({theirs} = ANY(ARRAY(SELECT k FROM {keys} WHERE (SELECT count(*) FROM {keys}) <= {MOST_KEYS})) \
+                 OR (SELECT count(*) > {MOST_KEYS} FROM {keys}))"
+            ));
+        }
+    }
+
+    /// What the last `WITH` handed on, as a common table expression: its name, and
+    /// the alias it is read as.
+    fn horizon_as_cte(&mut self) -> Option<(String, String)> {
+        let (sql, read_as) = self.horizon.clone()?;
+        if self.horizon_cte.is_none() {
+            let inline = format!("({sql}) AS {read_as}");
+            let at = self.from.iter().position(|f| *f == inline)?;
+            let name = self.fresh("s");
+            self.from[at] = format!("{name} AS {read_as}");
+            self.ctes.push((name.clone(), sql));
+            self.horizon_cte = Some(name);
+        }
+        Some((self.horizon_cte.clone()?, read_as))
+    }
+
     fn node_key(&self, aliases: &[&str]) -> impl Fn(&str) -> String {
         let tid = |x: &str| self.alias_tid.get(x).copied().flatten();
         let col = tid(aliases[0])
@@ -3202,10 +3446,20 @@ impl Compiler {
     /// on an OR. So `b`, when this hop brings it in, is read with the node it was
     /// reached from: the join one way, then the other, each a join the source can
     /// make. A node that points at itself has one relationship and is in the first.
-    fn join_either_way(&mut self, a: &str, b: &str, v: &crate::fabric::VirtualRel) -> CResult<String> {
-        let (at, bt) = (self.alias_tid[a], self.alias_tid[b]);
+    fn join_either_way(
+        &mut self,
+        (a, at): (&str, Option<i32>),
+        (b, bt): (&str, Option<i32>),
+        v: &crate::fabric::VirtualRel,
+    ) -> CResult<String> {
+        let read_as = [a, b].iter().all(|x| self.alias_tid.get(*x).copied().flatten().is_some());
         let link = |slf: &Self, s: &str, st: Option<i32>, d: &str, dt: Option<i32>| {
-            format!("{} = {}", slf.prop_sql(s, st, &v.src_prop).0, slf.prop_sql(d, dt, &v.dst_prop).0)
+            // The aliases made here are of the type; `a` and `b` as they were bound.
+            let key = |alias: &str, t: Option<i32>, prop: &str| match alias == a || alias == b {
+                true => slf.key_sql(alias, t, prop),
+                false => slf.prop_sql(alias, t, prop).0,
+            };
+            format!("{} = {}", key(s, st, &v.src_prop), key(d, dt, &v.dst_prop))
         };
         let key = self.node_key(&[a, b]);
         let (Some(av), Some(bv)) = (at, bt) else { return Err("both ends need a type".into()) };
@@ -3214,7 +3468,7 @@ impl Compiler {
         let last = self.from.len() - 1;
         let brought_in = self.optional.as_ref().map_or(true, |s| s.joins.iter().any(|(x, i)| x == b && *i == last));
         let whole = [entry.clone(), format!("CROSS JOIN {entry}"), format!("LEFT JOIN {entry} ON true")];
-        if a != b && brought_in && whole.contains(&self.from[last]) {
+        if a != b && read_as && brought_in && whole.contains(&self.from[last]) {
             let (x, y) = (self.fresh("vx"), self.fresh("vy"));
             let read = format!(
                 "(SELECT {y}.*, {xk} AS _from, true AS _out FROM {av} {x} JOIN {bv} {y} ON {out}{lim} \
@@ -3376,23 +3630,16 @@ impl Compiler {
             return self.join_virtual_rel(from_alias, rel, to_alias, rtid, v);
         }
         self.refuse_unseen(from_alias, rel, to_alias)?;
-        let etypes = if rel.types.is_empty() {
-            None
-        } else {
-            // A relationship type nobody has written yet simply contributes no
-            // ids; the hop then finds no neighbours. That keeps an inner MATCH
-            // empty and leaves an OPTIONAL MATCH with its NULLs, which is what
-            // Cypher does — and is why this must not push a global `false`.
-            let mut ids = Vec::new();
-            for t in &rel.types {
-                if let Some(tid) = types::try_type_id(self.gid, t) {
-                    ids.extend(self.subtypes_of(tid));
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            Some(ids)
+        let etypes = self.hop_types(rel);
+        let meets = |other: &Option<Vec<i32>>| match (other, &etypes) {
+            (Some(a), Some(b)) => a.iter().any(|t| b.contains(t)),
+            (Some(a), None) | (None, Some(a)) => !a.is_empty(),
+            (None, None) => true,
         };
+        // The hops of this clause this one may not share a relationship with.
+        let edges: Vec<String> = self.hops.edges.iter().filter(|(_, t)| meets(t)).map(|(e, _)| e.clone()).collect();
+        let walks: Vec<String> = self.hops.walks.iter().filter(|(_, t)| meets(t)).map(|(w, _)| w.clone()).collect();
+        let others = self.hops.clause.iter().filter(|t| meets(t)).count().saturating_sub(1);
         let etype_pred = match &etypes {
             Some(ids) => format!(
                 "ARRAY[{}]::int4[]",
@@ -3460,11 +3707,41 @@ impl Compiler {
             // (SQL older than the library) the hop is written out as a
             // recursive CTE with a visibility check on every node it steps
             // onto.
+            let rls_vis = self.visible("u.nbr", "og_id_type(u.nbr)");
+            // Which relationships it took is observable to the other hops that
+            // could take them. Of those before it with one relationship each a
+            // search can keep clear: the shortest directed walk that does is a
+            // trail.
+            let clear = others > 0
+                && walks.is_empty()
+                && edges.len() == others
+                && rel.dir != Dir::Both
+                && rls_vis.is_none();
             let reach = rel.var.is_none()
                 && min <= 1
+                && (others == 0 || clear)
                 && self.reachability_only
                 && prefer_reachability(max);
-            let rls_vis = self.visible("u.nbr", "og_id_type(u.nbr)");
+            let mut apart: Vec<String> = Vec::new();
+            if !reach {
+                let path = format!("{w}.path");
+                apart.extend(edges.iter().map(|e| format!("{e} <> ALL({path})")));
+                apart.extend(walks.iter().map(|o| format!("NOT ({o} && {path})")));
+                self.hops.walks.push((path, etypes.clone()));
+            }
+            if reach && clear {
+                self.notes.push("variable-length hop compiled as a search that keeps clear of the clause's other relationships".into());
+                let types = etypes.as_ref().map(|_| etype_pred.as_str());
+                let walk = search_sql(&format!("{from_alias}.id"), types, &rel.dir, min, max, &edges);
+                self.from.push(format!("{joiner} {walk} {w}{on}"));
+                self.note_optional_join(&w);
+                self.constrain(format!("{to_alias}.id = {w}.node"));
+                apart.iter().for_each(|c| self.constrain(c.clone()));
+                if capped {
+                    self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
+                }
+                return Ok(format!("to_jsonb({w}.path)"));
+            }
             // Without a direction a relationship from a node to itself is
             // listed in both segments of the node, and `og_vlp` of a database
             // made before 2026-12-29 steps over it twice: the walk is written
@@ -3481,6 +3758,7 @@ impl Compiler {
                 ));
                 self.note_optional_join(&w);
                 self.constrain(format!("{to_alias}.id = {w}.node"));
+                apart.iter().for_each(|c| self.constrain(c.clone()));
                 if let Some(v) = &rel.var {
                     self.bind_rel_list(v, &w, rel);
                 }
@@ -3498,6 +3776,7 @@ impl Compiler {
                 self.from.push(format!("{joiner} {walk} {w}{on}"));
                 self.note_optional_join(&w);
                 self.constrain(format!("{to_alias}.id = {w}.node"));
+                apart.iter().for_each(|c| self.constrain(c.clone()));
                 if capped {
                     self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
                 }
@@ -3524,6 +3803,7 @@ impl Compiler {
             }
             self.note_optional_join(&w);
             self.constrain(format!("{to_alias}.id = {w}.node"));
+            apart.iter().for_each(|c| self.constrain(c.clone()));
             if capped && !reach {
                 self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
             }
@@ -3604,11 +3884,13 @@ impl Compiler {
         // Inside an OPTIONAL MATCH the condition is part of the optional match,
         // like every other one (`constrain`): a row it leaves without a match
         // keeps its nulls.
-        for other in std::mem::take(&mut self.hops.edges) {
+        for other in edges {
             self.constrain(format!("{u}.eid <> {other}"));
-            self.hops.edges.push(other);
         }
-        self.hops.edges.push(format!("{u}.eid"));
+        for path in walks {
+            self.constrain(format!("{u}.eid <> ALL({path})"));
+        }
+        self.hops.edges.push((format!("{u}.eid"), etypes.clone()));
 
         if let Some(v) = &rel.var {
             let rtid = if rel.types.len() == 1 {
@@ -4977,12 +5259,30 @@ impl Compiler {
                 }
             }
             let rs = self.expr(r, Some("jsonb"))?;
+            // A node or a relationship is in a list by what it is. (Containment
+            // does not look for an object among the elements: `n IN collect(n)`
+            // found nothing.)
+            let id = match l {
+                Expr::Var(v) => match self.binds.get(v) {
+                    Some(Bind::Node { alias, .. }) => Some(format!("{alias}.id")),
+                    Some(Bind::Rel { id_expr, .. }) => Some(id_expr.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(id) = id {
+                let e = self.fresh("in");
+                return Ok(format!(
+                    "(CASE WHEN {id} IS NOT NULL AND ({rs}) IS NOT NULL THEN EXISTS (SELECT 1 \
+                       FROM jsonb_array_elements(({rs})::jsonb) {e}(v) WHERE {e}.v -> '_id' = to_jsonb({id})) END)"
+                ));
+            }
             // An untyped property read as text became a JSON string, which no
             // number in the list contains: `m.k IN [1, 2]` found nothing (D33).
             // Containment is membership for a scalar only: `[1, 2] @> [1]` holds
             // although `[1] IN [1, 2]` does not, so a list or map value looks
             // for an equal element instead.
-            if self.dynamic_operand(l) {
+            if self.dynamic_operand(l) || self.is_jsonb_valued(l) {
                 let lj = self.as_json(l)?;
                 // Against a list parameter, a semi-join on jsonb equality (which
                 // is containment for a scalar and the element test for a list or
@@ -5341,6 +5641,7 @@ impl Compiler {
             ),
             Expr::ListComp { .. } | Expr::PatternComp { .. } => true,
             Expr::Case { .. } => self.mixed_numbers(e),
+            Expr::Binary(BinOp::Add, ..) if a_list(e) => true,
             Expr::Binary(op, l, r) => self.arith_is_dynamic(*op, l, r),
             Expr::Neg(a) => self.dynamic_value(a) || matches!(&**a, Expr::Param(_)),
             Expr::Var(v) => matches!(
@@ -5372,7 +5673,8 @@ impl Compiler {
                 "localdatetime" => Some("timestamp".into()),
                 "duration" => Some("interval".into()),
                 "tostring" | "toupper" | "upper" | "tolower" | "lower" | "trim" | "substring" | "replace"
-                | "left" | "right" | "ltrim" | "rtrim" | "lpad" | "rpad" | "apoc.text.lpad" | "apoc.text.rpad" => {
+                | "left" | "right" | "ltrim" | "rtrim" | "lpad" | "rpad" | "apoc.text.lpad" | "apoc.text.rpad" | "type"
+                | "elementid" => {
                     Some("text".into())
                 }
                 _ => None,
@@ -5535,6 +5837,9 @@ impl Compiler {
         // form that types it (`null + null` was "operator is not unique").
         if matches!(l, Expr::Lit(Lit::Null)) || matches!(r, Expr::Lit(Lit::Null)) {
             return true;
+        }
+        if op == BinOp::Add && (a_list(l) || a_list(r)) {
+            return false;
         }
         let static_list = |e: &Expr| {
             self.is_jsonb_valued(e) && !self.dynamic_value(e) && !matches!(e, Expr::Map(_) | Expr::MapProjection { .. })
@@ -6378,6 +6683,11 @@ impl Compiler {
                     }
                 });
             }
+            // A null as it is written has no type to choose the aggregate by.
+            "sum" if matches!(args[0], Expr::Lit(Lit::Null)) => return Ok("COALESCE(sum(NULL::int8), 0)".into()),
+            "collect" if matches!(args[0], Expr::Lit(Lit::Null)) => {
+                return Ok("COALESCE(jsonb_agg(NULL::jsonb) FILTER (WHERE false), '[]'::jsonb)".into())
+            }
             // The sum of nothing is 0, not null (D38).
             "sum" => {
                 let a = self.expr(&args[0], None)?;
@@ -6951,7 +7261,7 @@ fn alias_refs(sql: &str) -> Vec<String> {
             continue;
         }
         let name = &sql[j..i];
-        if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        if name.chars().next().is_some_and(|c| c.is_ascii_digit()) || matches!(name, "og_data" | "og_catalog" | "pg_catalog") {
             continue;
         }
         if !out.iter().any(|x: &String| x == name) {
@@ -7164,6 +7474,26 @@ pub(crate) fn trails_sql(src: &str, types: Option<&str>, dir: &Dir, min: u32, ma
             CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
             WHERE w.depth < {max} AND NOT (u.eid = ANY (w.path)){once}{vis}) \
          SELECT node, depth, path FROM walk WHERE depth >= {min} AND depth <= {max})"
+    )
+}
+
+/// The nodes a directed walk of `min` (1 at most) to `max` relationships reaches
+/// without any of `clear`, the ids of others: a subquery of (node, depth, path),
+/// each node once at each depth, the path not kept. The shortest such walk to a
+/// node is a trail.
+fn search_sql(src: &str, types: Option<&str>, dir: &Dir, min: u32, max: u32, clear: &[String]) -> String {
+    let dir = if *dir == Dir::In { "i" } else { "o" };
+    let type_cond = types.map(|t| format!(" AND a.etype = ANY({t})")).unwrap_or_default();
+    let clear: String = clear.iter().map(|e| format!(" AND u.eid <> {e}")).collect();
+    format!(
+        "(WITH RECURSIVE search(node, depth) AS ( \
+           SELECT {src}, 0 \
+         UNION \
+           SELECT u.nbr, w.depth + 1 FROM search w \
+             JOIN og_data.og_adj a ON a.src = w.node AND a.dir = '{dir}'::\"char\"{type_cond} \
+            CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
+            WHERE w.depth < {max}{clear}) \
+         SELECT node, min(depth) AS depth, ARRAY[]::int8[] AS path FROM search WHERE depth >= {min} GROUP BY node)"
     )
 }
 

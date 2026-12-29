@@ -602,6 +602,7 @@ impl Parser {
         while self.eat_punct(",") {
             pats.push(self.parse_pattern()?);
         }
+        self.no_choice(&pats)?;
         Ok(Clause::Create(pats))
     }
 
@@ -622,6 +623,7 @@ impl Parser {
                 return Err(self.err("expected ON CREATE or ON MATCH"));
             }
         }
+        self.no_choice(std::slice::from_ref(&pattern))?;
         Ok(Clause::Merge { pattern, on_create, on_match })
     }
 
@@ -728,17 +730,39 @@ impl Parser {
         } else {
             None
         };
-        let mut labels = Vec::new();
-        while self.eat_punct(":") {
-            labels.push(self.name()?);
-            // `:A|B` multi-label alternatives
-            while self.eat_punct("|") {
-                labels.push(self.name()?);
-            }
-        }
+        let (labels, any) = self.parse_labels()?;
         let props = if self.at_punct("{") { self.parse_prop_map()? } else { Vec::new() };
         self.expect_punct(")")?;
-        Ok(NodePat { var, labels, props })
+        Ok(NodePat { var, labels, any, props })
+    }
+
+    /// `:A:B` and `:A&B`, all of them, or `:A|B`, one of them. (A `|` was read as
+    /// one more label the node has to have, which found nothing.)
+    fn parse_labels(&mut self) -> PResult<(Vec<String>, Vec<String>)> {
+        let (mut all, mut any) = (Vec::new(), Vec::new());
+        while self.eat_punct(if all.is_empty() { ":" } else if self.at_punct("&") { "&" } else { ":" }) {
+            all.push(self.name()?);
+            while self.eat_punct("|") {
+                self.eat_punct(":"); // `:A|:B`, as it was once written
+                any.push(self.name()?);
+            }
+            if !any.is_empty() {
+                if all.len() > 1 || self.at_punct(":") || self.at_punct("&") {
+                    return Err(self.err("`|` between labels cannot be mixed with `:` or `&`: write the condition in WHERE"));
+                }
+                any.insert(0, all.remove(0));
+                return Ok((all, any));
+            }
+        }
+        Ok((all, any))
+    }
+
+    /// A pattern that makes nodes says which labels they get.
+    fn no_choice(&self, pats: &[Pattern]) -> PResult<()> {
+        match pats.iter().flat_map(|p| &p.elems).any(|e| matches!(e, PatElem::Node(n) if !n.any.is_empty())) {
+            true => Err(self.err("`|` between labels is for MATCH: a node that is created has every label written")),
+            false => Ok(()),
+        }
     }
 
     fn parse_rel_pat(&mut self) -> PResult<RelPat> {
@@ -794,7 +818,8 @@ impl Parser {
                 } else {
                     None
                 };
-                range = Some((min, max.map(|m| m.max(min))));
+                // `*3..1` is of no length.
+                range = Some((min, max));
             }
             if self.at_punct("{") {
                 props = self.parse_prop_map()?;
@@ -984,11 +1009,14 @@ impl Parser {
             } else if self.at_punct(":") {
                 // `n:Label` as a predicate. Map literals parse their keys as
                 // names, so a `:` reaching here is always a label test.
-                let mut labels = Vec::new();
-                while self.eat_punct(":") {
-                    labels.push(self.name()?);
-                }
-                e = Expr::HasLabel(Box::new(e), labels);
+                let (all, any) = self.parse_labels()?;
+                let test = |labels| Expr::HasLabel(Box::new(e.clone()), labels);
+                e = match any.split_first() {
+                    None => test(all),
+                    Some((first, rest)) => rest.iter().fold(test(vec![first.clone()]), |x, l| {
+                        Expr::Binary(BinOp::Or, Box::new(x), Box::new(test(vec![l.clone()])))
+                    }),
+                };
             } else if self.at_punct("[") {
                 self.bump();
                 let idx = self.parse_expr()?;
@@ -1398,7 +1426,7 @@ mod tests {
         assert_eq!(range("MATCH (a)-[:R*2..]->(b) RETURN b"), Some((2, None)));
         assert_eq!(range("MATCH (a)-[:R*..3]->(b) RETURN b"), Some((1, Some(3))));
         assert_eq!(range("MATCH (a)-[:R*0..1]->(b) RETURN b"), Some((0, Some(1))));
-        assert_eq!(range("MATCH (a)-[:R*3..1]->(b) RETURN b"), Some((3, Some(3))));
+        assert_eq!(range("MATCH (a)-[:R*3..1]->(b) RETURN b"), Some((3, Some(1))));
         assert_eq!(range("MATCH (a)-[:R*..12]->(b) RETURN b"), Some((1, Some(12))));
     }
 

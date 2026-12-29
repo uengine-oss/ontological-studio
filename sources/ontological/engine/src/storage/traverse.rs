@@ -731,6 +731,19 @@ fn report_cut(max: i32) {
     );
 }
 
+/// The same for a walk over virtual relationships, which is written out hop by
+/// hop: whether the source has more beyond the last one is not looked up.
+pub fn report_virtual_cut(max: &str) {
+    if !cut_reported() {
+        CUT_REPORTED.with(|c| c.set(Some(statement_key())));
+        notice!(
+            "og.max_var_length = {max}: a variable-length pattern with no upper bound was followed over \
+             virtual relationships for {max} hops and no further; write an upper bound (*..n) or raise \
+             og.max_var_length"
+        );
+    }
+}
+
 /// Probe for a trail that `og_vlp` (or the row-level-security walk the Cypher
 /// compiler writes) ended at `maxhop` = `og.max_var_length`: could the trail
 /// ending at `node` along `path` be extended by one more edge — one not on

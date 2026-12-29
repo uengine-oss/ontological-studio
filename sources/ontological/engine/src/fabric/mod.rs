@@ -462,6 +462,10 @@ pub struct Virtuals {
     /// column when a node's id is made of that key itself (an integer) — `id(n)`
     /// then says which row it is.
     pub nodes: std::collections::HashMap<i32, Option<String>>,
+    /// Those of them whose table is at a source that takes a list of keys found
+    /// while the query runs. Anywhere else such a list would be compared here,
+    /// row by row.
+    pub asked_by_key: std::collections::HashSet<i32>,
 }
 
 pub fn virtuals(gid: i32) -> Virtuals {
@@ -494,13 +498,21 @@ pub fn virtuals(gid: i32) -> Virtuals {
     rows(
         "SELECT m.type_id, (SELECT p.name FROM jsonb_each_text(m.property_map) p(name, col)
                              WHERE p.col = m.id_column AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
-                             ORDER BY p.name <> p.col, p.name LIMIT 1)
+                             ORDER BY p.name <> p.col, p.name LIMIT 1),
+                EXISTS (SELECT 1 FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
+                          JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw JOIN pg_proc h ON h.oid = w.fdwhandler
+                         WHERE ft.ftrelid = to_regclass(m.source_table)
+                           AND h.proname IN ('postgres_fdw_handler', 'databricks_fdw_handler'))
            FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
            JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
            LEFT JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
           WHERE t.graph_id = $1 AND c.relkind = 'v'",
         &mut |r| {
-            out.nodes.insert(r.get::<i32>(1).ok()??, r.get::<String>(2).ok().flatten());
+            let t = r.get::<i32>(1).ok()??;
+            out.nodes.insert(t, r.get::<String>(2).ok().flatten());
+            if r.get::<bool>(3).ok().flatten() == Some(true) {
+                out.asked_by_key.insert(t);
+            }
             Some(())
         },
     );

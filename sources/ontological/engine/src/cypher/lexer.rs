@@ -246,7 +246,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let c = rest[0];
-        if b"()[]{}<>=+-*/%^.,:;|".contains(&c) {
+        if b"()[]{}<>=+-*/%^.,:;|&".contains(&c) {
             self.pos += 1;
             return Ok(Tok::Punct((c as char).to_string()));
         }

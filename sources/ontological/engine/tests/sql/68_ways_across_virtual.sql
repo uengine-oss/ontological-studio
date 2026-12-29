@@ -180,11 +180,7 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN
     IF SQLERRM !~ why THEN RAISE; END IF;
 END $$;
-SELECT pg_temp.refused('MATCH (a:Office)-[*1..2]-(b) RETURN count(*) AS x', 'Office.* is virtual');
-SELECT pg_temp.refused('MATCH (a:Memo)-[*1..2]-(b) RETURN count(*) AS x', 'ABOUT.* is virtual');
-SELECT pg_temp.refused('MATCH (a:Office) WITH a MATCH (a)--(b) RETURN count(*) AS x', 'Office.* only a value after WITH');
 SELECT pg_temp.refused('MATCH (a:Office)-[r]-(b:Memo) SET b.seen = true', 'Office.* is virtual');
-SELECT pg_temp.refused('MATCH (a:Office)--(b)--(c)--(d)--(e)--(f) RETURN count(*) AS x', 'more than 64 ways');
 SELECT pg_temp.refused('MATCH (a:Office) WHERE EXISTS { MATCH (a)--(b) RETURN b LIMIT 1 } RETURN a.id AS x', 'without SKIP, LIMIT');
 SELECT pg_temp.refused('MATCH (a:Office) WHERE EXISTS { WITH a RETURN a } RETURN a.id AS x', 'takes MATCH and WHERE');
 SELECT 'OG_TEST_END';
