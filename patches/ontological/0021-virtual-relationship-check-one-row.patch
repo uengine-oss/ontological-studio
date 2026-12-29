@@ -1,0 +1,15 @@
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index 13004ad..199c6f4 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -369,7 +369,9 @@ fn probe_virtual_rel(graph: &str, rel: &str, src: &str, src_prop: &str, dst: &st
+         // Compiling inside the subtransaction too: it may build the type views
+         // it reads, and a failure there belongs to the probe, not the caller.
+         let (sql, _) = crate::cypher::compile_cached(graph, &query)?;
+-        one::<bool>(&format!("SELECT EXISTS ({sql})"), &[JsonB(json!({})).into()])
++        // Not `EXISTS (…)`: PostgreSQL drops the LIMIT inside one, and a source
++        // sent the join without it returns every row of the relationship.
++        one::<bool>(&format!("SELECT count(*) > 0 FROM ({sql}) q"), &[JsonB(json!({})).into()])
+             .map(|v| v.unwrap_or(false))
+             .map_err(|e| e.to_string())
+     })
