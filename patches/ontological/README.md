@@ -9,7 +9,7 @@ ontological-db `main` (`patch -p1 --forward`, in file-name order).
 | 0018 | One MATCH crosses a relationship once — two hops of a virtual relationship, and of an OPTIONAL MATCH, did not check it; `STARTS WITH`/`ENDS WITH` take `_` and `%` as characters. No change to a project database |
 | 0019 | An undirected virtual relationship between nodes of one type is read both ways (half its rows were missing), a stored one from a node to itself is matched once; `exists((a)-[:R]->(b))` is whether the pattern matches (it was always true). No change to a project database |
 | 0020 | A pattern over virtual relationships that can be crossed in several ways — `-[r]-`, `-[:A\|B]-`, no direction between nodes of one type — is one statement for each way, which a source is sent whole (untyped ones found nothing; undirected ones with other hops took 11 s or did not finish). `EXISTS { MATCH … }`; a variable-length walk takes a node's relationship to itself once; `-[r {k: v}]-` without a type keeps its condition; what cannot be read whole is an error. No change to a project database |
-| 0021 | The check that a new virtual relationship joins any rows asks the source for one row; it was sent the join without its `LIMIT` and returned all of them. No change to a project database |
+| 0021 | The check that a new virtual relationship joins any rows reads that relationship, and one row of it: it did not see the one its own statement registered, read both source tables whole, and said that nothing joins. No change to a project database |
 
 Patches 0001–0016 (fabric statements and engines, one FDW server per
 connection, Bolt reconnect, temporal and string functions, plain columns in projections, …) went

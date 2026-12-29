@@ -366,14 +366,25 @@ fn probe_virtual_rel(graph: &str, rel: &str, src: &str, src_prop: &str, dst: &st
     }
     let query = format!("MATCH (a:`{src}`)-[:`{rel}`]->(b:`{dst}`) RETURN 1 AS hit LIMIT 1");
     let found = in_subtransaction(|| {
+        // A subtransaction has no transaction id of its own yet, so what is read
+        // in it is read as of the start of the caller's statement: the relationship
+        // it has just registered was not there, and was looked for among those
+        // stored here, over every row of both sources.
+        unsafe {
+            pg_sys::CommandCounterIncrement();
+            pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+        }
         // Compiling inside the subtransaction too: it may build the type views
         // it reads, and a failure there belongs to the probe, not the caller.
-        let (sql, _) = crate::cypher::compile_cached(graph, &query)?;
-        // Not `EXISTS (…)`: PostgreSQL drops the LIMIT inside one, and a source
-        // sent the join without it returns every row of the relationship.
-        one::<bool>(&format!("SELECT count(*) > 0 FROM ({sql}) q"), &[JsonB(json!({})).into()])
-            .map(|v| v.unwrap_or(false))
-            .map_err(|e| e.to_string())
+        let joins = crate::cypher::compile_cached(graph, &query).and_then(|(sql, _)| {
+            // Not `EXISTS (…)`: PostgreSQL drops the LIMIT inside one, and a source
+            // sent the join without it returns every row of the relationship.
+            one::<bool>(&format!("SELECT count(*) > 0 FROM ({sql}) q"), &[JsonB(json!({})).into()])
+                .map(|v| v.unwrap_or(false))
+                .map_err(|e| e.to_string())
+        });
+        unsafe { pg_sys::PopActiveSnapshot() };
+        joins
     })
     .and_then(|r| r);
     match found {

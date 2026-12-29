@@ -158,6 +158,20 @@ BEGIN
     IF clock_timestamp() - t0 > interval '10 s' THEN RAISE EXCEPTION 'took %', clock_timestamp() - t0; END IF;
 END $$;
 
+-- the check of a new virtual relationship reads that relationship, as far as its first row:
+-- it did not see the one its own statement registered, and read both tables whole for nothing
+CREATE TABLE src.big (id int PRIMARY KEY, office_id int);
+INSERT INTO src.big SELECT i, i % 3 + 1 FROM generate_series(1, 20000) i;
+ANALYZE src.big;
+CREATE SEQUENCE src.reads;
+CREATE VIEW src.counted AS SELECT id, office_id FROM src.big WHERE nextval('src.reads') > 0;
+SELECT og_create_graph('chk') \gset
+SELECT og_map_relation('chk', 'Big', 'src.counted', 'id')->>'type' AS a, og_map_relation('chk', 'Place', 'src.office', 'id')->>'type' AS b \gset
+SELECT setval('src.reads', 1) \gset
+SELECT og_create_virtual_rel('chk', 'IN', 'Big', 'office_id', 'Place', 'id') \gset
+DO $$ DECLARE n bigint; BEGIN SELECT last_value INTO n FROM src.reads;
+  IF n NOT BETWEEN 2 AND 10000 THEN RAISE EXCEPTION 'the check read % rows', n - 1; END IF; END $$;
+
 -- what cannot be read whole says so
 CREATE FUNCTION pg_temp.refused(q text, why text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
