@@ -1,5 +1,5 @@
 comment = 'Data fabric: external databases as read-only local tables (no graph engine needed)'
-default_version = '0.1.0'
+default_version = '0.2.0'
 module_pathname = '$libdir/og_fabric'
 relocatable = false
 schema = 'fabric'

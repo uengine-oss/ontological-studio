@@ -1,6 +1,6 @@
 [package]
 name = "og_fabric"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Data fabric for PostgreSQL: external databases as read-only local tables, managed with datasource statements"
 license = "Apache-2.0"
