@@ -236,6 +236,26 @@ async function migrateFabric(rt, port, sec, log) {
 }
 
 /**
+ * A project's og_fabric to the version this installation carries. The upgrade scripts only add to it, so
+ * a project that could not be upgraded works as before, without what is new; the next start tries again.
+ */
+async function updateFabric(rt, port, sec, log) {
+  const todo = await scalar(rt, port, sec.pgPassword, GRAPH_DB, `SELECT e.extversion || ' → ' || a.default_version
+    FROM pg_extension e JOIN pg_available_extensions a ON a.name = e.extname
+   WHERE e.extname = 'og_fabric' AND a.default_version <> e.extversion`)
+  if (!todo) return false
+  const t0 = Date.now()
+  try {
+    await psql(rt, port, sec.pgPassword, GRAPH_DB, 'ALTER EXTENSION og_fabric UPDATE')
+  } catch (e) {
+    log(`og_fabric 을 갱신하지 못했습니다(${todo}, 변경 없음, 다음 시작에 다시 시도): ${e.message}`)
+    return false
+  }
+  log(`og_fabric ${todo} (${Date.now() - t0} ms)`)
+  return true
+}
+
+/**
  * This server's port changed: datasources that read its own sample database follow, in place — the
  * tables, and the virtual nodes and views over them, stay. share_servers() then renames the server
  * after its new connection. False when og_fabric does not hold the registrations.
@@ -279,4 +299,4 @@ async function stopFast(rt, dataDir) {
   await run(bin(rt, 'pg_ctl'), ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '20']).catch(() => {})
 }
 
-module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, engineUsesOgFabric, migrateFabric, moveFabricPort, migrateServices, stopFast }
+module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, engineUsesOgFabric, migrateFabric, updateFabric, moveFabricPort, migrateServices, stopFast }

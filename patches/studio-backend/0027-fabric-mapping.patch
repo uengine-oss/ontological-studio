@@ -1,0 +1,344 @@
+diff --git a/backend/src/host/app.py b/backend/src/host/app.py
+index 6890a0b..c1869fb 100644
+--- a/backend/src/host/app.py
++++ b/backend/src/host/app.py
+@@ -14,6 +14,7 @@ from ..modules.agent_session.service import warm_up_agent
+ from ..modules.board.api import router as board_router
+ from ..modules.files.api import router as files_router
+ from ..modules.kinetic.api import router as kinetic_router
++from ..modules.ontology import fabric_mapping
+ from ..modules.ontology.api import router as ontology_router
+ from ..modules.ontology.datasource_api import router as datasource_router
+ from ..modules.quality.api import router as quality_router
+@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI):
+     del app
+     SmartLogger.instance().log_startup_status()
+     warm_up_agent()
++    fabric_mapping.sync_in_background()
+     try:
+         async with agent_bridge_mcp.lifespan():
+             yield
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index 545020c..bb3ee51 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -8,7 +8,7 @@ from fastapi import APIRouter
+ 
+ from pydantic import BaseModel
+ 
+-from . import graph_store
++from . import fabric_mapping, graph_store
+ from .tools import (
+     get_driver,
+     session_kwargs,
+@@ -250,11 +250,13 @@ async def clear_all_neo4j():
+                 from .publish import CONSTRAINT_PREFIX
+ 
+                 deleted = graph_store.clear_studio_data(session, CONSTRAINT_PREFIX)
++                fabric_mapping.sync_quietly()
+                 return {"status": "ok", "deleted": deleted,
+                         "message": f"Studio가 저장한 노드 {deleted}개를 삭제했습니다. 다른 데이터는 삭제하지 않았습니다."}
+             # Delete all relationships first, then all nodes
+             session.run("MATCH ()-[r]->() DELETE r")
+             session.run("MATCH (n) DETACH DELETE n")
++        fabric_mapping.sync_quietly()
+         return {"status": "ok", "message": "Neo4j 데이터가 모두 삭제되었습니다."}
+     except Exception as exc:  # pragma: no cover
+         return {"status": "error", "error": str(exc)}
+diff --git a/backend/src/modules/ontology/datafabric_client.py b/backend/src/modules/ontology/datafabric_client.py
+index 66b2631..efdd33d 100644
+--- a/backend/src/modules/ontology/datafabric_client.py
++++ b/backend/src/modules/ontology/datafabric_client.py
+@@ -20,6 +20,7 @@ from __future__ import annotations
+ 
+ import time
+ from typing import Any, Callable
++from urllib.parse import quote
+ 
+ import httpx
+ 
+@@ -91,6 +92,23 @@ def _get_json(base_url: str, path: str, params: dict | None = None) -> Any:
+         raise CatalogUnavailable(f"{url}: 응답이 JSON이 아닙니다") from exc
+ 
+ 
++def _send_json(method: str, base_url: str, path: str, body: dict | None = None) -> Any:
++    """Send a request and return the JSON answer; an error answer's own message when there is one."""
++
++    url = f"{base_url}{path}"
++    try:
++        with httpx.Client(timeout=httpx.Timeout(30.0, connect=3.0), limits=httpx.Limits(max_keepalive_connections=0)) as client:
++            response = client.request(method, url, json=body)
++        payload = response.json()
++    except httpx.HTTPError as exc:
++        raise CatalogUnavailable(f"{url}: {exc}") from exc
++    except ValueError as exc:
++        raise CatalogUnavailable(f"{url}: 응답이 JSON이 아닙니다") from exc
++    if response.status_code >= 400:
++        raise CatalogUnavailable((payload.get("error") if isinstance(payload, dict) else "") or f"{url}: HTTP {response.status_code}")
++    return payload
++
++
+ def _cached(key: tuple, producer: Callable[[], Any]) -> Any:
+     """Memoize a catalog read for `datafabric_catalog_ttl_seconds`.
+ 
+@@ -351,3 +369,23 @@ def fabric_graphs() -> list[dict]:
+         {"datasource": f"fabric:{graph}", "graph": graph, "labels": sorted(nodes, key=lambda n: str(n["label"]))}
+         for graph, nodes in sorted(graphs.items())
+     ]
++
++
++# ---------------------------------------------------------------------------
++# Mappings: which table and columns the classes of a published ontology read (fabric_mapping.py)
++# ---------------------------------------------------------------------------
++
++def list_mappings() -> list[dict]:
++    """What the fabric holds: ``mapping``, ``revision``, counts. Never cached: it is asked to compare."""
++
++    return _unwrap(_send_json("GET", _fabric_url(), "/fabric/mappings"), "mappings")
++
++
++def put_mapping(document: dict) -> dict:
++    """Store one, replacing the one of the same id. The answer has the counts and what does not fit."""
++
++    return _send_json("PUT", _fabric_url(), "/fabric/mappings", document)
++
++
++def drop_mapping(mapping: str) -> dict:
++    return _send_json("DELETE", _fabric_url(), f"/fabric/mappings/{quote(mapping, safe='')}")
+diff --git a/backend/src/modules/ontology/fabric_mapping.py b/backend/src/modules/ontology/fabric_mapping.py
+new file mode 100644
+index 0000000..2e26a51
+--- /dev/null
++++ b/backend/src/modules/ontology/fabric_mapping.py
+@@ -0,0 +1,197 @@
++"""발행된 온톨로지의 연결 정보를 데이터 패브릭에도 저장한다 (`og_fabric` 의 `fabric.put_mapping`).
++
++연결 정보는 어느 클래스가 어느 테이블을 읽는지, 속성이 어느 열인지, 관계를 어느 열로 잇는지다. 기준은
++그래프의 발행본이고 패브릭의 것은 사본이다. 그래프와 PostgreSQL 은 한 트랜잭션으로 묶을 수 없으므로,
++**발행본의 발행 번호(`published_at`)를 비교해 다른 것만 맞춘다**. 한쪽만 저장된 채 끝나도 다음 비교에서 맞는다.
++
++- 발행 · 발행 취소 · 전체 삭제 직후와 백엔드 시작 때 `sync_quietly()` 가 돈다. 실패해도 그 작업은 성공이다.
++- 클래스의 뜻 · 계층 · behavior 는 보내지 않는다. 패브릭은 그래프 저장소를 알지 못한다.
++- 테이블에 연결된 클래스가 없는 온톨로지는 보내지 않는다. 가상 노드(`fabric:<그래프>`)에 연결된 클래스도
++  테이블이 아니므로 제외한다.
++"""
++
++from __future__ import annotations
++
++import logging
++import threading
++from typing import Any, Iterable
++
++from . import datafabric_client, fabric_cypher
++from .publish import BINDING_LABEL, CLASS_LABEL, MODEL_LABEL, RELATIONSHIP_LABEL
++
++logger = logging.getLogger(__name__)
++
++FORMAT = 1
++#: 조인 키 항목에서 "열이 같다" 만으로는 조인이 성립하지 않음을 알리는 필드.
++_NOT_PLAIN = ("transform", "via", "note")
++_LOCK = threading.Lock()
++
++
++# ---------------------------------------------------------------------------
++# 관계의 조인 키 → 형식
++# ---------------------------------------------------------------------------
++
++def _split(value: Any, separator: str) -> list[str]:
++    return [part.strip() for part in str(value or "").split(separator) if part.strip()]
++
++
++def _alternatives(entry: dict) -> list[dict]:
++    """조인 키 항목 하나 → 「또는」 목록. `A,B` 는 함께 맞아야 하는 열, `A|B` 는 어느 하나."""
++
++    condition = str(entry.get("condition") or "").strip()
++    remark = "; ".join(f"{k}: {entry[k]}" for k in _NOT_PLAIN if entry.get(k))
++    froms, tos = _split(entry["from_column"], "|"), _split(entry["to_column"], "|")
++    if len(froms) == len(tos):
++        pairs = list(zip(froms, tos))
++    elif len(froms) == 1 or len(tos) == 1:
++        pairs = [(f, t) for f in froms for t in tos]
++    else:
++        return [{"on": [], "condition": condition,
++                 "remark": f"열의 짝을 정할 수 없음: {entry['from_column']} → {entry['to_column']}"}]
++    out = []
++    for f, t in pairs:
++        fs, ts = _split(f, ","), _split(t, ",")
++        if len(fs) != len(ts):
++            out.append({"on": [], "condition": condition, "remark": f"열의 수가 다름: {f} → {t}"})
++        else:
++            out.append({"on": [[a, b] for a, b in zip(fs, ts)], "condition": condition, "remark": remark})
++    return out
++
++
++def joins_of(properties: Any) -> list[dict]:
++    """관계의 속성에 적힌 조인 키(`join_key`, `join_key_2` …)를 「또는」 목록으로 옮긴다.
++
++    항목이 여러 개면 뜻이 둘 중 하나다. 한쪽 열이 같으면 어느 하나로 잇는 것이고(케이블의 A국 · Z국이 모두
++    국사 번호를 가리킨다), 양쪽 열이 모두 다르면 함께 맞아야 하는 복합 키다(장비 ID 와 포트 ID).
++    """
++
++    entries = [p for p in properties if isinstance(p, dict) and p.get("from_column") and p.get("to_column")] \
++        if isinstance(properties, list) else []
++    parts = [a for e in entries for a in _alternatives(e)]
++    if len(parts) > 1 and len(parts) == len(entries) and all(len(p["on"]) == 1 for p in parts):
++        froms, tos = [p["on"][0][0].lower() for p in parts], [p["on"][0][1].lower() for p in parts]
++        if len(set(froms)) == len(froms) and len(set(tos)) == len(tos):
++            return [{
++                "on": [p["on"][0] for p in parts],
++                "condition": " AND ".join(f"({p['condition']})" for p in parts if p["condition"]),
++                "remark": "; ".join(dict.fromkeys(p["remark"] for p in parts if p["remark"])),
++            }]
++    return parts
++
++
++# ---------------------------------------------------------------------------
++# 그래프의 발행본 → 문서
++# ---------------------------------------------------------------------------
++
++def _graph(cypher: str, params: dict | None = None) -> list[dict]:
++    from ..ontology_runtime import graph_schema
++
++    return graph_schema._read(cypher, params)
++
++
++def _loads(value: Any) -> list:
++    from ..ontology_runtime import graph_schema
++
++    got = graph_schema._loads(value, [])
++    return got if isinstance(got, list) else []
++
++
++def revisions() -> dict[str, str]:
++    """테이블에 연결된 클래스가 있는 발행본 → 발행 번호."""
++
++    rows = _graph(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL})-[:HAS_BINDING]->(b:{BINDING_LABEL}) "
++        "RETURN DISTINCT m.schema_id AS id, m.published_at AS published_at, b.datasource AS datasource"
++    )
++    return {
++        str(r["id"]): repr(r["published_at"]) for r in rows
++        if r.get("id") and r.get("published_at") is not None and not fabric_cypher.is_fabric_binding(r)
++    }
++
++
++def documents(ids: Iterable[str]) -> list[dict]:
++    """발행본마다 문서 하나 (형식: docs/plan-fabric-split-neo4j.ko.md §10-2)."""
++
++    params = {"ids": list(ids)}
++    if not params["ids"]:
++        return []
++    models = _graph(
++        f"MATCH (m:{MODEL_LABEL}) WHERE m.schema_id IN $ids "
++        "RETURN m.schema_id AS id, m.name AS name, m.published_at AS published_at", params)
++    classes = _graph(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL})-[:HAS_BINDING]->(b:{BINDING_LABEL}) "
++        "WHERE m.schema_id IN $ids "
++        "RETURN m.schema_id AS id, c.class_name AS name, b.datasource AS datasource, b.source_schema AS source_schema, "
++        "       b.table_name AS table_name, b.key_columns AS key_columns, b.column_map AS column_map, "
++        "       b.base_conditions AS base_conditions, b.label_property AS label_property", params)
++    relations = _graph(
++        f"MATCH (m:{MODEL_LABEL})-[:HAS_RELATIONSHIP]->(r:{RELATIONSHIP_LABEL}) WHERE m.schema_id IN $ids "
++        "RETURN m.schema_id AS id, r.name AS name, r.from_class AS from_class, r.to_class AS to_class, "
++        "       r.properties AS properties", params)
++
++    out = []
++    for m in models:
++        bound = [c for c in classes if c["id"] == m["id"] and c.get("table_name")
++                 and not fabric_cypher.is_fabric_binding(c)]
++        names = {c["name"] for c in bound}
++        out.append({
++            "format": FORMAT, "mapping": str(m["id"]), "name": m.get("name") or "", "revision": repr(m["published_at"]),
++            "classes": [{
++                "class": c["name"], "datasource": c.get("datasource") or "", "schema": c.get("source_schema") or "",
++                "table": c["table_name"], "keys": [str(k) for k in _loads(c.get("key_columns"))],
++                "label_property": c.get("label_property") or "",
++                "conditions": [x for x in _loads(c.get("base_conditions")) if isinstance(x, dict)],
++                "properties": [
++                    {"property": p["property"], "column": p["column"], "type": p.get("type") or "", "pii": bool(p.get("pii"))}
++                    for p in _loads(c.get("column_map")) if isinstance(p, dict) and p.get("property") and p.get("column")
++                ],
++            } for c in sorted(bound, key=lambda c: str(c["name"]))],
++            # 한쪽 끝이 테이블에 연결되지 않은 관계는 원천에 관한 것이 아니다
++            "relations": [{
++                "relation": r["name"], "from": r["from_class"], "to": r["to_class"], "joins": joins_of(_loads(r.get("properties"))),
++            } for r in relations if r["id"] == m["id"] and r.get("from_class") in names and r.get("to_class") in names],
++        })
++    return out
++
++
++# ---------------------------------------------------------------------------
++# 맞추기
++# ---------------------------------------------------------------------------
++
++def sync(force: Iterable[str] = ()) -> dict:
++    """그래프의 발행본과 패브릭을 비교해 다른 것만 고친다.
++
++    `force` 는 번호가 같아도 다시 저장할 온톨로지다. 발행은 문장마다 저장되므로, 발행 도중에 다른 곳에서
++    비교하면 덜 쓰인 내용이 새 번호로 저장된다. 그래서 발행이 끝난 자리에서는 항상 다시 저장한다.
++    """
++
++    if not datafabric_client.is_enabled():
++        return {"status": "skipped", "reason": "데이터 패브릭 연결이 중지되어 있습니다."}
++    with _LOCK:
++        have = {str(m["mapping"]): str(m["revision"]) for m in datafabric_client.list_mappings()}
++        want = revisions()
++        changed = sorted(i for i, rev in want.items() if have.get(i) != rev or i in set(force))
++        stored = [datafabric_client.put_mapping(d) for d in documents(changed)]
++        dropped = sorted(i for i in have if i not in want)
++        for i in dropped:
++            datafabric_client.drop_mapping(i)
++    return {"status": "ok", "stored": stored, "dropped": dropped, "unchanged": len(want) - len(changed)}
++
++
++def sync_quietly(force: Iterable[str] = ()) -> dict:
++    """`sync()` 와 같고, 실패를 결과로 돌려준다. 연결 정보의 사본 때문에 발행이 실패해서는 안 된다."""
++
++    try:
++        result = sync(force)
++        if result.get("stored") or result.get("dropped"):
++            logger.info("fabric mapping: %d stored, %d dropped", len(result["stored"]), len(result["dropped"]))
++        return result
++    except Exception as exc:  # noqa: BLE001
++        logger.warning("fabric mapping: %s", exc)
++        return {"status": "error", "error": str(exc)}
++
++
++def sync_in_background() -> None:
++    """백엔드 시작 때 한 번. 이 기능이 생기기 전에 발행한 온톨로지도 이때 저장된다."""
++
++    threading.Thread(target=sync_quietly, name="fabric-mapping", daemon=True).start()
+diff --git a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+index 1baf639..f826137 100644
+--- a/backend/src/modules/ontology/publish.py
++++ b/backend/src/modules/ontology/publish.py
+@@ -640,6 +640,7 @@ def publish(schema_id: str, dry_run: bool = False) -> dict:
+     # kinetic-action 에 카탈로그를 다시 읽으라고 알린다. **실패해도 발행은 성공이다** —
+     # 실행기는 주기적으로도 다시 읽는다. 액션이 0개가 된 경우도 알려야 지운 것이 반영된다.
+     from ..kinetic.client import refresh_catalog_quietly
++    from . import fabric_mapping
+ 
+     return {
+         "status": "ok",
+@@ -649,6 +650,8 @@ def publish(schema_id: str, dry_run: bool = False) -> dict:
+         "constraints_dropped": dropped,
+         "hierarchy_issues": hierarchy_issues,
+         "kinetic_refresh": refresh_catalog_quietly(),
++        # 연결 정보의 사본(패브릭). 실패해도 발행은 성공이고, 다음 비교 때 맞춘다.
++        "fabric_mapping": fabric_mapping.sync_quietly(force=[schema_id]),
+     }
+ 
+ 
+@@ -680,10 +683,12 @@ def unpublish(schema_id: str) -> dict:
+ 
+     # 거둔 모델의 액션이 실행기 카탈로그에 남지 않도록 (best-effort, 발행과 같은 규칙).
+     from ..kinetic.client import refresh_catalog_quietly
++    from . import fabric_mapping
+ 
+     return {
+         "status": "ok",
+         "schema_id": schema_id,
+         "constraints_dropped": dropped,
+         "kinetic_refresh": refresh_catalog_quietly(),
++        "fabric_mapping": fabric_mapping.sync_quietly(),
+     }

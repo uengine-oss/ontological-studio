@@ -5,6 +5,7 @@
 // function the graph engine calls for them. The statement and its values are bound, never spliced:
 // PostgreSQL logs the text of a failed statement but not its bind values, and a source's password is
 // one of them. Queries over the sources do not go here — fabric-sql.js runs those as a read-only role.
+// The mappings of the published ontologies (fabric-mapping.js) go through here in every project.
 
 function createFabricDirect({ pg, host, port, database, user, password, log = () => {} }) {
   const pool = new pg.Pool({ host, port, database, user, password, max: 3, idleTimeoutMillis: 30000 })
@@ -17,7 +18,10 @@ function createFabricDirect({ pg, host, port, database, user, password, log = ()
     return r.rows.map((x) => x.row)
   }
 
-  return { run, close: () => pool.end().catch(() => {}) }
+  /** A query on what og_fabric keeps itself (fabric.mapping …); the pg result. */
+  const query = (text, params = []) => pool.query(text, params)
+
+  return { run, query, close: () => pool.end().catch(() => {}) }
 }
 
 module.exports = { createFabricDirect }

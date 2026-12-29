@@ -38,8 +38,10 @@ CREATE TABLE fabric.mapped_property (
     FOREIGN KEY (mapping, class) REFERENCES fabric.mapped_class ON DELETE CASCADE
 );
 
--- Two rows of the classes are related when, in any one alternative, every pair of columns is equal.
--- A relationship whose columns nobody has said has one row with empty lists.
+-- Two rows of the classes are related when, in any one alternative, every pair of columns is equal and
+-- the condition holds. A remark says that the columns are not all there is to it (a value is converted,
+-- the way leads through a third table …): a reader does not join on them alone. A relationship whose
+-- columns nobody has said has one row with empty lists.
 CREATE TABLE fabric.mapped_relation (
     mapping      text NOT NULL REFERENCES fabric.mapping ON DELETE CASCADE,
     relation     text NOT NULL,
@@ -48,6 +50,8 @@ CREATE TABLE fabric.mapped_relation (
     alternative  int  NOT NULL,
     from_columns text[] NOT NULL,
     to_columns   text[] NOT NULL,
+    condition    text NOT NULL DEFAULT '',               -- SQL over the columns of either side, as the ontology has it
+    remark       text NOT NULL DEFAULT '',
     PRIMARY KEY (mapping, relation, from_class, to_class, alternative),
     CHECK (cardinality(from_columns) = cardinality(to_columns))
 );
@@ -117,7 +121,10 @@ SELECT c.mapping, 'class', c.class, 'column_missing', k->>'column'
  WHERE t.relation IS NOT NULL AND NOT EXISTS (SELECT 1 FROM have h WHERE (h.mapping, h.class, h.column_name) = (c.mapping, c.class, k->>'column'))
 UNION ALL
 SELECT r.mapping, 'relation', format('%s (%s → %s)', r.relation, r.from_class, r.to_class), 'no_join', ''
-  FROM fabric.mapped_relation r WHERE cardinality(r.from_columns) = 0
+  FROM fabric.mapped_relation r WHERE cardinality(r.from_columns) = 0 AND r.remark = ''
+UNION ALL
+SELECT r.mapping, 'relation', format('%s (%s → %s)', r.relation, r.from_class, r.to_class), 'join_unclear', r.remark
+  FROM fabric.mapped_relation r WHERE r.remark <> ''
 UNION ALL
 SELECT r.mapping, 'relation', format('%s (%s → %s)', r.relation, r.from_class, r.to_class), 'column_missing', e.class || '.' || k
   FROM fabric.mapped_relation r
@@ -180,11 +187,11 @@ BEGIN
         n := 0;
         FOR alt IN SELECT * FROM jsonb_array_elements(coalesce(r->'joins', '[]')) LOOP
             n := n + 1;
-            INSERT INTO fabric.mapped_relation (mapping, relation, from_class, to_class, alternative, from_columns, to_columns)
-            SELECT id, r->>'relation', r->>'from', r->>'to', n,
+            INSERT INTO fabric.mapped_relation (mapping, relation, from_class, to_class, alternative, condition, remark, from_columns, to_columns)
+            SELECT id, r->>'relation', r->>'from', r->>'to', n, coalesce(alt->>'condition', ''), coalesce(alt->>'remark', ''),
                    coalesce(array_agg(coalesce(fabric.find_column(f.relation, x->>0), x->>0) ORDER BY o), '{}'),
                    coalesce(array_agg(coalesce(fabric.find_column(t.relation, x->>1), x->>1) ORDER BY o), '{}')
-              FROM jsonb_array_elements(alt) WITH ORDINALITY e(x, o)
+              FROM jsonb_array_elements(coalesce(alt->'on', '[]')) WITH ORDINALITY e(x, o)
               LEFT JOIN fabric.mapped_table f ON f.mapping = id AND f.class = r->>'from'
               LEFT JOIN fabric.mapped_table t ON t.mapping = id AND t.class = r->>'to';
         END LOOP;
@@ -229,9 +236,10 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
         'relations', (SELECT coalesce(jsonb_agg(jsonb_build_object('relation', relation, 'from', from_class, 'to', to_class, 'joins', joins)
                                          ORDER BY relation COLLATE "C", from_class COLLATE "C", to_class COLLATE "C"), '[]')
                         FROM (SELECT r.relation, r.from_class, r.to_class,
-                                     coalesce(jsonb_agg((SELECT jsonb_agg(jsonb_build_array(f, t) ORDER BY o)
-                                                           FROM unnest(r.from_columns, r.to_columns) WITH ORDINALITY u(f, t, o))
-                                                        ORDER BY r.alternative) FILTER (WHERE cardinality(r.from_columns) > 0), '[]') AS joins
+                                     coalesce(jsonb_agg(jsonb_build_object('condition', r.condition, 'remark', r.remark,
+                                                          'on', (SELECT coalesce(jsonb_agg(jsonb_build_array(f, t) ORDER BY o), '[]')
+                                                                   FROM unnest(r.from_columns, r.to_columns) WITH ORDINALITY u(f, t, o)))
+                                                        ORDER BY r.alternative) FILTER (WHERE cardinality(r.from_columns) > 0 OR r.remark <> ''), '[]') AS joins
                                 FROM fabric.mapped_relation r WHERE r.mapping = m.mapping GROUP BY 1, 2, 3) x))
       FROM fabric.mapping m WHERE m.mapping = id
 $$;

@@ -58,7 +58,7 @@ const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null, mappings = null } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     if (fabric) return fabric.run(cypher, plain(params))
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
@@ -263,7 +263,15 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     [/^\/fabric\/datasources\/([^/]+)\/tables\/([^/]+)\/columns$/, async (m) => ({ columns: await columns(m[1], m[2]) })],
     [/^\/fabric\/datasources\/([^/]+)\/tables\/([^/]+)\/preview$/, async (m, u) => sample(m[1], m[2], Number(u.searchParams.get('limit') || 20))],
   ]
+  if (mappings) {
+    GET.push([/^\/fabric\/mappings$/, async () => ({ mappings: await mappings.list() })],
+      [/^\/fabric\/mappings\/([^/]+)$/, async (m) => mappings.document(m[1])])
+  }
   const WRITE = [
+    ...(mappings ? [
+      ['PUT', /^\/fabric\/mappings$/, (m, b) => mappings.put(b), mappings.MAX_BODY],
+      ['DELETE', /^\/fabric\/mappings\/([^/]+)$/, (m) => mappings.drop(m[1])],
+    ] : []),
     ['POST', /^\/fabric\/datasources$/, (m, b) => write('createDatasource', b)],
     ['DELETE', /^\/fabric\/datasources\/([^/]+)$/, (m, b) => write('dropDatasource', { ...b, name: m[1] })],
     ['POST', /^\/fabric\/datasources\/([^/]+)\/refresh$/, (m, b) => write('refreshDatasource', { ...b, name: m[1] })],
@@ -273,11 +281,11 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     ['DELETE', /^\/fabric\/virtual-relationships\/([^/]+)$/, (m, b) => write('dropVirtualRelationship', { ...b, name: m[1] })],
   ]
 
-  function readBody(req) {
+  function readBody(req, limit = 1e5) {
     return new Promise((resolve, reject) => {
       let s = ''
       // stop reading once over: rejecting alone would keep appending the rest of the body
-      req.on('data', (c) => { s += c; if (s.length > 1e5) { s = ''; req.destroy(); reject(bad('body too large', 413)) } })
+      req.on('data', (c) => { s += c; if (s.length > limit) { s = ''; req.destroy(); reject(bad('body too large', 413)) } })
       req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}) } catch { reject(bad('JSON body expected')) } })
       req.on('error', reject)
     })
@@ -295,11 +303,11 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
       }
       return send(404, { error: `no route ${u.pathname}` })
     }
-    for (const [method, re, fn] of WRITE) {
+    for (const [method, re, fn, limit] of WRITE) {
       const m = u.pathname.match(re)
       if (!m || method !== req.method) continue
       try {
-        const body = await readBody(req)
+        const body = await readBody(req, limit)
         if (u.searchParams.get('graph') && !body.graph) body.graph = u.searchParams.get('graph')
         return send(200, await fn(m.map(decodeURIComponent), body))
       } catch (e) { return fail(e) }

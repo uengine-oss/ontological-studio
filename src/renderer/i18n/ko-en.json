@@ -1780,7 +1780,10 @@
   "조회할 때 원천에서 읽습니다.": "They are read from the source when queried.",
   "앱에서 호출할 수 없는 프로시저 또는 함수입니다 — MATCH 와 db.labels() 같은 조회만 사용할 수 있습니다.": "An app cannot call this procedure or function. Only reads such as MATCH and db.labels() are available.",
   "원천 데이터 조회가 studio.env 의 FABRIC_BRIDGE_SQL=false 로 중지되어 있습니다.": "Source data queries are turned off by FABRIC_BRIDGE_SQL=false in studio.env.",
-  "이 경로는 브리지에 없습니다.": "The bridge has no such route."
+  "이 경로는 브리지에 없습니다.": "The bridge has no such route.",
+  "설치된 og_fabric 이 연결 정보를 저장하지 않는 버전입니다(0.2.0 이상 필요).": "The installed og_fabric does not store mappings (0.2.0 or later is needed).",
+  "저장된 연결 정보가 없습니다.": "No mapping is stored.",
+  "JSON 문서가 필요합니다.": "A JSON document is expected."
  },
  "patterns": [
   [

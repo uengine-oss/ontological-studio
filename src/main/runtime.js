@@ -16,6 +16,7 @@ const web = require('./web')
 const { createBridge } = require('./fabric-bridge')
 const { createFabricSql } = require('./fabric-sql')
 const { createFabricDirect } = require('./fabric-direct')
+const { createMappings } = require('./fabric-mapping')
 const graphStore = require('./graph-store')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
@@ -83,7 +84,8 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
   const s = {
     phase: 'starting', lastError: null,
     ports: null, driver: null, server: null, handler: null, sec: null,
-    fabric: null, // datasource statements straight to og_fabric (fabric-direct.js), with a Neo4j
+    fabricDirect: null, // og_fabric itself (fabric-direct.js): the ontologies' mappings
+    fabric: null, // the same, for datasource statements too: with a Neo4j there is no Bolt in front of it
     neo4jVersion: null,
     agent: null, // who runs Studio's agent turns — services.resolveAgent
     kineticEnv: null, // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
@@ -134,11 +136,13 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
       await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log, { engine: !store }); mark('bootstrap')
     }
     if (!store) await pg.migrateFabric(rt, ports.pg, sec, log)
+    await pg.updateFabric(rt, ports.pg, sec, log)
     const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
 
     const pgModule = require(path.join(rt.portal, 'node_modules', 'pg'))
+    s.fabricDirect = createFabricDirect({ pg: pgModule, host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB, user: pg.SUPERUSER, password: sec.pgPassword, log })
     if (store) {
-      s.fabric = createFabricDirect({ pg: pgModule, host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB, user: pg.SUPERUSER, password: sec.pgPassword, log })
+      s.fabric = s.fabricDirect
       s.driver = graphStore.connect(conn)
       await graphStore.prepare(s.driver, store.database).catch((e) => { throw graphStore.explain(e, conn) })
     } else {
@@ -162,7 +166,7 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
         superuser: pg.SUPERUSER, superPassword: sec.pgPassword, password: sec.fabricSqlPassword, timezone: userEnv.FABRIC_BRIDGE_SQL_TIMEZONE || 'UTC', log })
       log('fabric bridge: SQL 허용 (FABRIC_BRIDGE_SQL) — 읽기 전용 역할 og_fabric_sql')
     }
-    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric })
+    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric, mappings: createMappings(s.fabricDirect) })
     const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
     // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
     s.codeapps = createCodeApps({
@@ -318,7 +322,7 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
       try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
       try { if (s.fabricSql) await s.fabricSql.close() } catch {}
-      try { if (s.fabric) await s.fabric.close() } catch {}
+      try { if (s.fabricDirect) await s.fabricDirect.close() } catch {}
       // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
       await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
         ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])

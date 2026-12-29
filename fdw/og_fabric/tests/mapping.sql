@@ -47,25 +47,26 @@ CREATE TEMP TABLE doc AS SELECT $j${"format": 1, "mapping": "m1", "name": "선�
   {"class": "Slot", "datasource": "net", "schema": "net", "table": "tb_slot", "keys": ["EQP_ID", "SLOT_NO"], "properties": [{"property": "slotNo", "column": "SLOT_NO", "type": "integer"}]},
   {"class": "Node", "datasource": "net", "schema": "", "table": "tb_node", "keys": ["ID"], "properties": [{"property": "a", "column": "Name"}, {"property": "b", "column": "NAME"}]}],
  "relations": [
-  {"relation": "IN_SLOT", "from": "Port", "to": "Slot", "joins": [[["eqp_id", "eqp_id"], ["slot_no", "slot_no"]]]},
-  {"relation": "ENDS_AT", "from": "Port", "to": "Node", "joins": [[["eqp_id", "id"]], [["slot_no", "id"]]]},
-  {"relation": "NEAR", "from": "Node", "to": "Node", "joins": []}]}$j$::jsonb AS d;
+  {"relation": "IN_SLOT", "from": "Port", "to": "Slot", "joins": [{"on": [["eqp_id", "eqp_id"], ["slot_no", "slot_no"]]}]},
+  {"relation": "ENDS_AT", "from": "Port", "to": "Node", "joins": [{"on": [["eqp_id", "id"]], "condition": "use_yn = 'Y'"}, {"on": [["slot_no", "id"]], "remark": "값을 변환해야 함"}]},
+  {"relation": "NEAR", "from": "Node", "to": "Node", "joins": []},
+  {"relation": "SOMEHOW", "from": "Slot", "to": "Node", "joins": [{"on": [], "remark": "짝을 정할 수 없음"}]}]}$j$::jsonb AS d;
 
 -- stored: counts, the source's spelling, what does not fit
 CREATE TEMP TABLE said AS SELECT fabric.put_mapping(d) AS r FROM doc;
-SELECT pg_temp.eq('counts', (SELECT concat_ws(' ', r->>'classes', r->>'properties', r->>'relations') FROM said), '3 5 3');
+SELECT pg_temp.eq('counts', (SELECT concat_ws(' ', r->>'classes', r->>'properties', r->>'relations') FROM said), '3 5 4');
 SELECT pg_temp.eq('table spelled', (SELECT string_agg(source_table, ' ' ORDER BY class) FROM fabric.mapped_class), 'TB_NODE tb_port tb_slot');
 SELECT pg_temp.eq('keys spelled, in order', (SELECT key_columns::text FROM fabric.mapped_class WHERE class = 'Port'), '{EQP_ID,SLOT_NO,PORT_NO}');
 SELECT pg_temp.eq('condition spelled', (SELECT conditions->0->>'column' FROM fabric.mapped_class WHERE class = 'Port'), 'use_yn');
 SELECT pg_temp.eq('pii kept', (SELECT string_agg(property, ',') FROM fabric.mapped_property WHERE pii), '담당자');
 SELECT pg_temp.eq('composite join', (SELECT from_columns::text || to_columns::text FROM fabric.mapped_relation WHERE relation = 'IN_SLOT'), '{EQP_ID,SLOT_NO}{EQP_ID,SLOT_NO}');
 SELECT pg_temp.eq('either-or join', (SELECT string_agg(alternative || from_columns[1] || to_columns[1], ' ' ORDER BY alternative) FROM fabric.mapped_relation WHERE relation = 'ENDS_AT'), '1EQP_IDid 2SLOT_NOid');
-SELECT pg_temp.eq('issues', pg_temp.issues('m1'), 'NEAR (Node → Node) no_join; Node column_missing NAME');
-SELECT pg_temp.eq('issues reported', (SELECT jsonb_array_length(r->'issues') FROM said), 2);
+SELECT pg_temp.eq('issues', pg_temp.issues('m1'), 'ENDS_AT (Port → Node) join_unclear 값을 변환해야 함; NEAR (Node → Node) no_join; Node column_missing NAME; SOMEHOW (Slot → Node) join_unclear 짝을 정할 수 없음');
+SELECT pg_temp.eq('issues reported', (SELECT jsonb_array_length(r->'issues') FROM said), 4);
 
 -- read back, and put again as read: nothing changes
 SELECT pg_temp.eq('document', (SELECT concat_ws(' ', x->>'revision', x->>'name', jsonb_array_length(x->'classes'), x->'relations'->0->'joins') FROM fabric.mapping_document('m1') x),
-    '100.5 선로 3 [[["EQP_ID", "id"]], [["SLOT_NO", "id"]]]');
+    '100.5 선로 3 [{"on": [["EQP_ID", "id"]], "remark": "", "condition": "use_yn = ''Y''"}, {"on": [["SLOT_NO", "id"]], "remark": "값을 변환해야 함", "condition": ""}]');
 CREATE TEMP TABLE before AS SELECT fabric.mapping_document('m1') AS d;
 SELECT fabric.put_mapping(d) FROM before;
 SELECT pg_temp.eq('round trip', fabric.mapping_document('m1'), (SELECT d FROM before));
@@ -73,11 +74,11 @@ SELECT pg_temp.eq('no such document', fabric.mapping_document('none'), NULL::jso
 
 -- a table goes and comes back; the mapping is untouched
 ALTER TABLE net.tb_slot RENAME TO away;
-SELECT pg_temp.eq('table gone', pg_temp.issues('m1'), 'NEAR (Node → Node) no_join; Node column_missing NAME; Slot table_missing net.tb_slot');
+SELECT pg_temp.eq('table gone', pg_temp.issues('m1'), 'ENDS_AT (Port → Node) join_unclear 값을 변환해야 함; NEAR (Node → Node) no_join; Node column_missing NAME; SOMEHOW (Slot → Node) join_unclear 짝을 정할 수 없음; Slot table_missing net.tb_slot');
 ALTER TABLE net.away RENAME TO tb_slot;
 ALTER TABLE net.tb_slot RENAME "SLOT_NO" TO slot2;
 SELECT pg_temp.eq('column gone', pg_temp.issues('m1'),
-    'IN_SLOT (Port → Slot) column_missing Slot.SLOT_NO; NEAR (Node → Node) no_join; Node column_missing NAME; Slot column_missing SLOT_NO; Slot key_missing SLOT_NO');
+    'ENDS_AT (Port → Node) join_unclear 값을 변환해야 함; IN_SLOT (Port → Slot) column_missing Slot.SLOT_NO; NEAR (Node → Node) no_join; Node column_missing NAME; SOMEHOW (Slot → Node) join_unclear 짝을 정할 수 없음; Slot column_missing SLOT_NO; Slot key_missing SLOT_NO');
 ALTER TABLE net.tb_slot RENAME slot2 TO "SLOT_NO";
 
 -- which table: the datasource's own, a single import by its schema, a view; not one of two
