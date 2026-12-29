@@ -1,0 +1,693 @@
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index c27df9a..545020c 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -8,6 +8,7 @@ from fastapi import APIRouter
+ 
+ from pydantic import BaseModel
+ 
++from . import graph_store
+ from .tools import (
+     get_driver,
+     session_kwargs,
+@@ -109,6 +110,7 @@ async def upsert_class(body: ClassBody):
+ 
+     # If renaming (original_name provided and different from name)
+     if body.original_name and body.original_name != body.name:
++        before = graph_store.hierarchy()
+         rename_class_in_all_schemas(body.original_name, body.name)
+         # Rename Neo4j entity labels: remove old label, add new label
+         try:
+@@ -117,6 +119,7 @@ async def upsert_class(body: ClassBody):
+             )
+         except Exception:
+             pass  # entities may not exist yet
++        graph_store.sync_hierarchy(before)
+ 
+     result = schema_create_class(
+         body.name, body.description,
+@@ -235,11 +238,20 @@ async def create_relationship_instance(body: RelInstanceBody):
+ 
+ @router.post("/api/neo4j/clear-all")
+ async def clear_all_neo4j():
+-    """Delete all ontology schema, entities, relationships, documents, and chunks."""
++    """Delete all ontology schema, entities, relationships, documents, and chunks.
++
++    저장소가 Neo4j 이면 사용자가 운영하는 데이터베이스이므로 Studio 가 만든 라벨의 노드만 지운다.
++    """
+ 
+     try:
+         driver = get_driver()
+         with driver.session(**session_kwargs()) as session:
++            if graph_store.is_neo4j():
++                from .publish import CONSTRAINT_PREFIX
++
++                deleted = graph_store.clear_studio_data(session, CONSTRAINT_PREFIX)
++                return {"status": "ok", "deleted": deleted,
++                        "message": f"Studio가 저장한 노드 {deleted}개를 삭제했습니다. 다른 데이터는 삭제하지 않았습니다."}
+             # Delete all relationships first, then all nodes
+             session.run("MATCH ()-[r]->() DELETE r")
+             session.run("MATCH (n) DETACH DELETE n")
+@@ -333,7 +345,9 @@ async def put_standard_profile_endpoint(schema_id: str, body: StandardProfileBod
+             if bad:
+                 return {"status": "error", "error": f"알 수 없는 규칙 또는 수준: {bad}"}
+             profile["rules"] = {**profile.get("rules", {}), **body.rules}
++        before = graph_store.hierarchy()
+         _std.set_for_schema(schema_id, profile)
++        graph_store.sync_hierarchy(before)
+         return {"status": "ok", "standard_profile": _std.summary(profile)}
+     except _std.ProfileError as exc:
+         return {"status": "error", "error": str(exc)}
+@@ -345,7 +359,9 @@ async def delete_standard_profile_endpoint(schema_id: str):
+ 
+     from . import standard_profile as _std
+ 
++    before = graph_store.hierarchy()
+     _std.set_for_schema(schema_id, None)
++    graph_store.sync_hierarchy(before)
+     return {"status": "ok"}
+ 
+ 
+@@ -453,7 +469,9 @@ async def delete_schema_endpoint(schema_id: str):
+     from ..agent_session.session_store import delete_schema
+ 
+     try:
++        before = graph_store.hierarchy()
+         delete_schema(schema_id)
++        graph_store.sync_hierarchy(before)
+         return {"status": "ok"}
+     except Exception as exc:
+         return {"error": str(exc)}
+@@ -553,7 +571,7 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+                     nodes[node.element_id] = {
+                         "id": node.element_id,
+                         "label": _entity_label(node),
+-                        "labels": list(node.labels),
++                        "labels": graph_store.labels_of(node),
+                         "properties": _normalize_graph_properties(node),
+                     }
+ 
+@@ -562,7 +580,7 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+                     nodes[matched_node.element_id] = {
+                         "id": matched_node.element_id,
+                         "label": _entity_label(matched_node),
+-                        "labels": list(matched_node.labels),
++                        "labels": graph_store.labels_of(matched_node),
+                         "properties": _normalize_graph_properties(matched_node),
+                     }
+ 
+@@ -620,7 +638,7 @@ async def search_graph(q: str = "", class_name: str = "", limit: int = 50):
+                 nodes[node.element_id] = {
+                     "id": node.element_id,
+                     "label": _entity_label(node),
+-                    "labels": list(node.labels),
++                    "labels": graph_store.labels_of(node),
+                     "properties": _normalize_graph_properties(node),
+                 }
+             return {"nodes": list(nodes.values()), "edges": []}
+@@ -724,7 +742,7 @@ async def nl_to_cypher_query(body: NLQueryBody):
+                             nodes[value.element_id] = {
+                                 "id": value.element_id,
+                                 "label": _entity_label(value),
+-                                "labels": list(value.labels),
++                                "labels": graph_store.labels_of(value),
+                                 "properties": _normalize_graph_properties(value),
+                             }
+                     elif hasattr(value, 'type') and hasattr(value, 'nodes'):
+@@ -746,9 +764,12 @@ async def get_neighbors(node_id: str, depth: int = 1):
+     try:
+         driver = get_driver()
+         with driver.session(**session_kwargs()) as session:
++            # Neo4j 에는 APOC 가 없을 수 있다 — 같은 답을 내는 경로 패턴으로 찾는다
++            hops = ("CALL apoc.neighbors.tohop(n, '>', $depth) YIELD node AS m " if not graph_store.is_neo4j()
++                    else f"MATCH (n)-[*1..{max(1, min(int(depth), 6))}]->(m) WHERE m <> n WITH DISTINCT n, m ")
+             result = session.run(
+                 "MATCH (n:_Entity) WHERE elementId(n) = $node_id "
+-                "CALL apoc.neighbors.tohop(n, '>', $depth) YIELD node AS m "
++                + hops +
+                 "WITH n, m "
+                 "OPTIONAL MATCH (m)-[r]->(o:_Entity) "
+                 "OPTIONAL MATCH (p:_Entity)-[r2]->(m) "
+@@ -769,7 +790,7 @@ async def get_neighbors(node_id: str, depth: int = 1):
+                 nodes[sn.element_id] = {
+                     "id": sn.element_id,
+                     "label": _entity_label(sn),
+-                    "labels": list(sn.labels),
++                    "labels": graph_store.labels_of(sn),
+                     "properties": _normalize_graph_properties(sn),
+                 }
+ 
+@@ -780,7 +801,7 @@ async def get_neighbors(node_id: str, depth: int = 1):
+                         nodes[nd.element_id] = {
+                             "id": nd.element_id,
+                             "label": _entity_label(nd),
+-                            "labels": list(nd.labels),
++                            "labels": graph_store.labels_of(nd),
+                             "properties": _normalize_graph_properties(nd),
+                         }
+                 for key in ["r", "r2"]:
+@@ -822,7 +843,7 @@ async def get_neighbors(node_id: str, depth: int = 1):
+                             nodes[nd.element_id] = {
+                                 "id": nd.element_id,
+                                 "label": _entity_label(nd),
+-                                "labels": list(nd.labels),
++                                "labels": graph_store.labels_of(nd),
+                                 "properties": _normalize_graph_properties(nd),
+                             }
+                     rel = record["r"]
+diff --git a/backend/src/modules/ontology/fabric_cypher.py b/backend/src/modules/ontology/fabric_cypher.py
+index f44cd42..7958feb 100644
+--- a/backend/src/modules/ontology/fabric_cypher.py
++++ b/backend/src/modules/ontology/fabric_cypher.py
+@@ -372,8 +372,11 @@ def run(query: str, graph: str, max_seconds: int = 0) -> dict:
+     from neo4j import READ_ACCESS, Query
+ 
+     from ...shared.kernel.settings import get_settings
++    from . import graph_store
+     from .tools import get_driver
+ 
++    if graph_store.is_neo4j():
++        return {"status": "error", "error": graph_store.FABRIC_UNSUPPORTED, "columns": [], "rows": [], "row_count": 0, "sql": query}
+     settings = get_settings()
+     timeout = float(max_seconds or settings.text2sql_timeout_seconds or 60)
+     started = time.time()
+diff --git a/backend/src/modules/ontology/graph_store.py b/backend/src/modules/ontology/graph_store.py
+new file mode 100644
+index 0000000..a8012b5
+--- /dev/null
++++ b/backend/src/modules/ontology/graph_store.py
+@@ -0,0 +1,215 @@
++"""그래프 저장소가 Neo4j 인 프로젝트에서 달라지는 것 (Ontological Studio 패치).
++
++Studio 는 Neo4j 드라이버로 Bolt 만 말하므로 대부분의 코드는 저장소를 구분하지 않는다. 여기에는
++구분해야 답이 맞는 것만 둔다. 앱이 `GRAPH_STORE=neo4j` 로 알려 준다(src/main/services.js).
++
++- **상위 라벨.** Ontological DB 는 타입의 상속 사슬을 선언해 두면 `(:PhysicalResource)` 조회가 하위
++  클래스의 노드를 포함한다. Neo4j 의 라벨은 서로 무관하므로, 노드에 상위 클래스의 라벨을 함께 붙인다.
++  기준 온톨로지가 걸린 스키마에서만 사슬이 생긴다(`standard_profile.label_chain`) — Ontological DB 에
++  사슬을 선언하는 조건과 같다.
++- **노드의 클래스.** Neo4j 의 `labels(n)` 은 순서에 뜻이 없다. 가장 좁은 라벨이 그 노드의 클래스다.
++- **전체 삭제.** 사용자가 운영하는 데이터베이스이므로 Studio 가 만든 라벨만 지운다.
++- **시점 조회.** Neo4j 는 `validAt` / `systemAt` 을 조용히 무시한다 — 틀린 답 대신 오류를 낸다.
++- **호출 제한.** Neo4j 에는 파일·주소를 읽거나 문자열로 받은 질의를 실행하는 프로시저·함수가 있다.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import re
++import time
++
++logger = logging.getLogger(__name__)
++
++#: Studio 가 쓰는 라벨. 앱의 src/main/graph-store.js 에도 같은 목록이 있다.
++STUDIO_LABELS = (
++    "_Entity", "Document", "Chunk",
++    "_OntologyModel", "_OntologyClass", "_OntologyBinding", "_OntologyBehavior", "_OntologyRelationship",
++)
++
++AS_OF_UNSUPPORTED = (
++    "이 프로젝트의 그래프 저장소(Neo4j)는 시점 조회(as_of · known_at)를 지원하지 않습니다. "
++    "두 인자를 빼고 현재 값으로 조회하세요."
++)
++FABRIC_UNSUPPORTED = (
++    "이 프로젝트의 그래프 저장소는 Neo4j 이므로 가상 노드(fabric:<그래프>)를 사용할 수 없습니다. "
++    "datasource 에 데이터소스 이름, table 에 원천 테이블 이름을 지정하고 behavior 는 SQL 로 작성하세요."
++)
++
++_LABEL = re.compile(r"^[A-Za-z_가-힣][A-Za-z0-9_가-힣]*$")
++
++
++def is_neo4j() -> bool:
++    return os.environ.get("GRAPH_STORE", "").strip().lower() == "neo4j"
++
++
++def quiet_notifications() -> None:
++    """Neo4j 는 아직 없는 속성·라벨을 조회할 때마다 알림을 보내고 드라이버가 WARNING 으로 남긴다.
++
++    비어 있는 그래프에서는 정상인 일이라 로그만 채운다. 폐기 예정 문법 같은 것도 함께 가려지지만, 실패는 예외로 온다.
++    """
++
++    if is_neo4j():
++        logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
++
++
++# ── 상위 라벨 ────────────────────────────────────────────────────────────────
++
++_CACHE_SECONDS = 5.0
++_cache: tuple[float, dict[str, list[str]]] = (0.0, {})
++
++
++def _ancestors_by_class(fresh: bool = False) -> dict[str, list[str]]:
++    """클래스 → 상위 라벨(넓은 것부터). 기준 온톨로지가 있는 스키마의 클래스만 들어 있다."""
++
++    global _cache
++    at, known = _cache
++    if not fresh and time.monotonic() - at < _CACHE_SECONDS:
++        return known
++    from ..agent_session.session_store import list_schemas
++    from . import standard_profile as _std
++
++    found: dict[str, list[str]] = {}
++    for schema in list_schemas():
++        profile = _std.get(schema["id"])
++        if not profile:
++            continue
++        classes = {c["class_name"]: c for c in schema.get("classes", [])}
++        for name in classes:
++            up = [x for x in _std.label_chain(name, classes, profile)[:-1] if _LABEL.match(x)]
++            # 같은 이름의 클래스가 여러 스키마에 있으면 합집합 — 노드는 하나이고 라벨은 집합이다
++            found[name] = found.get(name, []) + [x for x in up if x not in found.get(name, [])]
++    _cache = (time.monotonic(), found)
++    return found
++
++
++def ancestors_of(class_name: str, fresh: bool = False) -> list[str]:
++    """그 클래스의 노드가 함께 지녀야 할 상위 라벨. Ontological DB 이면 빈 목록(엔진이 안다)."""
++
++    if not is_neo4j():
++        return []
++    return _ancestors_by_class(fresh).get((class_name or "").strip("`"), [])
++
++
++def set_ancestors(var: str, class_name: str) -> str:
++    """노드를 쓰는 질의에 붙일 `SET n:`A`:`B`` 절. 붙일 것이 없으면 빈 문자열."""
++
++    up = ancestors_of(class_name)
++    return f" SET {var}:" + ":".join(f"`{x}`" for x in up) + " " if up else ""
++
++
++_BATCHES = "IN TRANSACTIONS OF 5000 ROWS"
++
++
++def _add_labels(session, class_name: str, labels: list[str]) -> None:
++    names = ":".join(f"`{x}`" for x in labels)
++    missing = " OR ".join(f"NOT n:`{x}`" for x in labels)
++    session.run(f"MATCH (n:_Entity:`{class_name}`) WHERE {missing} CALL {{ WITH n SET n:{names} }} {_BATCHES}").consume()
++
++
++def hierarchy() -> dict[str, list[str]]:
++    """지금의 클래스 → 상위 라벨. 스키마를 바꾸기 전에 받아 두었다가 `sync_hierarchy` 에 넘긴다."""
++
++    return dict(_ancestors_by_class(fresh=True)) if is_neo4j() else {}
++
++
++def sync_hierarchy(before: dict[str, list[str]]) -> None:
++    """상위 클래스가 바뀐 만큼 이미 있는 노드의 상위 라벨을 바꾼다.
++
++    하위 클래스의 노드도 상위 라벨을 지니므로, 중간 클래스의 상위가 바뀌면 그 아래도 모두 바뀐다 —
++    `before` 와 지금의 사슬을 클래스마다 비교한다. 그래프에 닿지 못하면 넘어간다(발행이 다시 맞춘다).
++    """
++
++    if not is_neo4j():
++        return
++    after = _ancestors_by_class(fresh=True)
++    changed = [c for c in {**before, **after} if _LABEL.match(c) and set(before.get(c, [])) != set(after.get(c, []))]
++    if not changed:
++        return
++    from .tools import get_driver, session_kwargs
++
++    try:
++        with get_driver().session(**session_kwargs()) as session:
++            for name in changed:
++                gone = [x for x in before.get(name, []) if x not in after.get(name, [])]
++                if gone:
++                    names = ":".join(f"`{x}`" for x in gone)
++                    session.run(f"MATCH (n:_Entity:`{name}`) CALL {{ WITH n REMOVE n:{names} }} {_BATCHES}").consume()
++            for name in changed:
++                if after.get(name):
++                    _add_labels(session, name, after[name])
++    except Exception as exc:  # noqa: BLE001
++        logger.warning("상위 라벨을 맞추지 못했습니다(다음 발행에서 다시 맞춥니다): %s", exc)
++
++
++def complete_ancestors(session, class_names) -> None:
++    """발행할 때 — 상위 라벨이 빠진 노드를 채운다(에이전트가 Cypher 로 직접 만든 노드 등)."""
++
++    if not is_neo4j():
++        return
++    known = _ancestors_by_class(fresh=True)
++    for name in class_names:
++        if known.get(name) and _LABEL.match(name):
++            _add_labels(session, name, known[name])
++
++
++def class_of(labels, prefer=None) -> str | None:
++    """노드의 라벨에서 그 노드의 클래스 — 다른 라벨의 상위가 아닌 것. `prefer`: 이 중에서 고른다."""
++
++    own = [x for x in (labels or []) if not str(x).startswith("_")]
++    if prefer is not None:
++        own = [x for x in own if x in prefer] or own
++    if len(own) < 2 or not is_neo4j():
++        return own[0] if own else None
++    known = _ancestors_by_class()
++    upper = {a for x in own for a in known.get(x, [])}
++    return next((x for x in own if x not in upper), own[0])
++
++
++def labels_of(node) -> list[str]:
++    """노드의 라벨 목록. Neo4j 이면 그 노드의 클래스가 먼저 온다 — 화면은 첫 라벨을 클래스로 표시한다."""
++
++    labels = list(node.labels)
++    first = class_of(labels) if is_neo4j() else None
++    return [first, *(x for x in labels if x != first)] if first else labels
++
++
++# ── 전체 삭제 ────────────────────────────────────────────────────────────────
++
++def clear_studio_data(session, constraint_prefix: str) -> int:
++    """Studio 가 만든 노드와 발행이 만든 제약을 지운다. 다른 라벨의 노드는 그대로 둔다."""
++
++    deleted = 0
++    for label in STUDIO_LABELS:
++        # 나누어 커밋한다 — 한 트랜잭션으로 지우면 큰 그래프에서 Neo4j 의 메모리 한도를 넘는다
++        summary = session.run(
++            f"MATCH (n:`{label}`) CALL {{ WITH n DETACH DELETE n }} {_BATCHES}"
++        ).consume()
++        deleted += summary.counters.nodes_deleted
++    names = [r["name"] for r in session.run(
++        "SHOW CONSTRAINTS YIELD name WHERE name STARTS WITH $prefix RETURN name", {"prefix": constraint_prefix})]
++    for name in names:
++        session.run(f"DROP CONSTRAINT {name} IF EXISTS").consume()
++    return deleted
++
++
++# ── 읽기 전용 질의의 호출 제한 ───────────────────────────────────────────────
++
++_BLANK = re.compile(r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`[^`]*`", re.DOTALL)
++_SAFE_APOC = ("agg|coll|convert|data|date|hashing|label|map|math|meta|node|number|rel|scoring|temporal|text|util")
++_UNSAFE_APOC = re.compile(rf"\bapoc\s*\.\s*(?!(?:{_SAFE_APOC})\b)", re.IGNORECASE)
++_QUOTED_CALL = re.compile(r"''\s*\.\s*(?:''|\w+)\s*(?:\.\s*(?:''|\w+)\s*)*\(|\.\s*''\s*\(")
++
++
++def refuse_call(query: str) -> str | None:
++    """Neo4j 에서 읽기 전용 질의가 부르면 안 되는 것이 있으면 그 이유. 쓰기 절은 호출하는 쪽이 따로 막는다."""
++
++    if not is_neo4j():
++        return None
++    bare = _BLANK.sub(lambda m: " " if m.group(0)[0] == "/" else "''", query or "")
++    if re.search(r"\\u", bare, re.IGNORECASE):
++        return "질의에 \\u 이스케이프를 사용할 수 없습니다."
++    if _QUOTED_CALL.search(bare) or _UNSAFE_APOC.search(bare):
++        return "조회용으로 허용되지 않은 APOC 함수입니다. apoc.text · apoc.coll · apoc.date 같은 계산용 함수만 사용할 수 있습니다."
++    return None
+diff --git a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+index feb3318..1baf639 100644
+--- a/backend/src/modules/ontology/publish.py
++++ b/backend/src/modules/ontology/publish.py
+@@ -32,6 +32,7 @@ import re
+ import time
+ from typing import Any
+ 
++from . import graph_store
+ from .tools import get_driver, session_kwargs
+ 
+ #: 발행 형식 버전. 런타임이 읽을 수 없는 형식을 조용히 반쯤 해석하지 않도록
+@@ -587,6 +588,9 @@ def _drop_stale_constraints(session, keep: set[str]) -> list[str]:
+     existing = _existing_constraints(session)
+     if existing is None:
+         return []
++    # `keep` 은 지금 발행한 그룹의 것뿐이다. 다른 그룹이 발행한 클래스의 제약까지 지우면, 인스턴스가 없는
++    # 가상 클래스는 `db.labels()` 에서 사라진다 (SHOW CONSTRAINTS 가 되는 Neo4j 에서만 생기는 일).
++    keep = keep | {_constraint_name(r["name"]) for r in session.run(f"MATCH (c:{CLASS_LABEL}) RETURN c.class_name AS name")}
+ 
+     dropped = []
+     for name in existing:
+@@ -630,6 +634,7 @@ def publish(schema_id: str, dry_run: bool = False) -> dict:
+         )
+         hierarchy_issues: list[str] = []
+         created = _project_native_schema(session, planned["classes"], hierarchy_issues)
++        graph_store.complete_ancestors(session, [c["class_name"] for c in planned["classes"]])
+         dropped = _drop_stale_constraints(session, set(created))
+ 
+     # kinetic-action 에 카탈로그를 다시 읽으라고 알린다. **실패해도 발행은 성공이다** —
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index b4f0547..f4baf71 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -11,6 +11,7 @@ from typing import Any
+ from neo4j import GraphDatabase, READ_ACCESS
+ 
+ from ...shared.kernel.settings import get_settings
++from . import graph_store
+ 
+ _driver = None
+ _READONLY_CYPHER_FORBIDDEN = re.compile(
+@@ -26,6 +27,7 @@ def get_driver():
+     global _driver
+     if _driver is None:
+         settings = get_settings()
++        graph_store.quiet_notifications()
+         _driver = GraphDatabase.driver(
+             settings.neo4j_uri,
+             auth=(settings.neo4j_user, settings.neo4j_password),
+@@ -172,7 +174,7 @@ def _node_to_dict(node) -> dict:
+             return dict(node)
+         except Exception:
+             return {"value": node}
+-    return {"id": node.element_id, "labels": list(node.labels), **dict(node)}
++    return {"id": node.element_id, "labels": graph_store.labels_of(node), **dict(node)}
+ 
+ 
+ _MAX_TOOL_RESULT_CHARS = 3000  # max chars for serialized tool results
+@@ -202,7 +204,7 @@ def _is_readonly_cypher(query: str) -> bool:
+     """Return True when the Cypher query avoids mutating clauses."""
+ 
+     sanitized = re.sub(_CYPHER_COMMENT_PATTERN, " ", query or "")
+-    return _READONLY_CYPHER_FORBIDDEN.search(sanitized) is None
++    return _READONLY_CYPHER_FORBIDDEN.search(sanitized) is None and graph_store.refuse_call(query) is None
+ 
+ 
+ def neo4j_cypher(query: str, params: str = "{}") -> str:
+@@ -288,12 +290,14 @@ def schema_create_class(
+                 class_iri = (iri or "").strip()
+                 if profile and not class_iri and not (existing and existing.get("iri")):
+                     class_iri = _std.default_iri(profile, name)
++                before = graph_store.hierarchy()
+                 add_class_to_schema(
+                     schema["id"], name, description,
+                     json.dumps(props, ensure_ascii=False),
+                     parent_class=parent, iri=class_iri,
+                     is_abstract=True if is_abstract else (None if existing else False),
+                 )
++                graph_store.sync_hierarchy(before)
+                 if profile:
+                     effective_parent = parent or (existing or {}).get("parent_class", "")
+                     result["class"].update({"parent_class": effective_parent,
+@@ -394,7 +398,9 @@ def schema_delete_class(name: str) -> str:
+             _run_query(f"MATCH (n:_Entity:{name}) DETACH DELETE n", {})
+ 
+         # Remove from SQLite (source of truth)
++        before = graph_store.hierarchy()
+         remove_class_from_all_schemas(name)
++        graph_store.sync_hierarchy(before)
+         result: dict[str, Any] = {"status": "ok", "deleted": name, "entities_deleted": entity_count}
+         if references:
+             result["warning"] = (
+@@ -625,7 +631,7 @@ def entity_create(
+         MERGE (n:_Entity:{class_name} {{ {merge_clause} }})
+         ON CREATE SET n.created_at = datetime()
+         SET {set_clause},
+-            n.updated_at = datetime()
++            n.updated_at = datetime(){graph_store.set_ancestors("n", class_name)}
+         RETURN n
+         """
+ 
+@@ -760,7 +766,7 @@ def batch_ingest(nodes_json: str, schema_name: str = "") -> str:
+             query = f"""
+             MERGE (n:_Entity:{class_name} {{ {merge_clause} }})
+             ON CREATE SET n.created_at = datetime()
+-            SET {set_parts}, n.updated_at = datetime()
++            SET {set_parts}, n.updated_at = datetime(){graph_store.set_ancestors("n", class_name)}
+             RETURN n
+             """
+             try:
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index 5b87e2b..b0f7215 100644
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
+@@ -22,7 +22,7 @@ import json
+ import re
+ 
+ from ...shared.kernel.settings import get_settings
+-from ..ontology import datasource_exec
++from ..ontology import datasource_exec, graph_store
+ from ..ontology_runtime import graph_schema
+ 
+ #: Cypher 로 건드리면 안 되는 라벨.
+@@ -234,8 +234,8 @@ def graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str
+ 
+     as_of    그 날짜에 유효했던 값으로 답한다(유효 시각) — 개정 전후 조문, 만기 전후 상품.
+     known_at 그 시각에 기록돼 있던 값으로 답한다(기록 시각) — 나중에 정정된 것을 정정 전대로.
+-    둘 다 Bolt 트랜잭션 메타데이터(validAt / systemAt)로 넘긴다. 시점 관리를 지원하지 않는
+-    그래프 저장소(Neo4j)는 메타데이터를 무시하므로, 그 경우 응답의 `at` 은 참고용이다.
++    둘 다 Bolt 트랜잭션 메타데이터(validAt / systemAt)로 넘긴다. Neo4j 는 시점 관리를 지원하지 않고
++    메타데이터를 무시하므로, 현재 값을 과거 값으로 답하지 않도록 오류를 낸다.
+     """
+ 
+     text = (query or "").strip()
+@@ -249,6 +249,12 @@ def graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str
+                      "WITH / RETURN 중심의 Cypher 만 사용하세요."
+         }
+ 
++    if (as_of or known_at) and graph_store.is_neo4j():
++        return {"error": graph_store.AS_OF_UNSUPPORTED}
++    refused = graph_store.refuse_call(text)
++    if refused:
++        return {"error": refused}
++
+     blocked = _blocked_label_used(text)
+     if blocked:
+         return {
+diff --git a/backend/src/modules/ontology_runtime/entity_resolution.py b/backend/src/modules/ontology_runtime/entity_resolution.py
+index 06401fe..7dbbdc1 100644
+--- a/backend/src/modules/ontology_runtime/entity_resolution.py
++++ b/backend/src/modules/ontology_runtime/entity_resolution.py
+@@ -38,6 +38,8 @@ from typing import Any
+ 
+ import httpx
+ 
++from ..ontology import graph_store
++
+ RERANK_URL = os.environ.get("ER_RERANK_URL", "http://127.0.0.1:8095")
+ THRESHOLD = float(os.environ.get("ER_RESOLVE_THRESHOLD", "0.5"))
+ LOW = float(os.environ.get("ER_ABSTAIN_BELOW", "0.2"))
+@@ -247,13 +249,13 @@ def resolve(text: str, class_name: str | None = None, limit: int = 5, context: s
+                 "CALL db.index.vector.queryNodes('entity_embedding_vector', $k, $vec) "
+                 "YIELD node, score WITH node, score "
+                 "WHERE any(l IN labels(node) WHERE l IN $classes) "
+-                "RETURN [l IN labels(node) WHERE l <> '_Entity' AND l IN $classes][0] AS class_name, "
++                "RETURN [l IN labels(node) WHERE l <> '_Entity' AND l IN $classes] AS labels, "
+                 "       node, score, elementId(node) AS _element_id",
+                 {"k": PER_SOURCE, "vec": vec, "classes": targets},
+             )
+             for row in rows:
+                 props = {k: v for k, v in dict(row.get("node") or {}).items() if k != "embedding"}
+-                add({"class_name": row.get("class_name"), "_element_id": row.get("_element_id"),
++                add({"class_name": graph_store.class_of(row.get("labels")), "_element_id": row.get("_element_id"),
+                      "properties": props, "binding_kind": "materialized"}, "vector", row.get("score"))
+                 vec_n += 1
+     except Exception as exc:  # noqa: BLE001
+diff --git a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+index b132e56..654c523 100644
+--- a/backend/src/modules/ontology_runtime/graph_schema.py
++++ b/backend/src/modules/ontology_runtime/graph_schema.py
+@@ -16,6 +16,7 @@ import json
+ import re
+ from typing import Any
+ 
++from ..ontology import graph_store
+ from ..ontology.publish import (
+     BEHAVIOR_LABEL,
+     BINDING_LABEL,
+@@ -259,7 +260,7 @@ def _apoc_meta_properties() -> dict[str, list[str]]:
+ def _sampled_relationships() -> list[tuple[str, str, str]]:
+     """`db.schema.visualization()` 이 없을 때(Ontological DB): 관계 타입마다 엣지 하나로 양 끝 라벨을 본다."""
+     edges: list[tuple[str, str, str]] = []
+-    pick = lambda ls: next((x for x in (ls or []) if not str(x).startswith("_")), None)  # noqa: E731
++    pick = graph_store.class_of
+     for name, meta in _apoc_meta().items():
+         if not isinstance(meta, dict) or meta.get("type") != "relationship":
+             continue
+@@ -283,6 +284,15 @@ def schema_api_relationships() -> list[tuple[str, str, str]]:
+     """
+ 
+     edges: list[tuple[str, str, str]] = []
++    if graph_store.is_neo4j():
++        # 여기의 노드·관계는 가상이다. Neo4j 5 의 `startNode(r)` 는 가상 노드를 찾지 못해 라벨이 비므로,
++        # 노드와 관계를 함께 받아 드라이버가 잇게 한다(노드의 `name` 이 라벨이다). 노드가 상위 라벨도
++        # 지니므로 상위 클래스끼리 선언한 관계도 여기서 확인된다.
++        for row in _read("CALL db.schema.visualization() YIELD nodes, relationships RETURN nodes, relationships"):
++            for start, name, end in row.get("relationships") or []:
++                if start.get("name") and end.get("name"):
++                    edges.append((str(start["name"]), str(name), str(end["name"])))
++        return edges
+     try:
+         rows = _read(
+             "CALL db.schema.visualization() YIELD relationships "
+@@ -624,11 +634,12 @@ def resolve_entities(
+                     "YIELD node, score "
+                     "WITH node, score "
+                     "WHERE any(l IN labels(node) WHERE l IN $classes) "
+-                    "RETURN [l IN labels(node) WHERE l <> '_Entity'][0] AS class_name, "
++                    "RETURN [l IN labels(node) WHERE l <> '_Entity'] AS labels, "
+                     "       node, score, elementId(node) AS _element_id",
+                     {"k": cap, "vec": vec, "classes": targets},
+                 )
+                 for row in rows:
++                    row["class_name"] = graph_store.class_of(row.get("labels"))
+                     props = {
+                         k: v for k, v in dict(row.get("node") or {}).items()
+                         if k != "embedding"
+diff --git a/backend/src/modules/quality/imputation.py b/backend/src/modules/quality/imputation.py
+index d96a7ce..9db8058 100644
+--- a/backend/src/modules/quality/imputation.py
++++ b/backend/src/modules/quality/imputation.py
+@@ -17,6 +17,7 @@ from __future__ import annotations
+ from collections import Counter, defaultdict
+ from typing import Any
+ 
++from ..ontology import graph_store
+ from . import codes, gate, ingest_gate, kge, pipeline, store
+ 
+ MIN_LINK_PROB = 0.7
+@@ -126,7 +127,7 @@ def link_candidates(schema_id: str, schema: dict, read) -> list[dict]:
+     node_class = {}
+     names = {}
+     for row in rows:
+-        cls = next((x for x in row["labels"] if x in classes), None)
++        cls = graph_store.class_of([x for x in row["labels"] if x in classes])
+         if cls:
+             node_class[row["key"]] = cls
+             names[row["key"]] = row.get("name")
+diff --git a/backend/src/modules/quality/ingest_gate.py b/backend/src/modules/quality/ingest_gate.py
+index 18ddbf2..e31849d 100644
+--- a/backend/src/modules/quality/ingest_gate.py
++++ b/backend/src/modules/quality/ingest_gate.py
+@@ -14,6 +14,7 @@ from typing import Any
+ 
+ from neo4j import Query
+ 
++from ..ontology import graph_store
+ from . import codes
+ from .gate import valid_name
+ 
+@@ -115,7 +116,8 @@ def _merge_entity_clause(var: str, prefix: str, entity: dict, params: dict) -> s
+     params[f"{prefix}_skey"] = entity.get("source_key") or None
+     return (f"MERGE ({var}:_Entity:{label} {{_source_id: ${prefix}_key}})"
+             + _ENTITY_SET.format(v=var, p=prefix)
+-            + f"SET {var}.name = coalesce({var}.name, ${prefix}_name)\n")
++            + f"SET {var}.name = coalesce({var}.name, ${prefix}_name)\n"
++            + graph_store.set_ancestors(var, label) + "\n")
+ 
+ 
+ def write_candidate(candidate: dict, *, confidence: float, run_id: str,
+diff --git a/backend/src/modules/release/api.py b/backend/src/modules/release/api.py
+index 768fd7f..b6bc7c7 100644
+--- a/backend/src/modules/release/api.py
++++ b/backend/src/modules/release/api.py
+@@ -13,14 +13,21 @@ import os
+ import re
+ from pathlib import Path
+ 
+-from fastapi import APIRouter, HTTPException
++from fastapi import APIRouter, Depends, HTTPException
+ from fastapi.responses import FileResponse
+ from pydantic import BaseModel
+ 
+ from ..ontological_admin.client import AdminError, base_url, call
++from ..ontology import graph_store
+ from ...shared.kernel.settings import get_settings
+ 
+-router = APIRouter(tags=["release"])
++
++def _ontological_only():
++    if graph_store.is_neo4j():
++        raise HTTPException(501, "이 프로젝트의 그래프 저장소는 Neo4j 이므로 릴리스 배포를 사용할 수 없습니다.")
++
++
++router = APIRouter(tags=["release"], dependencies=[Depends(_ontological_only)])
+ 
+ # 타입별 키 속성 — 운영 DB 에서 같은 원소를 다시 찾는 데 쓴다. 클래스에 키가 선언돼 있지 않으면
+ # 이 이름들 중 처음 있는 것을 쓴다.

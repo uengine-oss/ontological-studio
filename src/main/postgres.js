@@ -1,6 +1,7 @@
 'use strict'
 // The single PostgreSQL instance. It holds two databases:
-//   ogstudio — Ontological's storage (extension `ontological`, graph `ontology`)
+//   ogstudio — Ontological's storage (extension `ontological`, graph `ontology`). In a project whose
+//              graph is in a Neo4j (graph-store.js): the data fabric alone (extension `og_fabric`)
 //   sample   — the sample business data (schemas erp / wms / crm) that the
 //              data fabric reaches through postgres_fdw on the same instance.
 // This module only does what an installer does (initdb, CREATE DATABASE,
@@ -18,8 +19,10 @@ const SAMPLE_DB = 'sample'
 
 function secrets(userData) {
   const f = path.join(userData, 'secrets.json')
-  if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'))
-  const s = { pgPassword: crypto.randomBytes(18).toString('base64url'), fabricPassword: crypto.randomBytes(18).toString('base64url') }
+  // a new project on a Neo4j has the file already, with that password only (projects.js)
+  const s = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : {}
+  if (s.pgPassword) return s
+  Object.assign(s, { pgPassword: crypto.randomBytes(18).toString('base64url'), fabricPassword: crypto.randomBytes(18).toString('base64url') })
   fs.writeFileSync(f, JSON.stringify(s, null, 2), { mode: 0o600 })
   return s
 }
@@ -157,23 +160,28 @@ async function waitReady(rt, port) {
   }, { name: process.platform === 'win32' ? undefined : 'postgres', timeoutMs: 60000 })
 }
 
-/** First-run bootstrap. Idempotent: guarded by a marker file in the data dir. */
-async function bootstrap(rt, dataDir, port, sec, log) {
+/**
+ * First-run bootstrap. Idempotent: guarded by a marker file in the data dir.
+ * engine false: the project's graph is in a Neo4j — the database holds the data fabric only.
+ */
+async function bootstrap(rt, dataDir, port, sec, log, { engine = true } = {}) {
   const marker = path.join(dataDir, '.ontology-lite-bootstrap')
   if (fs.existsSync(marker)) return false
   const pw = sec.pgPassword
-  log('CREATE DATABASE ogstudio + EXTENSION ontological')
+  log(`CREATE DATABASE ogstudio + EXTENSION ${engine ? 'ontological' : 'og_fabric'}`)
   await psql(rt, port, pw, 'postgres', `SELECT 1`)
   const dbs = await psql(rt, port, pw, 'postgres', `SELECT string_agg(datname, ',') FROM pg_database`)
   if (!dbs.includes(GRAPH_DB)) await psql(rt, port, pw, 'postgres', `CREATE DATABASE ${GRAPH_DB}`)
-  await psql(rt, port, pw, GRAPH_DB, 'CREATE EXTENSION IF NOT EXISTS ontological CASCADE')
+  await psql(rt, port, pw, GRAPH_DB, engine ? 'CREATE EXTENSION IF NOT EXISTS ontological CASCADE' : 'CREATE EXTENSION IF NOT EXISTS og_fabric')
   await psql(rt, port, pw, GRAPH_DB, 'CREATE EXTENSION IF NOT EXISTS postgres_fdw')
-  // Same as ontology-studio/scripts/ontological-entrypoint.sh: the graph and the
-  // abstract `_Entity` root type Studio expects.
-  await psql(rt, port, pw, GRAPH_DB, `SELECT og_create_graph('${GRAPH}')`)
-  await psql(rt, port, pw, GRAPH_DB, `SELECT og_create_type('${GRAPH}', '_Entity', 'entity', '{}'::text[], true)
-     WHERE NOT EXISTS (SELECT 1 FROM og_catalog.type t JOIN og_catalog.graph g USING (graph_id)
-                        WHERE g.name = '${GRAPH}' AND t.name = '_Entity')`)
+  if (engine) {
+    // Same as ontology-studio/scripts/ontological-entrypoint.sh: the graph and the
+    // abstract `_Entity` root type Studio expects.
+    await psql(rt, port, pw, GRAPH_DB, `SELECT og_create_graph('${GRAPH}')`)
+    await psql(rt, port, pw, GRAPH_DB, `SELECT og_create_type('${GRAPH}', '_Entity', 'entity', '{}'::text[], true)
+       WHERE NOT EXISTS (SELECT 1 FROM og_catalog.type t JOIN og_catalog.graph g USING (graph_id)
+                          WHERE g.name = '${GRAPH}' AND t.name = '_Entity')`)
+  }
   log('sample DB (erp · wms · crm)')
   if (!dbs.includes(SAMPLE_DB)) {
     await psql(rt, port, pw, 'postgres', `CREATE DATABASE ${SAMPLE_DB}`)

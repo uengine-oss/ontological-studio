@@ -63,11 +63,12 @@ function pyEnv(rt, extra) {
   return { ...baseEnv(), PATH: process.env.PATH || process.env.Path || '', PYTHONPATH: extra ? `${site}${path.delimiter}${extra}` : site,
     PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1', PYTHON_DOTENV_DISABLED: '1', STUDIO_LANG: require('./lang').lang }
 }
-const { python, baseEnv } = require('./services')
+const { python, baseEnv, graphEndpoint } = require('./services')
 const secretsEnv = (sec) => ({ ERP_API_KEY: sec.erpApiKey, WMS_BASIC: sec.wmsBasic, CRM_TOKEN: sec.crmToken })
 
 /** Starts the three sample services (unless the project has no sample set) and kinetic-action; resolves when all answer. */
-async function start(rt, dirs, ports, sec, { superuser, graph, sample = true }) {
+async function start(rt, dirs, ports, sec, { sample = true }) {
+  const graph = graphEndpoint(ports, sec, dirs.store)
   const svcDir = path.join(rt.resources, 'sample', 'services')
   const samples = sample ? SERVICES : []
   for (const name of samples) {
@@ -82,7 +83,7 @@ async function start(rt, dirs, ports, sec, { superuser, graph, sample = true }) 
     env: {
       ...pyEnv(rt, app), ...secretsEnv(sec),
       KINETIC_DB_URL: `sqlite:///${path.join(dirs.userData, 'kinetic.db')}`,
-      KINETIC_NEO4J_URI: `bolt://127.0.0.1:${ports.bolt}`, KINETIC_NEO4J_USER: superuser, KINETIC_NEO4J_PASSWORD: sec.pgPassword, KINETIC_NEO4J_DATABASE: graph,
+      KINETIC_NEO4J_URI: graph.uri, KINETIC_NEO4J_USER: graph.user, KINETIC_NEO4J_PASSWORD: graph.password, KINETIC_NEO4J_DATABASE: graph.database,
       KINETIC_JWKS_URL: `http://127.0.0.1:${ports.web}/kinetic-idp/jwks.json`, KINETIC_AUDIENCE: AUDIENCE, KINETIC_ISSUER: ISSUER,
       KINETIC_INTERNAL_SECRET: sec.kineticInternal,
       KINETIC_PUBLIC_BASE: `http://127.0.0.1:${ports.kinetic}`, KINETIC_PORT: String(ports.kinetic), KINETIC_SVC_DIRECT: '1',

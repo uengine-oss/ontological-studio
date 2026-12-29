@@ -24,13 +24,15 @@ function proxy(req, res, port, rewrite = (u) => u) {
 // Only Vite's /assets/* carry content hashes and can be cached for good. Everything else
 // (index.html, the shell, brand-mark.svg, favicon) is revalidated, so an app update never
 // leaves a stale copy behind.
-function serveStatic(root, req, res, { revalidate = false } = {}) {
+function serveStatic(root, req, res, { revalidate = false, store = 'ontological' } = {}) {
   let p = decodeURIComponent(new URL(req.url, 'http://x').pathname)
   if (p === '/') p = '/index.html'
   let file = path.join(root, path.normalize(p).replace(/^(\.\.[/\\])+/, ''))
   if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(root, 'index.html')
   const ext = path.extname(file)
   res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': !revalidate && p.startsWith('/assets/') ? 'max-age=31536000, immutable' : 'no-cache' })
+  // the SPA is one build for every project; which graph store this one has is told in the page (src/lite/graph-store.js)
+  if (ext === '.html' && store !== 'ontological') return res.end(lang.inject(fs.readFileSync(file, 'utf8').replace(/<head[^>]*>/i, (m) => `${m}<meta name="graph-store" content="${store}">`)))
   if (ext === '.html' && lang.lang === 'en') return res.end(lang.inject(fs.readFileSync(file, 'utf8')))
   fs.createReadStream(file).pipe(res)
 }
@@ -53,7 +55,7 @@ const KINETIC_ABSENT = {
 // Studio, so it reads the same theme setting and the same /api.
 const SHELL_DIR = path.join(__dirname, '..', 'renderer', 'shell')
 
-function createHandler({ frontend, ports, graph, bridge, status, kineticOn, jwks, codeapps, platformPublish }) {
+function createHandler({ frontend, ports, graph, store = 'ontological', bridge, status, kineticOn, jwks, codeapps, platformPublish }) {
   return (req, res) => {
     const u = req.url
     if (u === '/lite-shell' || u.startsWith('/lite-shell/')) {
@@ -66,6 +68,10 @@ function createHandler({ frontend, ports, graph, bridge, status, kineticOn, jwks
     if (!kineticOn() && req.method === 'GET' && (u === '/api/act/health' || u === '/api/act/systems')) {
       res.writeHead(u === '/api/act/health' ? 200 : 503, { 'content-type': 'application/json; charset=utf-8' })
       return res.end(JSON.stringify(u === '/api/act/health' ? KINETIC_ABSENT : { detail: KINETIC_ABSENT.error }))
+    }
+    if (u === '/app/portal-info' && store !== 'ontological') {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+      return res.end(JSON.stringify({ error: '이 프로젝트의 그래프는 Neo4j에 있어 Ontological Portal을 사용하지 않습니다.' }))
     }
     if (u === '/app/portal-info') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ url: `http://127.0.0.1:${ports.portal}`, graph })) }
     // English mode: the translator and its dictionary for every page of this origin (and the portal's)
@@ -88,6 +94,10 @@ function createHandler({ frontend, ports, graph, bridge, status, kineticOn, jwks
     if (codeapps && (u === '/apps' || u.startsWith('/apps/'))) return codeapps.serve(req, res, u.slice('/apps'.length))
     // publishing this project to Ontologic Platform (platform-publish.js)
     if (platformPublish && u.startsWith('/platform-publish/api/')) return platformPublish.handle(req, res, u.slice('/platform-publish/api'.length))
+    if (u.startsWith('/platform-publish/api/')) {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+      return res.end(JSON.stringify({ error: '이 프로젝트의 그래프는 Neo4j에 있어 Ontologic Platform 발행을 사용할 수 없습니다.' }))
+    }
     // Paths the SPA's datasource panel uses (the full desktop's gateway shim).
     if (u.startsWith('/api/gateway/data-fabric/')) return bridge(req, res, u.slice('/api/gateway/data-fabric'.length))
     if (u.startsWith('/api/gateway/text2sql/')) return bridge(req, res, u.slice('/api/gateway'.length))
@@ -100,7 +110,7 @@ function createHandler({ frontend, ports, graph, bridge, status, kineticOn, jwks
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       return res.end(lang.inject(NOT_IN_LITE.replace('<body', '<head></head><body')))
     }
-    serveStatic(frontend, req, res)
+    serveStatic(frontend, req, res, { store })
   }
 }
 

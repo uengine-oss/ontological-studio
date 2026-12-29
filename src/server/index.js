@@ -24,6 +24,9 @@
 // Process GPT admin (/app/projects). From the command line:
 //   node src/server/index.js project list
 //   node src/server/index.js project create "<name>" [--sample] [--open]
+//        [--neo4j bolt://host:7687 [--user neo4j] [--database neo4j] [--accept-data]]
+//        its graph in a Neo4j you run (src/main/graph-store.js); password: NEO4J_PASSWORD, or typed when asked
+//   node src/server/index.js project neo4j <id> --neo4j … [--user …] [--database …]   (that address or account changed)
 //   node src/server/index.js project open <id>          (the one people start in; STUDIO_PROJECT overrides)
 //   node src/server/index.js project remove <id>        (server stopped)
 const fs = require('fs')
@@ -33,6 +36,7 @@ const http = require('http')
 const crypto = require('crypto')
 const { runtimePaths } = require('../main/runtime')
 const { createProjects, DEFAULT } = require('../main/projects')
+const graphStore = require('../main/graph-store')
 const { readUserEnv } = require('../main/services')
 const { proxy } = require('../main/web')
 const { createCodeAppGate } = require('./codeapp-gate')
@@ -47,30 +51,7 @@ const rt = runtimePaths(ROOT)
 const userData = path.resolve(process.env.ONTOLOGICAL_STUDIO_USER_DATA || process.env.ONTOLOGY_LITE_USER_DATA
   || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'ontological-studio'))
 const projects = createProjects(userData)
-if (process.argv[2] === 'project') projectCli(process.argv.slice(3))
-function projectCli([op, ...args]) {
-  const flag = (f) => { const i = args.indexOf(f); if (i >= 0) args.splice(i, 1); return i >= 0 }
-  try {
-    if (op === 'create') {
-      const sample = flag('--sample'), open = flag('--open')
-      const p = projects.create({ name: args.join(' '), sample })
-      if (open) projects.setActive(p.id)
-      console.log(`${p.id}\t${p.name}${open ? '  (처음 접속하는 사람이 엽니다)' : ''}`)
-    } else if (op === 'open') { projects.setActive(args[0]); console.log(`처음 접속하는 사람이 엽니다: ${args[0]}`) }
-    else if (op === 'remove') {
-      let pid = 0
-      try { pid = Number(fs.readFileSync(path.join(userData, 'server.pid'), 'utf8')) } catch {}
-      let alive = false
-      try { alive = pid > 0 && process.kill(pid, 0) } catch {}
-      if (alive) throw new Error('서버가 실행 중입니다. 멈춘 뒤 지우세요.')
-      projects.remove(args[0]); console.log(`삭제했습니다: ${args[0]}`)
-    } else {
-      const l = projects.list()
-      for (const p of l.projects) console.log(`${p.id === l.active ? '*' : ' '} ${p.id}\t${p.name}${p.sample ? '\t(예제 포함)' : ''}${p.initialized ? '' : '\t(아직 열지 않음)'}`)
-    }
-    process.exit(0)
-  } catch (e) { console.error(e.message); process.exit(1) }
-}
+if (process.argv[2] === 'project') return void require('./project-cli')({ projects, userData, op: process.argv[3], args: process.argv.slice(4) })
 // the project people start in (no choice of their own yet)
 const startProject = () => {
   const want = process.env.STUDIO_PROJECT || process.env.ONTOLOGICAL_STUDIO_PROJECT
@@ -187,13 +168,19 @@ function projectOf(req) {
 }
 const choiceCookie = (req, id) => `${CHOICE}=${encodeURIComponent(id)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${proto(req) === 'https' ? '; Secure' : ''}`
 
-/** /app/projects — GET the list (with this person's project); POST { op: switch (anyone) | create | update | remove (admins) }. */
+/**
+ * /app/projects — GET the list (with this person's project); POST { op: switch (anyone) | create | update | remove |
+ * check-store (admins) }. check-store: can Studio work with this Neo4j, and what is in it already (graph-store.js).
+ */
 async function projectsApi(req, res) {
   const canManage = !auth || !!(req.user && req.user.admin)
   const mine = projectOf(req)
   const state = () => {
     const w = workers.get(mine)
-    return { ...projects.list(), running: mine, phase: w ? w.phase : 'stopped', open: [...workers.keys()], canManage, personal: true }
+    const l = projects.list()
+    // where a project's Neo4j is, is for those who manage projects
+    if (!canManage) l.projects = l.projects.map(({ neo4j, ...p }) => p)
+    return { ...l, running: mine, phase: w ? w.phase : 'stopped', open: [...workers.keys()], canManage, personal: true }
   }
   if (req.method === 'GET') return json(res, 200, state())
   if (req.method !== 'POST') return json(res, 405, { error: 'GET, POST' })
@@ -214,12 +201,28 @@ async function projectsApi(req, res) {
     return { 'set-cookie': choiceCookie(req, id) }
   }
   try {
+    if (body.op === 'check-store') {
+      const checked = await graphStore.requested(projects, { ...body, accept: true }, body.id ? projects.get(String(body.id)) : null)
+      return json(res, 200, checked ? checked.found : {})
+    }
     if (body.op === 'create') {
-      const p = projects.create({ name: body.name, description: body.description, sample: !!body.sample })
-      log(`프로젝트 생성: ${p.name} (${p.id}${p.sample ? ', 예제 포함' : ''})${by ? ` — ${by}` : ''}`)
+      const checked = await graphStore.requested(projects, body)
+      const p = projects.create({ name: body.name, description: body.description, sample: !!body.sample, neo4j: checked && checked.conn })
+      log(`프로젝트 생성: ${p.name} (${p.id}${p.sample ? ', 예제 포함' : ''}${p.neo4j ? `, Neo4j ${p.neo4j.uri}/${p.neo4j.database}` : ''})${by ? ` — ${by}` : ''}`)
       return json(res, 200, p, body.open ? choose(p.id) : {})
     }
-    if (body.op === 'update') return json(res, 200, projects.update(String(body.id), body))
+    if (body.op === 'update') {
+      const before = projects.get(String(body.id))
+      if (!before) throw new Error('없는 프로젝트입니다.')
+      const checked = await graphStore.requested(projects, body, before)
+      const p = projects.update(before.id, { name: body.name, description: body.description, neo4j: checked && checked.conn })
+      if (checked) {
+        // it runs on the address it started with: stop it, and whoever opens it next starts it on the new one
+        log(`프로젝트 Neo4j 접속 정보 변경: ${p.name} (${p.id}) — ${p.neo4j.uri}/${p.neo4j.database}${by ? ` — ${by}` : ''}`)
+        await stopWorker(workers.get(p.id))
+      }
+      return json(res, 200, p)
+    }
     if (body.op === 'switch') {
       const id = String(body.id)
       if (!projects.get(id)) throw new Error('없는 프로젝트입니다.')
@@ -240,7 +243,7 @@ async function projectsApi(req, res) {
       return json(res, 200, { removed: p.id })
     }
     return json(res, 400, { error: `unknown op ${body.op}` })
-  } catch (e) { return json(res, 400, { error: e.message }) }
+  } catch (e) { return json(res, 400, { error: e.message, ...(e.code === 'store_in_use' ? { code: e.code } : {}) }) }
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, '')
@@ -253,6 +256,13 @@ const FAILED_PAGE = (name, error) => `<!doctype html><meta charset="utf-8"><titl
 <div style="max-width:560px"><h2 style="color:#e6eaf0;font-size:17px;font-weight:650;margin:0 0 6px">프로젝트를 시작하지 못했습니다</h2>
 <p style="margin:0 0 10px">「${esc(name)}」 — ${esc(error).slice(0, 300)}</p>
 <p style="margin:0"><a style="color:#18b6a0" href="/app/projects/reset">기본 프로젝트로 돌아가기</a> · 잠시 뒤 다시 열면 다시 시도합니다.</p></div></body>`
+
+const NO_PORTAL = '이 프로젝트의 그래프는 Neo4j에 있어 Ontological Portal을 사용하지 않습니다.'
+const NO_PORTAL_PAGE = (name, home) => `<!doctype html><meta charset="utf-8"><title>Ontological Studio</title>
+<body style="margin:0;height:100vh;display:grid;place-items:center;font:14px/1.6 -apple-system,'Apple SD Gothic Neo',sans-serif;background:#14171c;color:#93a1b3">
+<div style="max-width:560px"><h2 style="color:#e6eaf0;font-size:17px;font-weight:650;margin:0 0 6px">Ontological Portal을 사용하지 않는 프로젝트입니다</h2>
+<p style="margin:0 0 10px">「${esc(name)}」 — ${NO_PORTAL} Cypher 콘솔은 사용 중인 Neo4j의 Neo4j Browser를 이용하세요.</p>
+<p style="margin:0"><a style="color:#18b6a0" href="${esc(home)}/lite-shell/">Studio 홈으로 이동</a></p></div></body>`
 
 function json(res, status, body, headers = {}) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers })
@@ -301,8 +311,8 @@ async function studioHandler(req, res) {
   if (p === '/app/projects/reset') { res.writeHead(302, { location: '/lite-shell/', 'set-cookie': choiceCookie(req, startProject()) }); return res.end() }
   const w = readyWorker(req, res)
   if (!w) return
-  // the portal is its own listener here, on this host
-  if (p === '/app/portal-info') return json(res, 200, { url: portalOrigin(req), graph: 'ontology' })
+  // the portal is its own listener here, on this host (none for a project whose graph is in a Neo4j: web.js says so)
+  if (p === '/app/portal-info' && projects.get(w.id).store !== graphStore.NEO4J) return json(res, 200, { url: portalOrigin(req), graph: 'ontology' })
   if (p === '/app/info') {
     const pr = projects.get(w.id)
     const info = await call(w, 'info').catch(() => ({}))
@@ -331,6 +341,12 @@ async function studioHandler(req, res) {
 // The portal, plus natural language → Cypher (the desktop does it over preload IPC; lite-nl.js asks here).
 async function portalHandler(req, res) {
   const p = req.url.split('?')[0]
+  const mine = projects.get(projectOf(req))
+  if (mine && mine.store === graphStore.NEO4J) {
+    if (!/text\/html/.test(req.headers.accept || '')) return json(res, 404, { error: NO_PORTAL })
+    res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' })
+    return res.end(NO_PORTAL_PAGE(mine.name, uiOrigin(req)))
+  }
   const w = readyWorker(req, res)
   if (!w) return
   if (p === '/lite/nl2cypher') {

@@ -32,7 +32,7 @@ function update() {
     ...(agent ? [{ label: tr(`에이전트: ${agent.label}`), enabled: false }] : []),
     { type: 'separator' },
     { label: tr('홈 열기'), enabled: ready, click: () => ctx.home() },
-    { label: tr('Ontological Portal 탭'), enabled: ready, click: () => ctx.open({ kind: 'portal' }) },
+    ...(ctx.portal && !ctx.portal() ? [] : [{ label: tr('Ontological Portal 탭'), enabled: ready, click: () => ctx.open({ kind: 'portal' }) }]),
     { label: tr('데이터소스 탭'), enabled: ready, click: () => ctx.open({ kind: 'studio', view: 'datasources' }) },
     { label: tr('새 창'), enabled: ready, click: () => ctx.newWindow() },
     { type: 'separator' },

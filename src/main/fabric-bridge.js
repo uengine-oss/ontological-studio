@@ -12,6 +12,10 @@
 // Free-form SQL execution (text2sql direct-sql, MindsDB statements) is not
 // offered: in Ontological, querying a source goes through virtual nodes.
 //
+// A project whose graph is in a Neo4j (graph-store.js) has no fabric behind Bolt: the same datasource
+// statements go to the og_fabric extension itself (`fabric`, fabric-direct.js). There are no virtual
+// nodes there — their lists are empty, making one is refused, and a table's rows are read as they are.
+//
 // The datasource tab changes the fabric the same way: each write endpoint takes
 // a structured body, builds exactly one fabric statement from it (identifiers
 // checked, values passed as Bolt parameters), and returns that statement so the
@@ -49,18 +53,20 @@ const dsName = (x) => {
   return x
 }
 // Ontological's messages arrive wrapped by the driver/Bolt; keep the sentence that matters.
-const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*)/s, '').replace(/^fabric statement:\s*/, '').trim()
+const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*)/s, '').replace(/^(fabric|datasource) statement:\s*/, '').trim()
 
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
+    if (fabric) return fabric.run(cypher, plain(params))
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())) } finally { await s.close() }
   }
   const q = (cypher, params, g) => run(cypher, params, 'READ', g)
   async function graphs() {
+    if (fabric) return []
     return (await q('SHOW GRAPHS')).map((r) => r.graph)
   }
   async function virtualNodes() {
@@ -130,7 +136,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
   }
   async function overview() {
     const [ds, gs, nodes, rels] = await Promise.all([datasources(), graphs(), virtualNodes(), virtualRelationships()])
-    return { graph, sample_graph: sampleGraph, graphs: gs, datasources: ds, virtual_nodes: nodes, virtual_relationships: rels }
+    return { graph, sample_graph: sampleGraph, graphs: gs, datasources: ds, virtual_nodes: nodes, virtual_relationships: rels, ...(fabric ? { store: 'neo4j' } : {}) }
   }
   const graphOf = (b) => ident(b.graph || sampleGraph, '그래프 이름')
 
@@ -226,6 +232,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     dropVirtualRelationship: (b) => ({ text: `DROP VIRTUAL RELATIONSHIP ${ident(b.name, '관계 이름')} IN ${graphOf(b)}` }),
   }
   async function write(kind, body) {
+    if (fabric && /Virtual/.test(kind)) throw bad('이 프로젝트의 그래프는 Neo4j에 있어 가상 노드와 가상 관계를 사용할 수 없습니다. 온톨로지 클래스를 데이터소스의 테이블에 바인딩하면 원천 데이터를 조회할 수 있습니다.')
     const st = statements[kind](body || {})
     const shown = st.shown || st.text
     if (body && body.dry) return { statement: shown }
@@ -246,7 +253,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     [/^\/api\/datasources\/([^/]+)\/tables\/([^/]+)\/schema$/, async (m) => ({ columns: await columns(m[1], m[2]) })],
     [/^\/api\/datasources\/([^/]+)\/tables\/([^/]+)\/sample$/, async (m, u) => sample(m[1], m[2], Number(u.searchParams.get('limit') || 10))],
     [/^\/text2sql\/meta\/tables\/([^/]+)\/columns$/, async (m, u) => ({ columns: await columns(u.searchParams.get('datasource') || '', m[1]) })],
-    [/^\/health$/, async () => ({ status: 'ok', engine: 'ontological-fabric' })],
+    [/^\/health$/, async () => ({ status: 'ok', engine: fabric ? 'og-fabric' : 'ontological-fabric' })],
     // what Studio needs to run a query whole on a Databricks warehouse (fabric-sql.js remote())
     [/^\/text2sql\/remote-catalog$/, async () => (sql ? sql.remoteCatalog() : { available: false })],
     // datasource tab
@@ -279,7 +286,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
   return async function handle(req, res, subpath) {
     const u = new URL(subpath, 'http://bridge')
     const send = (code, body) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)) }
-    const fail = (e) => send(e.status || 502, { error: String(e.message || e), ...(e.statement ? { statement: e.statement } : {}) })
+    const fail = (e) => send(e.status || 502, { error: engineMessage(e), ...(e.statement ? { statement: e.statement } : {}) })
     if (req.method === 'GET') {
       for (const [re, fn] of GET) {
         const m = u.pathname.match(re)
@@ -315,7 +322,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
         return send(200, await sql.statement(b.query))
       } catch (e) { return send(e.status === 501 || e.status === 413 ? e.status : 200, { type: 'error', error: engineMessage(e) }) }
     }
-    send(501, { status: 'error', type: 'error', error: sql ? '이 경로는 브리지에 없습니다.' : '이 패키지에서는 원천 DB에 임의 SQL을 보내지 않습니다. Ontological 데이터 패브릭의 가상 노드(Cypher)로 조회하세요. (Studio 의 SQL 기능이 필요하면 studio.env 에 FABRIC_BRIDGE_SQL=true)' })
+    send(501, { status: 'error', type: 'error', error: sql ? '이 경로는 브리지에 없습니다.' : fabric ? '원천 데이터 조회가 studio.env 의 FABRIC_BRIDGE_SQL=false 로 중지되어 있습니다.' : '이 패키지에서는 원천 DB에 임의 SQL을 보내지 않습니다. Ontological 데이터 패브릭의 가상 노드(Cypher)로 조회하세요. (Studio 의 SQL 기능이 필요하면 studio.env 에 FABRIC_BRIDGE_SQL=true)' })
   }
 }
 

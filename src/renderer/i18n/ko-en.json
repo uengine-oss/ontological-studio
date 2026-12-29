@@ -1744,16 +1744,73 @@
   "발급 안내 ↗": "How to get one ↗",
   "이 앱이 더 이상 선언하지 않는 키입니다.": "This app no longer declares this key.",
   "이 앱에만 적용되고, 발행하면 앱과 함께 Platform 으로 갑니다. 앱을 여는 브라우저가 읽을 수 있는 값이므로 브라우저용 키(발급 도메인에 묶는 키)만 넣으세요 — 서버 비밀번호·관리자 키는 넣지 마세요.": "Applies to this app only, and goes to Platform with the app when published. The browser that opens the app can read these values — enter only browser keys (bound to a domain when issued), never server passwords or admin keys.",
-  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen."
+  "키는 Studio 화면에서 사람이 넣습니다.": "Keys are entered by a person on Studio's screen.",
+  "그래프 저장소": "Graph store",
+  "이 제품에 포함된 저장소. 가상 노드, 시점 조회, Ontological Portal을 사용할 수 있습니다.": "The store included in this product, with virtual nodes, point-in-time queries, and the Ontological Portal.",
+  "직접 운영하는 Neo4j(5.15 이상)에 접속합니다. 데이터소스는 테이블 그대로 SQL로 조회하며, 가상 노드와 시점 조회는 제공하지 않습니다.": "Connects to a Neo4j you run (5.15 or later). Data sources are queried as tables with SQL; virtual nodes and point-in-time queries are not available.",
+  "Neo4j 주소": "Neo4j address",
+  "접속 확인": "Test connection",
+  "변경할 때만 입력": "Only to change it",
+  "원천 DB를 연결하고 테이블을 조회합니다.": "Connect source databases and look at their tables.",
+  "Studio · 데이터 패브릭 · 키네틱 액션은 이 컴퓨터에서 실행되고, 그래프는 연결한 Neo4j에 저장됩니다.": "Studio, the data fabric, and Kinetic actions run on this computer; the graph is stored in the Neo4j you connected.",
+  "Neo4j 데이터베이스에 저장된 데이터는 삭제하지 않습니다.": "Data stored in the Neo4j database is not deleted.",
+  "데이터는 복사하지 않습니다. 테이블은 조회할 때마다 원천에서 읽습니다. 온톨로지 클래스에 테이블을 바인딩하면 질의와 액션에서 사용할 수 있습니다.": "Data is not copied. Tables are read from the source each time. Bind a table to an ontology class to use it in questions and actions.",
+  "이 프로젝트의 그래프는 Neo4j에 있어 Ontological Portal을 사용하지 않습니다.": "This project's graph is in a Neo4j, so it has no Ontological Portal.",
+  "이 프로젝트의 그래프는 Neo4j에 있어 Ontologic Platform 발행을 사용할 수 없습니다.": "This project's graph is in a Neo4j, so it cannot be published to Ontologic Platform.",
+  "이 프로젝트의 그래프는 Neo4j에 있어 가상 노드와 가상 관계를 사용할 수 없습니다. 온톨로지 클래스를 데이터소스의 테이블에 바인딩하면 원천 데이터를 조회할 수 있습니다.": "This project's graph is in a Neo4j, so it has no virtual nodes or relationships. Bind an ontology class to a table of a data source to query source data.",
+  "Neo4j 주소를 입력하세요. 예: bolt://neo4j.example.com:7687": "Enter the Neo4j address, for example bolt://neo4j.example.com:7687.",
+  "Neo4j 주소는 bolt:// 또는 neo4j:// 로 시작해야 합니다(암호화 접속: bolt+s://, neo4j+s://).": "A Neo4j address starts with bolt:// or neo4j:// (encrypted: bolt+s://, neo4j+s://).",
+  "Neo4j 주소의 형식이 올바르지 않습니다. 예: bolt://neo4j.example.com:7687": "This is not a valid Neo4j address. Example: bolt://neo4j.example.com:7687.",
+  "계정과 비밀번호는 주소가 아니라 해당 입력란에 입력하세요.": "Enter the user and password in their own fields, not in the address.",
+  "Neo4j 주소에는 호스트와 포트만 입력하세요. 데이터베이스 이름은 별도 입력란에 입력합니다.": "Enter only the host and port in the address. The database name has its own field.",
+  "데이터베이스 이름은 영문자로 시작하고 영문·숫자·점·붙임표로 된 3~63자여야 합니다.": "A database name starts with a letter and has 3 to 63 letters, digits, dots, or hyphens.",
+  "system 데이터베이스에는 데이터를 저장할 수 없습니다.": "Data cannot be stored in the system database.",
+  "Neo4j 계정을 입력하세요.": "Enter the Neo4j user.",
+  "Neo4j 비밀번호를 입력하세요.": "Enter the Neo4j password.",
+  "Neo4j 서버가 아닙니다.": "This is not a Neo4j server.",
+  "그래프 저장소는 Ontological DB 또는 Neo4j 중에서 선택하세요.": "Choose Ontological DB or Neo4j as the graph store.",
+  "그래프 저장소는 프로젝트를 만든 뒤에 바꿀 수 없습니다.": "The graph store cannot be changed after the project is created.",
+  "주소나 계정을 변경하려면 비밀번호를 다시 입력하세요.": "To change the address or user, enter the password again.",
+  "Neo4j 계정 또는 비밀번호가 올바르지 않습니다.": "The Neo4j user or password is wrong.",
+  "로그인 실패가 반복되어 Neo4j가 접속을 잠시 제한했습니다. 잠시 후 다시 시도하세요.": "Neo4j is refusing sign-ins for a while after repeated failures. Try again shortly.",
+  "Neo4j 계정의 초기 비밀번호를 변경한 뒤 접속하세요.": "Change this Neo4j user's initial password first, then connect."
  },
  "patterns": [
+  [
+   "프로젝트 「{0}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\nNeo4j 데이터베이스에 저장된 데이터는 삭제하지 않습니다.\n지우려면 프로젝트 이름을 입력하세요.",
+   "This deletes the project \"{0}\" and all its data (data sources, ontologies, conversations, apps, registered systems, run history). This cannot be undone.\nData stored in the Neo4j database is not deleted.\nType the project name to delete it."
+  ],
+  [
+   "이 데이터베이스에는 이미 노드가 {0}개 있습니다.\n그중 {1}개는 Studio가 저장한 노드입니다. 이 프로젝트의 그래프에 함께 표시되며, 같은 ID의 노드는 갱신됩니다.\n계속하시겠습니까?",
+   "This database already has {0} nodes.\n{1} of them were stored by Studio. They appear in this project's graph, and nodes with the same ID are updated.\nContinue?"
+  ],
   [
    "프로젝트 「{0}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\n지우려면 프로젝트 이름을 입력하세요.",
    "This deletes the project \"{0}\" and all its data (data sources, ontologies, conversations, apps, registered systems, run history). This cannot be undone.\nType the project name to delete it."
   ],
   [
+   "이 데이터베이스에는 이미 노드가 {0}개 있습니다.\n기존 데이터는 변경하지 않으며, Studio가 저장하는 노드가 같은 데이터베이스에 추가됩니다.\n계속하시겠습니까?",
+   "This database already has {0} nodes.\nExisting data is not changed; the nodes Studio stores are added to the same database.\nContinue?"
+  ],
+  [
+   "Neo4j 서버에 접속하지 못했습니다: {0} — 주소, 포트, 방화벽, 서버 실행 여부를 확인하세요. 암호화 접속(+s)을 지원하는 서버인지도 확인하세요.",
+   "Could not connect to the Neo4j server: {0} — check the address, port, firewall, that the server is running, and that it accepts encrypted connections (+s)."
+  ],
+  [
+   "Neo4j 서버에 접속하지 못했습니다: {0} — 주소, 포트, 방화벽, 서버 실행 여부를 확인하세요. 단일 서버이면 bolt:// 주소를 사용하세요.",
+   "Could not connect to the Neo4j server: {0} — check the address, port, firewall, and that the server is running. For a single server, use a bolt:// address."
+  ],
+  [
+   "다음 항목이 초기화됩니다:\n- {0}\n- Neo4j에 Studio가 저장한 데이터 (다른 데이터는 유지)\n\n정말 초기화하시겠습니까?",
+   "These will be cleared:\n- {0}\n- Data Studio stored in Neo4j (other data is kept)\n\nClear them?"
+  ],
+  [
    "이 프로젝트는 Platform 이 낸 s{0} 까지 받아 온 상태입니다. 다음 발행은 그 뒤에 이 PC 에서 바꾼 것만 올립니다.",
    "This project has pulled up to Platform's s{0}. The next publish uploads only what this PC changed after that."
+  ],
+  [
+   "다음 항목이 초기화됩니다:\n- Neo4j에 Studio가 저장한 데이터 (다른 데이터는 유지)\n\n정말 초기화하시겠습니까?",
+   "This will be cleared:\n- Data Studio stored in Neo4j (other data is kept)\n\nClear it?"
   ],
   [
    "받아온 것 가운데 {0}건을 그래프에 쓰지 못했습니다 — 원인을 고친 뒤 다시 받아오세요(쓴 것은 다시 쓰지 않습니다).",
@@ -1762,6 +1819,18 @@
   [
    "Platform 에서 갱신한 데이터가 있습니다(s{0}) — 먼저 「받아오기」로 이 프로젝트에 합친 뒤 발행하세요.",
    "Platform has updated data (s{0}) — pull it into this project first, then publish."
+  ],
+  [
+   "원천 스키마의 테이블을 외부 테이블로 들여옵니다({0}). 행은 복사하지 않습니다 — 조회할 때 원천에서 읽습니다.",
+   "Imports the source schema's tables as foreign tables ({0}). Rows are not copied — they are read from the source when queried."
+  ],
+  [
+   "Neo4j 서버에 접속하지 못했습니다: {0} — 주소, 포트, 방화벽, 서버 실행 여부를 확인하세요.",
+   "Could not connect to the Neo4j server: {0} — check the address, port, firewall, and that the server is running."
+  ],
+  [
+   "프로젝트 「{0}」 가 이미 사용하는 데이터베이스입니다. 프로젝트마다 다른 데이터베이스를 지정하세요.",
+   "The project \"{0}\" already uses this database. Give each project its own database."
   ],
   [
    "「{0}」 프로젝트를 엽니다.\n이 서버를 쓰는 모든 사람의 화면이 이 프로젝트로 바뀝니다.",
@@ -1820,6 +1889,10 @@
    "Supabase Storage refused the request ({0})"
   ],
   [
+   "이 계정에는 데이터를 저장할 권한이 없습니다. ({0})",
+   "This user is not allowed to store data. ({0})"
+  ],
+  [
    "충돌 {0}건은 Platform 의 값으로 바꿨습니다.",
    "{0} conflict(s) were set to Platform's values."
   ],
@@ -1832,6 +1905,10 @@
    "Not exported — some values look like secrets:{0}"
   ],
   [
+   "Neo4j 확인 중 오류가 발생했습니다. ({0})",
+   "Checking the Neo4j failed. ({0})"
+  ],
+  [
    "발행 도구가 끝나지 못했습니다 (exit {0})",
    "The publisher did not finish (exit {0})"
   ],
@@ -1840,8 +1917,24 @@
    "Pulled up to Platform's s{0}."
   ],
   [
+   "그래프 저장소 Neo4j · 데이터베이스 {0}",
+   "Graph store Neo4j · database {0}"
+  ],
+  [
+   "Neo4j에 「{0}」 데이터베이스가 없습니다.",
+   "Neo4j has no database named \"{0}\"."
+  ],
+  [
    "코드 앱 파일이 1 MB 를 넘습니다: {0}",
    "A code app file is larger than 1 MB: {0}"
+  ],
+  [
+   "Neo4j {0} 이상이 필요합니다(현재 {1}).",
+   "Neo4j {0} or later is required (this one is {1})."
+  ],
+  [
+   "「{0}」 데이터베이스가 실행 중이 아닙니다.",
+   "The database \"{0}\" is not running."
   ],
   [
    "Platform: 고침 · 이 PC: {0}",
@@ -1852,6 +1945,10 @@
    "Platform: deleted · this PC: {0}"
   ],
   [
+   "Neo4j {0} · 비어 있는 데이터베이스",
+   "Neo4j {0} · empty database"
+  ],
+  [
    "같은 이름의 프로젝트가 있습니다: {0}",
    "A project with this name already exists: {0}"
   ],
@@ -1860,12 +1957,24 @@
    "Could not read or write a file ({0})"
   ],
   [
+   "{0}행 · 데이터 패브릭 → {1} → 원천",
+   "{0} rows · data fabric → {1} → source"
+  ],
+  [
    "코드 앱 파일이 {0}개를 넘습니다: {1}",
    "A code app has more than {0} files: {1}"
   ],
   [
    "예상하지 못한 오류입니다 ({0})",
    "Unexpected error ({0})"
+  ],
+  [
+   "데이터베이스 {0} · 버전 {1}",
+   "Database {0} · version {1}"
+  ],
+  [
+   "Neo4j {0} · 노드 {1}개",
+   "Neo4j {0} · {1} nodes"
   ],
   [
    "📐 연결 규칙 위반 {0}",
@@ -1894,6 +2003,10 @@
   [
    "참고 자료 {0}개",
    "Reference material: {0}"
+  ],
+  [
+   "데이터베이스 {0}",
+   "Database {0}"
   ],
   [
    "프로젝트: {0}",

@@ -10,6 +10,7 @@ const tabs = require('./tabs')
 const tray = require('./tray')
 const { createRuntime, runtimePaths, dataDirs } = require('./runtime')
 const { createProjects } = require('./projects')
+const graphStore = require('./graph-store')
 const { readUserEnv } = require('./services')
 const { PREFERRED } = require('./ports')
 const { createWorkers, createGateway } = require('./mcp-gateway')
@@ -90,7 +91,7 @@ function makeRuntime() {
   process.env.OG_PROJECT_ID = project.id
   process.env.OG_PROJECTS_ROOT = userData
   return createRuntime({
-    rt, dirs, log, sample: project.sample !== false,
+    rt, dirs, log, sample: project.sample !== false, store: graphStore.storeOf(project),
     hooks: {
       onProgress(step, detail) {
         tray.update()
@@ -167,10 +168,11 @@ function bootRuntime() {
  * and boot again on the other project's folder while the windows show the boot page.
  */
 let switchingProject = false
-async function switchProject(id) {
+async function switchProject(id, { again = false } = {}) {
   const next = projects.get(id)
   if (!next) throw new Error('없는 프로젝트입니다.')
-  if (id === project.id && st.phase !== 'error') return true
+  // again: the open project itself, started anew (its Neo4j's address or account changed)
+  if (id === project.id && st.phase !== 'error' && !again) return true
   if (switchingProject || runtime.isSwitching() || !['ready', 'error'].includes(st.phase)) throw new Error('지금은 프로젝트를 바꿀 수 없습니다 — 시작이 끝난 뒤 다시 하세요.')
   switchingProject = true
   try {
@@ -200,14 +202,29 @@ async function switchProject(id) {
 /** The home's project panel (shell page only — tabs.js). */
 async function projectAction(op, arg = {}) {
   if (op === 'list') return { ...projects.list(), running: project.id, switching: switchingProject }
+  // can Studio work with this Neo4j, and what is in it already (graph-store.js)
+  if (op === 'check-store') {
+    const checked = await graphStore.requested(projects, { ...arg, accept: true }, arg.id ? projects.get(String(arg.id)) : null)
+    return checked ? checked.found : {}
+  }
   if (op === 'create') {
-    const p = projects.create({ name: arg.name, description: arg.description, sample: !!arg.sample })
-    log(`프로젝트 생성: ${p.name} (${p.id}${p.sample ? ', 예제 포함' : ''})`)
+    const checked = await graphStore.requested(projects, arg)
+    const p = projects.create({ name: arg.name, description: arg.description, sample: !!arg.sample, neo4j: checked && checked.conn })
+    log(`프로젝트 생성: ${p.name} (${p.id}${p.sample ? ', 예제 포함' : ''}${p.neo4j ? `, Neo4j ${p.neo4j.uri}/${p.neo4j.database}` : ''})`)
     buildMenu()
     if (arg.open) switchProject(p.id).catch((e) => log(`프로젝트 전환 실패: ${e.message}`))
     return p
   }
-  if (op === 'update') { const p = projects.update(String(arg.id), arg); buildMenu(); return p }
+  if (op === 'update') {
+    const before = projects.get(String(arg.id))
+    if (!before) throw new Error('없는 프로젝트입니다.')
+    const checked = await graphStore.requested(projects, arg, before)
+    const p = projects.update(before.id, { name: arg.name, description: arg.description, neo4j: checked && checked.conn })
+    buildMenu()
+    if (checked && p.id === project.id) switchProject(p.id, { again: true }).catch((e) => log(`프로젝트 다시 시작 실패: ${e.message}`))
+    else if (checked) await background.release(p.id) // MCP may be running it on the old address
+    return p
+  }
   if (op === 'switch') { switchProject(String(arg.id)).catch((e) => log(`프로젝트 전환 실패: ${e.message}`)); return true }
   if (op === 'remove') {
     const p = projects.get(String(arg.id))
@@ -216,7 +233,7 @@ async function projectAction(op, arg = {}) {
     const { response } = await dialog.showMessageBox(w ? w.win : undefined, {
       type: 'warning', buttons: [tr('삭제'), tr('취소')], defaultId: 1, cancelId: 1,
       message: tr('프로젝트를 삭제할까요?'),
-      detail: `${p.name}\n\n${tr('이 프로젝트의 데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록이 모두 지워집니다. 되돌릴 수 없습니다.')}`,
+      detail: `${p.name}\n\n${tr('이 프로젝트의 데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록이 모두 지워집니다. 되돌릴 수 없습니다.')}${p.store === graphStore.NEO4J ? `\n\n${tr('Neo4j 데이터베이스에 저장된 데이터는 삭제하지 않습니다.')}` : ''}`,
     })
     if (response !== 0) return false
     await background.release(p.id) // MCP may be running it in the background
@@ -265,12 +282,15 @@ function agentMenu() {
   ]
 }
 
+/** A project whose graph is in a Neo4j has no Ontological portal. */
+const hasPortal = () => !!st.ports && runtime.store !== 'neo4j'
+
 // Shell actions (title bar buttons, home cards, tray menu). Fixed targets only.
 function shellOpen(what) {
   if (what === 'settings') return shell.openPath(dirs.userEnv).then(() => true)
   if (what === 'logs') return shell.openPath(dirs.logDir).then(() => true)
   if (what === 'data') return shell.openPath(dirs.userData).then(() => true)
-  if (what === 'portal' && st.ports) return shell.openExternal(`http://127.0.0.1:${st.ports.portal}/`).then(() => true)
+  if (what === 'portal' && hasPortal()) return shell.openExternal(`http://127.0.0.1:${st.ports.portal}/`).then(() => true)
   return Promise.resolve(false)
 }
 
@@ -312,8 +332,8 @@ function buildMenu() {
       { type: 'separator' }, { label: tr('언어'), submenu: [['ko', '한국어'], ['en', 'English']].map(([code, label]) => (
         { label, type: 'radio', checked: lang.lang === code, click: () => switchLanguage(code) })) }] },
     { label: tr('런타임'), submenu: [
-      { label: tr('Ontological 포털 탭 열기'), click: () => { const w = BrowserWindow.getFocusedWindow(); const tw = tabs.windows().find((x) => x.win === w) || tabs.windows()[0]; if (st.ports && tw) tw.open({ kind: 'portal' }) } },
-      { label: tr('Ontological 포털을 브라우저에서 열기'), click: () => st.ports && shell.openExternal(`http://127.0.0.1:${st.ports.portal}/`) },
+      { label: tr('Ontological 포털 탭 열기'), visible: runtime.store !== 'neo4j', click: () => { const w = BrowserWindow.getFocusedWindow(); const tw = tabs.windows().find((x) => x.win === w) || tabs.windows()[0]; if (st.ports && tw) tw.open({ kind: 'portal' }) } },
+      { label: tr('Ontological 포털을 브라우저에서 열기'), visible: runtime.store !== 'neo4j', click: () => hasPortal() && shell.openExternal(`http://127.0.0.1:${st.ports.portal}/`) },
       { type: 'separator' },
       { label: tr('에이전트'), submenu: agentMenu() },
       { type: 'separator' },
@@ -373,6 +393,7 @@ app.whenReady().then(() => {
   tray.create({
     resources: rt.resources,
     phase: () => st.phase,
+    portal: hasPortal,
     agent: () => st.agent,
     home: () => frontWindow().activate('home'),
     open: (target) => frontWindow().open(target),

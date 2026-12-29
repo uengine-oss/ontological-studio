@@ -151,11 +151,34 @@ const APPROVE_PAGE = `<!doctype html>
 // Writing clauses are refused before the query reaches the engine; string literals and comments
 // are blanked first so a value such as 'SET' does not count.
 const WRITE = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|FOREACH|LOAD\s+CSV)\b|\bCALL\s+(dbms|og_|apoc\.(create|merge|refactor|periodic))/i
+const bareCypher = (cypher) => String(cypher)
+  .replace(/\/\/[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ')
+  .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`/g, "''")
 function isWrite(cypher) {
-  const bare = String(cypher)
-    .replace(/\/\/[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`/g, "''")
-  return WRITE.test(bare)
+  return WRITE.test(bareCypher(cypher))
+}
+
+// A Neo4j has more to call than Ontological DB: procedures and APOC functions that read files, fetch
+// addresses or run a query given as text. A read-only session stops writes, not those — and an app that
+// has no network of its own could send rows out through one. What an app may call is listed instead.
+const NEO4J_CALL = /^(?:db\.(?:labels|relationshipTypes|propertyKeys|schema\.\w+|index\.(?:fulltext|vector)\.query\w+)|apoc\.meta\.schema|\{|\()/i
+const NEO4J_APOC = /\bapoc\s*\.\s*(?!(?:agg|coll|convert|data|date|hashing|label|map|math|meta|node|number|rel|scoring|temporal|text|util)\b)/i
+function neo4jRefuses(cypher) {
+  const bare = bareCypher(cypher)
+  if (/\\u/i.test(bare)) return true // \u0043ALL is CALL to Neo4j
+  if (/''\s*\.\s*(?:''|\w+)\s*(?:\.\s*(?:''|\w+)\s*)*\(|\.\s*''\s*\(/.test(bare)) return true // `apoc`.`load`.json(…)
+  if (NEO4J_APOC.test(bare)) return bare.replace(/\bapoc\.meta\.schema\b/gi, '').match(NEO4J_APOC) !== null
+  for (const m of bare.matchAll(/\bCALL\b\s*/gi)) if (!NEO4J_CALL.test(bare.slice(m.index + m[0].length))) return true
+  return false
+}
+
+/** What AGENTS.md says about the engine is about Ontological DB. */
+const NEO4J_NOTE = '이 프로젝트의 그래프 저장소는 Neo4j 다. 규칙 문서에 적힌 Ontological 엔진의 Cypher 제약(head() 없음 등)은 적용되지 않으며, 프로시저는 db.labels() · db.schema.* · db.index.*.query* 만 호출할 수 있다.'
+
+/** The class of a node: its label that is no other's ancestor (a node on a Neo4j carries its class's ancestors as labels too, in no order). */
+function classOf(labels, ancestors) {
+  const own = (labels || []).filter((l) => !l.startsWith('_'))
+  return own.find((l) => !own.some((x) => x !== l && (ancestors.get(x) || []).includes(l))) || own[0]
 }
 
 /** Bolt values → plain JSON: integers as numbers, nodes as their properties (+ _labels, _id). */
@@ -208,7 +231,7 @@ function killTree(child) {
   child.once('close', () => clearTimeout(hard))
 }
 
-function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, kineticAgent = () => null, mapHosts = () => [], log }) {
+function createCodeApps({ dir, driver, graph, neo4jStore = false, runtimeDir, templateDir, rulesFile, spawnTurn, webPort, backendPort, kineticAgent = () => null, mapHosts = () => [], log }) {
   fs.mkdirSync(dir, { recursive: true })
   const running = new Map() // id → { events: [], done, listeners: Set, child }
   // the project's agents sit beside its code apps: <project>/agents (Platform's publisher reads them there)
@@ -284,7 +307,11 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
 
   /** Classes (properties, count, one example), relationships with their ends — for the agent's prompt and og.schema(). */
   async function schema() {
-    const labels = (await read('CALL db.labels() YIELD label RETURN label')).rows.map((r) => r.label).filter((l) => !l.startsWith('_'))
+    let labels = (await read('CALL db.labels() YIELD label RETURN label')).rows.map((r) => r.label).filter((l) => !l.startsWith('_'))
+    if (neo4jStore) { // the database may hold other programs' nodes: only what this ontology published
+      const own = new Set((await read('MATCH (c:_OntologyClass) RETURN DISTINCT c.class_name AS name')).rows.map((r) => r.name).concat('Document', 'Chunk'))
+      labels = labels.filter((l) => own.has(l))
+    }
     const classes = []
     for (const label of labels) {
       const q = '`' + label.replace(/`/g, '') + '`'
@@ -296,8 +323,10 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
       const properties = example ? Object.keys(example).filter((k) => !k.startsWith('_')) : []
       classes.push({ name: label, count: n.rows[0] ? n.rows[0].c : null, properties, example })
     }
-    const rels = (await read('MATCH (a)-[r]->(b) RETURN DISTINCT labels(a) AS a, type(r) AS t, labels(b) AS b LIMIT 200').catch(() => ({ rows: [] }))).rows
-      .map((r) => ({ from: (r.a || []).find((l) => !l.startsWith('_')), type: r.t, to: (r.b || []).find((l) => !l.startsWith('_')) }))
+    const ancestors = new Map((await read('MATCH (c:_OntologyClass) RETURN c.class_name AS name, c.ancestors AS up').catch(() => ({ rows: [] }))).rows
+      .map((r) => { try { return [r.name, JSON.parse(r.up || '[]')] } catch { return [r.name, []] } }))
+    const rels = (await read(`MATCH (a${neo4jStore ? ':_Entity' : ''})-[r]->(b${neo4jStore ? ':_Entity' : ''}) RETURN DISTINCT labels(a) AS a, type(r) AS t, labels(b) AS b LIMIT 200`).catch(() => ({ rows: [] }))).rows
+      .map((r) => ({ from: classOf(r.a, ancestors), type: r.t, to: classOf(r.b, ancestors) }))
       .filter((r) => r.from && r.to)
     // The ontology's own relationships, edges or not: between virtual classes there are no edges in
     // the graph, and the app joins their rows itself — by the join key the relationship carries.
@@ -561,7 +590,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
     Promise.all([schema().catch((e) => ({ classes: [], relationships: [], error: e.message })), actionList()]).then(([s, actions]) => {
       const prompt = first
         ? [`# 만들 앱: ${meta.name}`, '', '## 사람의 요청', text, resourceBlock(resources),
-           '## 발행된 온톨로지 (그래프 ' + graph + ')', schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), agents.block(), mapBlock(), keysBlock(id), '',
+           '## 발행된 온톨로지 (그래프 ' + graph + ')', ...(neo4jStore ? [NEO4J_NOTE] : []), schemaBlock(s, mentionedClasses(resources)), actionBlock(actions), agents.block(), mapBlock(), keysBlock(id), '',
            '규칙은 이 폴더의 CLAUDE.md(AGENTS.md)에 있습니다. 질의를 og-api 로 시험한 뒤 index.html · app.js · style.css 를 완성하세요. ' + REPLY_LANG()].join('\n')
         : [text, resourceBlock(resources), mapBlock(), keysBlock(id), '(같은 앱을 고칩니다. 바뀐 질의는 og-api 로 다시 시험하세요. ' + REPLY_LANG() + ')'].join('\n')
       if (turn.stopping) return finish(130, null, '') // stopped while the prompt was being made
@@ -661,6 +690,7 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
         const { cypher, params } = await body(req)
         if (!cypher || typeof cypher !== 'string') return json(res, 400, { error: 'cypher 가 없습니다.' })
         if (isWrite(cypher)) return json(res, 403, { error: '읽기 전용입니다 — CREATE·MERGE·SET·DELETE 같은 쓰기 절은 쓸 수 없습니다.' })
+        if (neo4jStore && neo4jRefuses(cypher)) return json(res, 403, { error: '앱에서 호출할 수 없는 프로시저 또는 함수입니다 — MATCH 와 db.labels() 같은 조회만 사용할 수 있습니다.' })
         try { return json(res, 200, await read(cypher, params || {})) } catch (e) { return json(res, 400, { error: String(e.message || e).replace(/^.*?ERROR:\s*/s, '').slice(0, 600) }) }
       }
       if (url.pathname === '/fetch' && req.method === 'POST') {
@@ -783,4 +813,4 @@ function createCodeApps({ dir, driver, graph, runtimeDir, templateDir, rulesFile
   return { handle, serve, stopAll, schema, isWrite }
 }
 
-module.exports = { createCodeApps, isWrite, callerOf, appRoute, APP_CSP, appCsp, parseMapHosts, DEFAULT_MAP_HOSTS }
+module.exports = { createCodeApps, isWrite, neo4jRefuses, classOf, callerOf, appRoute, APP_CSP, appCsp, parseMapHosts, DEFAULT_MAP_HOSTS }

@@ -114,8 +114,16 @@ function baseEnv() {
   return { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
 }
 
+/** Where the graph is, for whatever speaks Bolt: this package's gateway (the role is a PostgreSQL role), or the project's Neo4j. */
+function graphEndpoint(ports, sec, store) {
+  return store
+    ? { uri: store.uri, user: store.user, password: sec.neo4jPassword || '', database: store.database }
+    : { uri: `bolt://127.0.0.1:${ports.bolt}`, user: SUPERUSER, password: sec.pgPassword, database: GRAPH }
+}
+
 function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
   const user = readUserEnv(dirs.userEnv)
+  const graph = graphEndpoint(ports, sec, dirs.store)
   const bridge = `http://127.0.0.1:${ports.web}/fabric-bridge`
   return {
     ...baseEnv(),
@@ -123,9 +131,11 @@ function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
     // Windows: Studio's local sandbox runs `bash -lc`; the package carries a bash (busybox-w32) in runtime/bin
     PATH: process.platform === 'win32' ? `${rt.bin}${path.delimiter}${augmentedPath()}` : augmentedPath(),
     // ── set by the app; the user file cannot override these ──
-    // Same neo4j driver, same Bolt protocol, different endpoint: the role is a PostgreSQL role.
-    NEO4J_URI: `bolt://127.0.0.1:${ports.bolt}`, NEO4J_USER: SUPERUSER, NEO4J_PASSWORD: sec.pgPassword, NEO4J_DATABASE: GRAPH,
-    ONTOLOGICAL_ADMIN_DEV_URL: `http://127.0.0.1:${ports.portal}`,
+    // Same neo4j driver, same Bolt protocol, different endpoint. GRAPH_STORE: what Studio does
+    // differently on a Neo4j (backend ontology/graph_store.py).
+    NEO4J_URI: graph.uri, NEO4J_USER: graph.user, NEO4J_PASSWORD: graph.password, NEO4J_DATABASE: graph.database,
+    GRAPH_STORE: dirs.store ? 'neo4j' : 'ontological',
+    ONTOLOGICAL_ADMIN_DEV_URL: dirs.store ? 'http://127.0.0.1:9' : `http://127.0.0.1:${ports.portal}`,
     // No separate production DB in the lite package: point "prod" nowhere rather than at
     // whatever happens to listen on the default 7482 on this machine.
     ONTOLOGICAL_ADMIN_PROD_URL: user.ONTOLOGICAL_ADMIN_PROD_URL || 'http://127.0.0.1:9',
@@ -134,8 +144,8 @@ function studioEnv(rt, dirs, ports, sec, agent, kineticEnv) {
     // :9000, which would reach whatever else runs on this machine. Same for the reranker.
     ...(user.KINETIC_URL ? {} : kineticEnv || { KINETIC_URL: 'http://127.0.0.1:9', KINETIC_MCP_URL: 'http://127.0.0.1:9/mcp/kinetic/' }),
     ER_RERANK_URL: user.ER_RERANK_URL || 'http://127.0.0.1:9',
-    // data-fabric / text2sql endpoints are served by the shell's fabric bridge, which reads
-    // the Ontological fabric catalog over Bolt (no MindsDB, no separate service).
+    // data-fabric / text2sql endpoints are served by the shell's fabric bridge, which reads the
+    // data fabric's catalog over Bolt, or from og_fabric with a Neo4j (no MindsDB, no separate service).
     DATAFABRIC_BASE_URL: bridge, TEXT2SQL_BASE_URL: bridge,
     AGENT_BACKEND: agent.backend, EXTERNAL_AGENT_ID: agent.agentId,
     SANDBOX_BACKEND: 'local', LOCAL_SANDBOX_ROOT: dirs.sandbox, SANDBOX_WORKDIR: '/workspace',
@@ -246,14 +256,28 @@ async function dropSampleTypes(session, graph) {
   for (const n of nodes) await session.run(`DROP VIRTUAL NODE ${n} IN ${graph}`)
 }
 
-/** First run: wire the sample DB into the fabric, statement by statement, over Bolt. */
-async function seedFabric(rt, dirs, ports, sec, driver, log) {
+/**
+ * First run: wire the sample DB into the fabric, statement by statement, over Bolt. `fabric`
+ * (fabric-direct.js): the graph is in a Neo4j — the datasources only, no virtual nodes.
+ */
+async function seedFabric(rt, dirs, ports, sec, driver, log, fabric = null) {
   const marker = path.join(dirs.dataDir, '.ontology-lite-fabric')
   const ownGraph = path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph')
   if (fs.existsSync(marker) && fs.existsSync(ownGraph)) return false
   const text = fs.readFileSync(path.join(rt.resources, 'sample', 'fabric.cypher'), 'utf8')
   const stmts = text.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
     .split(/;\s*\n/).map((s) => s.trim().replace(/;$/, '')).filter(Boolean)
+  if (fabric) {
+    for (const q of stmts.filter((x) => /^CREATE DATASOURCE/i.test(x))) {
+      const [r] = await fabric.run(q, { pw: sec.fabricPassword, port: ports.pg }).catch((e) => {
+        if (!/already exists|is read by/i.test(String(e.message))) throw e
+        return ['skip (exists)']
+      })
+      log(`fabric: ${r ? JSON.stringify(r) : q.slice(0, 60)}`)
+    }
+    for (const f of [marker, ownGraph]) fs.writeFileSync(f, new Date().toISOString())
+    return true
+  }
   const session = driver.session({ database: GRAPH })
   try {
     if (fs.existsSync(marker)) {
@@ -303,7 +327,8 @@ async function repointFabric(rt, ports, sec, driver, log, dirs) {
  * columns it was imported with, and REFRESH DATASOURCE only picks up new tables.
  */
 async function resetSampleFabric(driver, log, dirs, why) {
-  if (!fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-fabric'))) return
+  // with a Neo4j the sample's tables never change under the registrations: they are made after services.sql, and a port change moves them in place
+  if (dirs.store || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-fabric'))) return
   log(why)
   const session = driver.session({ database: GRAPH })
   try {
@@ -314,4 +339,4 @@ async function resetSampleFabric(driver, log, dirs, why) {
   fs.rmSync(path.join(dirs.dataDir, '.ontology-lite-fabric-sample-graph'), { force: true })
 }
 
-module.exports = { python, baseEnv, augmentedPath, startBolt, startPortal, startStudio, runStudioScript, spawnStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }
+module.exports = { python, baseEnv, augmentedPath, graphEndpoint, startBolt, startPortal, startStudio, runStudioScript, spawnStudioScript, seedFabric, repointFabric, resetSampleFabric, readUserEnv, updateUserEnv, detectAgentClis, resolveAgent, AGENT_LABEL, SAMPLE_GRAPH }

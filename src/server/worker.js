@@ -22,6 +22,7 @@ const procs = require('../main/procs')
 const { PREFERRED } = require('../main/ports')
 const { createRuntime, runtimePaths, dataDirs } = require('../main/runtime')
 const { createProjects } = require('../main/projects')
+const { storeOf } = require('../main/graph-store')
 const pg = require('../main/postgres')
 const { version } = require('../../package.json')
 
@@ -60,7 +61,7 @@ process.env.OG_PROJECT_ID = project.id
 process.env.OG_PROJECTS_ROOT = userData
 
 const send = (m) => { try { if (process.connected) process.send(m) } catch {} }
-const runtime = createRuntime({ rt, dirs, log, sample: project.sample !== false, hooks: { onProgress: (phase) => send({ type: 'phase', phase }) } })
+const runtime = createRuntime({ rt, dirs, log, sample: project.sample !== false, store: storeOf(project), hooks: { onProgress: (phase) => send({ type: 'phase', phase }) } })
 
 process.on('message', async (m) => {
   if (!m || typeof m !== 'object') return
@@ -118,8 +119,10 @@ async function ownPorts(file, avoid) {
  * saw them: a project stopped STUDIO_PROJECT_IDLE_MINUTES into a long Bolt query and cut it off.
  * Every minute, a Bolt session that is running something or ran something in the last 90 seconds
  * counts as use. Pooled connections sitting idle do not.
+ * A project on a Neo4j has no gateway: its Bolt clients talk to that Neo4j and need nothing here.
  */
 function boltActivity() {
+  if (runtime.store === 'neo4j') return
   const sql = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'ontological-bolt'" +
     " AND (state <> 'idle' OR state_change > now() - interval '90 seconds')"
   let running = false

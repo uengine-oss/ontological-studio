@@ -88,6 +88,7 @@ class TabWindow {
   }
 
   open(target, { activate = true } = {}) {
+    if (target.kind === 'portal' && ctx && ctx.project && ctx.project.store === 'neo4j') return // no portal: its graph is in a Neo4j
     const t = { kind: target.kind === 'portal' || target.kind === 'app' ? target.kind : 'studio' }
     if (t.kind === 'app') {
       // a code app (codeapps.js): its own tab, without the shell's preload — generated code gets no shell API

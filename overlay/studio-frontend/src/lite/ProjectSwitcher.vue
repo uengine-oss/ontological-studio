@@ -24,7 +24,7 @@
       <div v-if="error" class="lite-proj-err">{{ error }}</div>
       <div v-if="!isDesktop" class="lite-proj-note">프로젝트는 접속한 사람마다 따로 고릅니다.</div>
       <!-- the running project → Ontologic Platform (PlatformPublishDialog, src/main/platform-publish.js) -->
-      <button class="lite-proj-publish" data-testid="platform-publish-open" @click="openPublish">
+      <button v-if="!IS_NEO4J" class="lite-proj-publish" data-testid="platform-publish-open" @click="openPublish">
         <LiteIcon name="upload" /><span>Platform 으로 발행…</span>
       </button>
       <a class="lite-proj-home" href="/lite-shell/" @click="home">
@@ -39,6 +39,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import LiteIcon from './LiteIcon.vue'
 import PlatformPublishDialog from './PlatformPublishDialog.vue'
+import { IS_NEO4J } from './graph-store'
 import { goHome, listProjects, switchProject } from './project-nav.js'
 
 const state = ref({ projects: [], running: null })

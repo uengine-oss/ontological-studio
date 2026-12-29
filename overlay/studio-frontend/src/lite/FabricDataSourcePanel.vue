@@ -8,7 +8,8 @@
           <LiteIcon name="plus" />
         </button>
       </header>
-      <p class="fds-side-graph">그래프 <b>{{ overview.graph || '…' }}</b> · Ontological</p>
+      <p v-if="onNeo4j" class="fds-side-graph">그래프 저장소 <b>Neo4j</b> · 데이터베이스 <b>{{ overview.graph }}</b></p>
+      <p v-else class="fds-side-graph">그래프 <b>{{ overview.graph || '…' }}</b> · Ontological</p>
 
       <h3>데이터소스 <span class="fds-count">{{ overview.datasources.length }}</span></h3>
       <div v-if="loading && !overview.datasources.length" class="fds-side-note">불러오는 중…</div>
@@ -26,11 +27,11 @@
         <LiteIcon name="datasources" class="fds-ds-icon" />
         <span class="fds-ds-body">
           <span class="fds-ds-name">{{ ds.name }} <span class="fds-tag">{{ ds.engine }}</span></span>
-          <span class="fds-ds-meta">{{ ds.host }} · 테이블 {{ ds.table_count }} · 노드 {{ nodesOf(ds.name).length }}</span>
+          <span class="fds-ds-meta">{{ ds.host }} · 테이블 {{ ds.table_count }}<template v-if="!onNeo4j"> · 노드 {{ nodesOf(ds.name).length }}</template></span>
         </span>
       </button>
 
-      <h3>가상 그래프</h3>
+      <h3 v-if="!onNeo4j">가상 그래프</h3>
       <button
         v-for="g in graphList"
         :key="g"
@@ -46,8 +47,9 @@
       </button>
 
       <div class="fds-side-foot">
-        <p>데이터는 복사하지 않습니다. 가상 노드는 질의할 때마다 원천을 그 자리에서 읽습니다.</p>
-        <button class="fds-linkbtn" @click="openPortal">
+        <p v-if="onNeo4j">데이터는 복사하지 않습니다. 테이블은 조회할 때마다 원천에서 읽습니다. 온톨로지 클래스에 테이블을 바인딩하면 질의와 액션에서 사용할 수 있습니다.</p>
+        <p v-else>데이터는 복사하지 않습니다. 가상 노드는 질의할 때마다 원천을 그 자리에서 읽습니다.</p>
+        <button v-if="!onNeo4j" class="fds-linkbtn" @click="openPortal">
           Ontological Portal 에서 질의 <LiteIcon name="external" class="fds-inline-icon" />
         </button>
       </div>
@@ -66,7 +68,7 @@
           <div class="fds-head-text">
             <div class="fds-kicker">Datasource</div>
             <h1>{{ currentDs.name }} <span class="fds-tag">{{ currentDs.engine }}</span></h1>
-            <div class="fds-sub">{{ currentDs.host }} · 테이블 {{ tables.length }} · 가상 노드 {{ nodesOf(currentDs.name).length }}</div>
+            <div class="fds-sub">{{ currentDs.host }} · 테이블 {{ tables.length }}<template v-if="!onNeo4j"> · 가상 노드 {{ nodesOf(currentDs.name).length }}</template></div>
           </div>
           <div class="fds-head-actions">
             <button class="fds-btn" :disabled="busy" title="REFRESH DATASOURCE — 원천에 새로 생긴 테이블을 가져옵니다" @click="refreshDatasource">
@@ -116,7 +118,7 @@
               <header class="fds-card-head">
                 <span class="fds-mono fds-card-title">{{ currentDs.name }}.{{ currentTable.name }}</span>
                 <span v-if="currentTable.virtual_node" class="fds-node-chip">가상 노드 :{{ currentTable.virtual_node }}</span>
-                <span v-else class="fds-tag fds-tag-dim">노출 안 됨</span>
+                <span v-else-if="!onNeo4j" class="fds-tag fds-tag-dim">노출 안 됨</span>
               </header>
               <div v-if="columnsLoading" class="fds-empty">컬럼을 읽는 중…</div>
               <table v-else class="fds-grid">
@@ -133,7 +135,7 @@
             </div>
 
             <!-- mapped: preview -->
-            <div v-if="currentTable.virtual_node" class="fds-card">
+            <div v-if="currentTable.virtual_node || onNeo4j" class="fds-card">
               <header class="fds-card-head">
                 <span class="fds-card-label">미리보기</span>
                 <code class="fds-code-inline">{{ previewCypher }}</code>
@@ -141,6 +143,7 @@
                 <button class="fds-btn fds-btn-icon" title="문장 복사" @click="copy(previewCypher)"><LiteIcon name="copy" /></button>
                 <span class="fds-grow"></span>
                 <ConfirmButton
+                  v-if="!onNeo4j"
                   label="노출 해제"
                   confirm-label="해제"
                   :hint="`DROP VIRTUAL NODE ${primaryNode} IN ${primaryGraph}`"
@@ -160,7 +163,7 @@
                   </tbody>
                 </table>
               </div>
-              <footer class="fds-card-foot">{{ preview.rows.length }}행 · Bolt → Ontological → {{ fdwOf(currentDs) }} → 원천</footer>
+              <footer class="fds-card-foot">{{ preview.rows.length }}행 · {{ onNeo4j ? '데이터 패브릭' : 'Bolt → Ontological' }} → {{ fdwOf(currentDs) }} → 원천</footer>
             </div>
 
             <!-- not mapped: expose as a virtual node -->
@@ -366,7 +369,7 @@
           <button class="fds-btn fds-btn-icon" title="닫기" @click="connect.open = false"><LiteIcon name="close" /></button>
         </header>
         <p class="fds-modal-desc">
-          원천 스키마의 테이블을 외부 테이블로 들여옵니다({{ engineForm.fdw }}). 행은 복사하지 않습니다 — 가상 노드로 노출한 뒤 질의할 때 읽습니다.
+          원천 스키마의 테이블을 외부 테이블로 들여옵니다({{ engineForm.fdw }}). 행은 복사하지 않습니다 — {{ onNeo4j ? '조회할 때 원천에서 읽습니다.' : '가상 노드로 노출한 뒤 질의할 때 읽습니다.' }}
         </p>
         <div class="fds-form fds-form-grid">
           <label class="span2">이름 <span class="fds-hint">패브릭에서 스키마 이름이 됩니다 (영문 소문자·숫자·밑줄)</span>
@@ -438,9 +441,13 @@
  *
  * 쓰기 전에는 브리지에 `dry: true` 로 물어 **실제로 실행될 문장**을 보여 준다 — 화면이
  * 문장을 따로 조립하지 않으니, 보이는 것과 실행되는 것이 어긋나지 않는다.
+ *
+ * 그래프가 Neo4j 에 있는 프로젝트(graph-store.js)에는 가상 노드가 없다: 가상 그래프와 노출 양식을
+ * 빼고, 고른 테이블의 행을 바로 보여 준다.
  */
 import { computed, defineComponent, h, onMounted, reactive, ref, watch } from 'vue'
 import LiteIcon from './LiteIcon.vue'
+import { IS_NEO4J as onNeo4j } from './graph-store'
 
 const emit = defineEmits(['open-portal'])
 
@@ -552,7 +559,7 @@ const filteredTables = computed(() => {
 })
 const primaryNode = computed(() => String(currentTable.value?.virtual_node || '').split(',')[0].trim())
 const primaryGraph = computed(() => overview.virtual_nodes.find((n) => n.node === primaryNode.value && currentTable.value && n.source === `${sel.name}.${currentTable.value.name}`)?.graph || '')
-const previewCypher = computed(() => `MATCH (n:${primaryNode.value}) RETURN n LIMIT 20`)
+const previewCypher = computed(() => (onNeo4j ? `SELECT * FROM ${sel.name}.${currentTableName.value} LIMIT 20` : `MATCH (n:${primaryNode.value}) RETURN n LIMIT 20`))
 // graphs: the sample's first, then Studio's, then any other
 const graphList = computed(() => {
   const order = [overview.sample_graph, overview.graph]
@@ -647,7 +654,7 @@ async function selectTable(name) {
   } finally {
     columnsLoading.value = false
   }
-  if (currentTable.value?.virtual_node) await loadPreview()
+  if (currentTable.value?.virtual_node || onNeo4j) await loadPreview()
   else {
     let label = pascal(name)
     if (/^[0-9]/.test(label)) label = `T${label}`
@@ -698,7 +705,7 @@ function useDryRun(source, path) {
 }
 
 const nodeBody = computed(() => {
-  if (sel.kind !== 'ds' || !currentTable.value || currentTable.value.virtual_node || !columns.value.length) return null
+  if (onNeo4j || sel.kind !== 'ds' || !currentTable.value || currentTable.value.virtual_node || !columns.value.length) return null
   const picked = nodeForm.props.filter((p) => p.on || p.column === nodeForm.key)
   const all = picked.length === nodeForm.props.length && picked.every((p) => p.as === p.column)
   return {

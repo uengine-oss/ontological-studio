@@ -48,7 +48,7 @@ const LABEL_VIEW = Object.fromEntries(Object.entries(VIEW_LABEL).map(([k, v]) =>
 const CARDS = [
   { title: '온톨로지 구축', desc: '문서와 데이터소스에서 클래스·관계를 만듭니다.', icon: 'build', c: 'teal', target: { kind: 'studio', view: 'build' }, llm: true },
   { title: '질의·액션', desc: '온톨로지에 묻고, 지시하면 액션을 계획·실행합니다.', icon: 'act', c: 'blue', target: { kind: 'studio', view: 'act' }, llm: true },
-  { title: '데이터소스', desc: '원천 DB 를 연결하고 가상 노드로 노출합니다.', icon: 'datasources', c: 'amber', target: { kind: 'studio', view: 'datasources' } },
+  { title: '데이터소스', desc: '원천 DB 를 연결하고 가상 노드로 노출합니다.', descNeo4j: '원천 DB를 연결하고 테이블을 조회합니다.', icon: 'datasources', c: 'amber', target: { kind: 'studio', view: 'datasources' } },
   { title: 'Ontological Portal', desc: 'Cypher 콘솔 · 스키마 지도 · 시점 조회.', icon: 'browser', c: 'green', target: { kind: 'portal' } },
   { title: '앱 빌더', desc: '대시보드나 코드 앱을 말로 만듭니다.', icon: 'board', c: 'violet', target: { kind: 'studio', view: 'board' } },
   { title: '품질 검수', desc: '구축이 남긴, 사람이 판단할 것.', icon: 'quality', c: 'pink', target: { kind: 'studio', view: 'quality' } },
@@ -65,6 +65,8 @@ const FILTERS = [
 
 let tabState = { active: 'home', tabs: [] }
 let info = {}
+// the open project's graph is in a Neo4j (src/main/graph-store.js): no portal, no virtual nodes
+const onNeo4j = () => !!(info.store && info.store.kind === 'neo4j')
 let items = []
 let filter = 'all'
 let query = ''
@@ -141,13 +143,14 @@ paintThemeButton()
 function renderCards() {
   $('cards').innerHTML = CARDS.map((c, i) => {
     if (WEB && c.action) return '' // studio.env and the folders are the server's
+    if (onNeo4j() && c.target && c.target.kind === 'portal') return ''
     const badges = []
     if (c.llm && info.llmConfigured === false) badges.push('<span class="badge warn">에이전트 설정 필요</span>')
     if (c.kinetic && info.kineticConfigured === false) badges.push('<span class="badge">별도 서비스</span>')
     return `<button class="card" data-card="${i}" style="--c:${C[c.c]}">
       <span class="card-icon">${icon(c.icon)}</span>
       <span class="card-title">${esc(c.title)} ${badges.join('')}</span>
-      <span class="card-desc">${esc(c.desc)}</span>
+      <span class="card-desc">${esc((onNeo4j() && c.descNeo4j) || c.desc)}</span>
       <span class="card-go">${icon('arrow')}</span>
     </button>`
   }).join('')
@@ -165,9 +168,10 @@ function renderSide() {
   $('side-nav').innerHTML = FILTERS.map((f) => `<button class="side-item${filter === f.key ? ' active' : ''}" data-filter="${f.key}">${icon(f.icon)}<span>${f.side || f.label}</span><span class="n">${count(f.key)}</span></button>`).join('')
   $('seg').innerHTML = FILTERS.map((f) => `<button class="${filter === f.key ? 'active' : ''}" data-filter="${f.key}">${f.label}</button>`).join('')
   $('side-quick').innerHTML = [
-    ['portal', 'browser', 'Ontological Portal'],
+    ...(onNeo4j() ? [] : [['portal', 'browser', 'Ontological Portal']]),
     ...(WEB ? [] : [['logs', 'logs', '로그 폴더'], ['data', 'folder', '데이터 폴더']]),
   ].map(([k, ic, label]) => `<button class="side-item" data-quick="${k}">${icon(ic)}<span>${label}</span><span class="go">${icon('arrow')}</span></button>`).join('')
+  $('side-quick-label').hidden = !$('side-quick').childElementCount
 }
 for (const id of ['side-nav', 'seg']) {
   $(id).addEventListener('click', (e) => {
@@ -224,8 +228,12 @@ function renderStatus(neo) {
   const a = info.agent || {}
   const cli = a.backend === 'cliagents'
   const sub = a.note || (cli ? '이 PC 의 CLI 가 Studio 스킬로 구축·질의합니다' : 'OpenAI 호환 LLM 으로 구축·질의합니다')
+  $('hello-sub').textContent = onNeo4j()
+    ? 'Studio · 데이터 패브릭 · 키네틱 액션은 이 컴퓨터에서 실행되고, 그래프는 연결한 Neo4j에 저장됩니다.'
+    : 'Studio · Ontological DB(데이터 패브릭) · PostgreSQL · 키네틱 액션 — 모두 이 컴퓨터 안에서 돕니다.'
+  const graph = onNeo4j() ? `데이터베이스 ${esc(info.store.database)}${info.store.version ? ` · 버전 ${esc(info.store.version)}` : ''}` : `그래프 ${esc(info.graph || 'ontology')} · PostgreSQL 16 · 127.0.0.1`
   $('status').innerHTML = `
-    <div class="status-row"><span class="dot ${ok ? 'ok' : 'bad'}"></span><div><b>Ontological</b> ${ok ? '연결됨' : '연결 안 됨'}<small>그래프 ${esc(info.graph || 'ontology')} · PostgreSQL 16 · 127.0.0.1</small></div></div>
+    <div class="status-row"><span class="dot ${ok ? 'ok' : 'bad'}"></span><div><b>${onNeo4j() ? 'Neo4j' : 'Ontological'}</b> ${ok ? '연결됨' : '연결 안 됨'}<small>${graph}</small></div></div>
     <div class="status-row"><span class="dot ${a.ready && !a.note ? 'ok' : 'warn'}"></span><div><b>에이전트</b> ${esc(a.ready ? a.label || '' : '사용할 수 없음')}<small>${esc(sub)}</small></div>${a.ready ? '' : '<button data-settings>설정</button>'}</div>`
 }
 $('status').addEventListener('click', (e) => { if (e.target.closest('[data-settings]') && S) S.open('settings') })
@@ -262,7 +270,7 @@ async function load() {
   const nodes = (fabric && fabric.virtual_nodes) || []
   for (const d of (fabric && fabric.datasources) || []) {
     const n = nodes.filter((x) => String(x.source).startsWith(`${d.name}.`)).length
-    next.push({ type: 'datasource', name: d.name, kind: '데이터소스', info: `${d.engine} · 테이블 ${d.table_count} · 노드 ${n}`, date: null, icon: 'datasources', c: 'amber', target: { kind: 'studio', view: 'datasources', ds: d.name } })
+    next.push({ type: 'datasource', name: d.name, kind: '데이터소스', info: onNeo4j() ? `${d.engine} · 테이블 ${d.table_count}` : `${d.engine} · 테이블 ${d.table_count} · 노드 ${n}`, date: null, icon: 'datasources', c: 'amber', target: { kind: 'studio', view: 'datasources', ds: d.name } })
   }
   next.sort((a, b) => (b.date || 0) - (a.date || 0))
   items = next
@@ -285,6 +293,7 @@ async function projOp(op, arg = {}) {
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`)
   return body
 }
+const message = (err) => String(err.message || err).replace(/^.*?Error: /, '')
 // server mode: the choice is this person's (a cookie); a project nobody had open starts first —
 // the server answers with a page that reloads itself until it is up, then this home comes back
 const afterSwitch = () => { if (WEB) setTimeout(() => location.reload(), 400) }
@@ -301,7 +310,7 @@ function renderProject() {
   $('proj-list').innerHTML = proj.projects.map((x) => `
     <div class="proj-row" data-proj="${esc(x.id)}">
       <span class="chk-ic">${x.id === proj.running ? icon('check') : ''}</span>
-      <span class="t"><b>${esc(x.name)}</b><small>${esc(x.description || (x.sample ? '예제 데이터 포함' : '빈 프로젝트'))}${x.initialized ? '' : ' · 아직 열지 않음'}</small></span>
+      <span class="t"><b>${esc(x.name)}</b><small>${x.store === 'neo4j' ? 'Neo4j · ' : ''}${esc(x.description || (x.sample ? '예제 데이터 포함' : '빈 프로젝트'))}${x.initialized ? '' : ' · 아직 열지 않음'}</small></span>
       <span class="acts"${manage() ? '' : ' hidden'}>
         <button data-proj-edit="${esc(x.id)}" title="이름 · 설명 바꾸기">${icon('edit')}</button>
         ${x.id === 'default' || x.id === proj.running ? '' : `<button class="del" data-proj-del="${esc(x.id)}" title="삭제">${icon('trash')}</button>`}
@@ -332,7 +341,7 @@ $('proj-list').addEventListener('click', async (e) => {
       else {
         // the desktop asks in a main-process dialog; here the name typed back is the confirmation
         const p = proj.projects.find((x) => x.id === del.dataset.projDel)
-        const typed = prompt(`프로젝트 「${p.name}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\n지우려면 프로젝트 이름을 입력하세요.`)
+        const typed = prompt(`프로젝트 「${p.name}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\n${p.store === 'neo4j' ? 'Neo4j 데이터베이스에 저장된 데이터는 삭제하지 않습니다.\n' : ''}지우려면 프로젝트 이름을 입력하세요.`)
         if (typed == null) return
         await projOp('remove', { id: p.id, confirm: typed.trim() })
         await loadProjects()
@@ -352,7 +361,17 @@ $('proj-new').addEventListener('click', () => { togglePop(false); openProjectDia
 let editing = null // the project being renamed, or null for a new one
 function openProjectDialog(p = null) {
   editing = p
+  const neo = (p && p.neo4j) || {}
   $('proj-dlg-title').textContent = p ? '프로젝트 이름 · 설명' : '새 프로젝트'
+  // the store is chosen when a project is made; later only a Neo4j's address and account change
+  $('proj-store').hidden = !!p
+  $('proj-store').querySelector('[value=ontological]').checked = true
+  $('neo-uri').value = neo.uri || ''
+  $('neo-user').value = neo.user || 'neo4j'
+  $('neo-database').value = neo.database || ''
+  $('neo-password').value = ''
+  $('neo-password').placeholder = p ? '변경할 때만 입력' : ''
+  showNeo(!!neo.uri)
   $('proj-dlg-sub').hidden = !!p
   $('proj-sample-row').hidden = !!p
   $('proj-ok').textContent = p ? '저장' : '만들고 열기'
@@ -365,6 +384,43 @@ function openProjectDialog(p = null) {
   $('proj-dlg').showModal()
   $('proj-name').focus()
 }
+// ── a project's Neo4j: address, account, and what is there (projects op check-store) ──
+const neoForm = () => ({ uri: $('neo-uri').value.trim(), user: $('neo-user').value.trim(), password: $('neo-password').value, database: $('neo-database').value.trim() })
+function showNeo(on) {
+  $('proj-neo').hidden = !on
+  $('neo-uri').required = on
+  $('neo-result').textContent = ''
+  $('neo-result').className = ''
+}
+/** New project: Neo4j is chosen. Editing: its address, account, or password was changed. */
+function neoWanted() {
+  if ($('proj-neo').hidden) return false
+  if (!editing) return true
+  const f = neoForm(), was = editing.neo4j
+  return !!f.password || f.uri !== was.uri || f.user !== was.user || (f.database || 'neo4j') !== was.database
+}
+async function checkNeo() {
+  const out = $('neo-result')
+  out.className = ''
+  out.textContent = '접속하는 중…'
+  try {
+    const found = await projOp('check-store', { id: editing ? editing.id : undefined, store: 'neo4j', neo4j: neoForm() })
+    out.className = 'ok'
+    out.textContent = `Neo4j ${found.version} · ${found.nodes ? `노드 ${found.nodes.toLocaleString()}개` : '비어 있는 데이터베이스'}`
+    return found
+  } catch (err) { out.textContent = ''; throw err }
+}
+const neoInUse = (f) => [
+  `이 데이터베이스에는 이미 노드가 ${f.nodes.toLocaleString()}개 있습니다.`,
+  f.studioNodes ? `그중 ${f.studioNodes.toLocaleString()}개는 Studio가 저장한 노드입니다. 이 프로젝트의 그래프에 함께 표시되며, 같은 ID의 노드는 갱신됩니다.`
+    : '기존 데이터는 변경하지 않으며, Studio가 저장하는 노드가 같은 데이터베이스에 추가됩니다.',
+  '계속하시겠습니까?'].join('\n')
+$('proj-store').addEventListener('change', (e) => { showNeo(e.target.value === 'neo4j'); if (e.target.value === 'neo4j') $('neo-uri').focus() })
+$('neo-check').addEventListener('click', async () => {
+  $('proj-err').hidden = true
+  $('neo-check').disabled = true
+  try { await checkNeo() } catch (err) { $('proj-err').textContent = message(err); $('proj-err').hidden = false } finally { $('neo-check').disabled = false }
+})
 window.openProjectDialog = openProjectDialog // menu 프로젝트 › 새 프로젝트… (index.js)
 $('proj-cancel').addEventListener('click', () => $('proj-dlg').close())
 $('proj-form').addEventListener('submit', async (e) => {
@@ -372,14 +428,24 @@ $('proj-form').addEventListener('submit', async (e) => {
   const body = { name: $('proj-name').value, description: $('proj-desc').value }
   if (!editing && tabState.tabs.length && !confirm(`새 프로젝트를 엽니다.\n열려 있는 탭 ${tabState.tabs.length}개는 닫힙니다.`)) return
   $('proj-ok').disabled = true
+  $('proj-err').hidden = true
   try {
+    if (neoWanted()) {
+      body.store = 'neo4j'
+      body.neo4j = neoForm()
+      const found = await checkNeo()
+      // the first check of a new address: what is in the database already is the person's to decide about
+      const moved = !editing || body.neo4j.uri !== editing.neo4j.uri || (body.neo4j.database || 'neo4j') !== editing.neo4j.database
+      if (moved && found.nodes && !confirm(neoInUse(found))) { $('proj-ok').disabled = false; return }
+      body.accept = true
+    }
     if (editing) await projOp('update', { id: editing.id, ...body })
     else { await projOp('create', { ...body, sample: $('proj-sample').checked, open: true }); afterSwitch() }
     $('proj-dlg').close()
     loadProjects()
   } catch (err) {
     // ipcRenderer.invoke wraps the main's message: "Error invoking remote method 'lite:projects': Error: …"
-    $('proj-err').textContent = String(err.message || err).replace(/^.*?Error: /, '')
+    $('proj-err').textContent = message(err)
     $('proj-err').hidden = false
     $('proj-ok').disabled = false
   }

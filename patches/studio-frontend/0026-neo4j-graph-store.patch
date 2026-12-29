@@ -1,0 +1,95 @@
+diff --git a/src/features/chat/ChatPanel.vue b/src/features/chat/ChatPanel.vue
+index 630d35c..0d18cdf 100644
+--- a/src/features/chat/ChatPanel.vue
++++ b/src/features/chat/ChatPanel.vue
+@@ -343,6 +343,7 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+ import GoldenQuestionReviewPanel from '../ontology/GoldenQuestionReviewPanel.vue'
+ import KineticPlanCard from '../kinetic/KineticPlanCard.vue'
+ import MarkdownContent from '../../shared/ui/MarkdownContent.vue'
++import { GRAPH_STORE_NAME } from '../../lite/graph-store'
+ 
+ const inputText = defineModel('inputText', {
+   type: String,
+@@ -446,7 +447,7 @@ function updateBuildFeedback(message, index, value) {
+ 
+ // Graph-layer tools are labelled with the store this build talks to (as Neo4jStatusBadge
+ // does): with VITE_GRAPH_CONSOLE=ontological they go to Ontological DB, not Neo4j.
+-const GRAPH_TOOL_LABEL = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'ONTOLOGICAL' : 'NEO4J'
++const GRAPH_TOOL_LABEL = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? GRAPH_STORE_NAME.toUpperCase() : 'NEO4J'
+ 
+ function toolBadgeLabel(name) {
+   if (props.isDatasourceTool(name)) return 'DATA'
+diff --git a/src/host/AppShell.vue b/src/host/AppShell.vue
+index 4e3bfe4..f89c36f 100644
+--- a/src/host/AppShell.vue
++++ b/src/host/AppShell.vue
+@@ -335,7 +335,9 @@
+             :class="{ active: rightTab === 'info' }"
+             @click="selectRightTab('info')"
+           >정보</button>
++          <!-- 릴리스는 Ontological DB 사이에 옮긴다 (backend release/api.py) -->
+           <button
++            v-if="!IS_NEO4J"
+             class="right-tab-btn"
+             :class="{ active: rightTab === 'release' }"
+             @click="selectRightTab('release')"
+@@ -475,6 +477,7 @@ import { useOntologyStudio } from '../shared/hooks/useOntologyStudio.js'
+ import { navState, onNav, pushNav } from '../lite/nav-history.js'
+ import { useTheme } from '../shared/hooks/useTheme.js'
+ import Neo4jStatusBadge from '../shared/ui/Neo4jStatusBadge.vue'
++import { GRAPH_STORE_NAME as STORE_NAME, IS_NEO4J } from '../lite/graph-store'
+ 
+ const { theme, toggle: toggleTheme } = useTheme()
+ 
+@@ -705,9 +708,12 @@ const selectedSchemaId = computed(() => {
+  * 플래그는 어느 쪽을 **끼울지**만 정한다.
+  *
+  * `VITE_GRAPH_CONSOLE=ontological` 로 빌드하면 포털 버전이 나온다. 기본값은 Neo4j 다.
++ *
++ * Lite 는 프로젝트마다 저장소가 다를 수 있어, 셸이 페이지에 적은 값도 본다(lite/graph-store.js). 그래프가
++ * 사용자의 Neo4j 에 있으면 포털이 없고, 콘솔은 그 Neo4j 의 Browser 를 쓴다 — 메뉴에서 뺀다.
+  */
+ const GRAPH_CONSOLE = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'ontological' : 'neo4j'
+-const GRAPH_STORE_NAME = GRAPH_CONSOLE === 'ontological' ? 'Ontological' : 'Neo4j'
++const GRAPH_STORE_NAME = GRAPH_CONSOLE === 'ontological' ? STORE_NAME : 'Neo4j'
+ const graphConsolePanel = GRAPH_CONSOLE === 'ontological' ? OntologicalPortalPanel : Neo4jBrowserPanel
+ // With Ontological the data fabric is in the graph database itself — no robo-data-frontend.
+ const dataSourcePanel = GRAPH_CONSOLE === 'ontological' ? FabricDataSourcePanel : AnalyzerDataSourcePanel
+@@ -727,7 +733,7 @@ const navItems = [
+     label: GRAPH_CONSOLE === 'ontological' ? 'Ontological Portal' : 'Neo4j Browser',
+     icon: '🌐',
+   },
+-]
++].filter((item) => item.id !== 'browser' || !IS_NEO4J)
+ 
+ const view = ref(mode.value)
+ 
+@@ -989,7 +995,7 @@ async function handleDeleteFile(filename) {
+ async function executeReset() {
+   const targets = []
+   if (resetSandbox.value) targets.push('샌드박스 파일시스템')
+-  if (resetNeo4j.value) targets.push(`${GRAPH_STORE_NAME} 데이터`)
++  if (resetNeo4j.value) targets.push(IS_NEO4J ? 'Neo4j에 Studio가 저장한 데이터 (다른 데이터는 유지)' : `${GRAPH_STORE_NAME} 데이터`)
+   if (!targets.length) return
+ 
+   if (!confirm(`다음 항목이 초기화됩니다:\n- ${targets.join('\n- ')}\n\n정말 초기화하시겠습니까?`)) {
+diff --git a/src/shared/ui/Neo4jStatusBadge.vue b/src/shared/ui/Neo4jStatusBadge.vue
+index c6cceba..98eafe8 100644
+--- a/src/shared/ui/Neo4jStatusBadge.vue
++++ b/src/shared/ui/Neo4jStatusBadge.vue
+@@ -10,6 +10,8 @@
+ </template>
+ 
+ <script setup>
++import { GRAPH_STORE_NAME } from '../../lite/graph-store'
++
+ /**
+  * 어느 그래프 저장소에 붙어 있는지 이름으로 말한다.
+  *
+@@ -24,5 +26,5 @@ defineProps({
+   },
+ })
+ 
+-const store = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? 'Ontological' : 'Neo4j'
++const store = import.meta.env.VITE_GRAPH_CONSOLE === 'ontological' ? GRAPH_STORE_NAME : 'Neo4j'
+ </script>

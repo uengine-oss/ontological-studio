@@ -5,7 +5,8 @@
 publish · action_dry_run)를 쓴다 — 사람이 화면에서 만든 것과 같은 모양이 되게.
 
 인스턴스는 데이터 패브릭에서 읽는다: 예제 업무 DB 의 가상 노드(그래프 `sample`)를 Bolt 로 읽어 Studio
-그래프에 적재한다. 액션은 예제 마이크로서비스(sample-erp · sample-wms · sample-crm)를 부르고, 서비스는
+그래프에 적재한다. 그래프 저장소가 Neo4j 인 프로젝트에는 가상 노드가 없으므로 같은 원천 테이블을 SQL 로 읽는다.
+액션은 예제 마이크로서비스(sample-erp · sample-wms · sample-crm)를 부르고, 서비스는
 자기 업무 DB 를 고친다 — 그래서 액션 결과가 패브릭(데이터소스 탭)에도 그대로 보인다.
 """
 
@@ -216,8 +217,30 @@ def plain(v):
     return iso() if callable(iso) else str(v)
 
 
+# 클래스 → 원천 테이블 (fabric.cypher 의 가상 노드와 같은 테이블). 가상 노드가 없는 저장소에서 읽는다.
+TABLES = {"Supplier": "erp.supplier", "Item": "erp.item", "PurchaseOrder": "erp.purchase_order",
+          "Shipment": "wms.shipment", "Customer": "crm.customer", "SalesOrder": "crm.sales_order", "Claim": "crm.claim"}
+
+
+def read_tables() -> dict[str, list[dict]]:
+    """원천 테이블을 패브릭의 읽기 전용 SQL 로 읽는다."""
+    from backend.src.modules.ontology import datasource_exec
+
+    out = {}
+    for cls, (_, _, key, props) in CLASSES.items():
+        table = TABLES[cls]
+        r = datasource_exec.run_direct_sql(
+            "SELECT " + ", ".join(p for p, _, _ in props) + f" FROM {table} ORDER BY {key}", table.split(".")[0], 30)
+        if r.get("status") != "ok":
+            raise RuntimeError(f"{table}: {r.get('error')}")
+        out[cls] = r["rows"]
+    return out
+
+
 def read_fabric() -> dict[str, list[dict]]:
     """가상 노드(그래프 sample)를 Bolt 로 읽는다 — 원천 테이블을 그대로 읽는 패브릭이다."""
+    if os.environ.get("GRAPH_STORE") == "neo4j":
+        return read_tables()
     uri, user, pw = os.environ["NEO4J_URI"], os.environ["NEO4J_USER"], os.environ["NEO4J_PASSWORD"]
     out = {}
     with GraphDatabase.driver(uri, auth=(user, pw)) as d, d.session(database=SAMPLE_GRAPH) as s:

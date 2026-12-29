@@ -3,6 +3,8 @@
 // server mode (src/server/index.js) both boot, switch agents and shut down through this.
 // Boot order: PostgreSQL → (first run: bootstrap) → Bolt gateway → portal →
 // (first run: fabric seed over Bolt) → Studio backend + MCP → local origin.
+// A project whose graph is in a Neo4j (graph-store.js) has no gateway and no portal: PostgreSQL holds
+// the data fabric only, and everything that speaks Bolt goes to that Neo4j.
 const fs = require('fs')
 const path = require('path')
 const neo4j = require('neo4j-driver')
@@ -13,6 +15,8 @@ const services = require('./services')
 const web = require('./web')
 const { createBridge } = require('./fabric-bridge')
 const { createFabricSql } = require('./fabric-sql')
+const { createFabricDirect } = require('./fabric-direct')
+const graphStore = require('./graph-store')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
 const { createCodeApps, parseMapHosts } = require('./codeapps')
@@ -66,8 +70,12 @@ function dataDirs(userData, root = userData) {
  *   onProgress(step, detail)  a boot step started (the desktop shows it on the boot page)
  *   afterReady()              services are up; the desktop waits here for its first page load
  * sample: false for a project made without the sample set — no sample data sources, systems or ontology
+ * store:  the project's Neo4j, { uri, user, database } (graph-store.js storeOf); null: Ontological DB
  */
-function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
+function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, store = null }) {
+  const dirs = { ...folders, store }
+  // the graph Studio builds in: a graph of Ontological DB, or the Neo4j database
+  const graph = store ? store.database : pg.GRAPH
   const T0 = Date.now()
   const timings = {}
   const mark = (k) => { timings[k] = Date.now() - T0 }
@@ -75,6 +83,8 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
   const s = {
     phase: 'starting', lastError: null,
     ports: null, driver: null, server: null, handler: null, sec: null,
+    fabric: null, // datasource statements straight to og_fabric (fabric-direct.js), with a Neo4j
+    neo4jVersion: null,
     agent: null, // who runs Studio's agent turns — services.resolveAgent
     kineticEnv: null, // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
     kineticUp: false,
@@ -106,41 +116,57 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     log(`ports ${JSON.stringify(ports)}`)
     const sec = s.sec = pg.secrets(dirs.userData)
     if (kinetic.ensureSecrets(sec)) pg.saveSecrets(dirs.userData, sec)
+    const conn = services.graphEndpoint(ports, sec, store)
+    if (store) {
+      // first of all: without the graph nothing else is of use, and the reason should be the only message
+      progress('ontological', `Neo4j 접속 — ${store.uri}`)
+      const found = await graphStore.check(conn)
+      s.neo4jVersion = found.version; mark('neo4j')
+      log(`Neo4j ${found.version} ${found.edition} — ${store.uri}, 데이터베이스 ${store.database}, 노드 ${found.nodes}`)
+    }
 
     progress('postgres', 'PostgreSQL 시작')
     const fresh = await pg.initdb(rt, dirs.dataDir, sec.pgPassword, log)
     pg.start(rt, dirs.dataDir, ports.pg)
     await pg.waitReady(rt, ports.pg); mark('postgres')
     if (fresh || !fs.existsSync(path.join(dirs.dataDir, '.ontology-lite-bootstrap'))) {
-      progress('bootstrap', '첫 실행 — Ontological 확장과 예제 DB 준비')
-      await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log); mark('bootstrap')
+      progress('bootstrap', store ? '첫 실행 — 데이터 패브릭과 예제 DB 준비' : '첫 실행 — Ontological 확장과 예제 DB 준비')
+      await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log, { engine: !store }); mark('bootstrap')
     }
-    await pg.migrateFabric(rt, ports.pg, sec, log)
+    if (!store) await pg.migrateFabric(rt, ports.pg, sec, log)
     const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
 
-    progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
-    await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
-    s.driver = neo4j.driver(`bolt://127.0.0.1:${ports.bolt}`, neo4j.auth.basic(pg.SUPERUSER, sec.pgPassword), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
+    const pgModule = require(path.join(rt.portal, 'node_modules', 'pg'))
+    if (store) {
+      s.fabric = createFabricDirect({ pg: pgModule, host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB, user: pg.SUPERUSER, password: sec.pgPassword, log })
+      s.driver = graphStore.connect(conn)
+      await graphStore.prepare(s.driver, store.database).catch((e) => { throw graphStore.explain(e, conn) })
+    } else {
+      progress('ontological', 'Ontological Bolt 게이트웨이 · 포털 시작')
+      await Promise.all([services.startBolt(rt, ports), services.startPortal(rt, ports, sec)]); mark('ontological')
+      s.driver = neo4j.driver(conn.uri, neo4j.auth.basic(conn.user, conn.password), { maxConnectionPoolSize: 4, disableLosslessIntegers: false })
+    }
     const driver = s.driver
     await services.repointFabric(rt, ports, sec, driver, log, dirs)
     // the services added columns (wms.shipment.priority) the existing foreign tables do not have
     if (servicesMigrated) await services.resetSampleFabric(driver, log, dirs, '예제 업무 DB 가 바뀌어(마이크로서비스 테이블) 예제 데이터소스를 다시 등록합니다')
-    if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log)) mark('fabricSeed')
+    if (sample && await services.seedFabric(rt, dirs, ports, sec, driver, log, s.fabric)) mark('fabricSeed')
 
     progress('studio', 'Studio · 키네틱 액션 · 예제 시스템 시작')
-    // Studio's SQL features over the fabric — off unless studio.env says FABRIC_BRIDGE_SQL=true (fabric-sql.js)
+    // Studio's SQL features over the fabric (fabric-sql.js) — off unless studio.env says FABRIC_BRIDGE_SQL=true.
+    // With a Neo4j they are the only way to a source's rows (no virtual nodes): on unless studio.env says false.
     const userEnv = services.readUserEnv(dirs.userEnv)
-    if (/^(1|true|yes|on)$/i.test(userEnv.FABRIC_BRIDGE_SQL || '')) {
+    if (/^(1|true|yes|on)$/i.test(userEnv.FABRIC_BRIDGE_SQL || (store ? 'true' : ''))) {
       if (!sec.fabricSqlPassword) { sec.fabricSqlPassword = require('crypto').randomBytes(18).toString('base64url'); pg.saveSecrets(dirs.userData, sec) }
-      s.fabricSql = createFabricSql({ pg: require(path.join(rt.portal, 'node_modules', 'pg')), host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB,
+      s.fabricSql = createFabricSql({ pg: pgModule, host: '127.0.0.1', port: ports.pg, database: pg.GRAPH_DB,
         superuser: pg.SUPERUSER, superPassword: sec.pgPassword, password: sec.fabricSqlPassword, timezone: userEnv.FABRIC_BRIDGE_SQL_TIMEZONE || 'UTC', log })
       log('fabric bridge: SQL 허용 (FABRIC_BRIDGE_SQL) — 읽기 전용 역할 og_fabric_sql')
     }
-    const bridge = createBridge(() => s.driver, pg.GRAPH, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null })
+    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric })
     const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
     // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
     s.codeapps = createCodeApps({
-      dir: path.join(dirs.userData, 'codeapps'), driver: () => s.driver, graph: pg.GRAPH, webPort: ports.web, backendPort: ports.backend, log,
+      dir: path.join(dirs.userData, 'codeapps'), driver: () => s.driver, graph, neo4jStore: !!store, webPort: ports.web, backendPort: ports.backend, log,
       runtimeDir: path.join(rt.resources, 'codeapp', 'runtime'), templateDir: path.join(rt.resources, 'codeapp', 'template'),
       rulesFile: path.join(rt.resources, 'codeapp', 'AGENTS.md'),
       spawnTurn: () => services.spawnStudioScript(rt, dirs, ports, sec, s.kineticEnv, path.join(rt.resources, 'code_app_turn.py')),
@@ -152,16 +178,17 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
       // map servers an app may load tiles from (studio.env CODEAPP_MAP_HOSTS) — read per request, so an edit applies without a restart
       mapHosts: () => mapHostsOf(services.readUserEnv(dirs.userEnv).CODEAPP_MAP_HOSTS),
     })
-    // publishing this project to Ontologic Platform, by Platform's own publisher (src/main/platform-publish.js)
-    s.platformPublish = createPlatformPublish({ rt, dirs, ports, ready: () => s.phase === 'ready', log })
-    const started = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph: pg.GRAPH, bridge, codeapps: s.codeapps, platformPublish: s.platformPublish,
+    // publishing this project to Ontologic Platform, by Platform's own publisher (src/main/platform-publish.js).
+    // It reads the graph out of Ontological DB; a graph in a Neo4j has no such publisher.
+    s.platformPublish = store ? null : createPlatformPublish({ rt, dirs, ports, ready: () => s.phase === 'ready', log })
+    const started = await web.start({ port: ports.web, frontend: rt.frontend, ports, graph, store: store ? 'neo4j' : 'ontological', bridge, codeapps: s.codeapps, platformPublish: s.platformPublish,
       kineticOn: () => externalKinetic || s.kineticUp, jwks: () => kinetic.jwks(sec),
       status: () => ({ phase: s.phase, timings, ports, userData: dirs.userData, error: s.lastError, pids: procs.running() }) })
     s.server = started.server; s.handler = started.handler
     // kinetic-action and Studio start side by side: Studio only needs kinetic-action's address
     // and tokens to start, not kinetic-action itself.
     s.kineticEnv = externalKinetic ? null : kinetic.studioEnv(ports, sec)
-    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { superuser: pg.SUPERUSER, graph: pg.GRAPH, sample })
+    const kineticStart = externalKinetic ? Promise.resolve(false) : kinetic.start(rt, dirs, ports, sec, { sample })
       .then(async () => {
         if (sample) {
           await kinetic.repointSystems(ports, sec, log)
@@ -252,6 +279,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
   /** Ontological portal: natural language → Cypher, through the CLI agent (nl2cypher.js). */
   async function translate(req) {
     if (s.phase !== 'ready') throw new Error('아직 시작하는 중입니다.')
+    if (store) throw new Error('이 프로젝트의 그래프는 Neo4j에 있어 Ontological Portal을 사용하지 않습니다.')
     const t0 = Date.now()
     try {
       const out = await nl2cypher.translate(req, {
@@ -270,7 +298,8 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
     const env = services.readUserEnv(dirs.userEnv)
     const a = s.agent || services.resolveAgent(env)
     return {
-      graph: pg.GRAPH, ports: s.ports, phase: s.phase,
+      graph, ports: s.ports, phase: s.phase,
+      store: store ? { kind: 'neo4j', database: store.database, version: s.neo4jVersion } : { kind: 'ontological' },
       agent: { backend: a.backend, agentId: a.agentId, label: a.label, ready: a.ready, note: a.note },
       llmConfigured: a.ready,
       kineticConfigured: s.kineticUp || !!env.KINETIC_URL,
@@ -289,6 +318,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
       try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
       try { if (s.fabricSql) await s.fabricSql.close() } catch {}
+      try { if (s.fabric) await s.fabric.close() } catch {}
       // Reverse of boot order. PostgreSQL last, with SIGINT (fast shutdown, clean checkpoint).
       await Promise.all([procs.stop('backend', 8000), procs.stop('mcp', 8000), procs.stop('kinetic', 5000),
         ...kinetic.SERVICES.map((n) => procs.stop(n, 5000))])
@@ -307,7 +337,7 @@ function createRuntime({ rt, dirs, log, hooks = {}, sample = true }) {
   }
 
   return {
-    state: s, graph: pg.GRAPH,
+    state: s, graph, store: store ? 'neo4j' : 'ontological',
     boot, shutdown, fail, switchAgent, translate, info,
     isSwitching: () => switching,
     detectAgentClis: () => services.detectAgentClis(),
