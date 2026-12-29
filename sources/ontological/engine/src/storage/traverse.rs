@@ -364,7 +364,7 @@ fn trails(
 ) -> Vec<(i64, i32, Vec<i64>)> {
     let dir = dir_str(dir);
     let sql = format!(
-        "SELECT a.src, a.nbr, a.eid FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
+        "SELECT a.src, a.nbr, a.eid, a.dir <> 'o' FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
         adj_where(dir, "a", "$2")
     );
     Spi::connect(|client| {
@@ -393,16 +393,23 @@ fn trails(
             };
             let rows = if check { adjacency_as_owner(&client, read) } else { read() };
             for r in rows {
-                let (Ok(Some(s)), Ok(Some(nbr)), Ok(Some(eid))) = (
+                let (Ok(Some(s)), Ok(Some(nbr)), Ok(Some(eid)), Ok(Some(incoming))) = (
                     r.get::<i64>(1),
                     r.get::<Vec<Option<i64>>>(2),
                     r.get::<Vec<Option<i64>>>(3),
+                    r.get::<bool>(4),
                 ) else {
                     continue;
                 };
+                // A relationship from a node to itself is in both of the
+                // node's segments: undirected, it is one step, not two.
+                let again = dir == "b" && incoming;
                 let e = out.entry(s).or_default();
                 for (n, id) in nbr.into_iter().zip(eid) {
                     if let (Some(n), Some(id)) = (n, id) {
+                        if again && n == s {
+                            continue;
+                        }
                         e.push((n, id));
                     }
                 }

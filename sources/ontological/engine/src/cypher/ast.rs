@@ -24,6 +24,22 @@ pub struct RelPat {
     /// when the query wrote none (`*`, `*n..`): the compiler resolves it from
     /// `og.max_var_length` and reports when the walk was cut there.
     pub range: Option<(u32, Option<u32>)>,
+    /// Which relationships it may cross, once decided (`compile/ways.rs`).
+    pub way: Way,
+}
+
+/// What `ways.rs` decided about a hop that could be crossed in several ways.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Way {
+    /// As the query wrote it.
+    #[default]
+    Any,
+    /// Only relationships stored here.
+    Stored,
+    /// A virtual relationship against its direction, where the pattern has none
+    /// and the other way is read too: that one has a node's relationship to
+    /// itself, so this one leaves it out.
+    Back,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +105,9 @@ pub enum Expr {
     /// A pattern used as a predicate — `WHERE NOT (us)-[:IMPLEMENTS]->(:BC)`.
     /// True when at least one match exists, correlated to the enclosing query.
     PatternPred(Box<Pattern>),
+    /// `EXISTS { MATCH … WHERE … }`: whether its clauses, one after the other,
+    /// match at all — each the patterns of a `MATCH` and its `WHERE`.
+    Exists(Vec<(Vec<Pattern>, Option<Expr>)>),
     /// `[(r)-[:HAS_EXAMPLE]->(e:EXAMPLE) WHERE p | e.name]` — a pattern
     /// comprehension. Same correlated match as `PatternPred`, but it collects a
     /// projection per match instead of answering yes or no. `project` defaults to
@@ -251,7 +270,7 @@ impl Expr {
             }
             Expr::Binary(_, a, b) => a.is_aggregate() || b.is_aggregate(),
             Expr::Not(a) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::HasLabel(a, _) => a.is_aggregate(),
-            Expr::PatternPred(_) => false,
+            Expr::PatternPred(_) | Expr::Exists(_) => false,
             Expr::PatternComp { .. } => false,
             Expr::List(xs) => xs.iter().any(|x| x.is_aggregate()),
             Expr::Map(kv) => kv.iter().any(|(_, v)| v.is_aggregate()),
@@ -274,6 +293,79 @@ impl Expr {
             Expr::Prop(b, _) => b.is_aggregate(),
             _ => false,
         }
+    }
+
+    /// Whether this is itself a call of an aggregate, not something around one.
+    pub fn is_aggregate_call(&self) -> bool {
+        matches!(self, Expr::Func { name, .. }
+            if Expr::Func { name: name.clone(), args: vec![], distinct: false }.is_aggregate())
+    }
+
+    /// This expression with `f` applied to each expression directly inside it.
+    /// `f` is given the name a list comprehension or predicate binds around it.
+    pub fn map_children<E>(&self, f: &mut dyn FnMut(&Expr, Option<&str>) -> Result<Expr, E>) -> Result<Expr, E> {
+        fn boxed<E>(
+            e: &Option<Box<Expr>>,
+            var: Option<&str>,
+            f: &mut dyn FnMut(&Expr, Option<&str>) -> Result<Expr, E>,
+        ) -> Result<Option<Box<Expr>>, E> {
+            e.as_ref().map(|x| f(x, var).map(Box::new)).transpose()
+        }
+        let some = |x: &Expr, f: &mut dyn FnMut(&Expr, Option<&str>) -> Result<Expr, E>| f(x, None).map(Box::new);
+        Ok(match self {
+            Expr::Prop(b, p) => Expr::Prop(some(b, f)?, p.clone()),
+            Expr::Binary(op, a, b) => Expr::Binary(*op, some(a, f)?, some(b, f)?),
+            Expr::Not(a) => Expr::Not(some(a, f)?),
+            Expr::Neg(a) => Expr::Neg(some(a, f)?),
+            Expr::IsNull(a, n) => Expr::IsNull(some(a, f)?, *n),
+            Expr::HasLabel(a, l) => Expr::HasLabel(some(a, f)?, l.clone()),
+            Expr::Func { name, args, distinct } => Expr::Func {
+                name: name.clone(),
+                args: args.iter().map(|a| f(a, None)).collect::<Result<_, E>>()?,
+                distinct: *distinct,
+            },
+            Expr::List(xs) => Expr::List(xs.iter().map(|a| f(a, None)).collect::<Result<_, E>>()?),
+            Expr::Map(kv) => Expr::Map(kv.iter().map(|(k, v)| Ok((k.clone(), f(v, None)?))).collect::<Result<_, E>>()?),
+            Expr::Case { operand, whens, else_ } => Expr::Case {
+                operand: boxed(operand, None, f)?,
+                whens: whens.iter().map(|(a, b)| Ok((f(a, None)?, f(b, None)?))).collect::<Result<_, E>>()?,
+                else_: boxed(else_, None, f)?,
+            },
+            Expr::ListComp { var, source, filter, project } => Expr::ListComp {
+                var: var.clone(),
+                source: some(source, f)?,
+                filter: boxed(filter, Some(var), f)?,
+                project: boxed(project, Some(var), f)?,
+            },
+            Expr::ListPred { kind, var, source, filter } => Expr::ListPred {
+                kind: *kind,
+                var: var.clone(),
+                source: some(source, f)?,
+                filter: Box::new(f(filter, Some(var))?),
+            },
+            Expr::MapProjection { var, items } => Expr::MapProjection {
+                var: var.clone(),
+                items: items
+                    .iter()
+                    .map(|it| match it {
+                        MapProjItem::Entry(k, x) => Ok(MapProjItem::Entry(k.clone(), f(x, None)?)),
+                        other => Ok(other.clone()),
+                    })
+                    .collect::<Result<_, E>>()?,
+            },
+            Expr::PatternComp { pattern, filter, project } => Expr::PatternComp {
+                pattern: pattern.clone(),
+                filter: boxed(filter, None, f)?,
+                project: boxed(project, None, f)?,
+            },
+            Expr::Exists(blocks) => Expr::Exists(
+                blocks
+                    .iter()
+                    .map(|(p, w)| Ok((p.clone(), w.as_ref().map(|w| f(w, None)).transpose()?)))
+                    .collect::<Result<_, E>>()?,
+            ),
+            Expr::Lit(_) | Expr::Param(_) | Expr::Var(_) | Expr::PatternPred(_) | Expr::Star => self.clone(),
+        })
     }
 
     /// Best-effort display name for an un-aliased RETURN item, matching

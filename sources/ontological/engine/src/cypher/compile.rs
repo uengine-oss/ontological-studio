@@ -11,6 +11,9 @@
 
 use super::ast::*;
 use super::views;
+
+#[path = "ways.rs"]
+mod ways;
 use crate::catalog::types;
 use std::collections::HashMap;
 
@@ -147,7 +150,7 @@ fn blind_expr(e: &Expr) -> bool {
         }
         Expr::Binary(_, a, b) => blind_expr(a) && blind_expr(b),
         Expr::Not(a) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::HasLabel(a, _) => blind_expr(a),
-        Expr::PatternPred(_) => false,
+        Expr::PatternPred(_) | Expr::Exists(_) => false,
         Expr::List(xs) => xs.iter().all(blind_expr),
         Expr::Map(kv) => kv.iter().all(|(_, v)| blind_expr(v)),
         _ => !e.is_aggregate(),
@@ -246,6 +249,18 @@ pub struct Compiler {
     have_cut_probe: Option<bool>,
     /// Whether og__trails / og__reach exist; see `have_rls_walkers`.
     have_rls_walkers: Option<bool>,
+    /// What of the graph is virtual, once looked up.
+    virtuals: std::cell::RefCell<Option<std::rc::Rc<crate::fabric::Virtuals>>>,
+    /// Type names looked up: see [`Compiler::type_named`].
+    named: std::cell::RefCell<HashMap<String, Option<i32>>>,
+    /// The values of virtual relationships, by their SQL: the name of the type,
+    /// and whether the relationship is there in every row (`type(r)`).
+    virtual_values: HashMap<String, (String, bool)>,
+    /// `WITH` columns (by their SQL) that carry a node of a known type.
+    carried_types: HashMap<String, i32>,
+    /// What the last `WITH` made of the clauses before it: the SQL, and the
+    /// alias and columns the clauses after it read it by.
+    horizon: Option<(String, String)>,
     /// Nodes a second relation reads again, and its alias: see
     /// [`Compiler::limits`].
     read_again: Vec<(String, String)>,
@@ -542,6 +557,9 @@ thread_local! {
     /// graph id → its stored types, as [`Compiler::stored_types`] last read them.
     static KEPT_STORED_TYPES: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<Vec<StoredNodeType>>>>> =
         std::cell::RefCell::new(HashMap::new());
+    /// graph id → [`Compiler::virtuals`], likewise.
+    static KEPT_VIRTUALS: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<crate::fabric::Virtuals>>>> =
+        std::cell::RefCell::new(HashMap::new());
     /// graph id → [`Compiler::temporal_types`], likewise.
     static KEPT_TEMPORAL: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<(Vec<i32>, Vec<i32>)>>>> =
         std::cell::RefCell::new(HashMap::new());
@@ -609,6 +627,20 @@ struct OptionalScope {
     preds: Vec<String>,
 }
 
+/// What is known of the columns a `WITH` hands on.
+#[derive(Default)]
+struct Crossed {
+    cols: Vec<String>,
+    /// The SQL type each column had before it crossed as jsonb (D41).
+    carried: Vec<Option<&'static str>>,
+    /// Whether it is a node this statement's patterns bound.
+    nodes: Vec<bool>,
+    /// The type of that node, where it was labelled.
+    tids: Vec<Option<i32>>,
+    paths: Vec<String>,
+    path_lists: Vec<String>,
+}
+
 pub struct Compiled {
     pub sql: String,
     pub columns: Vec<String>,
@@ -626,6 +658,11 @@ impl Compiler {
             wheres: Vec::new(),
             read_again: Vec::new(),
             ctes: Vec::new(),
+            virtuals: std::cell::RefCell::new(None),
+            named: std::cell::RefCell::new(HashMap::new()),
+            virtual_values: HashMap::new(),
+            carried_types: HashMap::new(),
+            horizon: None,
             n: 0,
             hops: Hops::default(),
             notes: Vec::new(),
@@ -1624,12 +1661,13 @@ impl Compiler {
         format!(" AND {at_hop}")
     }
 
-    /// Compile a pattern into `EXISTS (SELECT 1 FROM … WHERE …)`.
+    /// Compile patterns — a pattern in predicate position, or the `MATCH`
+    /// clauses of `EXISTS { … }` — into `EXISTS (SELECT 1 FROM … WHERE …)`.
     ///
-    /// The pattern is compiled with the normal machinery, then the joins and
-    /// predicates it added are lifted out of the enclosing query. Bindings it
-    /// introduced are discarded — a predicate must not leak variables.
-    fn pattern_exists(&mut self, pat: &Pattern) -> CResult<String> {
+    /// They are compiled with the normal machinery, then the joins and
+    /// predicates they added are lifted out of the enclosing query. Bindings
+    /// they introduced are discarded — a predicate must not leak variables.
+    fn block_exists(&mut self, blocks: &[(Vec<Pattern>, Option<Expr>)]) -> CResult<String> {
         let from_mark = self.from.len();
         let where_mark = self.wheres.len();
         let saved_binds = self.binds.clone();
@@ -1637,20 +1675,41 @@ impl Compiler {
         // Inside a predicate nothing is optional, and the enclosing OPTIONAL
         // scope must not swallow these predicates.
         let saved_optional = self.optional.take();
+        let saved_pinned = self.pinned_vars.clone();
+        let saved_anchored = self.anchored_vars.clone();
 
-        let res = self.compile_pattern(pat, false);
+        let res = blocks.iter().try_for_each(|(patterns, where_)| {
+            self.begin_match_clause();
+            if let Some(w) = where_ {
+                self.pinned_vars = id_pinned_vars(w);
+            }
+            for p in patterns {
+                self.compile_pattern(p, false)?;
+            }
+            if let Some(w) = where_ {
+                self.filter_pos = true;
+                let sql = self.expr(w, Some("bool"))?;
+                self.wheres.push(sql);
+            }
+            Ok::<(), String>(())
+        });
 
         let new_from: Vec<String> = self.from.drain(from_mark..).collect();
         let new_wheres: Vec<String> = self.wheres.drain(where_mark..).collect();
         self.binds = saved_binds;
         self.hops = saved_hops;
         self.optional = saved_optional;
+        self.pinned_vars = saved_pinned;
+        self.anchored_vars = saved_anchored;
         res?;
 
         if new_from.is_empty() {
-            // Every node was already bound and no hop was added — nothing to
-            // test. This only happens for a degenerate pattern.
-            return Ok("true".into());
+            // Every node was already bound and no hop was added: only the
+            // conditions are left to test.
+            return Ok(match new_wheres.len() {
+                0 => "true".into(),
+                _ => format!("COALESCE({}, false)", new_wheres.join(" AND ")),
+            });
         }
 
         // `(SELECT 1) _pp` anchors the list so the first entry may keep its
@@ -1689,6 +1748,7 @@ impl Compiler {
         let saved_binds = self.binds.clone();
         let saved_hops = std::mem::take(&mut self.hops);
         let saved_optional = self.optional.take();
+        let saved_anchored = self.anchored_vars.clone();
 
         let res = self.compile_pattern(pat, false);
 
@@ -1720,6 +1780,7 @@ impl Compiler {
         self.binds = saved_binds;
         self.hops = saved_hops;
         self.optional = saved_optional;
+        self.anchored_vars = saved_anchored;
         res?;
         let proj_sql = proj_sql?;
         if let Some(f) = filter_sql? {
@@ -1912,23 +1973,35 @@ impl Compiler {
 
     fn compile_branch(&mut self, q: &Query) -> CResult<Compiled> {
         self.reachability_only = Self::multiplicity_blind(q);
-        let mut projection: Option<&Projection> = None;
 
-        for clause in &q.clauses {
-            match clause {
-                Clause::Match { patterns, optional, where_ } => {
-                    self.compile_match(patterns, *optional, where_.as_ref())?
+        // One part at a time: the clauses up to a WITH or the RETURN, and it.
+        for part in q.clauses.split_inclusive(|c| matches!(c, Clause::With { .. } | Clause::Return(_))) {
+            let (last, body) = part.split_last().ok_or("an empty query")?;
+            if !part.iter().all(|c| {
+                matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::Call { .. } | Clause::With { .. } | Clause::Return(_))
+            }) {
+                return Err("this clause is only valid in a write query".into());
+            }
+            let (proj, where_) = match last {
+                Clause::Return(p) => (p, None),
+                Clause::With { proj, where_ } => (proj, where_.as_ref()),
+                _ => return Err("a read query must end with RETURN".into()),
+            };
+            // A pattern over virtual relationships that can be crossed in more
+            // than one way is compiled as one statement for each of them.
+            let proj = match self.compile_ways(body, proj)? {
+                Some(proj) => std::borrow::Cow::Owned(proj),
+                None => {
+                    body.iter().try_for_each(|c| self.compile_read_clause(c))?;
+                    std::borrow::Cow::Borrowed(proj)
                 }
-                Clause::Unwind { expr, alias } => self.compile_unwind(expr, alias)?,
-                Clause::Call { name, args, yields } => self.compile_call(name, args, yields)?,
-                Clause::Return(p) => projection = Some(p),
-                Clause::With { proj, where_ } => self.compile_with(proj, where_.as_ref())?,
-                _ => return Err("this clause is only valid in a write query".into()),
+            };
+            match last {
+                Clause::Return(_) => return self.build_select(&proj),
+                _ => self.compile_with(&proj, where_)?,
             }
         }
-
-        let proj = projection.ok_or("a read query must end with RETURN")?;
-        self.build_select(proj)
+        Err("a read query must end with RETURN".into())
     }
 
     /// `WITH …` — the clause that makes Cypher a pipeline.
@@ -1942,6 +2015,22 @@ impl Compiler {
     /// Aggregation works for free — `WITH a, count(*) AS n` is a grouped SELECT,
     /// and the `WHERE` after it filters the grouped rows, which is `HAVING`.
     fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
+        let (sql, crossed) = self.crossing(proj)?;
+        self.cross(sql, crossed);
+
+        // `WITH … WHERE` filters what the horizon produced, so it is compiled
+        // against the new bindings, not the old ones.
+        if let Some(w) = where_ {
+            self.filter_pos = true;
+            let sql = self.expr(w, Some("bool"))?;
+            self.wheres.push(sql);
+        }
+        Ok(())
+    }
+
+    /// The segment compiled so far as the statement a `WITH` makes of it, and
+    /// what is known of its columns.
+    fn crossing(&mut self, proj: &Projection) -> CResult<(String, Crossed)> {
         let outer_carry = std::mem::replace(&mut self.carry_paths, true);
         self.carried_path_cols.clear();
         self.carried_path_list_cols.clear();
@@ -1950,7 +2039,6 @@ impl Compiler {
         let inner = inner?;
         let paths = std::mem::take(&mut self.carried_path_cols);
         let path_lists = std::mem::take(&mut self.carried_path_list_cols);
-        let alias = self.fresh("w");
         // The SQL type each column had before it crossed as jsonb, where the
         // compiler knows it (D41) — read against the bindings before the horizon.
         let carried: Vec<Option<&'static str>> = if proj.items.iter().any(|i| matches!(i.expr, Expr::Star)) {
@@ -1975,12 +2063,32 @@ impl Compiler {
                 })
                 .collect()
         };
+        let tids: Vec<Option<i32>> = proj
+            .items
+            .iter()
+            .map(|i| match &i.expr {
+                Expr::Var(v) => match self.binds.get(v)? {
+                    Bind::Node { tid, .. } => *tid,
+                    Bind::Scalar { sql } => self.carried_types.get(sql).copied(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let tids = if carried.is_empty() { Vec::new() } else { tids };
+        Ok((inner.sql, Crossed { cols: inner.columns, carried, nodes, tids, paths, path_lists }))
+    }
 
+    /// Go on from `sql`: its columns become the only bindings.
+    fn cross(&mut self, sql: String, crossed: Crossed) {
+        let Crossed { cols, carried, nodes, tids, paths, path_lists } = crossed;
+        let alias = self.fresh("w");
         // Names the segment exported, in the order the SELECT produced them.
-        let cols: Vec<String> = inner.columns.clone();
         let quoted: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
 
-        self.from = vec![format!("({}) AS {alias}({})", inner.sql, quoted.join(", "))];
+        let read_as = format!("{alias}({})", quoted.join(", "));
+        self.from = vec![format!("({sql}) AS {read_as}")];
+        self.horizon = Some((sql, read_as));
         self.wheres.clear();
         self.hops = Hops::default();
         self.binds = cols
@@ -1998,21 +2106,17 @@ impl Compiler {
         for (q, _) in quoted.iter().zip(&nodes).filter(|(_, n)| **n) {
             self.carried_nodes.insert(format!("{alias}.{q}"));
         }
+        for (q, t) in quoted.iter().zip(&tids) {
+            if let Some(t) = t {
+                self.carried_types.insert(format!("{alias}.{q}"), *t);
+            }
+        }
         for p in &paths {
             self.rebind_carried_path(p);
         }
         for p in &path_lists {
             self.rebind_carried_path_list(p);
         }
-
-        // `WITH … WHERE` filters what the horizon produced, so it is compiled
-        // against the new bindings, not the old ones.
-        if let Some(w) = where_ {
-            self.filter_pos = true;
-            let sql = self.expr(w, Some("bool"))?;
-            self.wheres.push(sql);
-        }
-        Ok(())
     }
 
     /// `CALL proc(args) YIELD a, b AS c`.
@@ -2298,7 +2402,13 @@ impl Compiler {
             format!("\n WHERE {}", self.wheres.join("\n   AND "))
         };
         let group = if group_by.is_empty() {
-            String::new()
+            // Constants alone are still a grouping key: no rows, no group
+            // (`RETURN 1 AS a, count(*)` was a row of 0).
+            if has_agg && proj.items.iter().any(|i| !i.expr.is_aggregate()) {
+                "\n HAVING count(*) > 0".to_string()
+            } else {
+                String::new()
+            }
         } else {
             format!("\n GROUP BY {}", group_by.join(", "))
         };
@@ -2548,7 +2658,16 @@ impl Compiler {
                     PatElem::Node(NodePat { var: Some(v), .. }) => {
                         let these = anchors.iter().map(|a| Anchor { base: a.base.clone(), hops: a.hops + hops });
                         match self.anchored_vars.iter_mut().find(|(n, _)| n == v) {
-                            Some((_, list)) => list.extend(these),
+                            // Those it had are among these: adding them again
+                            // doubled the list with each pattern of one start
+                            // node, and 15 of them compiled for 4 seconds.
+                            Some((_, list)) => {
+                                for a in these.collect::<Vec<_>>() {
+                                    if !list.iter().any(|b| b.hops == a.hops && std::rc::Rc::ptr_eq(&a.base, &b.base)) {
+                                        list.push(a);
+                                    }
+                                }
+                            }
                             None => self.anchored_vars.push((v.clone(), these.collect())),
                         }
                     }
@@ -2884,11 +3003,31 @@ impl Compiler {
 
     /// The single relationship type of a hop, when it is a virtual one.
     fn virtual_rel_of(&self, rel: &RelPat) -> Option<(i32, crate::fabric::VirtualRel)> {
-        if rel.types.len() != 1 {
+        if rel.types.len() != 1 || rel.way == Way::Stored {
             return None;
         }
-        let rtid = types::try_type_id(self.gid, &rel.types[0])?;
-        crate::fabric::virtual_rel(rtid).map(|v| (rtid, v))
+        let virtuals = self.virtuals();
+        if virtuals.rels.is_empty() {
+            return None;
+        }
+        let rtid = self.type_named(&rel.types[0])?;
+        virtuals.rels.iter().find(|v| v.rel_type == rtid).map(|v| (rtid, v.clone()))
+    }
+
+    /// What of this graph is virtual: read once per compile, and kept between
+    /// compiles under the schema version, as the graph's types are (D45).
+    fn virtuals(&self) -> std::rc::Rc<crate::fabric::Virtuals> {
+        if let Some(v) = &*self.virtuals.borrow() {
+            return v.clone();
+        }
+        let epoch = self.epoch();
+        let v = Kept::get(&KEPT_VIRTUALS, self.gid, epoch).unwrap_or_else(|| {
+            let v = std::rc::Rc::new(crate::fabric::virtuals(self.gid));
+            Kept::keep(&KEPT_VIRTUALS, self.gid, epoch, v.clone());
+            v
+        });
+        *self.virtuals.borrow_mut() = Some(v.clone());
+        v
     }
 
     /// `MATCH (s:Supplier)<-[:ORDERED_FROM]-(po)` — the unlabelled end of a
@@ -2984,6 +3123,10 @@ impl Compiler {
             self.notes.push(format!(
                 "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
             ));
+            if rel.way == Way::Back {
+                let apart = self.nodes_differ(&End::Node(s_alias.into()), &End::Node(d_alias.into()));
+                self.constrain(apart);
+            }
             (End::Node(s_alias.into()), End::Node(d_alias.into()), format!("{lhs} = {rhs}"))
         };
         // It has no id to compare: between two nodes there is one relationship
@@ -3020,6 +3163,7 @@ impl Compiler {
             None => rel_json,
         };
         if let Some(var) = &rel.var {
+            self.virtual_values.insert(rel_json.clone(), (rname.clone(), self.optional.is_none()));
             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
         }
         Ok(rel_json)
@@ -3231,6 +3375,7 @@ impl Compiler {
         if let Some((rtid, v)) = self.virtual_rel_of(rel) {
             return self.join_virtual_rel(from_alias, rel, to_alias, rtid, v);
         }
+        self.refuse_unseen(from_alias, rel, to_alias)?;
         let etypes = if rel.types.is_empty() {
             None
         } else {
@@ -3320,6 +3465,11 @@ impl Compiler {
                 && self.reachability_only
                 && prefer_reachability(max);
             let rls_vis = self.visible("u.nbr", "og_id_type(u.nbr)");
+            // Without a direction a relationship from a node to itself is
+            // listed in both segments of the node, and `og_vlp` of a database
+            // made before 2026-12-29 steps over it twice: the walk is written
+            // out here instead.
+            let both = rel.dir == Dir::Both && !reach;
             if rls_vis.is_some() && self.have_rls_walkers() {
                 let f = if reach { "og__reach" } else { "og__trails" };
                 self.notes.push(format!(
@@ -3336,30 +3486,16 @@ impl Compiler {
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
             }
-            if let Some(vis) = rls_vis {
-                let dir_cond = if rel.dir == Dir::Both {
-                    String::new()
-                } else {
-                    format!(" AND a.dir = {dir_lit}::\"char\"")
-                };
-                let type_cond = match &etypes {
-                    Some(_) => format!(" AND a.etype = ANY({etype_pred})"),
-                    None => String::new(),
-                };
-                self.notes.push(
-                    "variable-length hop checks row-level security on every node it visits"
-                        .to_string(),
-                );
-                self.from.push(format!(
-                    "{joiner} (WITH RECURSIVE walk(node, depth, path) AS ( \
-                       SELECT {from_alias}.id, 0, ARRAY[]::int8[] \
-                     UNION ALL \
-                       SELECT u.nbr, w.depth + 1, w.path || u.eid FROM walk w \
-                         JOIN og_data.og_adj a ON a.src = w.node{dir_cond}{type_cond} \
-                        CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
-                        WHERE w.depth < {max} AND NOT (u.eid = ANY (w.path)) AND {vis}) \
-                     SELECT node, depth, path FROM walk WHERE depth >= {min} AND depth <= {max}) {w}{on}"
-                ));
+            if rls_vis.is_some() || both {
+                if rls_vis.is_some() {
+                    self.notes.push(
+                        "variable-length hop checks row-level security on every node it visits"
+                            .to_string(),
+                    );
+                }
+                let types = etypes.as_ref().map(|_| etype_pred.as_str());
+                let walk = trails_sql(&format!("{from_alias}.id"), types, &rel.dir, min, &max.to_string(), rls_vis.as_deref());
+                self.from.push(format!("{joiner} {walk} {w}{on}"));
                 self.note_optional_join(&w);
                 self.constrain(format!("{to_alias}.id = {w}.node"));
                 if capped {
@@ -3503,6 +3639,7 @@ impl Compiler {
             }
             self.binds
                 .insert(v.clone(), Bind::Rel { alias: None, tid: None, id_expr: format!("{u}.eid") });
+            self.untyped_rel_props(v, &rel.props)?;
         } else if !rel.props.is_empty() {
             let rtid = if rel.types.len() == 1 {
                 types::try_type_id(self.gid, &rel.types[0])
@@ -3516,9 +3653,25 @@ impl Compiler {
                     self.from.push(format!("{ejoin} {ev} {ea} ON {ea}.id = {u}.eid"));
                     self.note_optional_join(&ea);
                 self.push_rel_prop_filters(&ea, Some(t), &rel.props)?;
+            } else {
+                let v = self.fresh("_r");
+                self.binds.insert(v.clone(), Bind::Rel { alias: None, tid: None, id_expr: format!("{u}.eid") });
+                self.untyped_rel_props(&v, &rel.props)?;
+                self.binds.remove(&v);
             }
         }
         Ok(format!("to_jsonb({u}.eid)"))
+    }
+
+    /// `-[r {w: 1}]-` without one type: the condition `WHERE r.w = 1` is. (It was
+    /// left out, and the hop matched every relationship.)
+    fn untyped_rel_props(&mut self, v: &str, props: &[(String, Expr)]) -> CResult<()> {
+        for (k, x) in props {
+            let e = Expr::Binary(BinOp::Eq, Box::new(Expr::Prop(Box::new(Expr::Var(v.into())), k.clone())), Box::new(x.clone()));
+            let sql = self.expr(&e, Some("bool"))?;
+            self.constrain(sql);
+        }
+        Ok(())
     }
 
     fn push_rel_prop_filters(
@@ -4610,7 +4763,8 @@ impl Compiler {
             // A pattern in predicate position becomes a correlated EXISTS.
             // Nodes already bound outside keep their alias, so the subquery
             // references the outer row — which is what makes it correlated.
-            Expr::PatternPred(pat) => self.pattern_exists(pat)?,
+            Expr::PatternPred(pat) => self.block_exists(&[(vec![(**pat).clone()], None)])?,
+            Expr::Exists(blocks) => self.block_exists(blocks)?,
             Expr::PatternComp { pattern, filter, project } => {
                 self.pattern_collect(pattern, filter.as_deref(), project.as_deref())?
             }
@@ -5185,7 +5339,7 @@ impl Compiler {
                     | "element_at"
                     | "range"
             ),
-            Expr::ListComp { .. } => true,
+            Expr::ListComp { .. } | Expr::PatternComp { .. } => true,
             Expr::Case { .. } => self.mixed_numbers(e),
             Expr::Binary(op, l, r) => self.arith_is_dynamic(*op, l, r),
             Expr::Neg(a) => self.dynamic_value(a) || matches!(&**a, Expr::Param(_)),
@@ -6502,6 +6656,13 @@ impl Compiler {
                     let j = self.as_json(&args[0])?;
                     return Ok(format!("(CASE WHEN ({j}) ? '_src' THEN ({j}) ->> '_type' END)"));
                 };
+                // A virtual one's type is in the pattern.
+                if let Some(Bind::Scalar { sql }) = self.binds.get(v) {
+                    if let Some((name, always)) = self.virtual_values.get(sql) {
+                        let name = format!("{}::text", sql_str(name));
+                        return Ok(if *always { name } else { format!("(CASE WHEN {sql} IS NOT NULL THEN {name} END)") });
+                    }
+                }
                 let tid = self.type_id_sql(v, "type")?;
                 match self.binds.get(v) {
                     // A typed relationship: its type and subtypes' names as
@@ -6681,7 +6842,7 @@ impl Compiler {
             "timestamp" => "extract(epoch from now())::int8".into(),
             // `exists((a)-[:R]->())` asks for a match: the pattern compiles to
             // that test, true or false, and neither is null.
-            "exists" if matches!(args, [Expr::PatternPred(_)]) => a[0].clone(),
+            "exists" if matches!(args, [Expr::PatternPred(_) | Expr::Exists(_)]) => a[0].clone(),
             "exists" => format!("({} IS NOT NULL)", a[0]),
             // A node's or relationship's property names, not the identity
             // fields its value carries (D38: `_id` and `_type` were listed).
@@ -6979,6 +7140,31 @@ fn id_pinned_vars(e: &Expr) -> Vec<String> {
         }
     }
     out
+}
+
+/// The trails of `min`..`max` relationships from `src`, as `og_vlp` walks them:
+/// a subquery of (node, depth, path). `vis`: a condition on each node entered,
+/// `u.nbr`. A relationship from a node to itself is in both of the node's
+/// segments, and without a direction it is still one step.
+pub(crate) fn trails_sql(src: &str, types: Option<&str>, dir: &Dir, min: u32, max: &str, vis: Option<&str>) -> String {
+    let dir_cond = match dir {
+        Dir::Out => " AND a.dir = 'o'::\"char\"",
+        Dir::In => " AND a.dir = 'i'::\"char\"",
+        Dir::Both => "",
+    };
+    let once = if *dir == Dir::Both { " AND (a.dir = 'o'::\"char\" OR u.nbr <> a.src)" } else { "" };
+    let type_cond = types.map(|t| format!(" AND a.etype = ANY({t})")).unwrap_or_default();
+    let vis = vis.map(|v| format!(" AND {v}")).unwrap_or_default();
+    format!(
+        "(WITH RECURSIVE walk(node, depth, path) AS ( \
+           SELECT {src}, 0, ARRAY[]::int8[] \
+         UNION ALL \
+           SELECT u.nbr, w.depth + 1, w.path || u.eid FROM walk w \
+             JOIN og_data.og_adj a ON a.src = w.node{dir_cond}{type_cond} \
+            CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
+            WHERE w.depth < {max} AND NOT (u.eid = ANY (w.path)){once}{vis}) \
+         SELECT node, depth, path FROM walk WHERE depth >= {min} AND depth <= {max})"
+    )
 }
 
 /// Most types a compiled per-type constant lists (D44): past it, the

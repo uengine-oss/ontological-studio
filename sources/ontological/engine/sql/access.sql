@@ -150,6 +150,8 @@ LANGUAGE sql STABLE PARALLEL SAFE ROWS 100 AS $$
           CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid)
          WHERE w.depth < og_vlp.maxhop
            AND NOT (u.eid = ANY (w.path))
+           -- a relationship from a node to itself is in both of its segments
+           AND (og_vlp.dir <> 'b'::"char" OR a.dir = 'o'::"char" OR u.nbr <> a.src)
     )
     SELECT node, depth, path FROM walk
      WHERE depth >= og_vlp.minhop AND depth <= og_vlp.maxhop

@@ -813,7 +813,7 @@ impl Parser {
             return Err(self.err("expected '->' or '-' to close the relationship pattern"));
         }
 
-        Ok(RelPat { var, types, dir, props, range })
+        Ok(RelPat { var, types, dir, props, range, way: Way::Any })
     }
 
     fn parse_prop_map(&mut self) -> PResult<Vec<(String, Expr)>> {
@@ -1001,6 +1001,34 @@ impl Parser {
         Ok(e)
     }
 
+    /// `{ [MATCH] pattern, … [WHERE …] [MATCH …]* [RETURN …] }` after `EXISTS`.
+    /// What a `RETURN` there names has no part in whether anything matches.
+    fn parse_exists_block(&mut self) -> PResult<Expr> {
+        self.expect_punct("{")?;
+        let mut blocks = Vec::new();
+        while !self.at_punct("}") {
+            if self.at_kw("return") && !blocks.is_empty() {
+                let mark = self.i;
+                let Clause::Return(p) = self.parse_return()? else { unreachable!() };
+                if p.skip.is_some() || p.limit.is_some() || p.items.iter().any(|i| i.expr.is_aggregate()) {
+                    self.i = mark;
+                    return Err(self.err("EXISTS { … } takes a RETURN without SKIP, LIMIT or an aggregate"));
+                }
+                break;
+            }
+            if !self.eat_kw("match") && !(blocks.is_empty() && !matches!(self.peek_at(0), Tok::Keyword(_))) {
+                return Err(self.err("EXISTS { … } takes MATCH and WHERE clauses"));
+            }
+            let Clause::Match { patterns, where_, .. } = self.parse_match_body(false)? else { unreachable!() };
+            blocks.push((patterns, where_));
+        }
+        if blocks.is_empty() {
+            return Err(self.err("EXISTS { … } needs a pattern"));
+        }
+        self.expect_punct("}")?;
+        Ok(Expr::Exists(blocks))
+    }
+
     fn parse_primary(&mut self) -> PResult<Expr> {
         match self.peek().clone() {
             Tok::Int(n) => {
@@ -1041,6 +1069,8 @@ impl Parser {
                 self.bump();
                 if self.at_punct("(") {
                     self.parse_call_args(&name)
+                } else if name == "exists" && self.at_punct("{") {
+                    self.parse_exists_block()
                 } else {
                     Ok(Expr::Var(name))
                 }

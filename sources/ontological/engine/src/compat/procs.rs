@@ -10,6 +10,7 @@
 
 use crate::catalog::types;
 use crate::compat::ddl;
+use crate::cypher::ast::Dir;
 use pgrx::prelude::*;
 
 /// One yielded column: the SQL that produces it, and whether it is a graph
@@ -298,17 +299,17 @@ fn neighbors(args: &[Arg], alias: &str) -> Result<Plan, String> {
     // type names honoured.
     let filter = args.get(1).and_then(Arg::as_str).unwrap_or("");
     let dir = if filter.starts_with('<') {
-        'i'
+        Dir::In
     } else if filter.contains('>') {
-        'o'
+        Dir::Out
     } else {
-        'b'
+        Dir::Both
     };
     let hops = args.get(2).map(Arg::sql).unwrap_or_else(|| "1".to_string());
     Ok(Plan {
         from: format!(
-            "og_vlp({src}, NULL::int4[], '{dir}'::\"char\", 1, ({hops})::int) \
-             AS {alias}(node, depth, path)"
+            "{} AS {alias}(node, depth, path)",
+            crate::cypher::compile::trails_sql(&src, None, &dir, 1, &format!("({hops})::int"), None)
         ),
         lateral: true,
         columns: vec![

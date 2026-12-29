@@ -70,7 +70,7 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
                 None => return Err(format!("{TYPE_ERROR}: label predicate on {}", kind(&v))),
             },
         },
-        Expr::PatternPred(..) => return Err("pattern predicate is not constant-foldable".into()),
+        Expr::PatternPred(..) | Expr::Exists(..) => return Err("pattern predicate is not constant-foldable".into()),
         // Both need the graph, and this evaluator has only the row it was given.
         Expr::PatternComp { .. } => {
             return Err("pattern comprehension is not constant-foldable".into())

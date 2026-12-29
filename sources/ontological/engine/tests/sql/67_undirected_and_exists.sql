@@ -68,7 +68,7 @@ BEGIN
     IF s !~ 'UNION ALL' OR s ~ ' OR ' THEN RAISE EXCEPTION 'not read as two joins: %', s; END IF;
 END $$;
 
--- the start node's own conditions are in both of them; one with a function call is not repeated
+-- the start node's own conditions are in both of them; whatever they are
 SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]-(b:Office) WHERE a.id IN [2, 7] AND b.id < 5 RETURN [a.id, b.id] AS x', '[[2, 1], [2, 3], [2, 4]]');
 SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]-(b:Office) WHERE a.id = 2 OR b.id = 2 RETURN [a.id, b.id] AS x', '[[1, 2], [2, 1], [2, 3], [2, 4], [3, 2], [4, 2]]');
 SELECT pg_temp.expect('MATCH (a:Office) WHERE a.id IN [1, 7] OPTIONAL MATCH (a)-[:UPPER]-(b:Office) RETURN [a.id, b.id] AS x', '[[1, 1], [1, 2], [7, 8], [7, 8]]');
@@ -78,8 +78,8 @@ SELECT pg_temp.expect('MATCH (e:Equip {id: 10})-[:AT]->(a:Office)-[:UPPER]-(b:Of
 DO $$
 DECLARE s text := og_cypher_sql('vi', 'MATCH (a:Office)-[:UPPER]-(b:Office) WHERE a.id IN [2, 7] AND toUpper(a.nm) = "D" RETURN b.id AS x');
 BEGIN
-    IF (SELECT count(*) FROM regexp_matches(s, 'vx\d+\.p_id IN \(2, 7\)', 'g')) <> 2 THEN RAISE EXCEPTION 'not limited in both: %', s; END IF;
-    IF s ~ '/\*' OR s ~ 'upper\(\(?vx' THEN RAISE EXCEPTION 'unexpected: %', s; END IF;
+    IF (SELECT count(*) FROM regexp_matches(s, 'n\d+\.p_id IN \(2, 7\)', 'g')) <> 2 THEN RAISE EXCEPTION 'not limited in both: %', s; END IF;
+    IF s ~ '/\*' THEN RAISE EXCEPTION 'unexpected: %', s; END IF;
 END $$;
 
 -- 2. exists(pattern) is whether it matches

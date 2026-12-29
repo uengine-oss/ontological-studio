@@ -1064,9 +1064,10 @@ unsafe extern "C-unwind" fn get_plan(
     // scan/join target (other order, a projection above us), and columns would land in the
     // wrong attributes (a text value read as a timestamp, or silently a wrong value).
     let target = (*best_path).path.pathtarget;
-    if (*target).exprs.is_null() || (*(*target).exprs).length as usize != p.ncols {
-        pgrx::error!("databricks_fdw: pushed-down scan lists {} columns, plan expects {}", p.ncols,
-            if (*target).exprs.is_null() { 0 } else { (*(*target).exprs).length });
+    // No column at all is a target too: `SELECT 1 FROM a JOIN b …`, or an EXISTS of them.
+    let ncols = if (*target).exprs.is_null() { 0 } else { (*(*target).exprs).length as usize };
+    if ncols != p.ncols {
+        pgrx::error!("databricks_fdw: pushed-down scan lists {} columns, plan expects {ncols}", p.ncols);
     }
     let mut scan_tlist: *mut pg_sys::List = ptr::null_mut();
     for (n, e) in items::<pg_sys::Expr>((*target).exprs).into_iter().enumerate() {

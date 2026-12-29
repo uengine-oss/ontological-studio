@@ -430,34 +430,68 @@ fn in_subtransaction<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     .execute()
 }
 
-/// A virtual relationship's definition, if `rel_tid` is one.
+/// A virtual relationship's definition.
+#[derive(Clone)]
 pub struct VirtualRel {
+    pub rel_type: i32,
+    pub name: String,
     pub src_type: i32,
     pub src_prop: String,
     pub dst_type: i32,
     pub dst_prop: String,
 }
 
-pub fn virtual_rel(rel_tid: i32) -> Option<VirtualRel> {
-    Spi::connect(|client| {
-        client
-            .select(
-                "SELECT src_type, src_prop, dst_type, dst_prop FROM og_catalog.virtual_rel
-                  WHERE type_id = $1",
-                Some(1),
-                &[rel_tid.into()],
-            )
-            .ok()?
-            .next()
-            .and_then(|r| {
-                Some(VirtualRel {
-                    src_type: r.get::<i32>(1).ok()??,
-                    src_prop: r.get::<String>(2).ok()??,
-                    dst_type: r.get::<i32>(3).ok()??,
-                    dst_prop: r.get::<String>(4).ok()??,
-                })
-            })
-    })
+/// What of a graph is virtual.
+#[derive(Default)]
+pub struct Virtuals {
+    pub rels: Vec<VirtualRel>,
+    /// The node types that are, and for each the property that shows its key
+    /// column when a node's id is made of that key itself (an integer) — `id(n)`
+    /// then says which row it is.
+    pub nodes: std::collections::HashMap<i32, Option<String>>,
+}
+
+pub fn virtuals(gid: i32) -> Virtuals {
+    let rows = |sql: &str, f: &mut dyn FnMut(&pgrx::spi::SpiHeapTupleData) -> Option<()>| {
+        Spi::connect(|client| {
+            // An empty list would be an empty answer that looks like one.
+            let rows = client.select(sql, None, &[gid.into()]).unwrap_or_else(|e| error!("could not list what is virtual in this graph: {e}"));
+            for r in rows {
+                f(&r);
+            }
+        })
+    };
+    let mut out = Virtuals::default();
+    rows(
+        "SELECT v.type_id, t.name, v.src_type, v.src_prop, v.dst_type, v.dst_prop
+           FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
+          WHERE t.graph_id = $1 ORDER BY v.type_id",
+        &mut |r| {
+            out.rels.push(VirtualRel {
+                rel_type: r.get::<i32>(1).ok()??,
+                name: r.get::<String>(2).ok()??,
+                src_type: r.get::<i32>(3).ok()??,
+                src_prop: r.get::<String>(4).ok()??,
+                dst_type: r.get::<i32>(5).ok()??,
+                dst_prop: r.get::<String>(6).ok()??,
+            });
+            Some(())
+        },
+    );
+    rows(
+        "SELECT m.type_id, (SELECT p.name FROM jsonb_each_text(m.property_map) p(name, col)
+                             WHERE p.col = m.id_column AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
+                             ORDER BY p.name <> p.col, p.name LIMIT 1)
+           FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+           JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+           LEFT JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
+          WHERE t.graph_id = $1 AND c.relkind = 'v'",
+        &mut |r| {
+            out.nodes.insert(r.get::<i32>(1).ok()??, r.get::<String>(2).ok().flatten());
+            Some(())
+        },
+    );
+    out
 }
 
 /// The property that shows the key column of `tid`'s rows, if one does.

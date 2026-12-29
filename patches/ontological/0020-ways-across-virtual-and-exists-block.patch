@@ -1,0 +1,2519 @@
+diff --git a/engine/sql/access.sql b/engine/sql/access.sql
+index dad0336..2371e56 100644
+--- a/engine/sql/access.sql
++++ b/engine/sql/access.sql
+@@ -150,6 +150,8 @@ LANGUAGE sql STABLE PARALLEL SAFE ROWS 100 AS $$
+           CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid)
+          WHERE w.depth < og_vlp.maxhop
+            AND NOT (u.eid = ANY (w.path))
++           -- a relationship from a node to itself is in both of its segments
++           AND (og_vlp.dir <> 'b'::"char" OR a.dir = 'o'::"char" OR u.nbr <> a.src)
+     )
+     SELECT node, depth, path FROM walk
+      WHERE depth >= og_vlp.minhop AND depth <= og_vlp.maxhop
+diff --git a/engine/src/compat/procs.rs b/engine/src/compat/procs.rs
+index d54aaa1..58be37c 100644
+--- a/engine/src/compat/procs.rs
++++ b/engine/src/compat/procs.rs
+@@ -10,6 +10,7 @@
+ 
+ use crate::catalog::types;
+ use crate::compat::ddl;
++use crate::cypher::ast::Dir;
+ use pgrx::prelude::*;
+ 
+ /// One yielded column: the SQL that produces it, and whether it is a graph
+@@ -298,17 +299,17 @@ fn neighbors(args: &[Arg], alias: &str) -> Result<Plan, String> {
+     // type names honoured.
+     let filter = args.get(1).and_then(Arg::as_str).unwrap_or("");
+     let dir = if filter.starts_with('<') {
+-        'i'
++        Dir::In
+     } else if filter.contains('>') {
+-        'o'
++        Dir::Out
+     } else {
+-        'b'
++        Dir::Both
+     };
+     let hops = args.get(2).map(Arg::sql).unwrap_or_else(|| "1".to_string());
+     Ok(Plan {
+         from: format!(
+-            "og_vlp({src}, NULL::int4[], '{dir}'::\"char\", 1, ({hops})::int) \
+-             AS {alias}(node, depth, path)"
++            "{} AS {alias}(node, depth, path)",
++            crate::cypher::compile::trails_sql(&src, None, &dir, 1, &format!("({hops})::int"), None)
+         ),
+         lateral: true,
+         columns: vec![
+diff --git a/engine/src/cypher/ast.rs b/engine/src/cypher/ast.rs
+index ad73e7c..2f7febb 100644
+--- a/engine/src/cypher/ast.rs
++++ b/engine/src/cypher/ast.rs
+@@ -24,6 +24,22 @@ pub struct RelPat {
+     /// when the query wrote none (`*`, `*n..`): the compiler resolves it from
+     /// `og.max_var_length` and reports when the walk was cut there.
+     pub range: Option<(u32, Option<u32>)>,
++    /// Which relationships it may cross, once decided (`compile/ways.rs`).
++    pub way: Way,
++}
++
++/// What `ways.rs` decided about a hop that could be crossed in several ways.
++#[derive(Debug, Clone, Copy, PartialEq, Default)]
++pub enum Way {
++    /// As the query wrote it.
++    #[default]
++    Any,
++    /// Only relationships stored here.
++    Stored,
++    /// A virtual relationship against its direction, where the pattern has none
++    /// and the other way is read too: that one has a node's relationship to
++    /// itself, so this one leaves it out.
++    Back,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -89,6 +105,9 @@ pub enum Expr {
+     /// A pattern used as a predicate — `WHERE NOT (us)-[:IMPLEMENTS]->(:BC)`.
+     /// True when at least one match exists, correlated to the enclosing query.
+     PatternPred(Box<Pattern>),
++    /// `EXISTS { MATCH … WHERE … }`: whether its clauses, one after the other,
++    /// match at all — each the patterns of a `MATCH` and its `WHERE`.
++    Exists(Vec<(Vec<Pattern>, Option<Expr>)>),
+     /// `[(r)-[:HAS_EXAMPLE]->(e:EXAMPLE) WHERE p | e.name]` — a pattern
+     /// comprehension. Same correlated match as `PatternPred`, but it collects a
+     /// projection per match instead of answering yes or no. `project` defaults to
+@@ -251,7 +270,7 @@ impl Expr {
+             }
+             Expr::Binary(_, a, b) => a.is_aggregate() || b.is_aggregate(),
+             Expr::Not(a) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::HasLabel(a, _) => a.is_aggregate(),
+-            Expr::PatternPred(_) => false,
++            Expr::PatternPred(_) | Expr::Exists(_) => false,
+             Expr::PatternComp { .. } => false,
+             Expr::List(xs) => xs.iter().any(|x| x.is_aggregate()),
+             Expr::Map(kv) => kv.iter().any(|(_, v)| v.is_aggregate()),
+@@ -276,6 +295,79 @@ impl Expr {
+         }
+     }
+ 
++    /// Whether this is itself a call of an aggregate, not something around one.
++    pub fn is_aggregate_call(&self) -> bool {
++        matches!(self, Expr::Func { name, .. }
++            if Expr::Func { name: name.clone(), args: vec![], distinct: false }.is_aggregate())
++    }
++
++    /// This expression with `f` applied to each expression directly inside it.
++    /// `f` is given the name a list comprehension or predicate binds around it.
++    pub fn map_children<E>(&self, f: &mut dyn FnMut(&Expr, Option<&str>) -> Result<Expr, E>) -> Result<Expr, E> {
++        fn boxed<E>(
++            e: &Option<Box<Expr>>,
++            var: Option<&str>,
++            f: &mut dyn FnMut(&Expr, Option<&str>) -> Result<Expr, E>,
++        ) -> Result<Option<Box<Expr>>, E> {
++            e.as_ref().map(|x| f(x, var).map(Box::new)).transpose()
++        }
++        let some = |x: &Expr, f: &mut dyn FnMut(&Expr, Option<&str>) -> Result<Expr, E>| f(x, None).map(Box::new);
++        Ok(match self {
++            Expr::Prop(b, p) => Expr::Prop(some(b, f)?, p.clone()),
++            Expr::Binary(op, a, b) => Expr::Binary(*op, some(a, f)?, some(b, f)?),
++            Expr::Not(a) => Expr::Not(some(a, f)?),
++            Expr::Neg(a) => Expr::Neg(some(a, f)?),
++            Expr::IsNull(a, n) => Expr::IsNull(some(a, f)?, *n),
++            Expr::HasLabel(a, l) => Expr::HasLabel(some(a, f)?, l.clone()),
++            Expr::Func { name, args, distinct } => Expr::Func {
++                name: name.clone(),
++                args: args.iter().map(|a| f(a, None)).collect::<Result<_, E>>()?,
++                distinct: *distinct,
++            },
++            Expr::List(xs) => Expr::List(xs.iter().map(|a| f(a, None)).collect::<Result<_, E>>()?),
++            Expr::Map(kv) => Expr::Map(kv.iter().map(|(k, v)| Ok((k.clone(), f(v, None)?))).collect::<Result<_, E>>()?),
++            Expr::Case { operand, whens, else_ } => Expr::Case {
++                operand: boxed(operand, None, f)?,
++                whens: whens.iter().map(|(a, b)| Ok((f(a, None)?, f(b, None)?))).collect::<Result<_, E>>()?,
++                else_: boxed(else_, None, f)?,
++            },
++            Expr::ListComp { var, source, filter, project } => Expr::ListComp {
++                var: var.clone(),
++                source: some(source, f)?,
++                filter: boxed(filter, Some(var), f)?,
++                project: boxed(project, Some(var), f)?,
++            },
++            Expr::ListPred { kind, var, source, filter } => Expr::ListPred {
++                kind: *kind,
++                var: var.clone(),
++                source: some(source, f)?,
++                filter: Box::new(f(filter, Some(var))?),
++            },
++            Expr::MapProjection { var, items } => Expr::MapProjection {
++                var: var.clone(),
++                items: items
++                    .iter()
++                    .map(|it| match it {
++                        MapProjItem::Entry(k, x) => Ok(MapProjItem::Entry(k.clone(), f(x, None)?)),
++                        other => Ok(other.clone()),
++                    })
++                    .collect::<Result<_, E>>()?,
++            },
++            Expr::PatternComp { pattern, filter, project } => Expr::PatternComp {
++                pattern: pattern.clone(),
++                filter: boxed(filter, None, f)?,
++                project: boxed(project, None, f)?,
++            },
++            Expr::Exists(blocks) => Expr::Exists(
++                blocks
++                    .iter()
++                    .map(|(p, w)| Ok((p.clone(), w.as_ref().map(|w| f(w, None)).transpose()?)))
++                    .collect::<Result<_, E>>()?,
++            ),
++            Expr::Lit(_) | Expr::Param(_) | Expr::Var(_) | Expr::PatternPred(_) | Expr::Star => self.clone(),
++        })
++    }
++
+     /// Best-effort display name for an un-aliased RETURN item, matching
+     /// openCypher's column naming.
+     pub fn default_alias(&self) -> String {
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index e6ae8ba..ea593b0 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -11,6 +11,9 @@
+ 
+ use super::ast::*;
+ use super::views;
++
++#[path = "ways.rs"]
++mod ways;
+ use crate::catalog::types;
+ use std::collections::HashMap;
+ 
+@@ -147,7 +150,7 @@ fn blind_expr(e: &Expr) -> bool {
+         }
+         Expr::Binary(_, a, b) => blind_expr(a) && blind_expr(b),
+         Expr::Not(a) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::HasLabel(a, _) => blind_expr(a),
+-        Expr::PatternPred(_) => false,
++        Expr::PatternPred(_) | Expr::Exists(_) => false,
+         Expr::List(xs) => xs.iter().all(blind_expr),
+         Expr::Map(kv) => kv.iter().all(|(_, v)| blind_expr(v)),
+         _ => !e.is_aggregate(),
+@@ -246,6 +249,18 @@ pub struct Compiler {
+     have_cut_probe: Option<bool>,
+     /// Whether og__trails / og__reach exist; see `have_rls_walkers`.
+     have_rls_walkers: Option<bool>,
++    /// What of the graph is virtual, once looked up.
++    virtuals: std::cell::RefCell<Option<std::rc::Rc<crate::fabric::Virtuals>>>,
++    /// Type names looked up: see [`Compiler::type_named`].
++    named: std::cell::RefCell<HashMap<String, Option<i32>>>,
++    /// The values of virtual relationships, by their SQL: the name of the type,
++    /// and whether the relationship is there in every row (`type(r)`).
++    virtual_values: HashMap<String, (String, bool)>,
++    /// `WITH` columns (by their SQL) that carry a node of a known type.
++    carried_types: HashMap<String, i32>,
++    /// What the last `WITH` made of the clauses before it: the SQL, and the
++    /// alias and columns the clauses after it read it by.
++    horizon: Option<(String, String)>,
+     /// Nodes a second relation reads again, and its alias: see
+     /// [`Compiler::limits`].
+     read_again: Vec<(String, String)>,
+@@ -542,6 +557,9 @@ thread_local! {
+     /// graph id → its stored types, as [`Compiler::stored_types`] last read them.
+     static KEPT_STORED_TYPES: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<Vec<StoredNodeType>>>>> =
+         std::cell::RefCell::new(HashMap::new());
++    /// graph id → [`Compiler::virtuals`], likewise.
++    static KEPT_VIRTUALS: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<crate::fabric::Virtuals>>>> =
++        std::cell::RefCell::new(HashMap::new());
+     /// graph id → [`Compiler::temporal_types`], likewise.
+     static KEPT_TEMPORAL: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<(Vec<i32>, Vec<i32>)>>>> =
+         std::cell::RefCell::new(HashMap::new());
+@@ -609,6 +627,20 @@ struct OptionalScope {
+     preds: Vec<String>,
+ }
+ 
++/// What is known of the columns a `WITH` hands on.
++#[derive(Default)]
++struct Crossed {
++    cols: Vec<String>,
++    /// The SQL type each column had before it crossed as jsonb (D41).
++    carried: Vec<Option<&'static str>>,
++    /// Whether it is a node this statement's patterns bound.
++    nodes: Vec<bool>,
++    /// The type of that node, where it was labelled.
++    tids: Vec<Option<i32>>,
++    paths: Vec<String>,
++    path_lists: Vec<String>,
++}
++
+ pub struct Compiled {
+     pub sql: String,
+     pub columns: Vec<String>,
+@@ -626,6 +658,11 @@ impl Compiler {
+             wheres: Vec::new(),
+             read_again: Vec::new(),
+             ctes: Vec::new(),
++            virtuals: std::cell::RefCell::new(None),
++            named: std::cell::RefCell::new(HashMap::new()),
++            virtual_values: HashMap::new(),
++            carried_types: HashMap::new(),
++            horizon: None,
+             n: 0,
+             hops: Hops::default(),
+             notes: Vec::new(),
+@@ -1624,12 +1661,13 @@ impl Compiler {
+         format!(" AND {at_hop}")
+     }
+ 
+-    /// Compile a pattern into `EXISTS (SELECT 1 FROM … WHERE …)`.
++    /// Compile patterns — a pattern in predicate position, or the `MATCH`
++    /// clauses of `EXISTS { … }` — into `EXISTS (SELECT 1 FROM … WHERE …)`.
+     ///
+-    /// The pattern is compiled with the normal machinery, then the joins and
+-    /// predicates it added are lifted out of the enclosing query. Bindings it
+-    /// introduced are discarded — a predicate must not leak variables.
+-    fn pattern_exists(&mut self, pat: &Pattern) -> CResult<String> {
++    /// They are compiled with the normal machinery, then the joins and
++    /// predicates they added are lifted out of the enclosing query. Bindings
++    /// they introduced are discarded — a predicate must not leak variables.
++    fn block_exists(&mut self, blocks: &[(Vec<Pattern>, Option<Expr>)]) -> CResult<String> {
+         let from_mark = self.from.len();
+         let where_mark = self.wheres.len();
+         let saved_binds = self.binds.clone();
+@@ -1637,20 +1675,41 @@ impl Compiler {
+         // Inside a predicate nothing is optional, and the enclosing OPTIONAL
+         // scope must not swallow these predicates.
+         let saved_optional = self.optional.take();
++        let saved_pinned = self.pinned_vars.clone();
++        let saved_anchored = self.anchored_vars.clone();
+ 
+-        let res = self.compile_pattern(pat, false);
++        let res = blocks.iter().try_for_each(|(patterns, where_)| {
++            self.begin_match_clause();
++            if let Some(w) = where_ {
++                self.pinned_vars = id_pinned_vars(w);
++            }
++            for p in patterns {
++                self.compile_pattern(p, false)?;
++            }
++            if let Some(w) = where_ {
++                self.filter_pos = true;
++                let sql = self.expr(w, Some("bool"))?;
++                self.wheres.push(sql);
++            }
++            Ok::<(), String>(())
++        });
+ 
+         let new_from: Vec<String> = self.from.drain(from_mark..).collect();
+         let new_wheres: Vec<String> = self.wheres.drain(where_mark..).collect();
+         self.binds = saved_binds;
+         self.hops = saved_hops;
+         self.optional = saved_optional;
++        self.pinned_vars = saved_pinned;
++        self.anchored_vars = saved_anchored;
+         res?;
+ 
+         if new_from.is_empty() {
+-            // Every node was already bound and no hop was added — nothing to
+-            // test. This only happens for a degenerate pattern.
+-            return Ok("true".into());
++            // Every node was already bound and no hop was added: only the
++            // conditions are left to test.
++            return Ok(match new_wheres.len() {
++                0 => "true".into(),
++                _ => format!("COALESCE({}, false)", new_wheres.join(" AND ")),
++            });
+         }
+ 
+         // `(SELECT 1) _pp` anchors the list so the first entry may keep its
+@@ -1689,6 +1748,7 @@ impl Compiler {
+         let saved_binds = self.binds.clone();
+         let saved_hops = std::mem::take(&mut self.hops);
+         let saved_optional = self.optional.take();
++        let saved_anchored = self.anchored_vars.clone();
+ 
+         let res = self.compile_pattern(pat, false);
+ 
+@@ -1720,6 +1780,7 @@ impl Compiler {
+         self.binds = saved_binds;
+         self.hops = saved_hops;
+         self.optional = saved_optional;
++        self.anchored_vars = saved_anchored;
+         res?;
+         let proj_sql = proj_sql?;
+         if let Some(f) = filter_sql? {
+@@ -1912,23 +1973,35 @@ impl Compiler {
+ 
+     fn compile_branch(&mut self, q: &Query) -> CResult<Compiled> {
+         self.reachability_only = Self::multiplicity_blind(q);
+-        let mut projection: Option<&Projection> = None;
+ 
+-        for clause in &q.clauses {
+-            match clause {
+-                Clause::Match { patterns, optional, where_ } => {
+-                    self.compile_match(patterns, *optional, where_.as_ref())?
++        // One part at a time: the clauses up to a WITH or the RETURN, and it.
++        for part in q.clauses.split_inclusive(|c| matches!(c, Clause::With { .. } | Clause::Return(_))) {
++            let (last, body) = part.split_last().ok_or("an empty query")?;
++            if !part.iter().all(|c| {
++                matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::Call { .. } | Clause::With { .. } | Clause::Return(_))
++            }) {
++                return Err("this clause is only valid in a write query".into());
++            }
++            let (proj, where_) = match last {
++                Clause::Return(p) => (p, None),
++                Clause::With { proj, where_ } => (proj, where_.as_ref()),
++                _ => return Err("a read query must end with RETURN".into()),
++            };
++            // A pattern over virtual relationships that can be crossed in more
++            // than one way is compiled as one statement for each of them.
++            let proj = match self.compile_ways(body, proj)? {
++                Some(proj) => std::borrow::Cow::Owned(proj),
++                None => {
++                    body.iter().try_for_each(|c| self.compile_read_clause(c))?;
++                    std::borrow::Cow::Borrowed(proj)
+                 }
+-                Clause::Unwind { expr, alias } => self.compile_unwind(expr, alias)?,
+-                Clause::Call { name, args, yields } => self.compile_call(name, args, yields)?,
+-                Clause::Return(p) => projection = Some(p),
+-                Clause::With { proj, where_ } => self.compile_with(proj, where_.as_ref())?,
+-                _ => return Err("this clause is only valid in a write query".into()),
++            };
++            match last {
++                Clause::Return(_) => return self.build_select(&proj),
++                _ => self.compile_with(&proj, where_)?,
+             }
+         }
+-
+-        let proj = projection.ok_or("a read query must end with RETURN")?;
+-        self.build_select(proj)
++        Err("a read query must end with RETURN".into())
+     }
+ 
+     /// `WITH …` — the clause that makes Cypher a pipeline.
+@@ -1942,6 +2015,22 @@ impl Compiler {
+     /// Aggregation works for free — `WITH a, count(*) AS n` is a grouped SELECT,
+     /// and the `WHERE` after it filters the grouped rows, which is `HAVING`.
+     fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
++        let (sql, crossed) = self.crossing(proj)?;
++        self.cross(sql, crossed);
++
++        // `WITH … WHERE` filters what the horizon produced, so it is compiled
++        // against the new bindings, not the old ones.
++        if let Some(w) = where_ {
++            self.filter_pos = true;
++            let sql = self.expr(w, Some("bool"))?;
++            self.wheres.push(sql);
++        }
++        Ok(())
++    }
++
++    /// The segment compiled so far as the statement a `WITH` makes of it, and
++    /// what is known of its columns.
++    fn crossing(&mut self, proj: &Projection) -> CResult<(String, Crossed)> {
+         let outer_carry = std::mem::replace(&mut self.carry_paths, true);
+         self.carried_path_cols.clear();
+         self.carried_path_list_cols.clear();
+@@ -1950,7 +2039,6 @@ impl Compiler {
+         let inner = inner?;
+         let paths = std::mem::take(&mut self.carried_path_cols);
+         let path_lists = std::mem::take(&mut self.carried_path_list_cols);
+-        let alias = self.fresh("w");
+         // The SQL type each column had before it crossed as jsonb, where the
+         // compiler knows it (D41) — read against the bindings before the horizon.
+         let carried: Vec<Option<&'static str>> = if proj.items.iter().any(|i| matches!(i.expr, Expr::Star)) {
+@@ -1975,12 +2063,32 @@ impl Compiler {
+                 })
+                 .collect()
+         };
++        let tids: Vec<Option<i32>> = proj
++            .items
++            .iter()
++            .map(|i| match &i.expr {
++                Expr::Var(v) => match self.binds.get(v)? {
++                    Bind::Node { tid, .. } => *tid,
++                    Bind::Scalar { sql } => self.carried_types.get(sql).copied(),
++                    _ => None,
++                },
++                _ => None,
++            })
++            .collect();
++        let tids = if carried.is_empty() { Vec::new() } else { tids };
++        Ok((inner.sql, Crossed { cols: inner.columns, carried, nodes, tids, paths, path_lists }))
++    }
+ 
++    /// Go on from `sql`: its columns become the only bindings.
++    fn cross(&mut self, sql: String, crossed: Crossed) {
++        let Crossed { cols, carried, nodes, tids, paths, path_lists } = crossed;
++        let alias = self.fresh("w");
+         // Names the segment exported, in the order the SELECT produced them.
+-        let cols: Vec<String> = inner.columns.clone();
+         let quoted: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
+ 
+-        self.from = vec![format!("({}) AS {alias}({})", inner.sql, quoted.join(", "))];
++        let read_as = format!("{alias}({})", quoted.join(", "));
++        self.from = vec![format!("({sql}) AS {read_as}")];
++        self.horizon = Some((sql, read_as));
+         self.wheres.clear();
+         self.hops = Hops::default();
+         self.binds = cols
+@@ -1998,21 +2106,17 @@ impl Compiler {
+         for (q, _) in quoted.iter().zip(&nodes).filter(|(_, n)| **n) {
+             self.carried_nodes.insert(format!("{alias}.{q}"));
+         }
++        for (q, t) in quoted.iter().zip(&tids) {
++            if let Some(t) = t {
++                self.carried_types.insert(format!("{alias}.{q}"), *t);
++            }
++        }
+         for p in &paths {
+             self.rebind_carried_path(p);
+         }
+         for p in &path_lists {
+             self.rebind_carried_path_list(p);
+         }
+-
+-        // `WITH … WHERE` filters what the horizon produced, so it is compiled
+-        // against the new bindings, not the old ones.
+-        if let Some(w) = where_ {
+-            self.filter_pos = true;
+-            let sql = self.expr(w, Some("bool"))?;
+-            self.wheres.push(sql);
+-        }
+-        Ok(())
+     }
+ 
+     /// `CALL proc(args) YIELD a, b AS c`.
+@@ -2298,7 +2402,13 @@ impl Compiler {
+             format!("\n WHERE {}", self.wheres.join("\n   AND "))
+         };
+         let group = if group_by.is_empty() {
+-            String::new()
++            // Constants alone are still a grouping key: no rows, no group
++            // (`RETURN 1 AS a, count(*)` was a row of 0).
++            if has_agg && proj.items.iter().any(|i| !i.expr.is_aggregate()) {
++                "\n HAVING count(*) > 0".to_string()
++            } else {
++                String::new()
++            }
+         } else {
+             format!("\n GROUP BY {}", group_by.join(", "))
+         };
+@@ -2548,7 +2658,16 @@ impl Compiler {
+                     PatElem::Node(NodePat { var: Some(v), .. }) => {
+                         let these = anchors.iter().map(|a| Anchor { base: a.base.clone(), hops: a.hops + hops });
+                         match self.anchored_vars.iter_mut().find(|(n, _)| n == v) {
+-                            Some((_, list)) => list.extend(these),
++                            // Those it had are among these: adding them again
++                            // doubled the list with each pattern of one start
++                            // node, and 15 of them compiled for 4 seconds.
++                            Some((_, list)) => {
++                                for a in these.collect::<Vec<_>>() {
++                                    if !list.iter().any(|b| b.hops == a.hops && std::rc::Rc::ptr_eq(&a.base, &b.base)) {
++                                        list.push(a);
++                                    }
++                                }
++                            }
+                             None => self.anchored_vars.push((v.clone(), these.collect())),
+                         }
+                     }
+@@ -2884,11 +3003,31 @@ impl Compiler {
+ 
+     /// The single relationship type of a hop, when it is a virtual one.
+     fn virtual_rel_of(&self, rel: &RelPat) -> Option<(i32, crate::fabric::VirtualRel)> {
+-        if rel.types.len() != 1 {
++        if rel.types.len() != 1 || rel.way == Way::Stored {
+             return None;
+         }
+-        let rtid = types::try_type_id(self.gid, &rel.types[0])?;
+-        crate::fabric::virtual_rel(rtid).map(|v| (rtid, v))
++        let virtuals = self.virtuals();
++        if virtuals.rels.is_empty() {
++            return None;
++        }
++        let rtid = self.type_named(&rel.types[0])?;
++        virtuals.rels.iter().find(|v| v.rel_type == rtid).map(|v| (rtid, v.clone()))
++    }
++
++    /// What of this graph is virtual: read once per compile, and kept between
++    /// compiles under the schema version, as the graph's types are (D45).
++    fn virtuals(&self) -> std::rc::Rc<crate::fabric::Virtuals> {
++        if let Some(v) = &*self.virtuals.borrow() {
++            return v.clone();
++        }
++        let epoch = self.epoch();
++        let v = Kept::get(&KEPT_VIRTUALS, self.gid, epoch).unwrap_or_else(|| {
++            let v = std::rc::Rc::new(crate::fabric::virtuals(self.gid));
++            Kept::keep(&KEPT_VIRTUALS, self.gid, epoch, v.clone());
++            v
++        });
++        *self.virtuals.borrow_mut() = Some(v.clone());
++        v
+     }
+ 
+     /// `MATCH (s:Supplier)<-[:ORDERED_FROM]-(po)` — the unlabelled end of a
+@@ -2984,6 +3123,10 @@ impl Compiler {
+             self.notes.push(format!(
+                 "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
+             ));
++            if rel.way == Way::Back {
++                let apart = self.nodes_differ(&End::Node(s_alias.into()), &End::Node(d_alias.into()));
++                self.constrain(apart);
++            }
+             (End::Node(s_alias.into()), End::Node(d_alias.into()), format!("{lhs} = {rhs}"))
+         };
+         // It has no id to compare: between two nodes there is one relationship
+@@ -3020,6 +3163,7 @@ impl Compiler {
+             None => rel_json,
+         };
+         if let Some(var) = &rel.var {
++            self.virtual_values.insert(rel_json.clone(), (rname.clone(), self.optional.is_none()));
+             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
+         }
+         Ok(rel_json)
+@@ -3231,6 +3375,7 @@ impl Compiler {
+         if let Some((rtid, v)) = self.virtual_rel_of(rel) {
+             return self.join_virtual_rel(from_alias, rel, to_alias, rtid, v);
+         }
++        self.refuse_unseen(from_alias, rel, to_alias)?;
+         let etypes = if rel.types.is_empty() {
+             None
+         } else {
+@@ -3320,6 +3465,11 @@ impl Compiler {
+                 && self.reachability_only
+                 && prefer_reachability(max);
+             let rls_vis = self.visible("u.nbr", "og_id_type(u.nbr)");
++            // Without a direction a relationship from a node to itself is
++            // listed in both segments of the node, and `og_vlp` of a database
++            // made before 2026-12-29 steps over it twice: the walk is written
++            // out here instead.
++            let both = rel.dir == Dir::Both && !reach;
+             if rls_vis.is_some() && self.have_rls_walkers() {
+                 let f = if reach { "og__reach" } else { "og__trails" };
+                 self.notes.push(format!(
+@@ -3336,30 +3486,16 @@ impl Compiler {
+                 }
+                 return Ok(format!("to_jsonb({w}.path)"));
+             }
+-            if let Some(vis) = rls_vis {
+-                let dir_cond = if rel.dir == Dir::Both {
+-                    String::new()
+-                } else {
+-                    format!(" AND a.dir = {dir_lit}::\"char\"")
+-                };
+-                let type_cond = match &etypes {
+-                    Some(_) => format!(" AND a.etype = ANY({etype_pred})"),
+-                    None => String::new(),
+-                };
+-                self.notes.push(
+-                    "variable-length hop checks row-level security on every node it visits"
+-                        .to_string(),
+-                );
+-                self.from.push(format!(
+-                    "{joiner} (WITH RECURSIVE walk(node, depth, path) AS ( \
+-                       SELECT {from_alias}.id, 0, ARRAY[]::int8[] \
+-                     UNION ALL \
+-                       SELECT u.nbr, w.depth + 1, w.path || u.eid FROM walk w \
+-                         JOIN og_data.og_adj a ON a.src = w.node{dir_cond}{type_cond} \
+-                        CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
+-                        WHERE w.depth < {max} AND NOT (u.eid = ANY (w.path)) AND {vis}) \
+-                     SELECT node, depth, path FROM walk WHERE depth >= {min} AND depth <= {max}) {w}{on}"
+-                ));
++            if rls_vis.is_some() || both {
++                if rls_vis.is_some() {
++                    self.notes.push(
++                        "variable-length hop checks row-level security on every node it visits"
++                            .to_string(),
++                    );
++                }
++                let types = etypes.as_ref().map(|_| etype_pred.as_str());
++                let walk = trails_sql(&format!("{from_alias}.id"), types, &rel.dir, min, &max.to_string(), rls_vis.as_deref());
++                self.from.push(format!("{joiner} {walk} {w}{on}"));
+                 self.note_optional_join(&w);
+                 self.constrain(format!("{to_alias}.id = {w}.node"));
+                 if capped {
+@@ -3503,6 +3639,7 @@ impl Compiler {
+             }
+             self.binds
+                 .insert(v.clone(), Bind::Rel { alias: None, tid: None, id_expr: format!("{u}.eid") });
++            self.untyped_rel_props(v, &rel.props)?;
+         } else if !rel.props.is_empty() {
+             let rtid = if rel.types.len() == 1 {
+                 types::try_type_id(self.gid, &rel.types[0])
+@@ -3516,11 +3653,27 @@ impl Compiler {
+                     self.from.push(format!("{ejoin} {ev} {ea} ON {ea}.id = {u}.eid"));
+                     self.note_optional_join(&ea);
+                 self.push_rel_prop_filters(&ea, Some(t), &rel.props)?;
++            } else {
++                let v = self.fresh("_r");
++                self.binds.insert(v.clone(), Bind::Rel { alias: None, tid: None, id_expr: format!("{u}.eid") });
++                self.untyped_rel_props(&v, &rel.props)?;
++                self.binds.remove(&v);
+             }
+         }
+         Ok(format!("to_jsonb({u}.eid)"))
+     }
+ 
++    /// `-[r {w: 1}]-` without one type: the condition `WHERE r.w = 1` is. (It was
++    /// left out, and the hop matched every relationship.)
++    fn untyped_rel_props(&mut self, v: &str, props: &[(String, Expr)]) -> CResult<()> {
++        for (k, x) in props {
++            let e = Expr::Binary(BinOp::Eq, Box::new(Expr::Prop(Box::new(Expr::Var(v.into())), k.clone())), Box::new(x.clone()));
++            let sql = self.expr(&e, Some("bool"))?;
++            self.constrain(sql);
++        }
++        Ok(())
++    }
++
+     fn push_rel_prop_filters(
+         &mut self,
+         alias: &str,
+@@ -4610,7 +4763,8 @@ impl Compiler {
+             // A pattern in predicate position becomes a correlated EXISTS.
+             // Nodes already bound outside keep their alias, so the subquery
+             // references the outer row — which is what makes it correlated.
+-            Expr::PatternPred(pat) => self.pattern_exists(pat)?,
++            Expr::PatternPred(pat) => self.block_exists(&[(vec![(**pat).clone()], None)])?,
++            Expr::Exists(blocks) => self.block_exists(blocks)?,
+             Expr::PatternComp { pattern, filter, project } => {
+                 self.pattern_collect(pattern, filter.as_deref(), project.as_deref())?
+             }
+@@ -5185,7 +5339,7 @@ impl Compiler {
+                     | "element_at"
+                     | "range"
+             ),
+-            Expr::ListComp { .. } => true,
++            Expr::ListComp { .. } | Expr::PatternComp { .. } => true,
+             Expr::Case { .. } => self.mixed_numbers(e),
+             Expr::Binary(op, l, r) => self.arith_is_dynamic(*op, l, r),
+             Expr::Neg(a) => self.dynamic_value(a) || matches!(&**a, Expr::Param(_)),
+@@ -6502,6 +6656,13 @@ impl Compiler {
+                     let j = self.as_json(&args[0])?;
+                     return Ok(format!("(CASE WHEN ({j}) ? '_src' THEN ({j}) ->> '_type' END)"));
+                 };
++                // A virtual one's type is in the pattern.
++                if let Some(Bind::Scalar { sql }) = self.binds.get(v) {
++                    if let Some((name, always)) = self.virtual_values.get(sql) {
++                        let name = format!("{}::text", sql_str(name));
++                        return Ok(if *always { name } else { format!("(CASE WHEN {sql} IS NOT NULL THEN {name} END)") });
++                    }
++                }
+                 let tid = self.type_id_sql(v, "type")?;
+                 match self.binds.get(v) {
+                     // A typed relationship: its type and subtypes' names as
+@@ -6681,7 +6842,7 @@ impl Compiler {
+             "timestamp" => "extract(epoch from now())::int8".into(),
+             // `exists((a)-[:R]->())` asks for a match: the pattern compiles to
+             // that test, true or false, and neither is null.
+-            "exists" if matches!(args, [Expr::PatternPred(_)]) => a[0].clone(),
++            "exists" if matches!(args, [Expr::PatternPred(_) | Expr::Exists(_)]) => a[0].clone(),
+             "exists" => format!("({} IS NOT NULL)", a[0]),
+             // A node's or relationship's property names, not the identity
+             // fields its value carries (D38: `_id` and `_type` were listed).
+@@ -6981,6 +7142,31 @@ fn id_pinned_vars(e: &Expr) -> Vec<String> {
+     out
+ }
+ 
++/// The trails of `min`..`max` relationships from `src`, as `og_vlp` walks them:
++/// a subquery of (node, depth, path). `vis`: a condition on each node entered,
++/// `u.nbr`. A relationship from a node to itself is in both of the node's
++/// segments, and without a direction it is still one step.
++pub(crate) fn trails_sql(src: &str, types: Option<&str>, dir: &Dir, min: u32, max: &str, vis: Option<&str>) -> String {
++    let dir_cond = match dir {
++        Dir::Out => " AND a.dir = 'o'::\"char\"",
++        Dir::In => " AND a.dir = 'i'::\"char\"",
++        Dir::Both => "",
++    };
++    let once = if *dir == Dir::Both { " AND (a.dir = 'o'::\"char\" OR u.nbr <> a.src)" } else { "" };
++    let type_cond = types.map(|t| format!(" AND a.etype = ANY({t})")).unwrap_or_default();
++    let vis = vis.map(|v| format!(" AND {v}")).unwrap_or_default();
++    format!(
++        "(WITH RECURSIVE walk(node, depth, path) AS ( \
++           SELECT {src}, 0, ARRAY[]::int8[] \
++         UNION ALL \
++           SELECT u.nbr, w.depth + 1, w.path || u.eid FROM walk w \
++             JOIN og_data.og_adj a ON a.src = w.node{dir_cond}{type_cond} \
++            CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
++            WHERE w.depth < {max} AND NOT (u.eid = ANY (w.path)){once}{vis}) \
++         SELECT node, depth, path FROM walk WHERE depth >= {min} AND depth <= {max})"
++    )
++}
++
+ /// Most types a compiled per-type constant lists (D44): past it, the
+ /// catalog per row, as before.
+ const PER_TYPE_MAX: usize = 4096;
+diff --git a/engine/src/cypher/eval.rs b/engine/src/cypher/eval.rs
+index 9f4690c..6aea1f5 100644
+--- a/engine/src/cypher/eval.rs
++++ b/engine/src/cypher/eval.rs
+@@ -70,7 +70,7 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
+                 None => return Err(format!("{TYPE_ERROR}: label predicate on {}", kind(&v))),
+             },
+         },
+-        Expr::PatternPred(..) => return Err("pattern predicate is not constant-foldable".into()),
++        Expr::PatternPred(..) | Expr::Exists(..) => return Err("pattern predicate is not constant-foldable".into()),
+         // Both need the graph, and this evaluator has only the row it was given.
+         Expr::PatternComp { .. } => {
+             return Err("pattern comprehension is not constant-foldable".into())
+diff --git a/engine/src/cypher/parser.rs b/engine/src/cypher/parser.rs
+index cd1e8ca..26eecf5 100644
+--- a/engine/src/cypher/parser.rs
++++ b/engine/src/cypher/parser.rs
+@@ -813,7 +813,7 @@ impl Parser {
+             return Err(self.err("expected '->' or '-' to close the relationship pattern"));
+         }
+ 
+-        Ok(RelPat { var, types, dir, props, range })
++        Ok(RelPat { var, types, dir, props, range, way: Way::Any })
+     }
+ 
+     fn parse_prop_map(&mut self) -> PResult<Vec<(String, Expr)>> {
+@@ -1001,6 +1001,34 @@ impl Parser {
+         Ok(e)
+     }
+ 
++    /// `{ [MATCH] pattern, … [WHERE …] [MATCH …]* [RETURN …] }` after `EXISTS`.
++    /// What a `RETURN` there names has no part in whether anything matches.
++    fn parse_exists_block(&mut self) -> PResult<Expr> {
++        self.expect_punct("{")?;
++        let mut blocks = Vec::new();
++        while !self.at_punct("}") {
++            if self.at_kw("return") && !blocks.is_empty() {
++                let mark = self.i;
++                let Clause::Return(p) = self.parse_return()? else { unreachable!() };
++                if p.skip.is_some() || p.limit.is_some() || p.items.iter().any(|i| i.expr.is_aggregate()) {
++                    self.i = mark;
++                    return Err(self.err("EXISTS { … } takes a RETURN without SKIP, LIMIT or an aggregate"));
++                }
++                break;
++            }
++            if !self.eat_kw("match") && !(blocks.is_empty() && !matches!(self.peek_at(0), Tok::Keyword(_))) {
++                return Err(self.err("EXISTS { … } takes MATCH and WHERE clauses"));
++            }
++            let Clause::Match { patterns, where_, .. } = self.parse_match_body(false)? else { unreachable!() };
++            blocks.push((patterns, where_));
++        }
++        if blocks.is_empty() {
++            return Err(self.err("EXISTS { … } needs a pattern"));
++        }
++        self.expect_punct("}")?;
++        Ok(Expr::Exists(blocks))
++    }
++
+     fn parse_primary(&mut self) -> PResult<Expr> {
+         match self.peek().clone() {
+             Tok::Int(n) => {
+@@ -1041,6 +1069,8 @@ impl Parser {
+                 self.bump();
+                 if self.at_punct("(") {
+                     self.parse_call_args(&name)
++                } else if name == "exists" && self.at_punct("{") {
++                    self.parse_exists_block()
+                 } else {
+                     Ok(Expr::Var(name))
+                 }
+diff --git a/engine/src/cypher/ways.rs b/engine/src/cypher/ways.rs
+new file mode 100644
+index 0000000..1e60cfc
+--- /dev/null
++++ b/engine/src/cypher/ways.rs
+@@ -0,0 +1,1365 @@
++//! Which relationships a pattern can cross when some of them are virtual.
++//!
++//! A stored relationship is read from the adjacency of its nodes, whatever its
++//! type and direction. A virtual one is a join on the keys of its two node types,
++//! so a hop is one join only when the query says which relationship it is, and
++//! which way it runs. `(a:Office)-[r]-(x)` says neither: over virtual nodes it is
++//! as many joins as there are relationships that can end in an Office — and read
++//! from adjacency, where no virtual node is, it was no rows and no error.
++//!
++//! So a part of a query (the clauses up to a `WITH` or the `RETURN`) whose hops
++//! can be crossed in several ways is compiled once for each combination of them,
++//! every hop then being one relationship in one direction and every node it ends
++//! in labelled, and the answers are put together (`UNION ALL`):
++//!
++//! ```text
++//! MATCH (e:Equip {id: 1})-[:AT]->(a:Office)-[:UPPER]-(b:Office) RETURN count(b) AS n
++//!
++//! SELECT sum(x) FROM (          -- the part's own SELECT, over what each way gave
++//!     SELECT count(*) AS x FROM equip JOIN office a JOIN office b ON a.upper_id = b.id …
++//!     UNION ALL
++//!     SELECT count(*) AS x FROM equip JOIN office a JOIN office b ON b.upper_id = a.id …)
++//! ```
++//!
++//! Each of them is a statement a source can be sent whole. A union in place of the
++//! one hop is not: the joins around it were made here, over every row of the
++//! relationship (10 s for the query above against 1 s, and no answer in 40 s with
++//! two more hops).
++//!
++//! The ways of a hop exclude each other, so no row is found twice: they differ in
++//! the relationship's type or in its direction, and a node's relationship to
++//! itself is left to one of the two directions ([`Way::Back`]).
++//!
++//! An `OPTIONAL MATCH` with several ways is each of them as a `MATCH`, and the
++//! rows none of them matches (`NOT EXISTS`), its variables null.
++
++use super::*;
++use std::collections::{BTreeMap, HashSet};
++
++/// The most combinations compiled. Each is a statement of its own.
++const MOST: usize = 64;
++
++/// What is known of a node.
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Is {
++    /// Nothing: it has no label, and no hop so far told.
++    Open,
++    /// It is of this type, or one under it.
++    Type(i32),
++    /// It is stored here.
++    Stored,
++    /// It is a value — `WITH`, `UNWIND`, `CALL` — whose node is looked up by its
++    /// id among those stored here. Its type, if the part before knew it.
++    Carried(Option<i32>),
++}
++
++type Known = BTreeMap<String, Is>;
++/// The `MATCH` clauses of an `EXISTS { … }`.
++type Block = Vec<(Vec<Pattern>, Option<Expr>)>;
++
++/// One combination: the clauses with every hop decided.
++#[derive(Clone, Default)]
++struct Arm {
++    clauses: Vec<Clause>,
++    known: Known,
++    /// Variables of an `OPTIONAL MATCH` that found nothing.
++    nulls: HashSet<String>,
++}
++
++/// How one hop is crossed.
++struct Step {
++    rel: RelPat,
++    /// The types its ends have to be of; `None` for a stored relationship.
++    ends: Option<(i32, i32)>,
++}
++
++/// Why a query cannot be compiled this way, or that it need not be.
++enum Stop {
++    TooMany,
++    Error(String),
++}
++
++impl From<String> for Stop {
++    fn from(e: String) -> Self {
++        Stop::Error(e)
++    }
++}
++
++impl Compiler {
++    /// Compile `body` — and leave its rows bound, for the projection returned —
++    /// when it has to be compiled another way than as it stands. `None`: it does
++    /// not, and nothing was done.
++    pub(super) fn compile_ways(&mut self, body: &[Clause], proj: &Projection) -> CResult<Option<Projection>> {
++        if self.virtuals().rels.is_empty() || !body.iter().any(|c| matches!(c, Clause::Match { .. })) {
++            return Ok(None);
++        }
++        // Read whole, once: what follows asks about types over and over.
++        self.graph_types();
++        // One `EXISTS` for each way it can be there is what a source can be sent;
++        // where that makes too many, one condition with all of them.
++        let arms = match self.arms(body, true) {
++            Err(Stop::TooMany) => self.arms(body, false),
++            arms => arms,
++        };
++        let arms = match arms {
++            Ok(arms) => arms,
++            Err(Stop::Error(e)) => return Err(e),
++            Err(Stop::TooMany) => {
++                if !body.iter().any(names_no_relationship) {
++                    // Hops without a direction only: read in place, by `join_either_way`.
++                    return Ok(None);
++                }
++                return Err(format!(
++                    "this pattern can be crossed in more than {MOST} ways: name the relationship types, \
++                     label its nodes, or give it directions"
++                ));
++            }
++        };
++        let vars = self.part_vars(body);
++        let items = Projection { items: star_items(&proj.items, &vars), ..proj.clone() };
++        if arms.len() == 1 {
++            let arm = &arms[0];
++            let own = self.in_arm(&items, arm)?;
++            if same(&arm.clauses, body) && same(&own, &items) {
++                return Ok(None);
++            }
++            arm.clauses.iter().try_for_each(|c| self.compile_read_clause(c))?;
++            return Ok(Some(own));
++        }
++        if arms.is_empty() {
++            // No relationship can join these nodes.
++            for c in body {
++                self.compile_read_clause(&nowhere(c))?;
++            }
++            let mut own = items;
++            for e in own.items.iter_mut().map(|i| &mut i.expr).chain(own.order.iter_mut().map(|o| &mut o.expr)) {
++                *e = unread(e);
++            }
++            return Ok(Some(own));
++        }
++        self.notes.push(format!("matched in {} ways, one statement each: virtual relationships of several types or directions", arms.len()));
++
++        let split = Split::of(&items, &vars, &elements(body));
++        let start = self.mark();
++        let shared = match (&start.horizon, start.from.as_slice()) {
++            // What a WITH handed on is computed once, not once per way.
++            (Some((sql, read_as)), [_]) => Some((self.fresh("s"), sql.clone(), read_as.clone())),
++            _ => None,
++        };
++        let mut sqls = Vec::new();
++        let mut all: Option<Crossed> = None;
++        for arm in &arms {
++            self.back_to(&start);
++            if let Some((name, _, read_as)) = &shared {
++                self.from = vec![format!("{name} AS {read_as}")];
++            }
++            arm.clauses.iter().try_for_each(|c| self.compile_read_clause(c))?;
++            let mut inner = self.in_arm(&split.inner, arm)?;
++            if split.once && inner.items.iter().all(|i| self.fixed(&i.expr)) {
++                (inner.distinct, inner.limit) = (false, Some(Expr::Lit(Lit::Int(1))));
++            }
++            let nulls: Vec<bool> = inner.items.iter().map(|i| matches!(i.expr, Expr::Lit(Lit::Null))).collect();
++            let (sql, crossed) = self.crossing(&inner)?;
++            sqls.push(format!("({sql})"));
++            all = Some(match all {
++                None => crossed.with_nulls(&nulls),
++                Some(a) => a.and(crossed.with_nulls(&nulls)),
++            });
++        }
++        self.back_to(&start);
++        self.wheres.clear();
++        let with = shared.map(|(name, sql, _)| format!("WITH {name} AS MATERIALIZED ({sql})\n")).unwrap_or_default();
++        self.cross(format!("{with}{}", sqls.join("\nUNION ALL\n")), all.unwrap_or_default().settled());
++        Ok(Some(split.outer))
++    }
++
++    /// The type called `name`, looked up once per compile.
++    pub(super) fn type_named(&self, name: &str) -> Option<i32> {
++        if let Some(t) = self.named.borrow().get(name) {
++            return *t;
++        }
++        let t = types::try_type_id(self.gid, name);
++        self.named.borrow_mut().insert(name.to_string(), t);
++        t
++    }
++
++    fn name_of_type(&self, t: i32) -> Option<String> {
++        self.graph_types().and_then(|g| g.names.get(&t).cloned()).or_else(|| types::try_type_name(t))
++    }
++
++    /// The variables bound before `body` or by it, in name order.
++    fn part_vars(&self, body: &[Clause]) -> Vec<String> {
++        let mut out: Vec<String> = self.binds.keys().cloned().collect();
++        for c in body {
++            match c {
++                Clause::Match { patterns, .. } => patterns.iter().for_each(|p| out.extend(pattern_vars(p))),
++                Clause::Unwind { alias, .. } => out.push(alias.clone()),
++                Clause::Call { yields, .. } => out.extend(yields.iter().map(|(_, a)| a.clone())),
++                _ => {}
++            }
++        }
++        out.sort();
++        out.dedup();
++        out
++    }
++
++    /// `proj` as this arm reads it.
++    fn in_arm(&self, proj: &Projection, arm: &Arm) -> CResult<Projection> {
++        let mut own = proj.clone();
++        for e in own.items.iter_mut().map(|i| &mut i.expr).chain(own.order.iter_mut().map(|o| &mut o.expr)) {
++            *e = match self.decided(&without(e, &arm.nulls), &arm.known) {
++                Ok(e) => e,
++                Err(Stop::Error(e)) => return Err(e),
++                Err(Stop::TooMany) => return Err(format!("a pattern here can be crossed in more than {MOST} ways: name its relationship types")),
++            };
++        }
++        Ok(own)
++    }
++
++    /// Whether `e` has one value for all the rows of this arm.
++    fn fixed(&self, e: &Expr) -> bool {
++        match e {
++            Expr::Lit(_) | Expr::Param(_) => true,
++            Expr::List(xs) => xs.iter().all(|x| self.fixed(x)),
++            Expr::Func { name, args, .. } => match (name.to_ascii_lowercase().as_str(), args.as_slice()) {
++                ("type", [Expr::Var(v)]) => matches!(self.binds.get(v), Some(Bind::Scalar { sql })
++                    if self.virtual_values.get(sql).is_some_and(|(_, always)| *always)),
++                ("labels", [Expr::Var(v)]) => {
++                    matches!(self.binds.get(v), Some(Bind::Node { tid: Some(t), .. }) if self.subtypes_of(*t).len() == 1)
++                }
++                _ => false,
++            },
++            _ => false,
++        }
++    }
++
++    // ----------------------------------------------------------------------
++    // The combinations
++    // ----------------------------------------------------------------------
++
++    fn arms(&mut self, body: &[Clause], split_where: bool) -> Result<Vec<Arm>, Stop> {
++        let known = self
++            .binds
++            .iter()
++            .map(|(v, b)| {
++                let is = match b {
++                    Bind::Node { tid: Some(t), .. } => Is::Type(*t),
++                    Bind::Scalar { sql } => Is::Carried(self.carried_types.get(sql).copied()),
++                    _ => Is::Carried(None),
++                };
++                (v.clone(), is)
++            })
++            .collect();
++        let mut arms = vec![Arm { known, ..Default::default() }];
++        // A label holds for its variable in every clause that has to match.
++        let labels = self.labels_said(body)?;
++        for clause in body {
++            let mut next = Vec::new();
++            for arm in &arms {
++                next.extend(self.clause_ways(arm, clause, &labels, split_where)?);
++                if next.len() > MOST {
++                    return Err(Stop::TooMany);
++                }
++            }
++            arms = next;
++        }
++        for arm in &mut arms {
++            self.write_labels(arm);
++        }
++        Ok(arms)
++    }
++
++    /// The types the labels in the clauses that must match give each variable.
++    fn labels_said(&mut self, body: &[Clause]) -> CResult<Known> {
++        let mut out = Known::new();
++        for c in body {
++            let Clause::Match { patterns, optional: false, .. } = c else { continue };
++            for np in patterns.iter().flat_map(|p| &p.elems).filter_map(node) {
++                let Some(v) = np.var.as_ref().filter(|_| !np.labels.is_empty()) else { continue };
++                let is = self.said(np, out.get(v).copied().unwrap_or(Is::Open))?;
++                out.insert(v.clone(), is);
++            }
++        }
++        Ok(out)
++    }
++
++    /// What is known of a node pattern, with `before` known of its variable.
++    fn said(&mut self, np: &NodePat, before: Is) -> CResult<Is> {
++        if np.labels.is_empty() || matches!(before, Is::Carried(_)) {
++            return Ok(before);
++        }
++        Ok(match (self.resolve_label_match(&np.labels)?, before) {
++            // No such label, or no node with all of them: nothing virtual either.
++            ((None, ..), _) => Is::Stored,
++            ((Some(t), ..), Is::Type(u)) if self.is_subtype_of(u, t) => Is::Type(u),
++            ((Some(t), ..), _) => Is::Type(t),
++        })
++    }
++
++    /// Give a node the hops found the type of its label, also where the variable
++    /// stands in another clause (`MATCH (n) MATCH (n)-[r]->(m)`).
++    fn write_labels(&self, arm: &mut Arm) {
++        for c in &mut arm.clauses {
++            let Clause::Match { patterns, optional: false, .. } = c else { continue };
++            for e in patterns.iter_mut().flat_map(|p| &mut p.elems) {
++                let PatElem::Node(np) = e else { continue };
++                if let Some(Is::Type(t)) = np.var.as_ref().and_then(|v| arm.known.get(v)) {
++                    self.label(np, *t);
++                }
++            }
++        }
++    }
++
++    fn label(&self, np: &mut NodePat, t: i32) {
++        let name = self.name_of_type(t).filter(|n| !np.labels.contains(n));
++        let said = np.labels.iter().filter_map(|l| self.type_named(l)).any(|l| self.is_subtype_of(l, t));
++        if let Some(name) = name.filter(|_| !said) {
++            np.labels.push(name);
++        }
++    }
++
++    fn clause_ways(&mut self, arm: &Arm, clause: &Clause, labels: &Known, split_where: bool) -> Result<Vec<Arm>, Stop> {
++        let with = |clause: Option<Clause>, known: Known, more: &[String]| {
++            let mut a = Arm { known, ..arm.clone() };
++            a.clauses.extend(clause);
++            a.nulls.extend(more.iter().cloned());
++            a
++        };
++        let (patterns, optional, where_) = match clause {
++            Clause::Match { patterns, optional, where_ } => (patterns, *optional, where_),
++            Clause::Unwind { expr, alias } => {
++                let expr = self.decided(&without(expr, &arm.nulls), &arm.known)?;
++                let mut known = arm.known.clone();
++                known.insert(alias.clone(), Is::Carried(None));
++                return Ok(vec![with(Some(Clause::Unwind { expr, alias: alias.clone() }), known, &[])]);
++            }
++            Clause::Call { name, args, yields } => {
++                let args = args.iter().map(|a| self.decided(&without(a, &arm.nulls), &arm.known)).collect::<Result<_, _>>()?;
++                let mut known = arm.known.clone();
++                known.extend(yields.iter().map(|(_, v)| (v.clone(), Is::Carried(None))));
++                return Ok(vec![with(Some(Clause::Call { name: name.clone(), args, yields: yields.clone() }), known, &[])]);
++            }
++            other => return Ok(vec![with(Some(other.clone()), arm.known.clone(), &[])]),
++        };
++        let where_ = where_.as_ref().map(|w| without(w, &arm.nulls));
++        let patterns: Vec<Pattern> = patterns.iter().map(|p| pattern_without(p, &arm.nulls)).collect();
++        let fresh: Vec<String> =
++            patterns.iter().flat_map(pattern_vars).filter(|v| !arm.known.contains_key(v) && !arm.nulls.contains(v)).collect();
++        // A pattern through a node that is not there matches nothing.
++        let broken = patterns.iter().flat_map(pattern_vars).any(|v| arm.nulls.contains(&v));
++
++        if !optional {
++            if broken {
++                return Ok(Vec::new());
++            }
++            let mut known = arm.known.clone();
++            for (v, is) in labels {
++                known.entry(v.clone()).and_modify(|k| if *k == Is::Open { *k = *is }).or_insert(*is);
++            }
++            let where_ = self.keys_of_ids(where_, &fresh, &mut known);
++            let mut out = Vec::new();
++            for (patterns, known) in self.pattern_ways(&patterns, known, where_.as_ref())? {
++                let wheres = match &where_ {
++                    Some(w) if !split_where => vec![Some(self.decided(w, &known)?)],
++                    w => self.where_ways(w.as_ref(), &known)?,
++                };
++                for w in wheres {
++                    out.push(with(Some(Clause::Match { patterns: patterns.clone(), optional: false, where_: w }), known.clone(), &[]));
++                    if out.len() > MOST {
++                        return Err(Stop::TooMany);
++                    }
++                }
++            }
++            return Ok(out);
++        }
++
++        let ways = if broken { Vec::new() } else { self.pattern_ways(&patterns, closed(&arm.known), where_.as_ref())? };
++        let inner = |slf: &mut Self, known: &Known| where_.as_ref().map(|w| slf.decided(w, known)).transpose();
++        Ok(match ways.as_slice() {
++            [] => vec![with(None, arm.known.clone(), &fresh)],
++            [(patterns, known)] => {
++                let w = inner(self, known)?;
++                // What it says of a node bound before is a condition of the match only.
++                let mut after = arm.known.clone();
++                after.extend(fresh.iter().filter_map(|v| Some((v.clone(), *known.get(v)?))));
++                vec![with(Some(Clause::Match { patterns: patterns.clone(), optional: true, where_: w }), after, &[])]
++            }
++            ways => {
++                let mut out = Vec::new();
++                let mut none: Option<Expr> = None;
++                for (patterns, known) in ways {
++                    let w = inner(self, known)?;
++                    out.push(with(Some(Clause::Match { patterns: patterns.clone(), optional: false, where_: w.clone() }), known.clone(), &[]));
++                    let miss = Expr::Not(Box::new(Expr::Exists(vec![(patterns.clone(), w)])));
++                    none = Some(match none {
++                        None => miss,
++                        Some(n) => Expr::Binary(BinOp::And, Box::new(n), Box::new(miss)),
++                    });
++                }
++                out.push(with(Some(Clause::Match { patterns: Vec::new(), optional: false, where_: none }), arm.known.clone(), &fresh));
++                out
++            }
++        })
++    }
++
++    /// `id(n) = 123` of a virtual node says its type and, where the id is made of
++    /// the key itself, its row: it is `n.key = 45`, which the source can be sent.
++    /// (Left beside it, the id is computed here, and so is the join above.)
++    fn keys_of_ids(&self, where_: Option<Expr>, fresh: &[String], known: &mut Known) -> Option<Expr> {
++        let mut w = where_?;
++        let virtuals = self.virtuals();
++        for (v, ids) in pinned_ids(&w) {
++            let Some(t) = ids.first().map(|i| crate::id::id_type(*i)).filter(|t| ids.iter().all(|i| crate::id::id_type(*i) == *t)) else {
++                continue;
++            };
++            let Some(key) = virtuals.nodes.get(&t) else { continue };
++            if !fresh.contains(&v) {
++                continue;
++            }
++            let Some(is) = self.meet(known.get(&v).copied().unwrap_or(Is::Open), t) else { continue };
++            known.insert(v.clone(), is);
++            let of_keys = ids.iter().all(|i| crate::id::make_id(0, t, i & crate::id::LOCAL_MASK) == *i);
++            if let (Some(key), true) = (key, of_keys && is == Is::Type(t)) {
++                w = by_key(&w, &v, key);
++            }
++        }
++        Some(w)
++    }
++
++    /// The conditions of a `MATCH`: more than one when it asks for a pattern that
++    /// can be there in several ways. A source is sent an `EXISTS`, not an `OR` of
++    /// them, so each way is asked for on its own, without the ones before it.
++    fn where_ways(&mut self, where_: Option<&Expr>, known: &Known) -> Result<Vec<Option<Expr>>, Stop> {
++        let Some(w) = where_ else { return Ok(vec![None]) };
++        let mut parts = vec![w];
++        let mut out: Vec<Option<Expr>> = vec![None];
++        while let Some(e) = parts.pop() {
++            if let Expr::Binary(BinOp::And, a, b) = e {
++                parts.push(b);
++                parts.push(a);
++                continue;
++            }
++            let ways = match asks_for(e) {
++                Some(block) => self.block_ways(&block, known)?,
++                None => Vec::new(),
++            };
++            let alternatives = if ways.len() < 2 {
++                vec![self.decided(e, known)?]
++            } else {
++                let tests: Vec<Expr> = ways.into_iter().map(Expr::Exists).collect();
++                (0..tests.len())
++                    .map(|i| {
++                        tests[..i].iter().fold(tests[i].clone(), |e, before| {
++                            Expr::Binary(BinOp::And, Box::new(e), Box::new(Expr::Not(Box::new(before.clone()))))
++                        })
++                    })
++                    .collect()
++            };
++            out = out
++                .iter()
++                .flat_map(|o| {
++                    alternatives.iter().map(move |a| {
++                        Some(match o {
++                            None => a.clone(),
++                            Some(o) => Expr::Binary(BinOp::And, Box::new(o.clone()), Box::new(a.clone())),
++                        })
++                    })
++                })
++                .collect();
++            if out.len() > MOST {
++                return Err(Stop::TooMany);
++            }
++        }
++        Ok(out)
++    }
++
++    /// `e` with every pattern in it decided: an `OR` where it can be there in
++    /// several ways, the lists of each put together where it is collected.
++    fn decided(&self, e: &Expr, known: &Known) -> Result<Expr, Stop> {
++        if let Expr::Not(x) = e {
++            if let Some(block) = asks_for(x) {
++                // Of none of them: each `NOT EXISTS` on its own is an anti-join.
++                let ways = self.block_ways(&block, known)?;
++                return Ok(match ways.len() {
++                    0 => Expr::Lit(Lit::Bool(true)),
++                    1 if same(&ways[0], &block) => e.clone(),
++                    _ => joined(BinOp::And, ways.into_iter().map(|w| Expr::Not(Box::new(Expr::Exists(w))))),
++                });
++            }
++        }
++        if let Some(block) = asks_for(e) {
++            let ways = self.block_ways(&block, known)?;
++            return Ok(match ways.len() {
++                0 => Expr::Lit(Lit::Bool(false)),
++                1 if same(&ways[0], &block) => e.clone(),
++                _ => joined(BinOp::Or, ways.into_iter().map(Expr::Exists)),
++            });
++        }
++        if let Expr::PatternComp { pattern, filter, project } = e {
++            let mut lists = Vec::new();
++            for (mut patterns, known) in self.pattern_ways(&[(**pattern).clone()], closed(known), filter.as_deref())? {
++                let own = |x: &Option<Box<Expr>>| x.as_ref().map(|x| self.decided(x, &known).map(Box::new)).transpose();
++                lists.push(Expr::PatternComp { pattern: Box::new(patterns.remove(0)), filter: own(filter)?, project: own(project)? });
++            }
++            return Ok(if lists.is_empty() { Expr::List(Vec::new()) } else { joined(BinOp::Add, lists) });
++        }
++        e.map_children(&mut |x, _| self.decided(x, known))
++    }
++
++    /// The ways the `MATCH` clauses of an `EXISTS` can be there.
++    fn block_ways(&self, block: &Block, known: &Known) -> Result<Vec<Block>, Stop> {
++        let mut out: Vec<(Block, Known)> = vec![(Vec::new(), closed(known))];
++        for (patterns, where_) in block {
++            let mut next = Vec::new();
++            for (done, known) in &out {
++                for (patterns, known) in self.pattern_ways(patterns, known.clone(), where_.as_ref())? {
++                    let w = where_.as_ref().map(|w| self.decided(w, &known)).transpose()?;
++                    let mut done = done.clone();
++                    done.push((patterns, w));
++                    next.push((done, known));
++                }
++            }
++            if next.len() > MOST {
++                return Err(Stop::TooMany);
++            }
++            out = next;
++        }
++        Ok(out.into_iter().map(|(b, _)| b).collect())
++    }
++
++    /// The ways patterns that have to match together can be crossed.
++    fn pattern_ways(&self, patterns: &[Pattern], known: Known, where_: Option<&Expr>) -> Result<Vec<(Vec<Pattern>, Known)>, Stop> {
++        let pins = where_.map(pinned_ids).unwrap_or_default();
++        let mut out = vec![(Vec::new(), known)];
++        for p in patterns {
++            let mut partial: Vec<(Vec<Pattern>, Pattern, Known, Is)> = out
++                .into_iter()
++                .map(|(done, known)| (done, Pattern { path_var: p.path_var.clone(), elems: Vec::new() }, known, Is::Open))
++                .collect();
++            let mut hop: Option<&RelPat> = None;
++            for e in &p.elems {
++                let np = match e {
++                    PatElem::Rel(r) => {
++                        hop = Some(r);
++                        continue;
++                    }
++                    PatElem::Node(np) => np,
++                };
++                let rel = hop.take();
++                let mut next = Vec::new();
++                for (done, sofar, known, from) in &partial {
++                    let before = np.var.as_ref().and_then(|v| known.get(v)).copied().unwrap_or(Is::Open);
++                    let to = self.said_of(np, before);
++                    let mut go = |step: Option<RelPat>, ends: Option<(i32, i32)>, stored: bool| {
++                        let (mut sofar, mut known, mut from, mut np) = (sofar.clone(), known.clone(), *from, np.clone());
++                        let mut to = to;
++                        if step.is_some() {
++                            let Some(PatElem::Node(prev)) = sofar.elems.last_mut() else { return };
++                            let looped = prev.var.is_some() && prev.var == np.var;
++                            let meet = |is: Is, need: Option<i32>, np: &mut NodePat, slf: &Self| -> Option<Is> {
++                                let Some(t) = need else {
++                                    return (!stored || slf.can_be_stored(is)).then_some(match is {
++                                        Is::Open if stored => Is::Stored,
++                                        is => is,
++                                    });
++                                };
++                                let met = slf.meet(is, t)?;
++                                let pinned = np.var.as_ref().and_then(|v| pins.get(v));
++                                if pinned.is_some_and(|ids| !ids.iter().any(|i| slf.is_subtype_of(crate::id::id_type(*i), t))) {
++                                    return None;
++                                }
++                                if let Is::Type(t) = met {
++                                    slf.label(np, t);
++                                }
++                                Some(met)
++                            };
++                            let Some(a) = meet(from, ends.map(|e| e.0), prev, self) else { return };
++                            from = a;
++                            if let Some(v) = &prev.var {
++                                known.insert(v.clone(), from);
++                            }
++                            if looped {
++                                to = from;
++                            }
++                            let Some(b) = meet(to, ends.map(|e| e.1), &mut np, self) else { return };
++                            to = b;
++                        }
++                        if let Some(v) = &np.var {
++                            known.insert(v.clone(), to);
++                        }
++                        sofar.elems.extend(step.map(PatElem::Rel));
++                        sofar.elems.push(PatElem::Node(np));
++                        next.push((done.clone(), sofar, known, to));
++                    };
++                    match rel {
++                        None => go(None, None, false),
++                        Some(rel) => {
++                            for s in self.steps(rel, *from, to)? {
++                                let stored = s.rel.way == Way::Stored;
++                                go(Some(s.rel), s.ends, stored);
++                            }
++                        }
++                    }
++                }
++                if next.len() > MOST {
++                    return Err(Stop::TooMany);
++                }
++                partial = next;
++            }
++            out = partial
++                .into_iter()
++                .map(|(mut done, p, known, _)| {
++                    done.push(p);
++                    (done, known)
++                })
++                .collect();
++        }
++        Ok(out)
++    }
++
++    /// [`Compiler::said`] for a pattern whose labels were resolved before.
++    fn said_of(&self, np: &NodePat, before: Is) -> Is {
++        if np.labels.is_empty() || matches!(before, Is::Carried(_)) {
++            return before;
++        }
++        let mut is = before;
++        for l in &np.labels {
++            let Some(t) = self.type_named(l) else { return Is::Stored };
++            is = match is {
++                Is::Type(u) if self.is_subtype_of(u, t) => Is::Type(u),
++                _ => Is::Type(t),
++            };
++        }
++        is
++    }
++
++    /// The ways to cross `rel` from a node to a node.
++    fn steps(&self, rel: &RelPat, from: Is, to: Is) -> Result<Vec<Step>, Stop> {
++        let as_is = || vec![Step { rel: rel.clone(), ends: None }];
++        if rel.way != Way::Any {
++            return Ok(as_is());
++        }
++        let virtuals = self.virtuals();
++        let wanted: Option<Vec<i32>> = match rel.types.is_empty() {
++            true => None,
++            false => {
++                let named = rel.types.iter().filter_map(|t| self.type_named(t));
++                Some(named.flat_map(|t| self.subtypes_of(t)).collect())
++            }
++        };
++        let of: Vec<&crate::fabric::VirtualRel> =
++            virtuals.rels.iter().filter(|v| wanted.as_ref().map_or(true, |w| w.contains(&v.rel_type))).collect();
++        if of.is_empty() {
++            return Ok(as_is());
++        }
++        let one = rel.types.len() == 1 && of[0].name == rel.types[0];
++        let gone = [from, to].into_iter().find_map(|is| match is {
++            Is::Type(t) | Is::Carried(Some(t)) if !self.can_be_stored(is) => self.name_of_type(t),
++            _ => None,
++        });
++        if rel.range.is_some() || (one && !rel.props.is_empty()) {
++            return match gone {
++                // Named, `join_virtual_rel` says why; not named, it was no rows.
++                Some(t) if !one => Err(Stop::Error(format!(
++                    "a variable-length pattern walks relationships stored here, and '{t}' is virtual: \
++                     write its hops out, one by one"
++                ))),
++                // It starts or ends where a virtual one could be crossed too:
++                // what the stored ones reach is only part of the answer.
++                None if !one => match of.iter().find(|v| {
++                    let touches = |is: Is| matches!(is, Is::Type(_)) && (self.meet(is, v.src_type).is_some() || self.meet(is, v.dst_type).is_some());
++                    touches(from) || touches(to)
++                }) {
++                    Some(v) => Err(Stop::Error(format!(
++                        "a variable-length pattern walks relationships stored here, and '{}' is virtual: \
++                         name the types to walk, or write the hops out, one by one",
++                        v.name
++                    ))),
++                    None => Ok(as_is()),
++                },
++                _ => Ok(as_is()),
++            };
++        }
++        if matches!(from, Is::Carried(_)) || matches!(to, Is::Carried(_)) {
++            return match gone {
++                Some(t) if !one => Err(Stop::Error(format!(
++                    "a node of the virtual type '{t}' is only a value after WITH, UNWIND or CALL: \
++                     match its relationships in the same part of the query"
++                ))),
++                _ => Ok(as_is()),
++            };
++        }
++        let mut out = Vec::new();
++        // A virtual relationship has no properties to match.
++        for v in of.iter().filter(|_| rel.props.is_empty()) {
++            let fits = |a: i32, b: i32| self.meet(from, a).is_some() && self.meet(to, b).is_some();
++            let there = matches!(rel.dir, Dir::Out | Dir::Both) && fits(v.src_type, v.dst_type);
++            let back = matches!(rel.dir, Dir::In | Dir::Both) && fits(v.dst_type, v.src_type);
++            // Both, and a node can be at both ends: once.
++            let twice = there && back && (self.is_subtype_of(v.src_type, v.dst_type) || self.is_subtype_of(v.dst_type, v.src_type));
++            let step = |dir: Dir, way: Way, ends| Step {
++                rel: RelPat { types: vec![v.name.clone()], dir, way, ..rel.clone() },
++                ends: Some(ends),
++            };
++            if there {
++                out.push(step(Dir::Out, Way::Any, (v.src_type, v.dst_type)));
++            }
++            if back {
++                out.push(step(Dir::In, if twice { Way::Back } else { Way::Any }, (v.dst_type, v.src_type)));
++            }
++        }
++        let stored = self.stored_rels(wanted.as_deref(), &virtuals);
++        if stored && self.can_be_stored(from) && self.can_be_stored(to) {
++            out.push(Step { rel: RelPat { way: Way::Stored, ..rel.clone() }, ends: None });
++        }
++        Ok(out)
++    }
++
++    /// A hop compiled on its own — a query that writes compiles its `MATCH` so —
++    /// reads adjacency when it names no single relationship. From a virtual node
++    /// that finds nothing, whatever there is: say so.
++    pub(super) fn refuse_unseen(&self, from: &str, rel: &RelPat, to: &str) -> CResult<()> {
++        if rel.way != Way::Any || self.virtuals().rels.is_empty() {
++            return Ok(());
++        }
++        let virtuals = self.virtuals();
++        let ends = [from, to].map(|a| self.alias_tid.get(a).copied().flatten());
++        let Some(t) = ends.into_iter().flatten().find(|t| !self.can_be_stored(Is::Type(*t))) else { return Ok(()) };
++        let named: Vec<i32> =
++            rel.types.iter().filter_map(|t| self.type_named(t)).flat_map(|t| self.subtypes_of(t)).collect();
++        if rel.types.is_empty() || virtuals.rels.iter().any(|v| named.contains(&v.rel_type)) {
++            return Err(format!(
++                "'{}' is virtual: here a relationship of its nodes has to be named, one type and both ends labelled",
++                self.name_of_type(t).unwrap_or_default()
++            ));
++        }
++        Ok(())
++    }
++
++    /// Whether the graph has relationships stored here of the types wanted.
++    fn stored_rels(&self, wanted: Option<&[i32]>, virtuals: &crate::fabric::Virtuals) -> bool {
++        self.stored_list()
++            .iter()
++            .any(|t| t.edge && wanted.map_or(true, |w| w.contains(&t.tid)) && !virtuals.rels.iter().any(|v| v.rel_type == t.tid))
++    }
++
++    /// Whether a node of which this is known can be one stored here.
++    fn can_be_stored(&self, is: Is) -> bool {
++        match is {
++            Is::Type(t) | Is::Carried(Some(t)) => {
++                let subs = self.subtypes_of(t);
++                self.stored_list().iter().any(|s| !s.edge && subs.contains(&s.tid))
++            }
++            _ => true,
++        }
++    }
++
++    fn stored_list(&self) -> std::rc::Rc<Vec<StoredNodeType>> {
++        let epoch = self.epoch();
++        Kept::get(&KEPT_STORED_TYPES, self.gid, epoch).unwrap_or_else(|| {
++            let v = std::rc::Rc::new(query_stored_types("t.graph_id = $1", self.gid, true).into_iter().map(|(_, t)| t).collect::<Vec<_>>());
++            Kept::keep(&KEPT_STORED_TYPES, self.gid, epoch, v.clone());
++            v
++        })
++    }
++
++    /// What is known of a node once it is also known to be of type `t`.
++    fn meet(&self, is: Is, t: i32) -> Option<Is> {
++        match is {
++            Is::Open => Some(Is::Type(t)),
++            Is::Type(u) if self.is_subtype_of(u, t) => Some(Is::Type(u)),
++            Is::Type(u) if self.is_subtype_of(t, u) => Some(Is::Type(t)),
++            Is::Stored if self.can_be_stored(Is::Type(t)) => Some(Is::Type(t)),
++            _ => None,
++        }
++    }
++
++    // ----------------------------------------------------------------------
++    // Starting over for each of them
++    // ----------------------------------------------------------------------
++
++    fn mark(&self) -> Mark {
++        Mark {
++            from: self.from.clone(),
++            wheres: self.wheres.clone(),
++            binds: self.binds.clone(),
++            unwind_params: self.unwind_params.clone(),
++            anchored_vars: self.anchored_vars.clone(),
++            carried_lists: self.carried_lists.clone(),
++            horizon: self.horizon.clone(),
++        }
++    }
++
++    fn back_to(&mut self, m: &Mark) {
++        self.from = m.from.clone();
++        self.wheres = m.wheres.clone();
++        self.binds = m.binds.clone();
++        self.unwind_params = m.unwind_params.clone();
++        self.anchored_vars = m.anchored_vars.clone();
++        self.carried_lists = m.carried_lists.clone();
++        self.horizon = m.horizon.clone();
++        self.hops = Hops::default();
++    }
++}
++
++struct Mark {
++    from: Vec<String>,
++    wheres: Vec<String>,
++    binds: HashMap<String, Bind>,
++    unwind_params: HashMap<String, (String, String)>,
++    anchored_vars: Vec<(String, Vec<Anchor>)>,
++    carried_lists: HashMap<String, String>,
++    horizon: Option<(String, String)>,
++}
++
++/// A null holds of every type.
++const ANY: &str = "any";
++
++impl Crossed {
++    fn with_nulls(mut self, nulls: &[bool]) -> Self {
++        for (i, _) in nulls.iter().enumerate().filter(|(_, n)| **n) {
++            self.carried[i] = Some(ANY);
++            self.nodes[i] = true;
++            self.tids[i] = None;
++        }
++        self
++    }
++
++    /// What holds of the rows of both.
++    fn and(mut self, other: Crossed) -> Self {
++        for (a, b) in self.carried.iter_mut().zip(&other.carried) {
++            *a = match (*a, *b) {
++                (Some(ANY), x) | (x, Some(ANY)) => x,
++                (x, y) if x == y => x,
++                _ => None,
++            };
++        }
++        self.nodes.iter_mut().zip(&other.nodes).for_each(|(a, b)| *a &= *b);
++        self.tids.iter_mut().zip(&other.tids).for_each(|(a, b)| if a != b { *a = None });
++        let more = |mine: &mut Vec<String>, other: Vec<String>| {
++            for p in other {
++                if !mine.contains(&p) {
++                    mine.push(p);
++                }
++            }
++        };
++        more(&mut self.paths, other.paths);
++        more(&mut self.path_lists, other.path_lists);
++        self
++    }
++
++    fn settled(mut self) -> Self {
++        self.carried.iter_mut().for_each(|c| if *c == Some(ANY) { *c = None });
++        self
++    }
++}
++
++// --------------------------------------------------------------------------
++// A projection in two steps
++// --------------------------------------------------------------------------
++
++/// A projection over the rows of several statements: what each of them returns,
++/// and the projection over that. `RETURN o.name AS n, count(e) AS c` is
++/// `o.name, count(e)` in each and `n, sum(c)` over them; an aggregate that cannot
++/// be made of parts takes its values from them instead.
++#[derive(Debug)]
++struct Split {
++    inner: Projection,
++    outer: Projection,
++    /// Rows a statement returns more than once change nothing.
++    once: bool,
++}
++
++struct Splitter<'a> {
++    vars: &'a [String],
++    elements: &'a Elements,
++    /// Aggregates are computed in each statement and put together.
++    parts: bool,
++    leaves: Vec<(String, Expr)>,
++}
++
++/// Which variables are nodes and relationships, and whether they are there in
++/// every row.
++type Elements = HashMap<String, bool>;
++
++impl Split {
++    fn of(proj: &Projection, vars: &[String], elements: &Elements) -> Split {
++        let order: Vec<OrderItem> = proj
++            .order
++            .iter()
++            .map(|o| OrderItem {
++                expr: match &o.expr {
++                    e @ Expr::Var(v) if proj.items.iter().any(|i| i.name() == *v) => e.clone(),
++                    e => proj.order_inlined(e).unwrap_or_else(|| e.clone()),
++                },
++                desc: o.desc,
++            })
++            .collect();
++        let exprs = || proj.items.iter().map(|i| &i.expr).chain(order.iter().map(|o| &o.expr));
++        let aggregated = exprs().any(|e| e.is_aggregate());
++        let mut s = Splitter { vars, elements, parts: exprs().all(|e| in_parts(e, false)), leaves: Vec::new() };
++        let items = proj
++            .items
++            .iter()
++            .map(|i| ReturnItem { expr: s.outer(&i.expr, &mut Vec::new()), alias: Some(i.name()), text: None })
++            .collect();
++        let named = |e: &Expr| matches!(e, Expr::Var(v) if proj.items.iter().any(|i| i.name() == *v));
++        let outer_order = order
++            .iter()
++            .map(|o| OrderItem { expr: if named(&o.expr) { o.expr.clone() } else { s.outer(&o.expr, &mut Vec::new()) }, desc: o.desc })
++            .collect();
++        let (parts, leaves) = (s.parts, s.leaves);
++        let mut inner = Projection {
++            items: leaves.into_iter().map(|(name, expr)| ReturnItem { expr, alias: Some(name), text: None }).collect(),
++            // Rows that repeat change nothing: a source need not send them.
++            distinct: (aggregated || proj.distinct) && !(aggregated && parts) && exprs().all(blind_expr),
++            ..Default::default()
++        };
++        // The first rows of all are among the first rows of each.
++        if !aggregated && !proj.distinct {
++            inner.limit = match (&proj.skip, &proj.limit) {
++                (None, Some(l @ (Expr::Lit(_) | Expr::Param(_)))) => Some(l.clone()),
++                (Some(Expr::Lit(Lit::Int(s))), Some(Expr::Lit(Lit::Int(l)))) => s.checked_add(*l).map(|n| Expr::Lit(Lit::Int(n))),
++                _ => None,
++            };
++            if inner.limit.is_some() {
++                inner.order = order
++                    .iter()
++                    .map(|o| OrderItem { expr: proj.order_inlined(&o.expr).unwrap_or_else(|| o.expr.clone()), desc: o.desc })
++                    .collect();
++            }
++        }
++        let outer = Projection { items, order: outer_order, ..proj.clone() };
++        let once = inner.distinct || (aggregated && parts);
++        Split { inner, outer, once }
++    }
++}
++
++impl Splitter<'_> {
++    fn leaf(&mut self, e: Expr) -> Expr {
++        let key = format!("{e:?}");
++        let i = match self.leaves.iter().position(|(_, l)| format!("{l:?}") == key) {
++            Some(i) => i,
++            None => {
++                self.leaves.push((format!("_x{}", self.leaves.len()), e));
++                self.leaves.len() - 1
++            }
++        };
++        Expr::Var(self.leaves[i].0.clone())
++    }
++
++    /// `e` over the columns the statements return.
++    fn outer(&mut self, e: &Expr, locals: &mut Vec<String>) -> Expr {
++        if let Expr::Func { name, args, distinct } = e {
++            if e.is_aggregate_call() {
++                let element = match args.as_slice() {
++                    [Expr::Var(v)] => self.elements.get(v).map(|there| (v, *there)),
++                    _ => None,
++                };
++                let count = name.eq_ignore_ascii_case("count");
++                let call = |name: &str, args| Expr::Func { name: name.into(), args, distinct: *distinct };
++                if self.parts {
++                    let own = match element {
++                        // Its rows are counted, not read.
++                        Some((_, true)) if count => call("count", vec![Expr::Star]),
++                        _ => e.clone(),
++                    };
++                    let part = self.leaf(own);
++                    return call(if count { "sum" } else { name }, vec![part]);
++                }
++                if let (true, Some((v, _))) = (count, element) {
++                    let id = self.leaf(Expr::Func { name: "id".into(), args: vec![Expr::Var(v.clone())], distinct: false });
++                    return call(name, vec![id]);
++                }
++                return call(name, args.iter().map(|a| if matches!(a, Expr::Star) { a.clone() } else { self.outer(a, locals) }).collect());
++            }
++        }
++        if !e.is_aggregate() {
++            let mut names = Vec::new();
++            names_in(e, &mut names);
++            if !names.iter().any(|v| locals.contains(v)) {
++                return if names.iter().any(|v| self.vars.contains(v)) || has_pattern(e) { self.leaf(e.clone()) } else { e.clone() };
++            }
++        }
++        if let (Expr::MapProjection { var, items }, false) = (e, matches!(e, Expr::MapProjection { var, .. } if locals.contains(var))) {
++            let Expr::Var(read_as) = self.leaf(Expr::Var(var.clone())) else { unreachable!() };
++            let items = items
++                .iter()
++                .map(|it| match it {
++                    MapProjItem::Entry(k, x) => MapProjItem::Entry(k.clone(), self.outer(x, locals)),
++                    other => other.clone(),
++                })
++                .collect();
++            return Expr::MapProjection { var: read_as, items };
++        }
++        e.map_children::<()>(&mut |x, var| {
++            locals.extend(var.map(String::from));
++            let out = self.outer(x, locals);
++            if var.is_some() {
++                locals.pop();
++            }
++            Ok(out)
++        })
++        .unwrap_or_else(|_| e.clone())
++    }
++}
++
++/// Whether every aggregate in `e` can be made of the same aggregate over parts of
++/// the rows. (`inside`: within a list comprehension, which has names of its own.)
++fn in_parts(e: &Expr, inside: bool) -> bool {
++    if !e.is_aggregate() {
++        return true;
++    }
++    if let Expr::Func { name, args, distinct } = e {
++        if e.is_aggregate_call() {
++            return !distinct
++                && !inside
++                && matches!(name.to_ascii_lowercase().as_str(), "count" | "sum" | "min" | "max")
++                && !args.iter().any(|a| a.is_aggregate());
++        }
++    }
++    let mut ok = true;
++    let _ = e.map_children::<()>(&mut |x, var| {
++        ok &= in_parts(x, inside || var.is_some());
++        Ok(x.clone())
++    });
++    ok
++}
++
++/// `RETURN *`: every variable, by name.
++fn star_items(items: &[ReturnItem], vars: &[String]) -> Vec<ReturnItem> {
++    items
++        .iter()
++        .flat_map(|i| match i.expr {
++            Expr::Star => vars.iter().map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()), text: None }).collect(),
++            _ => vec![i.clone()],
++        })
++        .collect()
++}
++
++/// The node and relationship variables of `body`: whether each is there in every
++/// row (a `MATCH` bound it) or can be null.
++fn elements(body: &[Clause]) -> Elements {
++    let mut out = Elements::new();
++    for c in body {
++        let Clause::Match { patterns, optional, .. } = c else { continue };
++        for e in patterns.iter().flat_map(|p| &p.elems) {
++            let v = match e {
++                PatElem::Node(n) => &n.var,
++                // a list of relationships
++                PatElem::Rel(r) if r.range.is_some() => continue,
++                PatElem::Rel(r) => &r.var,
++            };
++            if let Some(v) = v {
++                let there = out.entry(v.clone()).or_insert(!optional);
++                *there |= !optional;
++            }
++        }
++    }
++    out
++}
++
++// --------------------------------------------------------------------------
++// Reading and rewriting expressions
++// --------------------------------------------------------------------------
++
++fn same<T: std::fmt::Debug + ?Sized, U: std::fmt::Debug + ?Sized>(a: &T, b: &U) -> bool {
++    format!("{a:?}") == format!("{b:?}")
++}
++
++fn node(e: &PatElem) -> Option<&NodePat> {
++    match e {
++        PatElem::Node(n) => Some(n),
++        _ => None,
++    }
++}
++
++fn pattern_vars(p: &Pattern) -> Vec<String> {
++    let of = |e: &PatElem| match e {
++        PatElem::Node(n) => n.var.clone(),
++        PatElem::Rel(r) => r.var.clone(),
++    };
++    p.elems.iter().filter_map(of).chain(p.path_var.clone()).collect()
++}
++
++/// Whether a hop of this clause names no relationship type, or several.
++fn names_no_relationship(c: &Clause) -> bool {
++    let Clause::Match { patterns, .. } = c else { return false };
++    patterns.iter().flat_map(|p| &p.elems).any(|e| matches!(e, PatElem::Rel(r) if r.types.len() != 1))
++}
++
++/// This clause where no relationship can be crossed: nothing is read for it.
++fn nowhere(c: &Clause) -> Clause {
++    match c {
++        Clause::Match { patterns, optional, where_ } => {
++            let never = Expr::Lit(Lit::Bool(false));
++            let where_ = match where_ {
++                None => never,
++                Some(w) => Expr::Binary(BinOp::And, Box::new(never), Box::new(unread(w))),
++            };
++            Clause::Match { patterns: patterns.iter().map(unread_pattern).collect(), optional: *optional, where_: Some(where_) }
++        }
++        Clause::Unwind { expr, alias } => Clause::Unwind { expr: unread(expr), alias: alias.clone() },
++        Clause::Call { name, args, yields } => {
++            Clause::Call { name: name.clone(), args: args.iter().map(unread).collect(), yields: yields.clone() }
++        }
++        other => other.clone(),
++    }
++}
++
++fn unread_pattern(p: &Pattern) -> Pattern {
++    let mut p = p.clone();
++    for e in &mut p.elems {
++        if let PatElem::Rel(r) = e {
++            r.way = Way::Stored;
++        }
++    }
++    p
++}
++
++/// `e` where there is no row to compute it for: its patterns need not be decided.
++fn unread(e: &Expr) -> Expr {
++    let out = e.map_children::<()>(&mut |x, _| Ok(unread(x))).unwrap_or_else(|_| e.clone());
++    match out {
++        Expr::PatternPred(p) => Expr::PatternPred(Box::new(unread_pattern(&p))),
++        Expr::PatternComp { pattern, filter, project } => {
++            Expr::PatternComp { pattern: Box::new(unread_pattern(&pattern)), filter, project }
++        }
++        Expr::Exists(blocks) => {
++            Expr::Exists(blocks.into_iter().map(|(ps, w)| (ps.iter().map(unread_pattern).collect(), w)).collect())
++        }
++        other => other,
++    }
++}
++
++/// Outside the clause that bound it, a node nothing is known of is one read from
++/// what is stored here.
++fn closed(known: &Known) -> Known {
++    known.iter().map(|(v, is)| (v.clone(), if *is == Is::Open { Is::Stored } else { *is })).collect()
++}
++
++/// The patterns `e` asks for, if that is what it is.
++fn asks_for(e: &Expr) -> Option<Block> {
++    match e {
++        Expr::PatternPred(p) => Some(vec![(vec![(**p).clone()], None)]),
++        Expr::Exists(b) => Some(b.clone()),
++        Expr::Func { name, args, .. } if name.eq_ignore_ascii_case("exists") => match args.as_slice() {
++            [x @ (Expr::PatternPred(_) | Expr::Exists(_))] => asks_for(x),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++fn joined(op: BinOp, parts: impl IntoIterator<Item = Expr>) -> Expr {
++    let mut parts = parts.into_iter();
++    let first = parts.next().unwrap_or(Expr::Lit(Lit::Null));
++    parts.fold(first, |a, b| Expr::Binary(op, Box::new(a), Box::new(b)))
++}
++
++/// `id(v) = 123` in the condition `w` as `v.key = 45`, the same row.
++fn by_key(w: &Expr, v: &str, key: &str) -> Expr {
++    let of_v = |e: &Expr| pinned_ids(e).contains_key(v);
++    let prop = || Box::new(Expr::Prop(Box::new(Expr::Var(v.into())), key.into()));
++    let lit = |i: &i64| Expr::Lit(Lit::Int(i & crate::id::LOCAL_MASK));
++    match w {
++        Expr::Binary(BinOp::And, a, b) => Expr::Binary(BinOp::And, Box::new(by_key(a, v, key)), Box::new(by_key(b, v, key))),
++        e if of_v(e) => match pinned_ids(e).remove(v).unwrap_or_default().as_slice() {
++            [i] => Expr::Binary(BinOp::Eq, prop(), Box::new(lit(i))),
++            ids => Expr::Binary(BinOp::In, prop(), Box::new(Expr::List(ids.iter().map(lit).collect()))),
++        },
++        e => e.clone(),
++    }
++}
++
++/// The nodes a `WHERE` picks by literal ids.
++fn pinned_ids(w: &Expr) -> BTreeMap<String, Vec<i64>> {
++    let id_var = |e: &Expr| match e {
++        Expr::Func { name, args, .. } if matches!(name.to_ascii_lowercase().as_str(), "id" | "elementid") => match args.as_slice() {
++            [Expr::Var(v)] => Some(v.clone()),
++            _ => None,
++        },
++        _ => None,
++    };
++    let literal = |e: &Expr| match e {
++        Expr::Lit(Lit::Int(n)) => Some(*n),
++        Expr::Lit(Lit::Str(s)) => s.parse().ok(),
++        _ => None,
++    };
++    let mut out = BTreeMap::new();
++    let mut parts = vec![w];
++    while let Some(e) = parts.pop() {
++        let (v, ids) = match e {
++            Expr::Binary(BinOp::And, a, b) => {
++                parts.extend([&**a, &**b]);
++                continue;
++            }
++            Expr::Binary(BinOp::Eq, a, b) => match (id_var(a), id_var(b)) {
++                (Some(v), _) => (v, literal(b).map(|i| vec![i])),
++                (_, Some(v)) => (v, literal(a).map(|i| vec![i])),
++                _ => continue,
++            },
++            Expr::Binary(BinOp::In, a, b) => match (id_var(a), &**b) {
++                (Some(v), Expr::List(xs)) => (v, xs.iter().map(literal).collect()),
++                _ => continue,
++            },
++            _ => continue,
++        };
++        if let Some(ids) = ids {
++            out.insert(v, ids);
++        }
++    }
++    out
++}
++
++/// The names `e` reads, those a list comprehension binds inside it left out.
++fn names_in(e: &Expr, out: &mut Vec<String>) {
++    match e {
++        Expr::Var(v) => out.push(v.clone()),
++        Expr::MapProjection { var, .. } => out.push(var.clone()),
++        Expr::PatternPred(p) | Expr::PatternComp { pattern: p, .. } => pattern_names(p, out),
++        Expr::Exists(b) => b.iter().flat_map(|(ps, _)| ps).for_each(|p| pattern_names(p, out)),
++        _ => {}
++    }
++    let _ = e.map_children::<()>(&mut |x, var| {
++        let mut inside = Vec::new();
++        names_in(x, &mut inside);
++        out.extend(inside.into_iter().filter(|v| Some(v.as_str()) != var));
++        Ok(x.clone())
++    });
++}
++
++fn pattern_names(p: &Pattern, out: &mut Vec<String>) {
++    out.extend(pattern_vars(p));
++    for e in &p.elems {
++        let props = match e {
++            PatElem::Node(n) => &n.props,
++            PatElem::Rel(r) => &r.props,
++        };
++        props.iter().for_each(|(_, x)| names_in(x, out));
++    }
++}
++
++fn has_pattern(e: &Expr) -> bool {
++    if matches!(e, Expr::PatternPred(_) | Expr::PatternComp { .. } | Expr::Exists(_)) {
++        return true;
++    }
++    let mut found = false;
++    let _ = e.map_children::<()>(&mut |x, _| {
++        found |= has_pattern(x);
++        Ok(x.clone())
++    });
++    found
++}
++
++/// `e` with the variables `nulls` null.
++fn without(e: &Expr, nulls: &HashSet<String>) -> Expr {
++    const NULL: Expr = Expr::Lit(Lit::Null);
++    let null = |e: &Expr| matches!(e, Expr::Lit(Lit::Null));
++    if nulls.is_empty() {
++        return e.clone();
++    }
++    let through = |p: &Pattern| pattern_vars(p).iter().any(|v| nulls.contains(v));
++    match e {
++        Expr::Var(v) if nulls.contains(v) => return NULL,
++        Expr::MapProjection { var, .. } if nulls.contains(var) => return NULL,
++        // Nothing matches through a node that is not there.
++        Expr::PatternPred(p) => {
++            return if through(p) { Expr::Lit(Lit::Bool(false)) } else { Expr::PatternPred(Box::new(pattern_without(p, nulls))) }
++        }
++        Expr::Exists(b) if b.iter().flat_map(|(ps, _)| ps).any(through) => return Expr::Lit(Lit::Bool(false)),
++        Expr::PatternComp { pattern, .. } if through(pattern) => return Expr::List(Vec::new()),
++        _ => {}
++    }
++    let out = e
++        .map_children::<()>(&mut |x, var| {
++            // A name bound inside is another one.
++            let inside: HashSet<String> = nulls.iter().filter(|v| Some(v.as_str()) != var).cloned().collect();
++            Ok(without(x, &inside))
++        })
++        .unwrap_or_else(|_| e.clone());
++    match &out {
++        Expr::Prop(b, _) | Expr::HasLabel(b, _) | Expr::Neg(b) if null(b) => NULL,
++        Expr::Binary(op, a, b) if !matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && (null(a) || null(b)) => NULL,
++        Expr::ListComp { source, .. } | Expr::ListPred { source, .. } if null(source) => NULL,
++        Expr::Func { name, args, .. } if args.first().is_some_and(null) => match name.to_ascii_lowercase().as_str() {
++            // No row has a value: 0, still an aggregate.
++            "count" | "sum" => Expr::Binary(
++                BinOp::Mul,
++                Box::new(Expr::Func { name: "count".into(), args: vec![Expr::Star], distinct: false }),
++                Box::new(Expr::Lit(Lit::Int(0))),
++            ),
++            // These take a null and answer.
++            "coalesce" | "exists" | "collect" | "avg" | "stdev" | "percentile" => out,
++            _ => NULL,
++        },
++        _ => out,
++    }
++}
++
++fn pattern_without(p: &Pattern, nulls: &HashSet<String>) -> Pattern {
++    let mut p = p.clone();
++    if !nulls.is_empty() {
++        for e in &mut p.elems {
++            let props = match e {
++                PatElem::Node(n) => &mut n.props,
++                PatElem::Rel(r) => &mut r.props,
++            };
++            props.iter_mut().for_each(|(_, x)| *x = without(x, nulls));
++        }
++    }
++    p
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cypher::parser::parse;
++
++    fn split(q: &str) -> (String, String) {
++        let q = parse(q).unwrap();
++        let (last, body) = q.clauses.split_last().unwrap();
++        let Clause::Return(p) = last else { panic!() };
++        let vars: Vec<String> = ["a", "b", "r"].map(String::from).to_vec();
++        let s = Split::of(p, &vars, &elements(body));
++        let show = |p: &Projection| {
++            let items: Vec<String> = p.items.iter().map(|i| format!("{} AS {}", i.expr.default_alias(), i.name())).collect();
++            format!("{}{}", if p.distinct { "DISTINCT " } else { "" }, items.join(", "))
++        };
++        (show(&s.inner), show(&s.outer))
++    }
++
++    #[test]
++    fn an_aggregate_is_made_of_parts() {
++        let (i, o) = split("MATCH (a)-[r]-(b) RETURN type(r) AS t, count(b) AS n, max(b.x) AS m");
++        assert_eq!(i, "type(r) AS _x0, count(*) AS _x1, max(b.x) AS _x2");
++        assert_eq!(o, "_x0 AS t, sum(_x1) AS n, max(_x2) AS m");
++    }
++
++    #[test]
++    fn one_that_is_not_takes_its_values() {
++        let (i, o) = split("MATCH (a)-[r]-(b) RETURN a.x AS x, avg(b.x) AS m, count(b) AS n");
++        assert_eq!(i, "a.x AS _x0, b.x AS _x1, id(b) AS _x2");
++        assert_eq!(o, "_x0 AS x, avg(_x1) AS m, count(_x2) AS n");
++        let (i, o) = split("MATCH (a)-[r]-(b) RETURN count(DISTINCT b) AS n");
++        assert_eq!((i.as_str(), o.as_str()), ("DISTINCT id(b) AS _x0", "count(_x0) AS n"));
++    }
++
++    #[test]
++    fn an_optional_node_can_be_null() {
++        let (i, _) = split("MATCH (a) OPTIONAL MATCH (a)-[r]-(b) RETURN count(b) AS n, count(a) AS m");
++        assert_eq!(i, "count(b) AS _x0, count(*) AS _x1");
++    }
++
++    #[test]
++    fn what_is_null_reads_as_null() {
++        let nulls = HashSet::from(["b".to_string()]);
++        let q = parse("MATCH (a) RETURN b.x AS x, labels(b) AS l, coalesce(b.x, a.x) AS c, [b IN [1] | b] AS k").unwrap();
++        let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };
++        let got: Vec<String> = p.items.iter().map(|i| format!("{:?}", without(&i.expr, &nulls))).collect();
++        assert_eq!(got[0], "Lit(Null)");
++        assert_eq!(got[1], "Lit(Null)");
++        assert!(got[2].contains("Lit(Null)") && got[2].contains("Prop(Var(\"a\")"), "{}", got[2]);
++        assert!(got[3].contains("Var(\"b\")"), "{}", got[3]);
++    }
++}
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index 5c48119..13004ad 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -430,34 +430,68 @@ fn in_subtransaction<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+     .execute()
+ }
+ 
+-/// A virtual relationship's definition, if `rel_tid` is one.
++/// A virtual relationship's definition.
++#[derive(Clone)]
+ pub struct VirtualRel {
++    pub rel_type: i32,
++    pub name: String,
+     pub src_type: i32,
+     pub src_prop: String,
+     pub dst_type: i32,
+     pub dst_prop: String,
+ }
+ 
+-pub fn virtual_rel(rel_tid: i32) -> Option<VirtualRel> {
+-    Spi::connect(|client| {
+-        client
+-            .select(
+-                "SELECT src_type, src_prop, dst_type, dst_prop FROM og_catalog.virtual_rel
+-                  WHERE type_id = $1",
+-                Some(1),
+-                &[rel_tid.into()],
+-            )
+-            .ok()?
+-            .next()
+-            .and_then(|r| {
+-                Some(VirtualRel {
+-                    src_type: r.get::<i32>(1).ok()??,
+-                    src_prop: r.get::<String>(2).ok()??,
+-                    dst_type: r.get::<i32>(3).ok()??,
+-                    dst_prop: r.get::<String>(4).ok()??,
+-                })
+-            })
+-    })
++/// What of a graph is virtual.
++#[derive(Default)]
++pub struct Virtuals {
++    pub rels: Vec<VirtualRel>,
++    /// The node types that are, and for each the property that shows its key
++    /// column when a node's id is made of that key itself (an integer) — `id(n)`
++    /// then says which row it is.
++    pub nodes: std::collections::HashMap<i32, Option<String>>,
++}
++
++pub fn virtuals(gid: i32) -> Virtuals {
++    let rows = |sql: &str, f: &mut dyn FnMut(&pgrx::spi::SpiHeapTupleData) -> Option<()>| {
++        Spi::connect(|client| {
++            // An empty list would be an empty answer that looks like one.
++            let rows = client.select(sql, None, &[gid.into()]).unwrap_or_else(|e| error!("could not list what is virtual in this graph: {e}"));
++            for r in rows {
++                f(&r);
++            }
++        })
++    };
++    let mut out = Virtuals::default();
++    rows(
++        "SELECT v.type_id, t.name, v.src_type, v.src_prop, v.dst_type, v.dst_prop
++           FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
++          WHERE t.graph_id = $1 ORDER BY v.type_id",
++        &mut |r| {
++            out.rels.push(VirtualRel {
++                rel_type: r.get::<i32>(1).ok()??,
++                name: r.get::<String>(2).ok()??,
++                src_type: r.get::<i32>(3).ok()??,
++                src_prop: r.get::<String>(4).ok()??,
++                dst_type: r.get::<i32>(5).ok()??,
++                dst_prop: r.get::<String>(6).ok()??,
++            });
++            Some(())
++        },
++    );
++    rows(
++        "SELECT m.type_id, (SELECT p.name FROM jsonb_each_text(m.property_map) p(name, col)
++                             WHERE p.col = m.id_column AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
++                             ORDER BY p.name <> p.col, p.name LIMIT 1)
++           FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
++           JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
++           LEFT JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
++          WHERE t.graph_id = $1 AND c.relkind = 'v'",
++        &mut |r| {
++            out.nodes.insert(r.get::<i32>(1).ok()??, r.get::<String>(2).ok().flatten());
++            Some(())
++        },
++    );
++    out
+ }
+ 
+ /// The property that shows the key column of `tid`'s rows, if one does.
+diff --git a/engine/src/storage/traverse.rs b/engine/src/storage/traverse.rs
+index 552da0d..237fab9 100644
+--- a/engine/src/storage/traverse.rs
++++ b/engine/src/storage/traverse.rs
+@@ -364,7 +364,7 @@ fn trails(
+ ) -> Vec<(i64, i32, Vec<i64>)> {
+     let dir = dir_str(dir);
+     let sql = format!(
+-        "SELECT a.src, a.nbr, a.eid FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
++        "SELECT a.src, a.nbr, a.eid, a.dir <> 'o' FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
+         adj_where(dir, "a", "$2")
+     );
+     Spi::connect(|client| {
+@@ -393,16 +393,23 @@ fn trails(
+             };
+             let rows = if check { adjacency_as_owner(&client, read) } else { read() };
+             for r in rows {
+-                let (Ok(Some(s)), Ok(Some(nbr)), Ok(Some(eid))) = (
++                let (Ok(Some(s)), Ok(Some(nbr)), Ok(Some(eid)), Ok(Some(incoming))) = (
+                     r.get::<i64>(1),
+                     r.get::<Vec<Option<i64>>>(2),
+                     r.get::<Vec<Option<i64>>>(3),
++                    r.get::<bool>(4),
+                 ) else {
+                     continue;
+                 };
++                // A relationship from a node to itself is in both of the
++                // node's segments: undirected, it is one step, not two.
++                let again = dir == "b" && incoming;
+                 let e = out.entry(s).or_default();
+                 for (n, id) in nbr.into_iter().zip(eid) {
+                     if let (Some(n), Some(id)) = (n, id) {
++                        if again && n == s {
++                            continue;
++                        }
+                         e.push((n, id));
+                     }
+                 }
+diff --git a/engine/tests/sql/67_undirected_and_exists.sql b/engine/tests/sql/67_undirected_and_exists.sql
+index dd2a796..0f83cc1 100644
+--- a/engine/tests/sql/67_undirected_and_exists.sql
++++ b/engine/tests/sql/67_undirected_and_exists.sql
+@@ -68,7 +68,7 @@ BEGIN
+     IF s !~ 'UNION ALL' OR s ~ ' OR ' THEN RAISE EXCEPTION 'not read as two joins: %', s; END IF;
+ END $$;
+ 
+--- the start node's own conditions are in both of them; one with a function call is not repeated
++-- the start node's own conditions are in both of them; whatever they are
+ SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]-(b:Office) WHERE a.id IN [2, 7] AND b.id < 5 RETURN [a.id, b.id] AS x', '[[2, 1], [2, 3], [2, 4]]');
+ SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]-(b:Office) WHERE a.id = 2 OR b.id = 2 RETURN [a.id, b.id] AS x', '[[1, 2], [2, 1], [2, 3], [2, 4], [3, 2], [4, 2]]');
+ SELECT pg_temp.expect('MATCH (a:Office) WHERE a.id IN [1, 7] OPTIONAL MATCH (a)-[:UPPER]-(b:Office) RETURN [a.id, b.id] AS x', '[[1, 1], [1, 2], [7, 8], [7, 8]]');
+@@ -78,8 +78,8 @@ SELECT pg_temp.expect('MATCH (e:Equip {id: 10})-[:AT]->(a:Office)-[:UPPER]-(b:Of
+ DO $$
+ DECLARE s text := og_cypher_sql('vi', 'MATCH (a:Office)-[:UPPER]-(b:Office) WHERE a.id IN [2, 7] AND toUpper(a.nm) = "D" RETURN b.id AS x');
+ BEGIN
+-    IF (SELECT count(*) FROM regexp_matches(s, 'vx\d+\.p_id IN \(2, 7\)', 'g')) <> 2 THEN RAISE EXCEPTION 'not limited in both: %', s; END IF;
+-    IF s ~ '/\*' OR s ~ 'upper\(\(?vx' THEN RAISE EXCEPTION 'unexpected: %', s; END IF;
++    IF (SELECT count(*) FROM regexp_matches(s, 'n\d+\.p_id IN \(2, 7\)', 'g')) <> 2 THEN RAISE EXCEPTION 'not limited in both: %', s; END IF;
++    IF s ~ '/\*' THEN RAISE EXCEPTION 'unexpected: %', s; END IF;
+ END $$;
+ 
+ -- 2. exists(pattern) is whether it matches
+diff --git a/engine/tests/sql/68_ways_across_virtual.sql b/engine/tests/sql/68_ways_across_virtual.sql
+new file mode 100644
+index 0000000..7750422
+--- /dev/null
++++ b/engine/tests/sql/68_ways_across_virtual.sql
+@@ -0,0 +1,176 @@
++-- A pattern over virtual relationships that can be crossed in several ways:
++--
++--  1. `-[r]-` and `-[:A|B]-` found nothing from a virtual node, without an error: they were read
++--     from the adjacency of stored nodes only.
++--  2. The hop without a direction, with other hops around it, is one statement for each direction,
++--     so that a source is sent the whole join (tests/sql/67 has the answers of one hop).
++--  3. `EXISTS { MATCH … WHERE … }`.
++--  4. A variable-length walk without a direction crossed a node's relationship to itself twice.
++--
++-- Also: `-[r {w: 1}]-` without one type matched every relationship, and where a hop cannot be read
++-- whole it is an error, not part of the answer.
++-- The answers are Neo4j 5.15's over the same rows. 'st' stores all of them; in 'vi' Office, Equip
++-- and Port are virtual, Memo is stored, and Memo -ABOUT-> Office is virtual from a stored node.
++\set ON_ERROR_STOP 1
++CREATE SCHEMA src;
++CREATE TABLE src.office (id bigint PRIMARY KEY, nm text, upper_id bigint);
++CREATE TABLE src.equip (id bigint PRIMARY KEY, office_id bigint);
++CREATE TABLE src.port (id bigint PRIMARY KEY, equip_id bigint);
++INSERT INTO src.office VALUES (1, 'hq', 1), (2, 'br', 1), (3, 'a', 2), (4, 'b', 2), (7, 'c', 8), (8, 'd', 7);
++INSERT INTO src.equip VALUES (10, 3), (11, 3), (13, 4);
++INSERT INTO src.port VALUES (100, 10), (101, 10), (103, 13);
++
++SELECT og_create_graph('st'); SELECT og_create_graph('vi');
++SELECT og_map_relation('vi', 'Office', 'src.office', 'id');
++SELECT og_map_relation('vi', 'Equip', 'src.equip', 'id');
++SELECT og_map_relation('vi', 'Port', 'src.port', 'id');
++SELECT og_create_virtual_rel('vi', 'AT', 'Equip', 'office_id', 'Office', 'id');
++SELECT og_create_virtual_rel('vi', 'HAS', 'Equip', 'id', 'Port', 'equip_id');
++SELECT og_create_virtual_rel('vi', 'UPPER', 'Office', 'upper_id', 'Office', 'id');
++DO $$
++DECLARE r jsonb; g text; t text;
++BEGIN
++    FOREACH t IN ARRAY ARRAY['Office', 'Equip', 'Port'] LOOP
++        FOR r IN EXECUTE format('SELECT to_jsonb(x) FROM src.%I x', lower(t)) LOOP
++            PERFORM og_cypher('st', format('CREATE (n:%s) SET n += $p', t), jsonb_build_object('p', r));
++        END LOOP;
++    END LOOP;
++    FOREACH g IN ARRAY ARRAY['st', 'vi'] LOOP
++        PERFORM og_cypher(g, 'UNWIND $r AS r CREATE (n:Memo {id: r[0], office_id: r[1], next_id: r[2]})', '{"r": [[1, 3, 2], [2, 3, 2], [3, 7, 1], [4, 99, null]]}');
++        PERFORM og_cypher(g, 'MATCH (a:Memo), (b:Memo) WHERE a.next_id = b.id CREATE (a)-[:NEXT {w: a.id}]->(b)');
++    END LOOP;
++END $$;
++SELECT og_cypher('st', 'MATCH (a:Equip), (b:Office) WHERE a.office_id = b.id CREATE (a)-[:AT]->(b)');
++SELECT og_cypher('st', 'MATCH (a:Equip), (b:Port) WHERE a.id = b.equip_id CREATE (a)-[:HAS]->(b)');
++SELECT og_cypher('st', 'MATCH (a:Office), (b:Office) WHERE a.upper_id = b.id CREATE (a)-[:UPPER]->(b)');
++SELECT og_cypher('st', 'MATCH (a:Memo), (b:Office) WHERE a.office_id = b.id CREATE (a)-[:ABOUT]->(b)');
++SELECT og_create_virtual_rel('vi', 'ABOUT', 'Memo', 'office_id', 'Office', 'id');
++
++CREATE FUNCTION pg_temp.expect_in(gs text[], q text, want text, params jsonb DEFAULT '{}') RETURNS void LANGUAGE plpgsql AS $$
++DECLARE g text; got jsonb;
++BEGIN
++    FOREACH g IN ARRAY gs LOOP
++        SELECT coalesce(jsonb_agg(r -> 'x' ORDER BY r -> 'x'), '[]') INTO got FROM og_cypher(g, q, params) r;
++        IF got <> (SELECT coalesce(jsonb_agg(w ORDER BY w), '[]') FROM jsonb_array_elements(want::jsonb) w) THEN RAISE EXCEPTION '% in %: %, expected %', q, g, got, want; END IF;
++    END LOOP;
++END $$;
++CREATE FUNCTION pg_temp.expect(q text, want text, params jsonb DEFAULT '{}') RETURNS void LANGUAGE sql AS
++$$ SELECT pg_temp.expect_in(ARRAY['st', 'vi'], q, want, params) $$;
++
++-- 1. no type, or several
++SELECT pg_temp.expect('MATCH (a:Office {id: 3})-[r]-(b) RETURN [type(r), labels(b)[0], b.id] AS x',
++                      '[["AT", "Equip", 10], ["AT", "Equip", 11], ["ABOUT", "Memo", 1], ["ABOUT", "Memo", 2], ["UPPER", "Office", 2]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 1})-[r]-(b) RETURN [type(r), b.id] AS x', '[["UPPER", 1], ["UPPER", 2]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 2})-[r]->(b) RETURN [type(r), b.id] AS x', '[["UPPER", 1]]');
++SELECT pg_temp.expect('MATCH (a:Equip {id: 10})-[r:AT|HAS]->(b) RETURN [type(r), b.id] AS x', '[["AT", 3], ["HAS", 100], ["HAS", 101]]');
++SELECT pg_temp.expect('MATCH (a:Memo {id: 1})-[r]-(b) RETURN [type(r), b.id] AS x', '[["NEXT", 2], ["NEXT", 3], ["ABOUT", 3]]');
++SELECT pg_temp.expect('MATCH (a:Memo {id: 4})-[r]-(b) RETURN type(r) AS x', '[]');
++SELECT pg_temp.expect('MATCH (a:Port)-[r]->(b:Office) RETURN type(r) AS x', '[]');
++SELECT pg_temp.expect('MATCH (a:Port)-[r]->(b:Office) WHERE a.id > 1 OR EXISTS { (a)-[]-(b) } RETURN [type(r), exists((a)--(:Equip))] AS x', '[]');
++SELECT pg_temp.expect('MATCH (a:Port {id: 103})--(b)--(c) RETURN [labels(b)[0], labels(c)[0]] AS x', '[["Equip", "Office"]]');
++SELECT pg_temp.expect('MATCH (a)-[:AT]->(b) RETURN [a.id, b.id] AS x', '[[10, 3], [11, 3], [13, 4]]');
++SELECT pg_temp.expect('MATCH (a)-[r]->(b) RETURN DISTINCT [labels(a)[0], type(r), labels(b)[0]] AS x',
++                      '[["Equip", "AT", "Office"], ["Equip", "HAS", "Port"], ["Memo", "NEXT", "Memo"], ["Memo", "ABOUT", "Office"], ["Office", "UPPER", "Office"]]');
++SELECT pg_temp.expect('MATCH (a:Office)-[r]-(a) RETURN a.id AS x', '[1]');
++SELECT pg_temp.expect('MATCH p = (a:Office {id: 4})-[]-(b)-[]-(c) RETURN [n IN nodes(p) | n.id] AS x', '[[4, 2, 1], [4, 2, 3], [4, 13, 103]]');
++-- the projection: made of parts, or of the values
++SELECT pg_temp.expect('MATCH (a:Office)-[r]-(b) WITH type(r) AS t, count(b) AS n RETURN [t, n] AS x', '[["AT", 3], ["ABOUT", 3], ["UPPER", 11]]');
++SELECT pg_temp.expect('MATCH (a:Office)-[r]-(b) RETURN [count(DISTINCT b), min(b.id), max(b.id), sum(b.id)] AS x', '[[12, 1, 13, 85]]');
++SELECT pg_temp.expect('MATCH (a:Office)-[r]-(b:Memo) RETURN avg(b.id) AS x', '[2.0]');
++SELECT pg_temp.expect('MATCH (a:Office)-[r]-(b) WITH a, collect(b.id) AS l RETURN [a.id, size(l)] AS x', '[[1, 2], [2, 3], [3, 5], [4, 2], [7, 3], [8, 2]]');
++SELECT pg_temp.expect('MATCH (a:Office)-[r]-(b) WITH a, count(*) AS n ORDER BY n DESC, a.id LIMIT 2 RETURN [a.id, n] AS x', '[[2, 3], [3, 5]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 3})-[r]-(b) RETURN b.id AS x ORDER BY b.id DESC SKIP 1 LIMIT 2', '[2, 10]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 3})-[r]-(b) WITH type(r) AS t, b WHERE b.id > 1 MATCH (c:Office {id: 2})-[q]->(d) RETURN [t, b.id, d.id] AS x',
++                      '[["AT", 10, 1], ["AT", 11, 1], ["ABOUT", 2, 1], ["UPPER", 2, 1]]');
++SELECT pg_temp.expect('UNWIND [3, 4, 5] AS i MATCH (a:Office {id: i})--(b) WITH i, count(b) AS n RETURN [i, n] AS x', '[[3, 5], [4, 2]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: $p})-[r]-(b) WHERE b.id > $q RETURN b.id AS x', '[10, 11]', '{"p": 3, "q": 2}');
++-- OPTIONAL MATCH: one row where none of the ways matches
++SELECT pg_temp.expect('MATCH (a:Office) OPTIONAL MATCH (a)<-[r]-(b) WHERE b.id > 10 RETURN [a.id, type(r), b.id] AS x',
++                      '[[1, null, null], [2, null, null], [7, null, null], [8, null, null], [3, "AT", 11], [4, "AT", 13]]');
++SELECT pg_temp.expect('MATCH (a:Office) OPTIONAL MATCH (a)-[r]-(b:Memo) OPTIONAL MATCH (b)-[q]-(c:Memo) WITH a, count(b) AS n, count(c) AS m RETURN [a.id, n, m] AS x',
++                      '[[1, 0, 0], [2, 0, 0], [3, 4, 4], [4, 0, 0], [7, 1, 1], [8, 0, 0]]');
++SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]->(b:Office) OPTIONAL MATCH (a)<-[r]-(c) WITH type(r) AS t, count(c) AS n RETURN [t, n] AS x', '[["AT", 3], ["ABOUT", 3], ["UPPER", 6]]');
++SELECT pg_temp.expect('MATCH (a:Office) OPTIONAL MATCH (a)<-[r]-(c:Equip) WITH labels(c)[0] AS t, count(c) AS n RETURN [t, n] AS x', '[["Equip", 3], [null, 0]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 99}) RETURN [1, count(*)] AS x', '[[1, 0]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 99}) WITH 1 AS k, count(*) AS n RETURN [k, n] AS x', '[]');
++-- in a condition and in a list
++SELECT pg_temp.expect('MATCH (a:Office) WHERE (a)--(:Memo) RETURN a.id AS x', '[3, 7]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE NOT (a)<--() RETURN a.id AS x', '[]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE NOT (a)--(:Memo) AND (a)--(:Equip) RETURN a.id AS x', '[4]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE (a)--(:Memo) OR (a)--(:Equip) RETURN a.id AS x', '[3, 4, 7]');
++SELECT pg_temp.expect('MATCH (a:Office) RETURN [a.id, size([(a)-[r]-(b) WHERE b.id > 1 | type(r)])] AS x', '[[1, 1], [2, 2], [3, 4], [4, 2], [7, 3], [8, 2]]');
++-- the properties of one without a type
++SELECT pg_temp.expect('MATCH (a:Memo)-[r {w: 1}]->(b) RETURN [a.id, type(r)] AS x', '[[1, "NEXT"]]');
++SELECT pg_temp.expect('MATCH (a:Memo) WHERE (a)-[{w: 3}]->() RETURN a.id AS x', '[3]');
++-- a virtual node by its id: its type alone is read, and its row
++DO $$
++DECLARE i bigint; s text; n int;
++BEGIN
++    SELECT (r ->> 'x')::bigint INTO i FROM og_cypher('vi', 'MATCH (a:Office {id: 3}) RETURN id(a) AS x') r;
++    SELECT count(*) INTO n FROM og_cypher('vi', format('MATCH (n)-[r]-(m) WHERE id(n) = %s RETURN n, r, m LIMIT 50', i));
++    IF n <> 5 THEN RAISE EXCEPTION '% rows around a node, expected 5', n; END IF;
++    s := og_cypher_sql('vi', format('MATCH (n)-[r]-(m) WHERE id(n) = %s RETURN n, r, m LIMIT 50', i));
++    IF (SELECT count(*) FROM regexp_matches(s, 'p_id = 3\M', 'g')) <> 4 THEN RAISE EXCEPTION 'not read by its key: %', s; END IF;
++    IF s ~ 'og_node_json|og_adj' THEN RAISE EXCEPTION 'read what is stored: %', s; END IF;
++    PERFORM pg_temp.expect_in(ARRAY['vi'], format('MATCH (n) WHERE id(n) = %s RETURN n.nm AS x', i), '["a"]');
++    PERFORM pg_temp.expect_in(ARRAY['vi'], format('MATCH (n:Equip) WHERE id(n) = %s RETURN n.id AS x', i), '[]');
++END $$;
++
++-- 2. a source is sent each way whole: no union inside the join, no OR
++DO $$
++DECLARE s text := og_cypher_sql('vi', 'MATCH (a:Office {id: 1})-[:UPPER]-(b:Office)<-[:AT]-(e:Equip) RETURN count(e) AS x');
++BEGIN
++    IF (SELECT count(*) FROM regexp_matches(s, 'UNION ALL', 'g')) <> 1 OR s ~ ' OR ' OR s !~ 'sum\(' THEN RAISE EXCEPTION 'not one statement for each way: %', s; END IF;
++END $$;
++SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]-(b:Office)<-[:AT]-(e:Equip) RETURN [a.id, b.id, e.id] AS x', '[[2, 3, 10], [2, 3, 11], [2, 4, 13]]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 2})-[:UPPER]-(b:Office)<-[:AT]-(e:Equip)-[:HAS]->(p:Port) RETURN count(p) AS x', '[3]');
++SELECT pg_temp.expect('MATCH (a:Office)-[:UPPER]-(b:Office)<-[:AT]-(e:Equip) WHERE a.id = 7 RETURN count(e) AS x', '[0]');
++-- past the most ways compiled (2^7), the hops are read in place
++SELECT pg_temp.expect('MATCH (a:Office {id: 7})-[:UPPER]-(b:Office), (c:Office {id: 7})-[:UPPER]-(d:Office), (e:Office {id: 7})-[:UPPER]-(f:Office) '
++                      'MATCH (g:Office {id: 3})-[:UPPER]-(h:Office), (i:Office {id: 4})-[:UPPER]-(j:Office), (k:Office {id: 3})-[:UPPER]-(l:Office), (m:Office {id: 4})-[:UPPER]-(n:Office) RETURN count(*) AS x', '[0]');
++SELECT pg_temp.expect('MATCH (a:Office {id: 3})-[:UPPER]-(b:Office)-[:UPPER]-(c:Office)-[:UPPER]-(d:Office) RETURN [b.id, c.id, d.id] AS x', '[[2, 1, 1]]');
++
++-- 3. EXISTS { … }
++SELECT pg_temp.expect('MATCH (a:Office) WHERE EXISTS { (a)<-[:AT]-(:Equip) } RETURN a.id AS x', '[3, 4]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE EXISTS { MATCH (a)<-[:AT]-(e:Equip) WHERE e.id > 11 } RETURN a.id AS x', '[4]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE NOT EXISTS { MATCH (a)<-[:AT]-(e:Equip) WHERE e.id > 11 } RETURN a.id AS x', '[1, 2, 3, 7, 8]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE EXISTS { MATCH (a)<-[:AT]-(e:Equip) MATCH (e)-[:HAS]->(p:Port) WHERE p.id = 103 RETURN p } RETURN a.id AS x', '[4]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE EXISTS { MATCH (a)<-[:AT]-(e:Equip) WHERE NOT EXISTS { (e)-[:HAS]->(:Port) } } RETURN a.id AS x', '[3]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE EXISTS { MATCH (b:Office) WHERE b.upper_id = a.id AND b.id > 2 } RETURN a.id AS x', '[2, 7, 8]');
++SELECT pg_temp.expect('MATCH (a:Office) RETURN [a.id, EXISTS { (a)--(:Memo) }] AS x',
++                      '[[1, false], [2, false], [3, true], [4, false], [7, true], [8, false]]');
++SELECT pg_temp.expect('MATCH (a:Office) WHERE EXISTS { (a)-[:UPPER]-(:Office {id: 2}) } OR a.id = 7 RETURN a.id AS x', '[1, 3, 4, 7]');
++
++-- 4. a walk over a relationship of a node to itself
++SELECT pg_temp.expect_in('{st}', 'MATCH (a:Office {id: 1})-[:UPPER*1..1]-(b) RETURN b.id AS x', '[1, 2]');
++SELECT pg_temp.expect_in('{st}', 'MATCH (a:Office {id: 1})-[:UPPER*1..2]-(b) RETURN b.id AS x', '[1, 2, 2, 3, 4]');
++SELECT pg_temp.expect_in('{st}', 'MATCH (a:Office {id: 7})-[:UPPER*1..3]-(b) RETURN b.id AS x', '[7, 7, 8, 8]');
++SELECT pg_temp.expect_in('{st}', 'MATCH p = (a:Office {id: 1})-[:UPPER*0..2]-(b) RETURN length(p) AS x', '[0, 1, 1, 2, 2, 2]');
++SELECT pg_temp.expect('MATCH (a:Memo {id: 2})-[:NEXT*1..2]-(b) RETURN b.id AS x', '[1, 1, 2, 3]');
++
++-- many patterns from one start node: each doubled the list of what anchors it, 15 ways took 4 s
++DO $$
++DECLARE t0 timestamptz := clock_timestamp();
++BEGIN
++    PERFORM pg_temp.expect('MATCH (a:Office {id: 3}) WHERE NOT EXISTS { (a)-[]-(b)-[]-(c)-[:UPPER]-(d) } RETURN count(*) AS x', '[0]');
++    PERFORM length(og_cypher_sql('vi', 'MATCH (a:Office {id: 3}) WHERE ' ||
++        (SELECT string_agg(format('NOT EXISTS { (a)-[:UPPER]-(:Office {id: %s})-[:UPPER]-(:Office) }', i), ' AND ') FROM generate_series(1, 30) i) || ' RETURN count(*) AS x'));
++    IF clock_timestamp() - t0 > interval '10 s' THEN RAISE EXCEPTION 'took %', clock_timestamp() - t0; END IF;
++END $$;
++
++-- what cannot be read whole says so
++CREATE FUNCTION pg_temp.refused(q text, why text) RETURNS void LANGUAGE plpgsql AS $$
++BEGIN
++    PERFORM og_cypher('vi', q);
++    RAISE EXCEPTION 'answered: %', q;
++EXCEPTION WHEN OTHERS THEN
++    IF SQLERRM !~ why THEN RAISE; END IF;
++END $$;
++SELECT pg_temp.refused('MATCH (a:Office)-[*1..2]-(b) RETURN count(*) AS x', 'Office.* is virtual');
++SELECT pg_temp.refused('MATCH (a:Memo)-[*1..2]-(b) RETURN count(*) AS x', 'ABOUT.* is virtual');
++SELECT pg_temp.refused('MATCH (a:Office) WITH a MATCH (a)--(b) RETURN count(*) AS x', 'Office.* only a value after WITH');
++SELECT pg_temp.refused('MATCH (a:Office)-[r]-(b:Memo) SET b.seen = true', 'Office.* is virtual');
++SELECT pg_temp.refused('MATCH (a:Office)--(b)--(c)--(d)--(e)--(f) RETURN count(*) AS x', 'more than 64 ways');
++SELECT pg_temp.refused('MATCH (a:Office) WHERE EXISTS { MATCH (a)--(b) RETURN b LIMIT 1 } RETURN a.id AS x', 'without SKIP, LIMIT');
++SELECT pg_temp.refused('MATCH (a:Office) WHERE EXISTS { WITH a RETURN a } RETURN a.id AS x', 'takes MATCH and WHERE');
++SELECT 'OG_TEST_END';
