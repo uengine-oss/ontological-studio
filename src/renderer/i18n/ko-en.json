@@ -1773,7 +1773,14 @@
   "주소나 계정을 변경하려면 비밀번호를 다시 입력하세요.": "To change the address or user, enter the password again.",
   "Neo4j 계정 또는 비밀번호가 올바르지 않습니다.": "The Neo4j user or password is wrong.",
   "로그인 실패가 반복되어 Neo4j가 접속을 잠시 제한했습니다. 잠시 후 다시 시도하세요.": "Neo4j is refusing sign-ins for a while after repeated failures. Try again shortly.",
-  "Neo4j 계정의 초기 비밀번호를 변경한 뒤 접속하세요.": "Change this Neo4j user's initial password first, then connect."
+  "Neo4j 계정의 초기 비밀번호를 변경한 뒤 접속하세요.": "Change this Neo4j user's initial password first, then connect.",
+  "계정": "User",
+  "Neo4j에 Studio가 저장한 데이터 (다른 데이터는 유지)": "Data Studio stored in Neo4j (other data is kept)",
+  "데이터 패브릭": "Data fabric",
+  "조회할 때 원천에서 읽습니다.": "They are read from the source when queried.",
+  "앱에서 호출할 수 없는 프로시저 또는 함수입니다 — MATCH 와 db.labels() 같은 조회만 사용할 수 있습니다.": "An app cannot call this procedure or function. Only reads such as MATCH and db.labels() are available.",
+  "원천 데이터 조회가 studio.env 의 FABRIC_BRIDGE_SQL=false 로 중지되어 있습니다.": "Source data queries are turned off by FABRIC_BRIDGE_SQL=false in studio.env.",
+  "이 경로는 브리지에 없습니다.": "The bridge has no such route."
  },
  "patterns": [
   [
@@ -1977,6 +1984,10 @@
    "Neo4j {0} · {1} nodes"
   ],
   [
+   "{0}행 · {1} → {2} → 원천",
+   "{0} rows · {1} → {2} → source"
+  ],
+  [
    "📐 연결 규칙 위반 {0}",
    "📐 Link rule violations {0}"
   ],
@@ -2001,12 +2012,20 @@
    "… and {0} more"
   ],
   [
+   "· 가상 노드 {0}",
+   "· {0} virtual nodes"
+  ],
+  [
    "참고 자료 {0}개",
    "Reference material: {0}"
   ],
   [
    "데이터베이스 {0}",
    "Database {0}"
+  ],
+  [
+   "{0} · 테이블 {1}",
+   "{0} · {1} tables"
   ],
   [
    "프로젝트: {0}",
@@ -2023,6 +2042,10 @@
   [
    "{0} (기간)",
    "{0} (period)"
+  ],
+  [
+   "· 노드 {0}",
+   "· {0} nodes"
   ],
   [
    "{0} (⌘{1})",

@@ -69,6 +69,8 @@ Studio 는 Ontological 내부(SQL 함수·og_catalog)를 직접 건드리지 않
 - **Bolt** — Studio backend/MCP(neo4j 드라이버), 패브릭 브리지·첫 실행 시드(neo4j-driver JS).
   패브릭은 `SHOW DATASOURCES`, `SHOW TABLES FROM erp`, `CREATE VIRTUAL NODE …`, `MATCH …` **문장**으로만 다룬다.
 - **관리 API** — `ONTOLOGICAL_ADMIN_DEV_URL` = 포털.
+- **그래프가 Neo4j에 있는 프로젝트** — Bolt는 사용자의 Neo4j로 가고 포털은 없다. 데이터소스 문장은 패브릭 브리지가
+  `og_fabric`을 직접 호출한다(`src/main/fabric-direct.js`, `SELECT fabric.run($1, $2)`). 아래 「그래프 저장소」 참고.
 
 예외는 설치 단계(initdb, `CREATE DATABASE`, `CREATE EXTENSION`, 그래프·`_Entity` 루트 타입 생성, 예제 DB 적재)뿐이며,
 ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 하던 일과 같다 (`src/main/postgres.js`).
@@ -106,6 +108,7 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
   삭제는 main 의 확인 창을 거치고, 기본 프로젝트와 지금 열린 프로젝트는 지울 수 없다. preload `liteShell.projects(op, arg)` 는 셸 페이지만 부를 수 있다(탭·코드 앱은 못 부름).
 - **예제 포함**(새 프로젝트 대화상자): 켜면 예제 데이터소스(erp·wms·crm)·예제 시스템 3개·「공급망 운영 (예제)」를 첫 시작에 만든다.
   끄면(기본) 예제 시스템 프로세스도 띄우지 않는 빈 프로젝트다(`createRuntime({ sample })`). 기본 프로젝트는 예제 포함.
+- **그래프 저장소**(새 프로젝트 대화상자): Ontological DB(기본) 또는 사용자가 운영하는 Neo4j. 아래 절 참고. 만든 뒤에는 바꿀 수 없다.
 - 특정 프로젝트로 띄우기: `ONTOLOGICAL_STUDIO_PROJECT=<id>`(녹화·시험).
 - **서버 모드 — 접속자마다 자기 프로젝트**: 고른 프로젝트는 사람마다 따로다(쿠키 `og_project` — 두 리스너가 같이 씀, 계정별로 `<userData>/project-choices.json`).
   프로젝트마다 워커 프로세스(`src/server/worker.js`, 자기 포트 `<프로젝트>/ports.json`·pid `<프로젝트>/run`)가 돌고, 공개 리스너가 그 사람의 워커로 넘긴다.
@@ -123,6 +126,31 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
   앱을 끝내면 모두 내린다. 데스크톱 설정은 studio.env, 게이트웨이 포트가 쓰이고 있으면 빈 포트(`<userData>/mcp-gateway.json`).
   목록은 새 툴 `ontology_list_projects`, 범위 제한은 studio.env `MCP_ALLOWED_PROJECTS`(기본 `*`). 패치 `studio-backend/0008`.
   스펙·사용 흐름·에러 코드는 [`mcp-project-scope.ko.md`](mcp-project-scope.ko.md).
+
+
+### 그래프 저장소 — Ontological DB 또는 Neo4j
+프로젝트를 만들 때 고른다. Neo4j는 사용자가 운영하는 서버(5.15 이상, Community 가능, APOC 불필요)에 **접속만** 한다. 설치·백업은 하지 않는다.
+이 프로젝트의 PostgreSQL에는 `og_fabric`(데이터 패브릭)만 설치되고, 그래프·온톨로지 발행본·적재한 엔터티는 Neo4j에 저장된다.
+
+| 항목 | Neo4j 프로젝트에서 달라지는 것 | 코드 |
+|---|---|---|
+| 접속 정보 | 주소·계정·데이터베이스는 `projects.json`, 비밀번호는 프로젝트 폴더의 `secrets.json`(0600). 저장된 비밀번호는 저장한 주소와 계정에만 보낸다 | `src/main/graph-store.js`, `projects.js` |
+| 만들기 전 확인 | 버전, 쓰기 권한(트랜잭션을 되돌린다), 이미 있는 노드 수. 데이터가 있으면 확인을 받는다. 프로젝트마다 데이터베이스 하나 | `graph-store.js` `check`·`requested` |
+| 기동 | Neo4j 접속을 먼저 확인하고, 실패하면 이유를 표시하고 기동하지 않는다. Bolt 게이트웨이와 포털은 띄우지 않는다 | `runtime.js` |
+| 데이터소스 | 목록·등록·갱신·삭제·미리보기는 `og_fabric` 직접 호출. SQL 조회(`FABRIC_BRIDGE_SQL`)가 기본으로 켜진다. 가상 노드·가상 관계 없음 | `fabric-direct.js`, `fabric-bridge.js` |
+| 상위 클래스 조회 | 노드에 상위 클래스의 라벨을 함께 붙인다(기준 온톨로지가 있는 스키마). 상위 클래스를 바꾸거나 발행하면 다시 맞춘다 | 백엔드 `ontology/graph_store.py` |
+| 전체 삭제 | Studio가 만든 라벨의 노드와 `ont_pub_*` 제약만 삭제한다. 다른 프로그램의 데이터는 유지한다 | 〃 |
+| 시점 조회 | `as_of`, `known_at`을 오류로 거부한다(Neo4j는 조건을 무시하고 현재 값을 반환한다) | 〃 |
+| 읽기 전용 질의 | 파일·주소를 읽거나 문자열로 받은 질의를 실행하는 프로시저와 APOC 함수를 거부한다(에이전트, 코드 앱) | 〃, `codeapps.js` |
+| 없는 기능 | Ontological Portal, Platform 발행, 릴리스 배포, 가상 노드 바인딩(`fabric:<그래프>`) — 화면에서 숨기고 API는 안내 오류를 낸다 | `web.js`, `src/lite/graph-store.js` |
+
+- 화면은 하나의 빌드다. 셸이 `index.html`에 `<meta name="graph-store" content="neo4j">`를 넣고, SPA가 그 값을 읽는다.
+- 서버 모드에서 Neo4j의 주소와 계정은 관리자에게만 보인다. 접속 정보를 바꾸면 그 프로젝트의 워커를 멈추고, 다음 접속에서 새 주소로 기동한다.
+- 명령행: `NEO4J_PASSWORD=… node src/server/index.js project create "<이름>" [--sample] --neo4j bolt://host:7687 [--user neo4j] [--database neo4j]`.
+  비밀번호는 인자로 받지 않는다. 주소 변경은 `project neo4j <id> --neo4j …`.
+- 프로젝트를 삭제해도 Neo4j의 데이터는 삭제하지 않는다.
+- 시험: `NEO4J_TEST_URI=bolt://… NEO4J_TEST_PASSWORD=… node --test test/graph-store.test.js test/backend-graph-store.test.js`
+  — 뒤의 시험은 그 데이터베이스의 **모든 데이터를 삭제**하므로 시험용 Neo4j만 지정한다. 지정하지 않으면 접속이 필요 없는 항목만 검사한다.
 
 ### Platform 으로 발행 — 이 프로젝트를 Ontologic Platform 에 올리기
 Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 제품 **Ontologic Platform** 이다. 지금 열린 프로젝트를 Platform 이 불러올 수 있게
