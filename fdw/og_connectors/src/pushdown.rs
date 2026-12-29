@@ -585,8 +585,12 @@ unsafe fn add_paths<D: Dialect>(
     limit: Option<i64>,
     cost: impl Fn(f64) -> f64,
 ) {
+    // Kept with the path: PostgreSQL may give the path another target later on (a projection put
+    // off until after the LIMIT), and the remote SELECT stays what it is.
+    let target = if upper_target.is_null() { (*rel).reltarget } else { upper_target };
+    let row = scan_row(target);
     let add = |sql: String, rows: f64, total: f64, keys: *mut pg_sys::List| {
-        let private = make_private(&sql, server, ncols, relids);
+        let private = pg_sys::lappend(make_private(&sql, server, ncols, relids), row as *mut c_void);
         let path = if upper_target.is_null() {
             pg_sys::create_foreign_join_path(root, rel, ptr::null_mut(), rows, 0.0, total, keys, ptr::null_mut(), ptr::null_mut(), private)
         } else {
@@ -617,8 +621,22 @@ unsafe fn add_paths<D: Dialect>(
     }
 }
 
-/// `fdw_private` of our paths: MARK, the remote SQL, the server, how many columns the SELECT
-/// lists, then the base relids inside.
+/// The columns of `target` as the target list of the scan that reads them.
+unsafe fn scan_row(target: *mut pg_sys::PathTarget) -> *mut pg_sys::List {
+    let mut list: *mut pg_sys::List = ptr::null_mut();
+    for (n, e) in items::<pg_sys::Expr>((*target).exprs).into_iter().enumerate() {
+        let e = pg_sys::copyObjectImpl(e as *const c_void) as *mut pg_sys::Expr;
+        let tle = pg_sys::makeTargetEntry(e, (n + 1) as pg_sys::AttrNumber, ptr::null_mut(), false);
+        if !(*target).sortgrouprefs.is_null() {
+            (*tle).ressortgroupref = *(*target).sortgrouprefs.add(n);
+        }
+        list = pg_sys::lappend(list, tle as *mut c_void);
+    }
+    list
+}
+
+/// `fdw_private` of our plans: MARK, the remote SQL, the server, how many columns the SELECT
+/// lists, then the base relids inside. A path has the row of the scan (`scan_row`) after them.
 unsafe fn make_private(sql: &str, server: pg_sys::Oid, ncols: usize, relids: pg_sys::Relids) -> *mut pg_sys::List {
     let text = |s: &str| {
         pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid, -1, s.to_string().into_datum().unwrap(), false, false)
@@ -659,7 +677,8 @@ unsafe fn read_private(list: *mut pg_sys::List) -> Option<Private> {
     if !is_ours(list) {
         return None;
     }
-    let consts = items::<pg_sys::Const>(list);
+    let consts: Vec<*mut pg_sys::Const> =
+        items::<pg_sys::Node>(list).into_iter().filter(|n| is_a(*n, pg_sys::NodeTag::T_Const)).map(|n| n as _).collect();
     let text = |c: *mut pg_sys::Const| String::from_datum((*c).constvalue, (*c).constisnull);
     let int4 = |c: *mut pg_sys::Const| i32::from_datum((*c).constvalue, (*c).constisnull);
     if consts.len() < 4 || text(consts[0])? != MARK {
@@ -934,25 +953,18 @@ unsafe extern "C-unwind" fn get_plan<P: Pushdown>(
         let base = *(*root).simple_rel_array.add(*rti as usize);
         supabase_wrappers::release_rel_state::<OgError, P>(base);
     }
-    // The scan's row is the target the remote SELECT was written from — the path's, which keeps
-    // the order of that moment (not rel->reltarget: grouping replaces it with the final target).
-    let target = (*best_path).path.pathtarget;
-    if (*target).exprs.is_null() || (*(*target).exprs).length as usize != p.ncols {
-        pgrx::error!(
-            "og_connectors: pushed-down scan lists {} columns, plan expects {}",
-            p.ncols,
-            if (*target).exprs.is_null() { 0 } else { (*(*target).exprs).length }
-        );
+    // The scan's row is the target the remote SELECT was written from, kept with the path. Not the
+    // path's target of now, nor rel->reltarget: PostgreSQL replaces both (with the final target, or
+    // one whose computed columns wait for the LIMIT) — another number of columns, or the same
+    // number of others, each value then in the wrong one. No column at all is a row too: `SELECT 1
+    // FROM a JOIN b …`, or an EXISTS of them.
+    let consts = 4 + p.relids.len() as i32;
+    let row = if (*fdw_private).length > consts { pg_sys::list_nth(fdw_private, consts) as *mut pg_sys::List } else { ptr::null_mut() };
+    if items::<pg_sys::Node>(row).len() != p.ncols {
+        pgrx::error!("og_connectors: pushed-down scan lists {} columns, not {}", p.ncols, items::<pg_sys::Node>(row).len());
     }
-    let mut scan_tlist: *mut pg_sys::List = ptr::null_mut();
-    for (n, e) in items::<pg_sys::Expr>((*target).exprs).into_iter().enumerate() {
-        let tle = pg_sys::makeTargetEntry(e, (n + 1) as pg_sys::AttrNumber, ptr::null_mut(), false);
-        if !(*target).sortgrouprefs.is_null() {
-            (*tle).ressortgroupref = *(*target).sortgrouprefs.add(n);
-        }
-        scan_tlist = pg_sys::lappend(scan_tlist, tle as *mut c_void);
-    }
-    pg_sys::make_foreignscan(tlist, ptr::null_mut(), 0, ptr::null_mut(), fdw_private, scan_tlist, ptr::null_mut(), outer_plan)
+    let private = pg_sys::list_truncate(pg_sys::list_copy(fdw_private), consts);
+    pg_sys::make_foreignscan(tlist, ptr::null_mut(), 0, ptr::null_mut(), private, row, ptr::null_mut(), outer_plan)
 }
 
 // ------------------------------------------------------------------------------------------- execution

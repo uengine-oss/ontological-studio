@@ -252,3 +252,17 @@
  }
  
  #[derive(Debug, Clone)]
+--- a/src/qual.rs
++++ b/src/qual.rs
+@@ -355,9 +355,8 @@
+                     }
+                 }
+ 
+-                if let Some(stm) = pgrx::nodes::node_to_string(expr as _) {
+-                    report_warning(format!("only support const scalar array in qual: {stm}",));
+-                }
++                // An array known when the scan runs (a parameter, ARRAY(SELECT …)) is ordinary: the
++                // condition is PostgreSQL's then. Nothing to tell the person who asked.
+             }
+ 
+             None

@@ -123,6 +123,67 @@ struct Dp {
     aggregates: bool,
 }
 
+/// A value known when the scan starts — the result of an InitPlan (`= ANY(ARRAY(SELECT …))`),
+/// an outer row's value in a correlated subquery, a prepared statement's parameter — stands in
+/// the remote SQL as `<mark>kind:id:type<mark>` until then.
+const PARAM_MARK: char = '\u{1}';
+
+unsafe fn param_token(p: *mut pg_sys::Param) -> Option<String> {
+    let kind = match (*p).paramkind {
+        pg_sys::ParamKind::PARAM_EXTERN => 'x',
+        pg_sys::ParamKind::PARAM_EXEC => 'e',
+        _ => return None,
+    };
+    Some(format!("{PARAM_MARK}{kind}:{}:{}{PARAM_MARK}", (*p).paramid, (*p).paramtype.to_u32()))
+}
+
+/// The remote SQL in pieces: text, and at every other place a parameter.
+fn param_pieces(sql: &str) -> Vec<&str> {
+    sql.split(PARAM_MARK).collect()
+}
+
+/// The parameters of the remote SQL, in order, as expressions of the plan: the planner and the
+/// executor see by them what the scan depends on.
+unsafe fn param_exprs(sql: &str) -> *mut pg_sys::List {
+    let mut list = ptr::null_mut();
+    for token in param_pieces(sql).into_iter().skip(1).step_by(2) {
+        let mut parts = token.split(':');
+        let (Some(kind), Some(id), Some(ty)) =
+            (parts.next(), parts.next().and_then(|x| x.parse().ok()), parts.next().and_then(|x| x.parse::<u32>().ok()))
+        else {
+            pgrx::error!("databricks_fdw: a parameter of the pushed-down scan is not readable");
+        };
+        let ty = pg_sys::Oid::from(ty);
+        let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::Param>()) as *mut pg_sys::Param;
+        (*p).xpr.type_ = pg_sys::NodeTag::T_Param;
+        (*p).paramkind = if kind == "x" { pg_sys::ParamKind::PARAM_EXTERN } else { pg_sys::ParamKind::PARAM_EXEC };
+        (*p).paramid = id;
+        (*p).paramtype = ty;
+        (*p).paramtypmod = -1;
+        (*p).paramcollid = pg_sys::get_typcollation(ty);
+        (*p).location = -1;
+        list = pg_sys::lappend(list, p as *mut c_void);
+    }
+    list
+}
+
+/// Can a value of this type be written into the remote SQL?
+fn sendable(oid: pg_sys::Oid) -> bool {
+    is_text(oid) || int_rank(oid) > 0 || matches!(oid, pg_sys::BOOLOID | pg_sys::FLOAT4OID | pg_sys::FLOAT8OID | pg_sys::NUMERICOID | pg_sys::DATEOID | pg_sys::TIMESTAMPOID | pg_sys::TIMESTAMPTZOID)
+}
+
+/// What follows `x` in the remote SQL for `x = ANY(array)`.
+unsafe fn in_list(array: Option<pg_sys::Datum>, typ: pg_sys::Oid) -> Option<String> {
+    let Some(array) = array else { return Some("IN (NULL)".into()) };
+    let cells = supabase_wrappers::qual::form_array_from_datum(array, false, typ)?;
+    let mut vals = cells.iter().map(literal).collect::<Option<Vec<String>>>()?;
+    if pg_sys::array_contains_nulls(pg_sys::pg_detoast_datum(array.cast_mut_ptr()) as *mut pg_sys::ArrayType) {
+        vals.push("NULL".into());
+    }
+    // equal to none of no values, also when x is null
+    Some(if vals.is_empty() { "IS NULL AND FALSE".into() } else { format!("IN ({})", vals.join(", ")) })
+}
+
 const COMPARE: &[&str] = &["=", "<>", "<", ">", "<=", ">="];
 
 fn int_rank(oid: pg_sys::Oid) -> u8 {
@@ -166,6 +227,13 @@ impl Dp {
                 }
                 let cell = Cell::from_polymorphic_datum((*c).constvalue, false, (*c).consttype)?;
                 literal(&cell)
+            }
+            pg_sys::NodeTag::T_Param => {
+                let p = node as *mut pg_sys::Param;
+                if !sendable((*p).paramtype) {
+                    return None;
+                }
+                param_token(p)
             }
             pg_sys::NodeTag::T_RelabelType => self.expr((*(node as *mut pg_sys::RelabelType)).arg as _),
             pg_sys::NodeTag::T_FuncExpr => {
@@ -233,23 +301,27 @@ impl Dp {
             pg_sys::NodeTag::T_ScalarArrayOpExpr => {
                 let s = node as *mut pg_sys::ScalarArrayOpExpr;
                 let args = items::<pg_sys::Node>((*s).args);
-                if !(*s).useOr || args.len() != 2 || !is_a(args[1], pg_sys::NodeTag::T_Const) {
+                if !(*s).useOr || args.len() != 2 {
                     return None;
                 }
+                let array = strip(args[1]);
                 let name = pg_sys::get_opname((*s).opno);
                 if name.is_null() || CStr::from_ptr(name).to_bytes() != b"=" || (*s).opno.to_u32() >= pg_sys::FirstNormalObjectId {
                     return None;
                 }
-                let c = args[1] as *mut pg_sys::Const;
-                if (*c).constisnull {
+                let elements = pg_sys::get_element_type(pg_sys::exprType(array));
+                if !sendable(elements) {
                     return None;
                 }
-                let cells = supabase_wrappers::qual::form_array_from_datum((*c).constvalue, false, (*c).consttype)?;
-                if cells.is_empty() {
+                let list = if is_a(array, pg_sys::NodeTag::T_Const) {
+                    let c = array as *mut pg_sys::Const;
+                    in_list((!(*c).constisnull).then_some((*c).constvalue), (*c).consttype)?
+                } else if is_a(array, pg_sys::NodeTag::T_Param) {
+                    param_token(array as *mut pg_sys::Param)?
+                } else {
                     return None;
-                }
-                let vals: Option<Vec<String>> = cells.iter().map(literal).collect();
-                Some(format!("({} IN ({}))", self.expr(args[0])?, vals?.join(", ")))
+                };
+                Some(format!("({} {list})", self.expr(args[0])?))
             }
             pg_sys::NodeTag::T_BoolExpr => {
                 let b = node as *mut pg_sys::BoolExpr;
@@ -607,8 +679,12 @@ unsafe fn add_paths(
     limit: Option<i64>,
     cost: impl Fn(f64) -> f64,
 ) {
+    // Kept with the path: PostgreSQL may give the path another target later on (a projection put
+    // off until after the LIMIT), and the remote SELECT stays what it is.
+    let target = if upper_target.is_null() { (*rel).reltarget } else { upper_target };
+    let row = scan_row(target);
     let add = |sql: String, rows: f64, total: f64, keys: *mut pg_sys::List| {
-        let private = make_private(&sql, server, ncols, relids);
+        let private = pg_sys::lappend(make_private(&sql, server, ncols, relids), row as *mut c_void);
         let path = if (*rel).reloptkind == pg_sys::RelOptKind::RELOPT_BASEREL {
             pg_sys::create_foreignscan_path(root, rel, ptr::null_mut(), rows, 0.0, total, keys, ptr::null_mut(), ptr::null_mut(), private)
         } else if upper_target.is_null() {
@@ -641,8 +717,22 @@ unsafe fn add_paths(
     }
 }
 
-/// `fdw_private` of our paths: MARK, the remote SQL, the server, how many columns the SELECT
-/// lists, then the base relids inside.
+/// The columns of `target` as the target list of the scan that reads them.
+unsafe fn scan_row(target: *mut pg_sys::PathTarget) -> *mut pg_sys::List {
+    let mut list: *mut pg_sys::List = ptr::null_mut();
+    for (n, e) in items::<pg_sys::Expr>((*target).exprs).into_iter().enumerate() {
+        let e = pg_sys::copyObjectImpl(e as *const c_void) as *mut pg_sys::Expr;
+        let tle = pg_sys::makeTargetEntry(e, (n + 1) as pg_sys::AttrNumber, ptr::null_mut(), false);
+        if !(*target).sortgrouprefs.is_null() {
+            (*tle).ressortgroupref = *(*target).sortgrouprefs.add(n);
+        }
+        list = pg_sys::lappend(list, tle as *mut c_void);
+    }
+    list
+}
+
+/// `fdw_private` of our plans: MARK, the remote SQL, the server, how many columns the SELECT
+/// lists, then the base relids inside. A path has the row of the scan (`scan_row`) after them.
 unsafe fn make_private(sql: &str, server: pg_sys::Oid, ncols: usize, relids: pg_sys::Relids) -> *mut pg_sys::List {
     let text = |s: &str| {
         pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid, -1, s.to_string().into_datum().unwrap(), false, false)
@@ -683,7 +773,8 @@ unsafe fn read_private(list: *mut pg_sys::List) -> Option<Private> {
     if !is_ours(list) {
         return None;
     }
-    let consts = items::<pg_sys::Const>(list);
+    let consts: Vec<*mut pg_sys::Const> =
+        items::<pg_sys::Node>(list).into_iter().filter(|n| is_a(*n, pg_sys::NodeTag::T_Const)).map(|n| n as _).collect();
     let text = |c: *mut pg_sys::Const| String::from_datum((*c).constvalue, (*c).constisnull);
     let int4 = |c: *mut pg_sys::Const| i32::from_datum((*c).constvalue, (*c).constisnull);
     if consts.len() < 4 || text(consts[0])? != MARK {
@@ -1056,38 +1147,79 @@ unsafe extern "C-unwind" fn get_plan(
             }
         }
         let list = if cols.is_empty() { "NULL".to_string() } else { cols.join(", ") };
-        let private = make_private(&p.sql.replacen(COLS, &list, 1), p.server, cols.len(), (*rel).relids);
-        return pg_sys::make_foreignscan(tlist, ptr::null_mut(), 0, ptr::null_mut(), private, scan_tlist, ptr::null_mut(), outer_plan);
+        let sql = p.sql.replacen(COLS, &list, 1);
+        let private = make_private(&sql, p.server, cols.len(), (*rel).relids);
+        return pg_sys::make_foreignscan(tlist, ptr::null_mut(), 0, param_exprs(&sql), private, scan_tlist, ptr::null_mut(), outer_plan);
     }
-    // The scan's row is the target the remote SELECT was written from — the path's, which keeps
-    // the order of that moment. Not rel->reltarget: grouping replaces it with the final
-    // scan/join target (other order, a projection above us), and columns would land in the
-    // wrong attributes (a text value read as a timestamp, or silently a wrong value).
-    let target = (*best_path).path.pathtarget;
-    // No column at all is a target too: `SELECT 1 FROM a JOIN b …`, or an EXISTS of them.
-    let ncols = if (*target).exprs.is_null() { 0 } else { (*(*target).exprs).length as usize };
-    if ncols != p.ncols {
-        pgrx::error!("databricks_fdw: pushed-down scan lists {} columns, plan expects {ncols}", p.ncols);
+    // The scan's row is the target the remote SELECT was written from, kept with the path. Not the
+    // path's target of now, nor rel->reltarget: PostgreSQL replaces both (with the final target, or
+    // one whose computed columns wait for the LIMIT) — another number of columns, or the same
+    // number of others, each value then in the wrong one. No column at all is a row too: `SELECT 1
+    // FROM a JOIN b …`, or an EXISTS of them.
+    let consts = 4 + p.relids.len() as i32;
+    let row = if (*fdw_private).length > consts { pg_sys::list_nth(fdw_private, consts) as *mut pg_sys::List } else { ptr::null_mut() };
+    if items::<pg_sys::Node>(row).len() != p.ncols {
+        pgrx::error!("databricks_fdw: pushed-down scan lists {} columns, not {}", p.ncols, items::<pg_sys::Node>(row).len());
     }
-    let mut scan_tlist: *mut pg_sys::List = ptr::null_mut();
-    for (n, e) in items::<pg_sys::Expr>((*target).exprs).into_iter().enumerate() {
-        let tle = pg_sys::makeTargetEntry(e, (n + 1) as pg_sys::AttrNumber, ptr::null_mut(), false);
-        if !(*target).sortgrouprefs.is_null() {
-            (*tle).ressortgroupref = *(*target).sortgrouprefs.add(n);
-        }
-        scan_tlist = pg_sys::lappend(scan_tlist, tle as *mut c_void);
-    }
-    pg_sys::make_foreignscan(tlist, ptr::null_mut(), 0, ptr::null_mut(), fdw_private, scan_tlist, ptr::null_mut(), outer_plan)
+    let private = pg_sys::list_truncate(pg_sys::list_copy(fdw_private), consts);
+    pg_sys::make_foreignscan(tlist, ptr::null_mut(), 0, param_exprs(&p.sql), private, row, ptr::null_mut(), outer_plan)
 }
 
 // ------------------------------------------------------------------------------------------- execution
 struct Scan {
     fdw: DatabricksFdw,
     sql: String,
+    /// The parameters in `sql`, with their types.
+    params: Vec<(*mut pg_sys::ExprState, pg_sys::Oid)>,
+    /// Whether the statement still has to be sent: one with parameters waits for the first row
+    /// asked for, when their values are known.
+    waiting: bool,
     natts: usize,
     values: Vec<pg_sys::Datum>,
     nulls: Vec<bool>,
     row_ctx: pg_sys::MemoryContext,
+}
+
+impl Scan {
+    /// The remote SQL with the parameters' values of now.
+    unsafe fn sql_now(&self, node: *mut pg_sys::ForeignScanState) -> String {
+        if self.params.is_empty() {
+            return self.sql.clone();
+        }
+        let econtext = (*node).ss.ps.ps_ExprContext;
+        let mut out = String::with_capacity(self.sql.len());
+        for (n, piece) in param_pieces(&self.sql).into_iter().enumerate() {
+            if n % 2 == 0 {
+                out.push_str(piece);
+                continue;
+            }
+            let (state, typ) = self.params[n / 2];
+            let mut null = false;
+            // the values are read here and now, in the memory of one row
+            let text = PgMemoryContexts::For((*econtext).ecxt_per_tuple_memory).switch_to(|_| {
+                let v = (*state).evalfunc.expect("evalfunc")(state, econtext, &mut null);
+                if pg_sys::get_element_type(typ) != pg_sys::InvalidOid {
+                    in_list((!null).then_some(v), typ)
+                } else if null {
+                    Some("NULL".into())
+                } else {
+                    Cell::from_polymorphic_datum(v, false, typ).as_ref().and_then(literal)
+                }
+            });
+            let Some(text) = text else { pgrx::error!("databricks_fdw: a value of the query cannot be sent to the warehouse") };
+            out.push_str(&text);
+        }
+        pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+        out
+    }
+
+    unsafe fn send(&mut self, node: *mut pg_sys::ForeignScanState) {
+        self.waiting = false;
+        let sql = self.sql_now(node);
+        if let Err(e) = self.fdw.run(sql, false) {
+            fail(e);
+        }
+    }
 }
 
 unsafe fn ours(node: *mut pg_sys::ForeignScanState) -> bool {
@@ -1126,19 +1258,24 @@ unsafe extern "C-unwind" fn begin_scan(node: *mut pg_sys::ForeignScanState, efla
         pg_sys::ALLOCSET_DEFAULT_MAXSIZE as usize,
     );
     // Lives in the query's memory: freed with it, also when the query fails half-way.
+    let states = pg_sys::ExecInitExprList((*plan).fdw_exprs, node as *mut pg_sys::PlanState);
+    let params = items::<pg_sys::ExprState>(states)
+        .into_iter()
+        .zip(items::<pg_sys::Node>((*plan).fdw_exprs))
+        .map(|(s, e)| (s, pg_sys::exprType(e)))
+        .collect::<Vec<_>>();
     let scan = PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(Scan {
         fdw,
         sql: p.sql,
+        waiting: !params.is_empty(),
+        params,
         natts,
         values: vec![pg_sys::Datum::from(0usize); natts],
         nulls: vec![true; natts],
         row_ctx,
     });
-    if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as std::ffi::c_int == 0 {
-        let sql = (*scan).sql.clone();
-        if let Err(e) = (*scan).fdw.run(sql, false) {
-            fail(e);
-        }
+    if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as std::ffi::c_int == 0 && !(*scan).waiting {
+        (*scan).send(node);
     }
     (*node).fdw_state = scan as *mut c_void;
 }
@@ -1149,6 +1286,9 @@ unsafe extern "C-unwind" fn iterate_scan(node: *mut pg_sys::ForeignScanState) ->
         return orig().iter.expect("IterateForeignScan")(node);
     }
     let scan = &mut *((*node).fdw_state as *mut Scan);
+    if scan.waiting {
+        scan.send(node);
+    }
     let slot = (*node).ss.ss_ScanTupleSlot;
     if let Some(clear) = (*(*slot).tts_ops).clear {
         clear(slot);
@@ -1185,9 +1325,10 @@ unsafe extern "C-unwind" fn rescan_scan(node: *mut pg_sys::ForeignScanState) {
         return orig().rescan.expect("ReScanForeignScan")(node);
     }
     let scan = &mut *((*node).fdw_state as *mut Scan);
-    let sql = scan.sql.clone();
-    if let Err(e) = scan.fdw.run(sql, false) {
-        fail(e);
+    if scan.params.is_empty() {
+        scan.send(node);
+    } else {
+        scan.waiting = true;
     }
 }
 
@@ -1216,6 +1357,12 @@ unsafe extern "C-unwind" fn explain_scan(node: *mut pg_sys::ForeignScanState, es
     if state.is_null() {
         return;
     }
-    let sql = CString::new((*state).sql.as_str()).unwrap_or_default();
+    // a parameter as what it is here: a value put in when the scan starts
+    let shown: String = param_pieces(&(*state).sql)
+        .into_iter()
+        .enumerate()
+        .map(|(n, p)| if n % 2 == 0 { p.to_string() } else { format!("${}", n / 2 + 1) })
+        .collect();
+    let sql = CString::new(shown).unwrap_or_default();
     pg_sys::ExplainPropertyText(c"Remote SQL".as_ptr(), sql.as_ptr(), es);
 }
