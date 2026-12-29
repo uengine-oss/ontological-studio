@@ -149,6 +149,11 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
 - 명령행: `NEO4J_PASSWORD=… node src/server/index.js project create "<이름>" [--sample] --neo4j bolt://host:7687 [--user neo4j] [--database neo4j]`.
   비밀번호는 인자로 받지 않는다. 주소 변경은 `project neo4j <id> --neo4j …`.
 - 프로젝트를 삭제해도 Neo4j의 데이터는 삭제하지 않는다.
+- 연동 확인: 홈 왼쪽 아래에 「Neo4j 연결됨 · 데이터베이스 · 버전」이 표시된다. Neo4j에서는 다음으로 확인한다.
+  - 저장된 온톨로지: `MATCH (m:_OntologyModel) RETURN m.name`
+  - 클래스별 노드 수: `MATCH (n:_Entity) UNWIND labels(n) AS label WITH label WHERE NOT label STARTS WITH '_' RETURN label, count(*) ORDER BY label`
+  - 발행된 키: `SHOW CONSTRAINTS YIELD name, labelsOrTypes, properties WHERE name STARTS WITH 'ont_pub_'`
+  - 예제 포함 프로젝트의 정답: 온톨로지 「공급망 운영 (예제)」, 노드 36개(클래스 7종), 관계 35개(6종), 키 7개
 - 시험: `NEO4J_TEST_URI=bolt://… NEO4J_TEST_PASSWORD=… node --test test/graph-store.test.js test/backend-graph-store.test.js`
   — 뒤의 시험은 그 데이터베이스의 **모든 데이터를 삭제**하므로 시험용 Neo4j만 지정한다. 지정하지 않으면 접속이 필요 없는 항목만 검사한다.
 
