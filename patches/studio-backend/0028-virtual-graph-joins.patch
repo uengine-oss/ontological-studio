@@ -1,3 +1,26 @@
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index bb3ee51..5e9f624 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -598,6 +598,7 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+                     )
+ 
+         # virtual classes store no nodes: their newest rows, read from the sources
++        excluded = []       # relationships whose join cannot be judged, with the reason
+         if limit > 0:
+             import anyio
+             from .virtual_graph import virtual_graph
+@@ -608,8 +609,9 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+             for node in extra["nodes"]:
+                 nodes.setdefault(node["id"], node)
+             edges += extra["edges"]
++            excluded = extra["excluded"]
+ 
+-        return {"nodes": list(nodes.values()), "edges": edges}
++        return {"nodes": list(nodes.values()), "edges": edges, "excluded": excluded}
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return {"nodes": [], "edges": [], "error": str(exc)}
+ 
 diff --git a/backend/src/modules/ontology/virtual_graph.py b/backend/src/modules/ontology/virtual_graph.py
 index 0c0b10c..07419ba 100644
 --- a/backend/src/modules/ontology/virtual_graph.py

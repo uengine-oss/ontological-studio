@@ -109,6 +109,25 @@ check("선택 — 같다는 조건은 원천에 보낸다", fetched[-1][:2], ("H
 check("선택 — 다른 클래스의 관계는 이유를 알리지 않는다", view("Hit", "Cable", cls="Port")[1], [])
 check("limit 0", vg.virtual_graph("", "", 0)["nodes"], [])
 
+# 화면이 부르는 API 를 거쳐도 선과 이유가 그대로 나온다
+from contextlib import nullcontext  # noqa: E402
+import asyncio  # noqa: E402
+
+from backend.src.modules.ontology import api  # noqa: E402
+
+
+class Driver:
+    def session(self, **_):
+        return nullcontext(type("S", (), {"run": lambda *_: []})())
+
+
+api.get_driver = Driver
+relations[:] = [{"name": "R", "from_class": "Alarm", "to_class": "Port", "properties": [key("ne,aid", "ne,aid")]},
+                {"name": "V", "from_class": "Hit", "to_class": "Cable", "properties": [key("id", "sn", via="m")]}]
+got = asyncio.run(api.get_graph("", "", 100))
+check("GET /api/graph", (len(got["edges"]), got.get("excluded"), got.get("error")),
+      (2, [{"relation": "V", "from": "Hit", "to": "Cable", "reason": "unclear", "detail": "via: m"}], None))
+
 ok = sum(results.values())
 print(f"{ok}/{len(results)} passed")
 raise SystemExit(ok != len(results))
