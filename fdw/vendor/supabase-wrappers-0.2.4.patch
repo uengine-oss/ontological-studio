@@ -266,3 +266,29 @@
              }
  
              None
+--- a/src/sort.rs
++++ b/src/sort.rs
+@@ -75,14 +75,15 @@
+                                     let var = (*expr).arg as *mut pg_sys::Var;
+                                     if is_a(var as *mut pg_sys::Node, pg_sys::NodeTag::T_Var) {
+                                         let sort = create_sort(*pathkey as _, var, baserel_id);
+-                                        if let Some(mut sort) = sort {
+-                                            let coll_id = (*expr).resultcollid;
+-                                            sort.collate = Some(
+-                                                CStr::from_ptr(pg_sys::get_collation_name(coll_id))
+-                                                    .to_str()
+-                                                    .unwrap()
+-                                                    .to_owned(),
+-                                            );
++                                        // `numeric(10,7)` read as numeric has no collation, and
++                                        // the name of none is a null pointer. Without one, only
++                                        // the same type sorts the same.
++                                        let name = pg_sys::get_collation_name((*expr).resultcollid);
++                                        if let Some(mut sort) = sort.filter(|_| {
++                                            !name.is_null() || (*var).vartype == (*expr).resulttype
++                                        }) {
++                                            sort.collate = (!name.is_null())
++                                                .then(|| CStr::from_ptr(name).to_str().unwrap().to_owned());
+                                             ret.push(sort);
+                                         }
+                                     }

@@ -33,6 +33,9 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 # - src/upper.rs, src/interface.rs: an aggregate goes to the source only when every restriction
 #   of the table was extracted and can be sent (`qual_pushable`) — `count(*) … WHERE a OR b`
 #   counted the whole table.
+# - src/sort.rs: a sort key that is a column under a cast without a collation (numeric(10,7) read as
+#   numeric) no longer reads the name of the collation it has none of — a null pointer, which ended
+#   the server process for `ORDER BY` or `GROUP BY` such a column.
 [patch.crates-io]
 supabase-wrappers = { path = "../vendor/supabase-wrappers-0.2.4" }
 

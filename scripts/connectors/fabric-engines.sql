@@ -74,6 +74,19 @@ SELECT * FROM og_cypher('conn', 'MATCH (e:MyEquipment) WHERE e.name = ''Switch-0
 SELECT * FROM og_cypher('conn', 'MATCH (e:MsEquipment) WHERE e.site = ''서울'' RETURN e.name, e.updated_at ORDER BY e.name') r;
 SELECT * FROM og_cypher('conn', 'MATCH (r:MdbReading) WHERE r.note = ''점검'' RETURN r.equipment_id AS id, count(r) AS n ORDER BY id') r;
 
+-- sorted and grouped by a numeric(10,2) column read as numeric: such a key has no collation, and
+-- reading the name of none ended the server process (fdw/vendor/supabase-wrappers-0.2.4.patch, sort.rs)
+DO $$
+DECLARE got text;
+BEGIN
+  EXECUTE (SELECT format('CREATE FOREIGN TABLE decimals (id bigint, capacity numeric(10,2)) SERVER %I OPTIONS (table ''equipment'')', foreign_server_name)
+             FROM information_schema.foreign_tables WHERE (foreign_table_schema, foreign_table_name) = ('t_lite', 'equipment'));
+  SELECT string_agg(i::text, ' ') INTO got FROM (SELECT id AS i FROM decimals ORDER BY capacity::numeric DESC NULLS LAST LIMIT 2) x;
+  IF got <> '1 2' THEN RAISE EXCEPTION 'sorted by a decimal: %', got; END IF;
+  SELECT string_agg(round(c, 2) || ':' || n, ' ' ORDER BY c) INTO got FROM (SELECT capacity::numeric AS c, count(*) AS n FROM decimals WHERE id < 4 GROUP BY 1) x;
+  IF got <> '120.25:1 900.00:1 1500.50:1' THEN RAISE EXCEPTION 'grouped by a decimal: %', got; END IF;
+END $$;
+DROP FOREIGN TABLE decimals;
 -- across sources: ClickHouse readings → SQLite equipment
 SELECT og_cypher('conn', 'CREATE VIRTUAL RELATIONSHIP READING_OF FROM ChReading(equipment_id) TO LiteEquipment(id)');
 SELECT * FROM og_cypher('conn', 'MATCH (r:ChReading)-[:READING_OF]->(e:LiteEquipment) WHERE r.ts < datetime(''2024-06-01T00:10:00Z'') RETURN e.name, count(r) AS n ORDER BY e.name') r;
