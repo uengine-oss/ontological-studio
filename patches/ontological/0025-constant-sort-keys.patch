@@ -1,0 +1,64 @@
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index c9c52fa..f4e17b6 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -2387,9 +2387,7 @@ impl Compiler {
+             let name = item.name();
+             // A constant groups nothing; `GROUP BY (- 1)` is read as a
+             // position in the select list and failed (D47).
+-            let constant = matches!(&item.expr, Expr::Lit(_))
+-                || matches!(&item.expr, Expr::Neg(a) if matches!(**a, Expr::Lit(_)));
+-            if has_agg && !item.expr.is_aggregate() && !constant {
++            if has_agg && !item.expr.is_aggregate() && !is_constant(&item.expr) {
+                 group_by.push(sql.clone());
+             }
+             cols.push(format!("{sql} AS c{i}"));
+@@ -2487,7 +2485,9 @@ impl Compiler {
+                 }
+                 _ => self.expr(oexpr, None)?,
+             };
+-            if has_agg && !oexpr.is_aggregate() && !names_an_aggregate && !group_by.contains(&sql) {
++            // Nor does one sorted by, itself or by its name.
++            let constant = is_constant(proj.order_inlined(oexpr).as_ref().unwrap_or(oexpr));
++            if has_agg && !oexpr.is_aggregate() && !names_an_aggregate && !constant && !group_by.contains(&sql) {
+                 group_by.push(sql.clone());
+             }
+             order_cols.push(format!("{sql} AS o{i}"));
+@@ -8145,6 +8145,11 @@ fn trail_nodes_sql(start: &str, hops: &str, edges: &str) -> String {
+     )
+ }
+ 
++/// A literal, or a negative one.
++fn is_constant(e: &Expr) -> bool {
++    matches!(e, Expr::Lit(_)) || matches!(e, Expr::Neg(a) if matches!(**a, Expr::Lit(_)))
++}
++
+ /// See `Compiler::plain_column`.
+ fn plain_type(ty: &str) -> bool {
+     matches!(
+diff --git a/engine/tests/sql/72_constant_sort_keys.sql b/engine/tests/sql/72_constant_sort_keys.sql
+new file mode 100644
+index 0000000..9ed01b3
+--- /dev/null
++++ b/engine/tests/sql/72_constant_sort_keys.sql
+@@ -0,0 +1,20 @@
++-- Groups sorted by a constant, by its name or itself. It went into GROUP BY, where a string or a
++-- null is an error and a number a position in the select list: an aggregate there, or none. (A
++-- query nothing can match, over virtual relationships, has nulls for what it groups by.)
++\set ON_ERROR_STOP 1
++SELECT og_create_graph('g') \gset
++SELECT count(*) AS a FROM og_cypher('g', 'UNWIND [1, 1, 2] AS x CREATE (:T {x: x})') \gset
++CREATE FUNCTION pg_temp.is(q text, want jsonb) RETURNS void LANGUAGE plpgsql AS $$
++DECLARE got jsonb;
++BEGIN
++    SELECT coalesce(jsonb_agg(r), '[]') INTO got FROM og_cypher('g', q) r;
++    IF got <> want THEN RAISE EXCEPTION '%: %', q, got; END IF;
++END $$;
++SELECT pg_temp.is('MATCH (n:T) RETURN ''x'' AS a, count(*) AS c ORDER BY a', '[{"a": "x", "c": 3}]');
++SELECT pg_temp.is('MATCH (n:T) RETURN null AS a, count(*) AS c ORDER BY a', '[{"a": null, "c": 3}]');
++SELECT pg_temp.is('MATCH (n:T) RETURN count(*) AS c, 1 AS a ORDER BY a DESC', '[{"a": 1, "c": 3}]');
++SELECT pg_temp.is('MATCH (n:T) RETURN count(*) AS c ORDER BY 1', '[{"c": 3}]');
++SELECT pg_temp.is('MATCH (n:T) RETURN n.x AS x, count(*) AS c, -1 AS a ORDER BY a, x DESC', '[{"a": -1, "c": 1, "x": 2}, {"a": -1, "c": 2, "x": 1}]');
++SELECT pg_temp.is('MATCH (n:T) WITH ''x'' AS a, n.x AS x, count(*) AS c ORDER BY a, c DESC LIMIT 1 RETURN a, x, c', '[{"a": "x", "c": 2, "x": 1}]');
++SELECT pg_temp.is('MATCH (n:T) WHERE n.x > 5 RETURN ''x'' AS a, count(*) AS c ORDER BY a', '[]');
++SELECT 'OG_TEST_END';

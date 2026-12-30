@@ -1,0 +1,542 @@
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index eccf8c5..c9c52fa 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -274,6 +274,9 @@ pub struct Compiler {
+     /// (`type(r)`), and, when an OPTIONAL MATCH may have left a row without the
+     /// relationship, the condition that it is there.
+     virtual_values: HashMap<String, (String, Option<String>)>,
++    /// The joins virtual relationships were compiled to, by their SQL: the two
++    /// columns, neither of which is null in a row the join is a condition of.
++    virtual_joins: HashMap<String, [String; 2]>,
+     /// `WITH` columns (by their SQL) that carry a node of a known type.
+     carried_types: HashMap<String, i32>,
+     /// What the last `WITH` made of the clauses before it: the SQL, and the
+@@ -695,6 +698,7 @@ impl Compiler {
+             virtuals: std::cell::RefCell::new(None),
+             named: std::cell::RefCell::new(HashMap::new()),
+             virtual_values: HashMap::new(),
++            virtual_joins: HashMap::new(),
+             carried_types: HashMap::new(),
+             horizon: None,
+             horizon_cte: None,
+@@ -2275,7 +2279,12 @@ impl Compiler {
+     /// SELECT underneath, so it is built once here.
+     /// `plain`: declared columns may go out as themselves (RETURN only; a WITH
+     /// column crosses as jsonb, Studio patch 0016).
+-    fn build_core(&mut self, proj: &Projection, plain: bool) -> CResult<(String, String, String, Vec<String>)> {
++    ///
++    /// Last, the items whose value is made above that SELECT, of its columns
++    /// (see `grouped_by_columns`), and how.
++    fn build_core(&mut self, proj: &Projection, plain: bool) -> CResult<(String, String, String, Vec<String>, HashMap<usize, String>)> {
++        let mut made = HashMap::new();
++        let mut beside = Vec::new();
+         let mut cols = Vec::new();
+         let mut names = Vec::new();
+         let mut group_by = Vec::new();
+@@ -2303,6 +2312,16 @@ impl Compiler {
+                 }
+                 continue;
+             }
++            if let Some((columns, value)) = self.grouped_by_columns(proj, i, plain) {
++                for (j, c) in columns.iter().enumerate().skip(1) {
++                    beside.push(format!("{c} AS c{i}_{j}"));
++                }
++                cols.push(format!("{} AS c{i}", columns[0]));
++                group_by.extend(columns);
++                made.insert(i, value);
++                names.push(item.name());
++                continue;
++            }
+             let sql = match &item.expr {
+                 Expr::Var(v) if self.path_carried_sql(v).is_some() => {
+                     let name = item.name();
+@@ -2499,6 +2518,7 @@ impl Compiler {
+ 
+         let select_list = cols
+             .iter()
++            .chain(beside.iter())
+             .chain(order_cols.iter())
+             .cloned()
+             .collect::<Vec<_>>()
+@@ -2537,21 +2557,114 @@ impl Compiler {
+         // ORDER BY only orders those again (D41).
+         if fenced && proj.limit.is_some() {
+             let inner = format!("SELECT * FROM (\n{inner}\n) t{order}{limit}{skip}");
+-            return Ok((with, inner, order, names));
++            return Ok((with, inner, order, names, made));
+         }
+-        Ok((with, inner, format!("{order}{limit}{skip}"), names))
++        Ok((with, inner, format!("{order}{limit}{skip}"), names, made))
++    }
++
++    /// Item `i` of a projection that aggregates, when rows of a virtual node are
++    /// grouped by it: the columns to group by, and the item's value made of them
++    /// above the aggregate (`t.c{i}`, `t.c{i}_1`, …).
++    ///
++    /// A source can be asked to group by its columns, and by nothing made here:
++    /// grouped by `to_jsonb(column)`, or by a node's JSON, every joined row was
++    /// sent over to be grouped (1.7 million of them for seven groups). The groups
++    /// have to be the same ones: see `Virtuals::texts_apart`, and `node_columns`.
++    fn grouped_by_columns(&self, proj: &Projection, i: usize, plain: bool) -> Option<(Vec<String>, String)> {
++        if !proj.items.iter().any(|i| i.expr.is_aggregate()) || proj.items.iter().any(|i| matches!(i.expr, Expr::Star)) {
++            return None;
++        }
++        match &proj.items[i].expr {
++            // RETURN has it as a column already, and so has WITH a float.
++            e @ Expr::Prop(base, _) if !plain && !self.float_typed(e) => {
++                let Expr::Var(v) = &**base else { return None };
++                let Some(Bind::Node { alias, tid: Some(t) }) = self.binds.get(v) else { return None };
++                let column = self.plain_column(e)?;
++                let text = self.type_of(e).as_deref() == Some("text");
++                let virtuals = self.virtuals();
++                if !virtuals.nodes.contains_key(t)
++                    || self.alias_tid.get(alias) != Some(&Some(*t))
++                    || self.subtypes_of(*t).len() != 1
++                    || (text && !virtuals.texts_apart.contains(t))
++                {
++                    return None;
++                }
++                Some((vec![column], format!("to_jsonb(t.c{i})")))
++            }
++            Expr::Var(v) => {
++                let Some(Bind::Node { alias, tid: Some(t) }) = self.binds.get(v) else { return None };
++                self.node_columns(proj, i, v, alias, *t)
++            }
++            _ => None,
++        }
++    }
++
++    /// Whether `proj` aggregates rows that virtual nodes are part of.
++    fn aggregates_virtual(&self, proj: &Projection) -> bool {
++        proj.items.iter().any(|i| i.expr.is_aggregate())
++            && self.binds.values().any(|b| matches!(b, Bind::Node { tid: Some(t), .. } if self.virtuals().nodes.contains_key(t)))
++    }
++
++    /// The node `v`, item `i`, for `grouped_by_columns`: its key and its other
++    /// properties. All of them, since nothing says that the key is one.
++    fn node_columns(&self, proj: &Projection, i: usize, v: &str, alias: &str, t: i32) -> Option<(Vec<String>, String)> {
++        let virtuals = self.virtuals();
++        let key = virtuals.keys.get(&t)?;
++        if self.alias_tid.get(alias) != Some(&Some(t)) || self.subtypes_of(t).len() != 1 {
++            return None;
++        }
++        let props = self.type_props(t);
++        if !props.values().all(|(_, ty)| plain_type(ty) && (ty != "text" || virtuals.texts_apart.contains(&t))) {
++            return None;
++        }
++        let key_column = format!("{alias}.{}", props.get(&key.prop)?.0);
++        // Without a key there is no node, and all such rows are one group, whatever
++        // else is in them.
++        let keyed = virtuals.always_keyed.contains(&t)
++            || self.virtual_joins.iter().any(|(on, sides)| sides.contains(&key_column) && self.wheres.contains(on));
++        // Beside the aggregates only those columns can be read.
++        let name = proj.items[i].name();
++        let declared = |p: &str| keyed && props.contains_key(p);
++        let others = proj.items.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, x)| &x.expr);
++        if others.clone().any(|e| e.is_aggregate() && !reads_only(e, v, &declared))
++            || others.filter(|e| !e.is_aggregate()).any(|e| !reads_only(e, v, &|p| props.contains_key(p)))
++            || proj.order.iter().any(|o| {
++                matches!(&o.expr, Expr::Var(x) if *x == name)
++                    || !reads_only(&proj.order_inlined(&o.expr).unwrap_or_else(|| o.expr.clone()), v, &|p| props.contains_key(p))
++            })
++        {
++            return None;
++        }
++        let mut columns = vec![key_column.clone()];
++        let mut pairs = vec![
++            format!("'_id', {}", crate::fabric::id_sql(t, key.integer, &format!("t.c{i}"))),
++            format!("'_type', {}", sql_str(&types::try_type_name(t)?)),
++        ];
++        for (p, (c, ty)) in props.iter() {
++            let c = format!("{alias}.{c}");
++            let at = if c == key_column {
++                format!("t.c{i}")
++            } else {
++                columns.push(if keyed { c } else { format!("CASE WHEN {key_column} IS NOT NULL THEN {c} END") });
++                format!("t.c{i}_{}", columns.len() - 1)
++            };
++            pairs.push(format!("{}, {}", sql_str(p), self.col_json(&at, ty)));
++        }
++        Some((columns, format!("(CASE WHEN t.c{i} IS NULL THEN NULL ELSE jsonb_strip_nulls({}) END)", json_object_sql(&pairs))))
+     }
+ 
+     fn build_select(&mut self, proj: &Projection) -> CResult<Compiled> {
+         let floats = self.out_floats(proj);
+-        let (with, inner, tail, names) = self.build_core(proj, true)?;
++        let (with, inner, tail, names, made) = self.build_core(proj, true)?;
+         let with = self.resolve_unlabelled(with);
+         let inner = self.resolve_unlabelled(inner);
+         let json_pairs: Vec<String> = names
+             .iter()
+             .enumerate()
+             .map(|(i, n)| {
+-                if let Some(Some(f)) = floats.get(i) {
++                if let Some(value) = made.get(&i) {
++                    format!("{}, {value}", sql_str(n))
++                } else if let Some(Some(f)) = floats.get(i) {
+                     format!("{}, {f}", sql_str(n))
+                 } else if proj.items.get(i).is_some_and(|it| self.int_sum(&it.expr)) {
+                     // A sum of integers is a numeric; outside i64 it is an
+@@ -2578,7 +2691,7 @@ impl Compiler {
+     /// and it cannot join against a blob.
+     fn build_tabular(&mut self, proj: &Projection) -> CResult<Compiled> {
+         let floats = self.out_floats(proj);
+-        let (with, inner, tail, names) = self.build_core(proj, false)?;
++        let (with, inner, tail, names, made) = self.build_core(proj, false)?;
+         let with = self.resolve_unlabelled(with);
+         let inner = self.resolve_unlabelled(inner);
+         // Every column crosses the horizon as jsonb, whatever it was before.
+@@ -2604,7 +2717,9 @@ impl Compiler {
+             .iter()
+             .enumerate()
+             .map(|(i, n)| {
+-                if is_json(i) {
++                if let Some(value) = made.get(&i) {
++                    format!("{value} AS {}", quote_ident(n))
++                } else if is_json(i) {
+                     format!("t.c{i} AS {}", quote_ident(n))
+                 } else if let Some(Some(f)) = floats.get(i) {
+                     if f.starts_with("og__float_json(") {
+@@ -2617,9 +2732,14 @@ impl Compiler {
+                 }
+             })
+             .collect();
++        // A `WHERE` on the groups stays above them. It reads JSON, so no source can
++        // be asked it, and moved in, as a HAVING, it had most connectors not ask for
++        // the groups either.
++        let apart = proj.limit.is_none() && proj.skip.is_none() && self.aggregates_virtual(proj);
++        let fence = if apart { "\n OFFSET 0" } else { "" };
+         Ok(Compiled {
+             sql: format!(
+-                "{with}SELECT {} FROM (\n{inner}\n) t{tail}",
++                "{with}SELECT {} FROM (\n{inner}\n) t{tail}{fence}",
+                 projected.join(", ")
+             ),
+             columns: names,
+@@ -3249,6 +3369,7 @@ impl Compiler {
+             let lhs = self.key_sql(s_alias, s_tid, &v.src_prop);
+             let rhs = self.key_sql(d_alias, d_tid, &v.dst_prop);
+             self.constrain(format!("{lhs} = {rhs}"));
++            self.virtual_joins.insert(format!("{lhs} = {rhs}"), [lhs.clone(), rhs.clone()]);
+             self.notes.push(format!(
+                 "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
+             ));
+@@ -3431,11 +3552,11 @@ impl Compiler {
+     fn counted_by(&self, alias: &str, distinct: bool) -> Option<String> {
+         let t = self.alias_tid.get(alias).copied().flatten()?;
+         let virtuals = self.virtuals();
+-        let (prop, apart) = virtuals.counted_by.get(&t)?;
+-        if (distinct && !apart) || self.subtypes_of(t).len() != 1 {
++        let key = virtuals.keys.get(&t)?;
++        if (distinct && !key.apart) || self.subtypes_of(t).len() != 1 {
+             return None;
+         }
+-        match self.prop_sql(alias, Some(t), prop) {
++        match self.prop_sql(alias, Some(t), &key.prop) {
+             (column, Some(_)) => Some(column),
+             _ => None,
+         }
+@@ -4403,11 +4524,7 @@ impl Compiler {
+             Bind::Rel { alias: Some(a), tid, .. } => self.rel_prop_sql(a, *tid, p),
+             _ => return None,
+         };
+-        match ty.as_deref()? {
+-            "text" | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "bool" | "date" | "timestamp"
+-            | "timestamptz" | "uuid" => Some(sql),
+-            _ => None,
+-        }
++        plain_type(ty.as_deref()?).then_some(sql)
+     }
+ 
+     /// An expression as it should appear in a result.
+@@ -8028,6 +8145,34 @@ fn trail_nodes_sql(start: &str, hops: &str, edges: &str) -> String {
+     )
+ }
+ 
++/// See `Compiler::plain_column`.
++fn plain_type(ty: &str) -> bool {
++    matches!(
++        ty,
++        "text" | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "bool" | "date" | "timestamp" | "timestamptz" | "uuid"
++    )
++}
++
++/// Whether `e`, outside of what it aggregates, reads the node `v` only for
++/// properties that `declared` has.
++fn reads_only(e: &Expr, v: &str, declared: &dyn Fn(&str) -> bool) -> bool {
++    match e {
++        _ if e.is_aggregate_call() => return true,
++        Expr::Var(x) => return x != v,
++        Expr::Prop(base, p) if matches!(&**base, Expr::Var(x) if x == v) => return declared(p),
++        Expr::MapProjection { var, .. } if var == v => return false,
++        // What a pattern reads of it, its ends say.
++        Expr::PatternPred(_) | Expr::PatternComp { .. } | Expr::Exists(_) => return false,
++        _ => {}
++    }
++    let mut only = true;
++    let _ = e.map_children::<()>(&mut |x, var| {
++        only &= var == Some(v) || reads_only(x, v, declared);
++        Ok(x.clone())
++    });
++    only
++}
++
+ /// `jsonb_build_object(pairs…)` — each item is `key, value` — in pieces
+ /// when there are more than 50.
+ fn json_object_sql(pairs: &[String]) -> String {
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index 91678e4..81fde47 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -179,10 +179,7 @@ pub(crate) fn map_relation(
+     // 4. Replace the type's table with a view over the foreign table.
+     let ftable = format!("{}.{}", ident(lschema), ident(rtable));
+     let key = ident(key_column);
+-    let id_expr = match key_type.as_str() {
+-        "smallint" | "integer" | "bigint" => format!("og_make_id(0, {tid}, ({key})::int8)"),
+-        _ => format!("og_make_id(0, {tid}, hashtextextended(({key})::text, 0) & {LOCAL_MASK})"),
+-    };
++    let id_expr = id_sql(tid, matches!(key_type.as_str(), "smallint" | "integer" | "bigint"), &key);
+     let mut select = vec![format!("{id_expr} AS id")];
+     // a datetime property is timestamptz: a zone-less source column is placed in the datasource's zone
+     let tz = source::timezone(&ftable);
+@@ -466,9 +463,33 @@ pub struct Virtuals {
+     /// while the query runs. Anywhere else such a list would be compared here,
+     /// row by row.
+     pub asked_by_key: std::collections::HashSet<i32>,
+-    /// For each, the property to count its nodes by, and whether that also tells
+-    /// them apart (`DISTINCT`): see `Compiler::counted_by`.
+-    pub counted_by: std::collections::HashMap<i32, (String, bool)>,
++    /// For each, the property that shows its key column: null where the key is,
++    /// and what an id is made of.
++    pub keys: std::collections::HashMap<i32, ShownKey>,
++    /// Those whose key column is never null.
++    pub always_keyed: std::collections::HashSet<i32>,
++    /// Those whose source groups text as it is done here, byte for byte. Grouped
++    /// by MySQL's or SQL Server's usual collations 'a' and 'A' are one value;
++    /// `og_connectors` asks for the bytes, mysql_fdw does not.
++    pub texts_apart: std::collections::HashSet<i32>,
++}
++
++/// See [`Virtuals::keys`].
++pub struct ShownKey {
++    pub prop: String,
++    /// The key column is an integer: the id is made of it itself.
++    pub integer: bool,
++    /// Its values tell nodes apart at the source as their ids do here.
++    pub apart: bool,
++}
++
++/// The id of the node of virtual type `tid` whose key is `key` (SQL).
++pub fn id_sql(tid: i32, integer: bool, key: &str) -> String {
++    if integer {
++        format!("og_make_id(0, {tid}, ({key})::int8)")
++    } else {
++        format!("og_make_id(0, {tid}, hashtextextended(({key})::text, 0) & {LOCAL_MASK})")
++    }
+ }
+ 
+ pub fn virtuals(gid: i32) -> Virtuals {
+@@ -524,7 +545,7 @@ pub fn virtuals(gid: i32) -> Virtuals {
+     rows(
+         "SELECT DISTINCT ON (m.type_id) m.type_id, d.name,
+                 a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype),
+-                a.atttypid IN ('text'::regtype, 'varchar'::regtype)
++                a.atttypid IN ('text'::regtype, 'varchar'::regtype), a.attnotnull
+            FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+            JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+            JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
+@@ -540,7 +561,34 @@ pub fn virtuals(gid: i32) -> Virtuals {
+             // Ids are made of the bytes of a text key. A source that takes 'a' and
+             // 'A' for one value would count them once.
+             let apart = integer || (text && out.asked_by_key.contains(&t));
+-            out.counted_by.insert(t, (r.get::<String>(2).ok()??, apart));
++            out.keys.insert(t, ShownKey { prop: r.get::<String>(2).ok()??, integer, apart });
++            if r.get::<bool>(5).ok().flatten() == Some(true) {
++                out.always_keyed.insert(t);
++            }
++            Some(())
++        },
++    );
++    // What a type reads, through views, is all at such a source, or here.
++    rows(
++        "WITH RECURSIVE reads(type_id, rel) AS (
++             SELECT m.type_id, to_regclass(m.source_table)::oid
++               FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
++               JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
++              WHERE t.graph_id = $1 AND c.relkind = 'v'
++             UNION
++             SELECT r.type_id, d.refobjid FROM reads r JOIN pg_rewrite w ON w.ev_class = r.rel
++               JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid
++                               AND d.refclassid = 'pg_class'::regclass)
++         SELECT r.type_id FROM reads r
++           LEFT JOIN pg_foreign_table ft ON ft.ftrelid = r.rel
++           LEFT JOIN pg_foreign_server s ON s.oid = ft.ftserver
++           LEFT JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
++           LEFT JOIN pg_proc h ON h.oid = w.fdwhandler
++          GROUP BY r.type_id
++         HAVING bool_and(ft.ftrelid IS NULL OR h.proname IN ('postgres_fdw_handler', 'databricks_fdw_handler')
++                         OR h.proname ~ '^og_[a-z]+_fdw_handler$')",
++        &mut |r| {
++            out.texts_apart.insert(r.get::<i32>(1).ok()??);
+             Some(())
+         },
+     );
+diff --git a/engine/tests/sql/71_groups_over_virtual_nodes.sql b/engine/tests/sql/71_groups_over_virtual_nodes.sql
+new file mode 100644
+index 0000000..231f092
+--- /dev/null
++++ b/engine/tests/sql/71_groups_over_virtual_nodes.sql
+@@ -0,0 +1,151 @@
++-- A WITH that groups rows of virtual nodes is grouped at the source, as a RETURN is: by the
++-- columns themselves, made into JSON above. `WITH o.nm AS k, count(e) AS n` grouped by
++-- to_jsonb(o.nm), and `WITH o, count(e) AS n` by the JSON of the whole node, which no source can
++-- be asked for, so every joined row was sent over.
++--
++-- Not where a source takes two texts for one ('a' and 'A'): MySQL's and SQL Server's usual
++-- collations do. Such a source is made here of numbers read as text: '1.0' and '1.00' are one
++-- to it, and two here.
++--
++-- The answers are those of the same rows stored; the source is as in 70.
++\set ON_ERROR_STOP 1
++CREATE SCHEMA src;
++CREATE TABLE src.office (id bigint PRIMARY KEY, nm text, grade int, opened date, area float8, seen timestamptz, fee numeric, open boolean, upper_id bigint);
++CREATE TABLE src.equip (id int PRIMARY KEY, office_id bigint, kind text);
++CREATE TABLE src.part (code text PRIMARY KEY, equip_id int, tags jsonb);
++INSERT INTO src.office SELECT i, CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN 'Seoul' WHEN 2 THEN 'seoul' WHEN 3 THEN 'Busan' WHEN 4 THEN 'a "b"\' ELSE '' END, nullif(i % 4, 0),
++       date '2026-01-01' + i % 3, i * 1.5, timestamptz '2026-01-01 00:00:00.5+09' + i * interval '1 h', i % 5 + 0.50, i % 2 = 0, i / 2 FROM generate_series(1, 40) i;
++INSERT INTO src.equip SELECT i, i % 60, 'k' || i % 3 FROM generate_series(1, 3000) i;
++INSERT INTO src.part SELECT CASE WHEN i % 2 = 0 THEN 'a' ELSE 'A' END || i / 2, i % 3100, jsonb_build_object('t', i % 2) FROM generate_series(1, 4000) i;
++-- rows without a key, or with the same one
++CREATE TABLE src.loose (id bigint, nm text);
++INSERT INTO src.loose VALUES (1, 'x'), (1, 'x'), (1, 'y'), (2, 'X'), (NULL, 'p'), (NULL, 'q');
++-- a source that takes two texts for one
++CREATE TABLE src.fold (id bigint PRIMARY KEY, nm numeric, code numeric);
++INSERT INTO src.fold VALUES (1, 1.0, 7), (2, 1.00, 7.0), (3, 2, 8), (4, 1, 7);
++CREATE TABLE src.fold_no (id bigint PRIMARY KEY, grade int);
++INSERT INTO src.fold_no VALUES (1, 1), (2, 1), (3, 2), (4, NULL);
++ANALYZE src.office; ANALYZE src.equip; ANALYZE src.part;
++
++CREATE EXTENSION IF NOT EXISTS postgres_fdw;
++CREATE FUNCTION src.other_handler() RETURNS fdw_handler LANGUAGE c STRICT AS '$libdir/postgres_fdw', 'postgres_fdw_handler';
++CREATE FOREIGN DATA WRAPPER other_fdw HANDLER src.other_handler VALIDATOR postgres_fdw_validator;
++CREATE SCHEMA loop; CREATE SCHEMA other;
++DO $$ DECLARE w text; BEGIN
++    FOREACH w IN ARRAY ARRAY['postgres_fdw', 'other_fdw'] LOOP
++        EXECUTE format('CREATE SERVER %I FOREIGN DATA WRAPPER %I OPTIONS (host ''localhost'', port %L, dbname %L, fdw_tuple_cost ''1'')',
++                       w || '_srv', w, current_setting('port'), current_database());
++        EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER %I OPTIONS (user %L, password '''')', w || '_srv', current_user);
++    END LOOP;
++END $$;
++IMPORT FOREIGN SCHEMA src EXCEPT (fold) FROM SERVER postgres_fdw_srv INTO loop;
++IMPORT FOREIGN SCHEMA src LIMIT TO (fold_no) FROM SERVER other_fdw_srv INTO other;
++CREATE FOREIGN TABLE other.fold (id bigint NOT NULL, nm text, code text) SERVER other_fdw_srv OPTIONS (schema_name 'src', table_name 'fold');
++CREATE VIEW other.fold_view AS SELECT id, nm FROM other.fold;
++CREATE VIEW loop.office_view AS SELECT id, nm, grade FROM loop.office;
++ANALYZE loop.office; ANALYZE loop.equip; ANALYZE loop.part;
++
++SELECT og_create_graph('st') \gset
++SELECT og_create_graph('vi') \gset
++SELECT count(og_map_relation('vi', t, r, k)) AS a FROM (VALUES ('Office', 'loop.office', 'id'), ('Equip', 'loop.equip', 'id'), ('Part', 'loop.part', 'code'),
++    ('Loose', 'loop.loose', 'id'), ('Fold', 'other.fold', 'id'), ('FoldCode', 'other.fold', 'code'), ('FoldNo', 'other.fold_no', 'id'), ('FoldView', 'other.fold_view', 'id'),
++    ('OfficeView', 'loop.office_view', 'id')) x(t, r, k) \gset
++SELECT count(og_create_virtual_rel('vi', n, a, x, b, y)) AS a FROM (VALUES ('AT', 'Equip', 'office_id', 'Office', 'id'), ('OF', 'Part', 'equip_id', 'Equip', 'id'),
++    ('UPPER', 'Office', 'upper_id', 'Office', 'id'), ('SEEN_AT', 'Equip', 'office_id', 'OfficeView', 'id')) v(n, a, x, b, y) \gset
++DO $$
++DECLARE t text; rows jsonb;
++BEGIN
++    FOREACH t IN ARRAY ARRAY['Office', 'Equip', 'Part'] LOOP
++        EXECUTE format('SELECT jsonb_agg(to_jsonb(x)) FROM src.%I x', lower(t)) INTO rows;
++        PERFORM og_cypher('st', format('UNWIND $rows AS r CREATE (n:%s) SET n += r', t), jsonb_build_object('rows', rows));
++    END LOOP;
++END $$;
++SELECT count(*) AS a FROM og_cypher('st', 'MATCH (a:Equip), (b:Office) WHERE a.office_id = b.id CREATE (a)-[:AT]->(b)') \gset
++SELECT count(*) AS a FROM og_cypher('st', 'MATCH (a:Part), (b:Equip) WHERE a.equip_id = b.id CREATE (a)-[:OF]->(b)') \gset
++SELECT count(*) AS a FROM og_cypher('st', 'MATCH (a:Office), (b:Office) WHERE a.upper_id = b.id CREATE (a)-[:UPPER]->(b)') \gset
++
++CREATE FUNCTION pg_temp.answer(g text, q text) RETURNS jsonb LANGUAGE sql AS
++$$ SELECT coalesce(jsonb_agg(r ORDER BY r), '[]') FROM og_cypher(g, q) r $$;
++-- One statement, grouped already, is all that the source is asked for, and no condition on the
++-- groups is left to its scan: postgres_fdw applies one there itself, other connectors then do not
++-- ask for the groups at all.
++CREATE FUNCTION pg_temp.at_source(q text) RETURNS boolean LANGUAGE plpgsql AS $$
++DECLARE p text;
++BEGIN
++    SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
++    SELECT string_agg(place || ' ' || operation || ': ' || detail, E'\n') INTO p FROM og_fabric_explain('vi', q);
++    RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_nestloop;
++    RETURN p ~ '^[^\n]*aggregate: [^\n]*$';
++END $$;
++CREATE FUNCTION pg_temp.grouped(q text, at_source boolean DEFAULT true, as_stored text DEFAULT NULL) RETURNS void LANGUAGE plpgsql AS $$
++DECLARE s jsonb; v jsonb;
++BEGIN
++    s := pg_temp.answer('st', coalesce(as_stored, q)); v := pg_temp.answer('vi', q);
++    IF s <> v OR s = '[]' THEN RAISE EXCEPTION '%: stored %, virtual %', q, left(s::text, 400), left(v::text, 400); END IF;
++    IF at_source AND NOT pg_temp.at_source(q) THEN RAISE EXCEPTION '% is not grouped at the source', q; END IF;
++END $$;
++
++-- 1. by properties: every type, null, '' and quotes
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n RETURN k, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n WHERE n > 250 RETURN k, n');
++SELECT pg_temp.grouped(format('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.%s AS k, count(*) AS n RETURN k, n', p)) FROM unnest('{grade,opened,seen,open}'::text[]) p;
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, o.grade AS g, count(DISTINCT o) AS n, max(e.id) AS m RETURN g, k, n + 1 AS n, m');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n ORDER BY n DESC, k LIMIT 3 RETURN k, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n ORDER BY o.nm DESC LIMIT 3 RETURN k, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n RETURN sum(n) AS s, collect(k) = [] AS none');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n MATCH (x:Office {nm: k}) RETURN x.id AS id, n', false);
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.grade AS g, count(e) AS n WHERE g IN [1, 2] AND n > 1 RETURN g + 1 AS g, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, {k: o.nm, n: count(*)} AS m, size(o.nm) + count(e) AS s RETURN k, m, s', true,
++    'MATCH (e:Equip)-[:AT]->(o:Office) RETURN o.nm AS k, {k: o.nm, n: count(*)} AS m, size(o.nm) + count(e) AS s');
++SELECT pg_temp.grouped('MATCH (p:Part) WITH p.tags AS k, count(*) AS n RETURN k, n', false);
++-- 2. by nodes: the node is the one a MATCH gives, and goes on as one
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, count(e) AS n RETURN o.id AS id, o.nm AS k, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, count(e) AS n ORDER BY n DESC, o.id LIMIT 4 RETURN o.id AS id, o.opened AS d, o.area AS a, o.fee AS f, o.seen AS s, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office)-[:UPPER]->(u:Office) WITH o, u, count(e) AS n, collect(DISTINCT e.kind) AS ks RETURN o.id AS a, u.nm AS b, n, size(ks) AS k', false);
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office)-[:UPPER]->(u:Office) WITH o, u, count(e) AS n RETURN o.id AS a, u.nm AS b, n');
++SELECT pg_temp.grouped('MATCH (p:Part)-[:OF]->(e:Equip) WITH e AS x, count(p) AS n WHERE n > 1 RETURN x.id AS id, n');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, count(e) AS n MATCH (o)-[:UPPER]->(u) RETURN o.id AS id, u.id AS u, n', false);
++SELECT pg_temp.grouped('MATCH (e:Equip) OPTIONAL MATCH (e)-[:AT]->(o:Office) WITH o, count(e) AS n RETURN o.id AS id, o IS NULL AS none, n');
++SELECT pg_temp.grouped('MATCH (o:Office) OPTIONAL MATCH (o)<-[r:AT]-(e:Equip {kind: ''k1''}) WITH o, count(e) AS n, count(r) AS m WHERE n = 0 RETURN o.id AS id, m');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, o.nm AS k, count(e) AS n RETURN o.id AS id, k, n');
++-- the node itself read beside the count, or by the order
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, {g: o.grade, n: count(*)} AS m RETURN o.id AS id, m', true,
++    'MATCH (e:Equip)-[:AT]->(o:Office) WITH o, count(*) AS n RETURN o.id AS id, {g: o.grade, n: n} AS m');
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, {o: o, n: count(*)} AS m RETURN o.id AS id, m.o.nm AS k, m.n AS n', false);
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, labels(o)[0] AS l, count(*) AS n RETURN o.id AS id, l, n', false);
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, count(*) AS n, count(DISTINCT o) AS d ORDER BY id(o) RETURN o.id AS id, n, d', false);
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o AS p, count(*) AS n ORDER BY p RETURN p.id AS id, n', false);
++SELECT pg_temp.grouped('MATCH (e:Equip)-[:AT]->(o:Office) WITH o, count(*) AS n, size([(o)-[:UPPER]->(u) | u]) AS u RETURN o.id AS id, n, u', false);
++SELECT pg_temp.grouped('MATCH (a:Office)-[r]-(b) WITH a, count(b) AS n RETURN a.id AS id, n', false);
++DO $$
++DECLARE a jsonb; b jsonb; q text; p text;
++BEGIN
++    -- the whole value, its _id too, is the one read without a group
++    FOREACH q IN ARRAY ARRAY['Office', 'Part', 'Equip', 'Loose', 'Fold', 'FoldCode', 'FoldNo', 'OfficeView'] LOOP
++        a := pg_temp.answer('vi', format('MATCH (n:%s) WHERE id(n) IS NOT NULL WITH n, 1 AS one RETURN DISTINCT n AS n', q));
++        b := pg_temp.answer('vi', format('MATCH (n:%s) WHERE id(n) IS NOT NULL WITH n, count(*) AS c RETURN n AS n', q));
++        IF a <> b OR a = '[]' THEN RAISE EXCEPTION '%: %, grouped %', q, left(a::text, 300), left(b::text, 300); END IF;
++        b := pg_temp.answer('vi', format('MATCH (n:%s) WHERE id(n) IS NOT NULL RETURN n AS n, count(*) > 0 AS c', q));
++        IF (SELECT jsonb_agg(x - 'c' ORDER BY x - 'c') FROM jsonb_array_elements(b) x) <> a THEN RAISE EXCEPTION 'RETURN %', q; END IF;
++    END LOOP;
++    -- 3. rows without a key are no node, all of them the same one
++    a := pg_temp.answer('vi', 'MATCH (n:Loose) WITH n, count(*) AS c RETURN n.id AS id, n.nm AS nm, c');
++    IF a <> '[{"c": 1, "id": 1, "nm": "y"}, {"c": 1, "id": 2, "nm": "X"}, {"c": 2, "id": null, "nm": null}, {"c": 2, "id": 1, "nm": "x"}]' THEN RAISE EXCEPTION 'Loose: %', a; END IF;
++    -- 4. a source that takes two texts for one is not asked to tell them apart
++    FOREACH q IN ARRAY ARRAY['Fold', 'FoldView'] LOOP
++        a := pg_temp.answer('vi', format('MATCH (n:%s) WITH n.nm AS k, count(*) AS c RETURN k, c', q));
++        IF a <> '[{"c": 1, "k": "1"}, {"c": 1, "k": "1.0"}, {"c": 1, "k": "1.00"}, {"c": 1, "k": "2"}]' THEN RAISE EXCEPTION '%: %', q, a; END IF;
++    END LOOP;
++    a := pg_temp.answer('vi', 'MATCH (n:FoldCode) WITH n, count(*) AS c RETURN count(*) AS n');
++    IF a <> '[{"n": 4}]' THEN RAISE EXCEPTION 'FoldCode: %', a; END IF;
++    a := pg_temp.answer('vi', 'MATCH (n:FoldCode) RETURN count(DISTINCT n) AS n');
++    IF a <> '[{"n": 3}]' THEN RAISE EXCEPTION 'FoldCode, DISTINCT: %', a; END IF;
++    -- its numbers it may
++    IF NOT pg_temp.at_source('MATCH (n:FoldNo) WITH n.grade AS k, count(*) AS c RETURN k, c') THEN RAISE EXCEPTION 'FoldNo'; END IF;
++    -- a RETURN of the node itself
++    IF NOT pg_temp.at_source('MATCH (e:Equip)-[:AT]->(o:Office) RETURN o AS o, count(e) AS c') THEN RAISE EXCEPTION 'RETURN of a node'; END IF;
++    -- a view is what it reads
++    IF NOT pg_temp.at_source('MATCH (e:Equip)-[:SEEN_AT]->(o:OfficeView) WITH o.nm AS k, count(e) AS c RETURN k, c') THEN RAISE EXCEPTION 'OfficeView'; END IF;
++    IF NOT pg_temp.at_source('MATCH (e:Equip)-[:SEEN_AT]->(o:OfficeView) WITH o, count(e) AS c RETURN o.nm AS k, c') THEN RAISE EXCEPTION 'OfficeView, node'; END IF;
++END $$;
++SELECT 'OG_TEST_END';

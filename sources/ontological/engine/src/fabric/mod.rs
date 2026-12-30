@@ -179,10 +179,7 @@ pub(crate) fn map_relation(
     // 4. Replace the type's table with a view over the foreign table.
     let ftable = format!("{}.{}", ident(lschema), ident(rtable));
     let key = ident(key_column);
-    let id_expr = match key_type.as_str() {
-        "smallint" | "integer" | "bigint" => format!("og_make_id(0, {tid}, ({key})::int8)"),
-        _ => format!("og_make_id(0, {tid}, hashtextextended(({key})::text, 0) & {LOCAL_MASK})"),
-    };
+    let id_expr = id_sql(tid, matches!(key_type.as_str(), "smallint" | "integer" | "bigint"), &key);
     let mut select = vec![format!("{id_expr} AS id")];
     // a datetime property is timestamptz: a zone-less source column is placed in the datasource's zone
     let tz = source::timezone(&ftable);
@@ -466,9 +463,33 @@ pub struct Virtuals {
     /// while the query runs. Anywhere else such a list would be compared here,
     /// row by row.
     pub asked_by_key: std::collections::HashSet<i32>,
-    /// For each, the property to count its nodes by, and whether that also tells
-    /// them apart (`DISTINCT`): see `Compiler::counted_by`.
-    pub counted_by: std::collections::HashMap<i32, (String, bool)>,
+    /// For each, the property that shows its key column: null where the key is,
+    /// and what an id is made of.
+    pub keys: std::collections::HashMap<i32, ShownKey>,
+    /// Those whose key column is never null.
+    pub always_keyed: std::collections::HashSet<i32>,
+    /// Those whose source groups text as it is done here, byte for byte. Grouped
+    /// by MySQL's or SQL Server's usual collations 'a' and 'A' are one value;
+    /// `og_connectors` asks for the bytes, mysql_fdw does not.
+    pub texts_apart: std::collections::HashSet<i32>,
+}
+
+/// See [`Virtuals::keys`].
+pub struct ShownKey {
+    pub prop: String,
+    /// The key column is an integer: the id is made of it itself.
+    pub integer: bool,
+    /// Its values tell nodes apart at the source as their ids do here.
+    pub apart: bool,
+}
+
+/// The id of the node of virtual type `tid` whose key is `key` (SQL).
+pub fn id_sql(tid: i32, integer: bool, key: &str) -> String {
+    if integer {
+        format!("og_make_id(0, {tid}, ({key})::int8)")
+    } else {
+        format!("og_make_id(0, {tid}, hashtextextended(({key})::text, 0) & {LOCAL_MASK})")
+    }
 }
 
 pub fn virtuals(gid: i32) -> Virtuals {
@@ -524,7 +545,7 @@ pub fn virtuals(gid: i32) -> Virtuals {
     rows(
         "SELECT DISTINCT ON (m.type_id) m.type_id, d.name,
                 a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype),
-                a.atttypid IN ('text'::regtype, 'varchar'::regtype)
+                a.atttypid IN ('text'::regtype, 'varchar'::regtype), a.attnotnull
            FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
            JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
            JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
@@ -540,7 +561,34 @@ pub fn virtuals(gid: i32) -> Virtuals {
             // Ids are made of the bytes of a text key. A source that takes 'a' and
             // 'A' for one value would count them once.
             let apart = integer || (text && out.asked_by_key.contains(&t));
-            out.counted_by.insert(t, (r.get::<String>(2).ok()??, apart));
+            out.keys.insert(t, ShownKey { prop: r.get::<String>(2).ok()??, integer, apart });
+            if r.get::<bool>(5).ok().flatten() == Some(true) {
+                out.always_keyed.insert(t);
+            }
+            Some(())
+        },
+    );
+    // What a type reads, through views, is all at such a source, or here.
+    rows(
+        "WITH RECURSIVE reads(type_id, rel) AS (
+             SELECT m.type_id, to_regclass(m.source_table)::oid
+               FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+               JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+              WHERE t.graph_id = $1 AND c.relkind = 'v'
+             UNION
+             SELECT r.type_id, d.refobjid FROM reads r JOIN pg_rewrite w ON w.ev_class = r.rel
+               JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid
+                               AND d.refclassid = 'pg_class'::regclass)
+         SELECT r.type_id FROM reads r
+           LEFT JOIN pg_foreign_table ft ON ft.ftrelid = r.rel
+           LEFT JOIN pg_foreign_server s ON s.oid = ft.ftserver
+           LEFT JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+           LEFT JOIN pg_proc h ON h.oid = w.fdwhandler
+          GROUP BY r.type_id
+         HAVING bool_and(ft.ftrelid IS NULL OR h.proname IN ('postgres_fdw_handler', 'databricks_fdw_handler')
+                         OR h.proname ~ '^og_[a-z]+_fdw_handler$')",
+        &mut |r| {
+            out.texts_apart.insert(r.get::<i32>(1).ok()??);
             Some(())
         },
     );

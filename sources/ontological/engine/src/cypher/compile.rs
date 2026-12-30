@@ -274,6 +274,9 @@ pub struct Compiler {
     /// (`type(r)`), and, when an OPTIONAL MATCH may have left a row without the
     /// relationship, the condition that it is there.
     virtual_values: HashMap<String, (String, Option<String>)>,
+    /// The joins virtual relationships were compiled to, by their SQL: the two
+    /// columns, neither of which is null in a row the join is a condition of.
+    virtual_joins: HashMap<String, [String; 2]>,
     /// `WITH` columns (by their SQL) that carry a node of a known type.
     carried_types: HashMap<String, i32>,
     /// What the last `WITH` made of the clauses before it: the SQL, and the
@@ -695,6 +698,7 @@ impl Compiler {
             virtuals: std::cell::RefCell::new(None),
             named: std::cell::RefCell::new(HashMap::new()),
             virtual_values: HashMap::new(),
+            virtual_joins: HashMap::new(),
             carried_types: HashMap::new(),
             horizon: None,
             horizon_cte: None,
@@ -2275,7 +2279,12 @@ impl Compiler {
     /// SELECT underneath, so it is built once here.
     /// `plain`: declared columns may go out as themselves (RETURN only; a WITH
     /// column crosses as jsonb, Studio patch 0016).
-    fn build_core(&mut self, proj: &Projection, plain: bool) -> CResult<(String, String, String, Vec<String>)> {
+    ///
+    /// Last, the items whose value is made above that SELECT, of its columns
+    /// (see `grouped_by_columns`), and how.
+    fn build_core(&mut self, proj: &Projection, plain: bool) -> CResult<(String, String, String, Vec<String>, HashMap<usize, String>)> {
+        let mut made = HashMap::new();
+        let mut beside = Vec::new();
         let mut cols = Vec::new();
         let mut names = Vec::new();
         let mut group_by = Vec::new();
@@ -2301,6 +2310,16 @@ impl Compiler {
                     cols.push(format!("{sql} AS c{}", cols.len()));
                     names.push(v);
                 }
+                continue;
+            }
+            if let Some((columns, value)) = self.grouped_by_columns(proj, i, plain) {
+                for (j, c) in columns.iter().enumerate().skip(1) {
+                    beside.push(format!("{c} AS c{i}_{j}"));
+                }
+                cols.push(format!("{} AS c{i}", columns[0]));
+                group_by.extend(columns);
+                made.insert(i, value);
+                names.push(item.name());
                 continue;
             }
             let sql = match &item.expr {
@@ -2368,9 +2387,7 @@ impl Compiler {
             let name = item.name();
             // A constant groups nothing; `GROUP BY (- 1)` is read as a
             // position in the select list and failed (D47).
-            let constant = matches!(&item.expr, Expr::Lit(_))
-                || matches!(&item.expr, Expr::Neg(a) if matches!(**a, Expr::Lit(_)));
-            if has_agg && !item.expr.is_aggregate() && !constant {
+            if has_agg && !item.expr.is_aggregate() && !is_constant(&item.expr) {
                 group_by.push(sql.clone());
             }
             cols.push(format!("{sql} AS c{i}"));
@@ -2468,7 +2485,9 @@ impl Compiler {
                 }
                 _ => self.expr(oexpr, None)?,
             };
-            if has_agg && !oexpr.is_aggregate() && !names_an_aggregate && !group_by.contains(&sql) {
+            // Nor does one sorted by, itself or by its name.
+            let constant = is_constant(proj.order_inlined(oexpr).as_ref().unwrap_or(oexpr));
+            if has_agg && !oexpr.is_aggregate() && !names_an_aggregate && !constant && !group_by.contains(&sql) {
                 group_by.push(sql.clone());
             }
             order_cols.push(format!("{sql} AS o{i}"));
@@ -2499,6 +2518,7 @@ impl Compiler {
 
         let select_list = cols
             .iter()
+            .chain(beside.iter())
             .chain(order_cols.iter())
             .cloned()
             .collect::<Vec<_>>()
@@ -2537,21 +2557,114 @@ impl Compiler {
         // ORDER BY only orders those again (D41).
         if fenced && proj.limit.is_some() {
             let inner = format!("SELECT * FROM (\n{inner}\n) t{order}{limit}{skip}");
-            return Ok((with, inner, order, names));
+            return Ok((with, inner, order, names, made));
         }
-        Ok((with, inner, format!("{order}{limit}{skip}"), names))
+        Ok((with, inner, format!("{order}{limit}{skip}"), names, made))
+    }
+
+    /// Item `i` of a projection that aggregates, when rows of a virtual node are
+    /// grouped by it: the columns to group by, and the item's value made of them
+    /// above the aggregate (`t.c{i}`, `t.c{i}_1`, …).
+    ///
+    /// A source can be asked to group by its columns, and by nothing made here:
+    /// grouped by `to_jsonb(column)`, or by a node's JSON, every joined row was
+    /// sent over to be grouped (1.7 million of them for seven groups). The groups
+    /// have to be the same ones: see `Virtuals::texts_apart`, and `node_columns`.
+    fn grouped_by_columns(&self, proj: &Projection, i: usize, plain: bool) -> Option<(Vec<String>, String)> {
+        if !proj.items.iter().any(|i| i.expr.is_aggregate()) || proj.items.iter().any(|i| matches!(i.expr, Expr::Star)) {
+            return None;
+        }
+        match &proj.items[i].expr {
+            // RETURN has it as a column already, and so has WITH a float.
+            e @ Expr::Prop(base, _) if !plain && !self.float_typed(e) => {
+                let Expr::Var(v) = &**base else { return None };
+                let Some(Bind::Node { alias, tid: Some(t) }) = self.binds.get(v) else { return None };
+                let column = self.plain_column(e)?;
+                let text = self.type_of(e).as_deref() == Some("text");
+                let virtuals = self.virtuals();
+                if !virtuals.nodes.contains_key(t)
+                    || self.alias_tid.get(alias) != Some(&Some(*t))
+                    || self.subtypes_of(*t).len() != 1
+                    || (text && !virtuals.texts_apart.contains(t))
+                {
+                    return None;
+                }
+                Some((vec![column], format!("to_jsonb(t.c{i})")))
+            }
+            Expr::Var(v) => {
+                let Some(Bind::Node { alias, tid: Some(t) }) = self.binds.get(v) else { return None };
+                self.node_columns(proj, i, v, alias, *t)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `proj` aggregates rows that virtual nodes are part of.
+    fn aggregates_virtual(&self, proj: &Projection) -> bool {
+        proj.items.iter().any(|i| i.expr.is_aggregate())
+            && self.binds.values().any(|b| matches!(b, Bind::Node { tid: Some(t), .. } if self.virtuals().nodes.contains_key(t)))
+    }
+
+    /// The node `v`, item `i`, for `grouped_by_columns`: its key and its other
+    /// properties. All of them, since nothing says that the key is one.
+    fn node_columns(&self, proj: &Projection, i: usize, v: &str, alias: &str, t: i32) -> Option<(Vec<String>, String)> {
+        let virtuals = self.virtuals();
+        let key = virtuals.keys.get(&t)?;
+        if self.alias_tid.get(alias) != Some(&Some(t)) || self.subtypes_of(t).len() != 1 {
+            return None;
+        }
+        let props = self.type_props(t);
+        if !props.values().all(|(_, ty)| plain_type(ty) && (ty != "text" || virtuals.texts_apart.contains(&t))) {
+            return None;
+        }
+        let key_column = format!("{alias}.{}", props.get(&key.prop)?.0);
+        // Without a key there is no node, and all such rows are one group, whatever
+        // else is in them.
+        let keyed = virtuals.always_keyed.contains(&t)
+            || self.virtual_joins.iter().any(|(on, sides)| sides.contains(&key_column) && self.wheres.contains(on));
+        // Beside the aggregates only those columns can be read.
+        let name = proj.items[i].name();
+        let declared = |p: &str| keyed && props.contains_key(p);
+        let others = proj.items.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, x)| &x.expr);
+        if others.clone().any(|e| e.is_aggregate() && !reads_only(e, v, &declared))
+            || others.filter(|e| !e.is_aggregate()).any(|e| !reads_only(e, v, &|p| props.contains_key(p)))
+            || proj.order.iter().any(|o| {
+                matches!(&o.expr, Expr::Var(x) if *x == name)
+                    || !reads_only(&proj.order_inlined(&o.expr).unwrap_or_else(|| o.expr.clone()), v, &|p| props.contains_key(p))
+            })
+        {
+            return None;
+        }
+        let mut columns = vec![key_column.clone()];
+        let mut pairs = vec![
+            format!("'_id', {}", crate::fabric::id_sql(t, key.integer, &format!("t.c{i}"))),
+            format!("'_type', {}", sql_str(&types::try_type_name(t)?)),
+        ];
+        for (p, (c, ty)) in props.iter() {
+            let c = format!("{alias}.{c}");
+            let at = if c == key_column {
+                format!("t.c{i}")
+            } else {
+                columns.push(if keyed { c } else { format!("CASE WHEN {key_column} IS NOT NULL THEN {c} END") });
+                format!("t.c{i}_{}", columns.len() - 1)
+            };
+            pairs.push(format!("{}, {}", sql_str(p), self.col_json(&at, ty)));
+        }
+        Some((columns, format!("(CASE WHEN t.c{i} IS NULL THEN NULL ELSE jsonb_strip_nulls({}) END)", json_object_sql(&pairs))))
     }
 
     fn build_select(&mut self, proj: &Projection) -> CResult<Compiled> {
         let floats = self.out_floats(proj);
-        let (with, inner, tail, names) = self.build_core(proj, true)?;
+        let (with, inner, tail, names, made) = self.build_core(proj, true)?;
         let with = self.resolve_unlabelled(with);
         let inner = self.resolve_unlabelled(inner);
         let json_pairs: Vec<String> = names
             .iter()
             .enumerate()
             .map(|(i, n)| {
-                if let Some(Some(f)) = floats.get(i) {
+                if let Some(value) = made.get(&i) {
+                    format!("{}, {value}", sql_str(n))
+                } else if let Some(Some(f)) = floats.get(i) {
                     format!("{}, {f}", sql_str(n))
                 } else if proj.items.get(i).is_some_and(|it| self.int_sum(&it.expr)) {
                     // A sum of integers is a numeric; outside i64 it is an
@@ -2578,7 +2691,7 @@ impl Compiler {
     /// and it cannot join against a blob.
     fn build_tabular(&mut self, proj: &Projection) -> CResult<Compiled> {
         let floats = self.out_floats(proj);
-        let (with, inner, tail, names) = self.build_core(proj, false)?;
+        let (with, inner, tail, names, made) = self.build_core(proj, false)?;
         let with = self.resolve_unlabelled(with);
         let inner = self.resolve_unlabelled(inner);
         // Every column crosses the horizon as jsonb, whatever it was before.
@@ -2604,7 +2717,9 @@ impl Compiler {
             .iter()
             .enumerate()
             .map(|(i, n)| {
-                if is_json(i) {
+                if let Some(value) = made.get(&i) {
+                    format!("{value} AS {}", quote_ident(n))
+                } else if is_json(i) {
                     format!("t.c{i} AS {}", quote_ident(n))
                 } else if let Some(Some(f)) = floats.get(i) {
                     if f.starts_with("og__float_json(") {
@@ -2617,9 +2732,14 @@ impl Compiler {
                 }
             })
             .collect();
+        // A `WHERE` on the groups stays above them. It reads JSON, so no source can
+        // be asked it, and moved in, as a HAVING, it had most connectors not ask for
+        // the groups either.
+        let apart = proj.limit.is_none() && proj.skip.is_none() && self.aggregates_virtual(proj);
+        let fence = if apart { "\n OFFSET 0" } else { "" };
         Ok(Compiled {
             sql: format!(
-                "{with}SELECT {} FROM (\n{inner}\n) t{tail}",
+                "{with}SELECT {} FROM (\n{inner}\n) t{tail}{fence}",
                 projected.join(", ")
             ),
             columns: names,
@@ -3249,6 +3369,7 @@ impl Compiler {
             let lhs = self.key_sql(s_alias, s_tid, &v.src_prop);
             let rhs = self.key_sql(d_alias, d_tid, &v.dst_prop);
             self.constrain(format!("{lhs} = {rhs}"));
+            self.virtual_joins.insert(format!("{lhs} = {rhs}"), [lhs.clone(), rhs.clone()]);
             self.notes.push(format!(
                 "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
             ));
@@ -3431,11 +3552,11 @@ impl Compiler {
     fn counted_by(&self, alias: &str, distinct: bool) -> Option<String> {
         let t = self.alias_tid.get(alias).copied().flatten()?;
         let virtuals = self.virtuals();
-        let (prop, apart) = virtuals.counted_by.get(&t)?;
-        if (distinct && !apart) || self.subtypes_of(t).len() != 1 {
+        let key = virtuals.keys.get(&t)?;
+        if (distinct && !key.apart) || self.subtypes_of(t).len() != 1 {
             return None;
         }
-        match self.prop_sql(alias, Some(t), prop) {
+        match self.prop_sql(alias, Some(t), &key.prop) {
             (column, Some(_)) => Some(column),
             _ => None,
         }
@@ -4403,11 +4524,7 @@ impl Compiler {
             Bind::Rel { alias: Some(a), tid, .. } => self.rel_prop_sql(a, *tid, p),
             _ => return None,
         };
-        match ty.as_deref()? {
-            "text" | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "bool" | "date" | "timestamp"
-            | "timestamptz" | "uuid" => Some(sql),
-            _ => None,
-        }
+        plain_type(ty.as_deref()?).then_some(sql)
     }
 
     /// An expression as it should appear in a result.
@@ -8026,6 +8143,39 @@ fn trail_nodes_sql(start: &str, hops: &str, edges: &str) -> String {
              FROM unnest(ARRAY(SELECT jsonb_array_elements_text({hops})::int8)) WITH ORDINALITY _pk(eid, k) \
              JOIN {edges} _pe ON _pe.id = _pk.eid) _pt)"
     )
+}
+
+/// A literal, or a negative one.
+fn is_constant(e: &Expr) -> bool {
+    matches!(e, Expr::Lit(_)) || matches!(e, Expr::Neg(a) if matches!(**a, Expr::Lit(_)))
+}
+
+/// See `Compiler::plain_column`.
+fn plain_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "text" | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "bool" | "date" | "timestamp" | "timestamptz" | "uuid"
+    )
+}
+
+/// Whether `e`, outside of what it aggregates, reads the node `v` only for
+/// properties that `declared` has.
+fn reads_only(e: &Expr, v: &str, declared: &dyn Fn(&str) -> bool) -> bool {
+    match e {
+        _ if e.is_aggregate_call() => return true,
+        Expr::Var(x) => return x != v,
+        Expr::Prop(base, p) if matches!(&**base, Expr::Var(x) if x == v) => return declared(p),
+        Expr::MapProjection { var, .. } if var == v => return false,
+        // What a pattern reads of it, its ends say.
+        Expr::PatternPred(_) | Expr::PatternComp { .. } | Expr::Exists(_) => return false,
+        _ => {}
+    }
+    let mut only = true;
+    let _ = e.map_children::<()>(&mut |x, var| {
+        only &= var == Some(v) || reads_only(x, v, declared);
+        Ok(x.clone())
+    });
+    only
 }
 
 /// `jsonb_build_object(pairs…)` — each item is `key, value` — in pieces
