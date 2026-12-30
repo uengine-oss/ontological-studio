@@ -1,0 +1,40 @@
+diff --git a/src/features/ontology/OntologyGraphPanel.vue b/src/features/ontology/OntologyGraphPanel.vue
+index aa1e079..2c8050f 100644
+--- a/src/features/ontology/OntologyGraphPanel.vue
++++ b/src/features/ontology/OntologyGraphPanel.vue
+@@ -29,6 +29,12 @@
+       가상 클래스의 최신 행
+       <span class="graph-legend-note">원천에서 최신순으로 읽어 온 행과, 관계 조인 키로 한 단계 이어지는 행입니다 (저장·편집되지 않음)</span>
+     </div>
++    <div v-if="viewMode === 'entity' && notDrawn.length" class="graph-legend">
++      선을 표시하지 않은 관계
++      <span v-for="g in notDrawn" :key="g.reason" class="graph-legend-note" :title="g.detail">
++        <span>{{ NOT_DRAWN[g.reason] || g.reason }}</span>: <span>{{ g.names }}</span>
++      </span>
++    </div>
+ 
+     <div v-if="schemas.length" class="graph-schema-bar">
+       <select
+@@ -1080,6 +1086,22 @@ const hasVirtualClasses = computed(() =>
+   (props.schema.classes || []).some((cls) => cls.binding_kind === 'virtual')
+ )
+ const hasVirtualNodes = computed(() => (props.graphData.nodes || []).some((n) => n.virtual))
++// relationships between virtual classes whose join cannot be judged from the rows (backend virtual_graph.py)
++const NOT_DRAWN = {
++  no_join: '조인 키 없음',
++  unclear: '값 변환 또는 다른 테이블 경유',
++  condition: '해석할 수 없는 조건',
++  column: '속성에 없는 조인 열',
++}
++const notDrawn = computed(() => {
++  const by = {}
++  for (const x of props.graphData.excluded || []) (by[x.reason] ||= []).push(x)
++  return Object.entries(by).map(([reason, xs]) => ({
++    reason,
++    names: [...new Set(xs.map((x) => x.relation))].join(', '),
++    detail: xs.filter((x) => x.detail).map((x) => `${x.relation}: ${x.detail}`).join('\n'),
++  }))
++})
+ 
+ function isClassNode(data) {
+   return data?.type === 'class' || data?.type === 'virtualClass'

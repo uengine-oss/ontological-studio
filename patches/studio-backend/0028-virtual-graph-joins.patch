@@ -1,0 +1,282 @@
+diff --git a/backend/src/modules/ontology/virtual_graph.py b/backend/src/modules/ontology/virtual_graph.py
+index 0c0b10c..07419ba 100644
+--- a/backend/src/modules/ontology/virtual_graph.py
++++ b/backend/src/modules/ontology/virtual_graph.py
+@@ -9,12 +9,18 @@ the sources instead:
+ 
+ 1. seeds — the newest rows of each virtual class in scope (by its first
+    date-time property, else date, else key, descending);
+-2. one hop — for each schema relationship with a `join_key`
+-   (`{"name": "join_key", "from_column": …, "to_column": …}`), the rows on the
+-   other end that the seeds point at (one fetch per relationship, values as a
+-   list filter). With a class selected both directions are followed; for the
+-   whole schema only towards the referenced end, which keeps it bounded;
+-3. edges — every loaded pair whose join columns are equal.
++2. one hop — for each schema relationship, the rows on the other end that the
++   seeds join to (one fetch per join, values as a list filter). With a class
++   selected both directions are followed; for the whole schema only towards the
++   referenced end, which keeps it bounded;
++3. edges — every loaded pair that joins.
++
++What joins is what the relationship's `join_key` says, read as the data fabric
++reads it (`fabric_mapping.joins_of`): every column of a composite key, any of
++several alternatives, and the `condition`. A join that cannot be judged from the
++rows (a transform, another table in between, a condition of another form) draws
++no line — a line that may be wrong is worse than none — and is listed in
++`excluded` with the reason.
+ 
+ Nodes carry `labels: [<class>, "_Virtual"]` and `id = _virtual_id`
+ ("<class>:<key>"), so the screen can tell them from stored entities (not
+@@ -25,13 +31,17 @@ from __future__ import annotations
+ 
+ import json
+ import logging
++import re
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import Any
+ 
++from .fabric_mapping import joins_of
++
+ logger = logging.getLogger(__name__)
+ 
+ MAX_VALUES = 100        # join values per one-hop fetch
+ HOP_ROWS = 50           # rows per one-hop fetch
++MATCH_ROWS = 500        # rows read when only some of them join (a composite key is filtered column by column)
+ MAX_EDGES = 2000
+ _TIME_TYPES = ("datetime", "timestamp", "timestamptz")
+ 
+@@ -104,25 +114,103 @@ def _node(class_name: str, binding: dict, entity: dict) -> dict:
+     }
+ 
+ 
+-def _join_keys(rel: dict) -> list[tuple[str, str]]:
+-    out = []
+-    for p in rel.get("properties") or []:
+-        if isinstance(p, dict) and p.get("name") == "join_key" and p.get("from_column") and p.get("to_column"):
+-            out.append((str(p["from_column"]), str(p["to_column"])))
++# ---------------------------------------------------------------------------
++# What joins
++# ---------------------------------------------------------------------------
++
++_TERM = re.compile(
++    r"""\(*\s*"?(\w+)"?\s*(?:(=|<>|!=)\s*(?:'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?))|IS\s+(NOT\s+)?NULL)\s*\)*\s*(?:AND\b\s*(?=\S)|$)""",
++    re.IGNORECASE,
++)
++
++
++def _terms(condition: str) -> list[tuple[str, str, Any]] | None:
++    """`A='x' AND B IS NOT NULL` → [(column, operator, value)]; None for anything else."""
++    text, at, out = condition.strip(), 0, []
++    while at < len(text):
++        m = _TERM.match(text, at)
++        if not m:
++            return None
++        column, op, quoted, number, negated = m.groups()
++        if not op:
++            out.append((column, "not null" if negated else "null", None))
++        else:
++            value = quoted.replace("''", "'") if quoted is not None else float(number)
++            out.append((column, "=" if op == "=" else "<>", value))
++        at = m.end()
+     return out
+ 
+ 
++def _holds(entity: dict, terms: list[tuple[str, str, Any]]) -> bool:
++    for prop, op, value in terms:
++        v = entity.get(prop)
++        if op in ("null", "not null"):
++            if (v is None) != (op == "null"):
++                return False
++            continue
++        if v is None:       # as in SQL: neither = nor <>
++            return False
++        if isinstance(value, float):
++            try:
++                same = float(v) == value
++            except (TypeError, ValueError):
++                return False
++        else:
++            same = str(v) == value
++        if same != (op == "="):
++            return False
++    return True
++
++
++def _key(entity: dict, props: list[str]) -> tuple[str, ...] | None:
++    values = [entity.get(p) for p in props]
++    return None if any(v in (None, "") for v in values) else tuple(str(v) for v in values)
++
++
++def _joins(rel: dict, bindings: dict[str, dict]) -> tuple[list[dict], list[tuple[str, str]]]:
++    """A relationship → what joins it, `{"from": (properties, terms), "to": (properties, terms)}` each
++    (any of them joins), and why the others cannot be judged: [(reason, detail)]."""
++    ends = {"from": rel["from_class"], "to": rel["to_class"]}
++    props = {end: _property_of(bindings[c]) for end, c in ends.items()}
++    out, why = [], []
++    joins = joins_of(rel.get("properties"))
++    if not joins:
++        why.append(("no_join", ""))
++    for j in joins:
++        columns = {"from": [p[0] for p in j["on"]], "to": [p[1] for p in j["on"]]}
++        missing = [f"{ends[e]}.{c}" for e in ends for c in columns[e] if c not in props[e]]
++        terms = _terms(j["condition"])
++        placed: dict[str, list] = {"from": [], "to": []}
++        for column, op, value in terms or []:
++            on = [e for e in ends if column in props[e]]
++            if len(on) == 2:        # both have it: the end that joins by it
++                on = [e for e in on if column in columns[e]]
++            if len(on) != 1:
++                terms = None
++                break
++            placed[on[0]].append((props[on[0]][column], op, value))
++        if j["remark"]:
++            why.append(("unclear", j["remark"]))
++        elif missing:
++            why.append(("column", ", ".join(missing)))
++        elif terms is None:
++            why.append(("condition", j["condition"]))
++        else:
++            out.append({e: ([props[e][c] for c in columns[e]], placed[e]) for e in ends})
++    return out, why
++
++
+ def virtual_graph(class_name: str = "", schema_name: str = "", limit: int = 200) -> dict[str, Any]:
+     """Nodes and edges for the virtual classes in the view's scope (see module doc)."""
+ 
+     from ..agent_session import session_store as store
+ 
++    nothing: dict[str, Any] = {"nodes": [], "edges": [], "excluded": []}
+     if limit <= 0:
+-        return {"nodes": [], "edges": []}
++        return nothing
+     schemas = _schemas_in_scope(class_name, schema_name)
+     bindings: dict[str, dict] = {}
+-    rels: list[dict] = []
+-    seen_rels = set()
++    found: dict[tuple, dict] = {}
+     for s in schemas:
+         for b in store.list_bindings_for_schema(s["id"]):
+             # the binding entity_fetch reads with (a class may sit in several schemas)
+@@ -130,14 +218,21 @@ def virtual_graph(class_name: str = "", schema_name: str = "", limit: int = 200)
+                 bindings[b["class_name"]] = store.find_binding_for_class(b["class_name"]) or b
+         for r in store.list_relationships_for_schema(s["id"]):
+             k = (r["name"], r["from_class"], r["to_class"])
+-            if k not in seen_rels and _join_keys(r):
+-                seen_rels.add(k)
+-                rels.append(r)
++            if k not in found or not joins_of(found[k].get("properties")):
++                found[k] = r
+     if class_name and class_name not in bindings:
+-        return {"nodes": [], "edges": []}
++        return nothing
++    rels, excluded = [], []
++    for (name, fc, tc), r in found.items():
++        if fc not in bindings or tc not in bindings:
++            continue
++        joins, why = _joins(r, bindings)
++        rels.append((name, fc, tc, joins))
++        if not class_name or class_name in (fc, tc):
++            excluded += [{"relation": name, "from": fc, "to": tc, "reason": k, "detail": d} for k, d in why]
+     seeds = [class_name] if class_name else sorted(bindings)
+     if not seeds:
+-        return {"nodes": [], "edges": []}
++        return nothing
+ 
+     per_class = limit if class_name else max(5, limit // len(seeds))
+     rows: dict[str, dict[str, dict]] = {c: {} for c in bindings}
+@@ -150,58 +245,55 @@ def virtual_graph(class_name: str = "", schema_name: str = "", limit: int = 200)
+         for c, got in zip(seeds, pool.map(lambda c: _fetch(c, bindings[c], {}, per_class), seeds)):
+             add(c, got)
+ 
+-        # one hop from the seeds along the join keys
++        # one hop from the seeds along the joins
++        seed_rows = {c: list(rows[c].values()) for c in seeds}
+         hops = []
+-        for r in rels:
+-            fc, tc = r["from_class"], r["to_class"]
+-            if fc not in bindings or tc not in bindings:
+-                continue
+-            for fcol, tcol in _join_keys(r):
++        for _, fc, tc, joins in rels:
++            for j in joins:
+                 if fc in seeds and (class_name or fc != tc):
+-                    hops.append((fc, fcol, tc, tcol))      # seed points at → referenced rows
++                    hops.append((fc, j["from"], tc, j["to"]))      # seed points at → referenced rows
+                 if class_name and tc in seeds:
+-                    hops.append((tc, tcol, fc, fcol))      # rows pointing at the selected class
++                    hops.append((tc, j["to"], fc, j["from"]))      # rows pointing at the selected class
+ 
+         def hop(h):
+-            src, scol, dst, dcol = h
+-            sprop, dprop = _property_of(bindings[src]).get(scol), _property_of(bindings[dst]).get(dcol)
+-            if not sprop or not dprop:
+-                return dst, []
+-            values = []
+-            for e in rows[src].values():
+-                v = e.get(sprop)
+-                if v not in (None, "") and v not in values:
+-                    values.append(v)
+-                if len(values) >= MAX_VALUES:
++            src, (sprops, sterms), dst, (dprops, dterms) = h
++            wanted: dict[tuple, list] = {}      # key → its values as the source gave them
++            for e in seed_rows[src]:
++                k = _key(e, sprops)
++                if k and _holds(e, sterms):
++                    wanted.setdefault(k, [e[p] for p in sprops])
++                if len(wanted) >= MAX_VALUES:
+                     break
+-            if not values:
++            if not wanted:
+                 return dst, []
+-            return dst, _fetch(dst, bindings[dst], {dprop: values}, HOP_ROWS)
++            filters: dict[str, Any] = {
++                p: list({str(v[i]): v[i] for v in wanted.values()}.values()) for i, p in enumerate(dprops)
++            }
++            left = [t for t in dterms if t[1] != "=" or isinstance(t[2], float) or t[0] in filters]
++            filters.update({p: v for p, op, v in dterms if (p, op, v) not in left})
++            some = len(dprops) > 1 or bool(left)
++            got = _fetch(dst, bindings[dst], filters, MATCH_ROWS if some else HOP_ROWS)
++            return dst, [e for e in got if _key(e, dprops) in wanted and _holds(e, dterms)][:HOP_ROWS]
+ 
+         for dst, got in pool.map(hop, hops):
+             add(dst, got)
+ 
+-    edges = []
+-    for r in rels:
+-        fc, tc = r["from_class"], r["to_class"]
+-        if not rows.get(fc) or not rows.get(tc):
+-            continue
+-        for fcol, tcol in _join_keys(r):
+-            fprop, tprop = _property_of(bindings[fc]).get(fcol), _property_of(bindings[tc]).get(tcol)
+-            if not fprop or not tprop:
+-                continue
+-            index: dict[str, list[str]] = {}
++    edges: dict[tuple, dict] = {}
++    for name, fc, tc, joins in rels:
++        for j in joins:
++            (fprops, fterms), (tprops, tterms) = j["from"], j["to"]
++            index: dict[tuple, list[str]] = {}
+             for vid, e in rows[tc].items():
+-                v = e.get(tprop)
+-                if v not in (None, ""):
+-                    index.setdefault(str(v), []).append(vid)
++                k = _key(e, tprops)
++                if k and _holds(e, tterms):
++                    index.setdefault(k, []).append(vid)
+             for vid, e in rows[fc].items():
+-                v = e.get(fprop)
+-                for target in index.get(str(v), []) if v not in (None, "") else []:
+-                    if target != vid:
+-                        edges.append({"from": vid, "to": target, "type": r["name"], "properties": {}})
+-            if len(edges) >= MAX_EDGES:
+-                break
++                k = _key(e, fprops)
++                if not k or k not in index or not _holds(e, fterms):
++                    continue
++                for target in index[k]:
++                    if target != vid:       # one line, also when two alternatives join the same pair
++                        edges.setdefault((vid, target, name), {"from": vid, "to": target, "type": name, "properties": {}})
+ 
+     nodes = [_node(c, bindings[c], e) for c, es in rows.items() for e in es.values()]
+-    return {"nodes": nodes, "edges": edges[:MAX_EDGES]}
++    return {"nodes": nodes, "edges": list(edges.values())[:MAX_EDGES], "excluded": excluded}
