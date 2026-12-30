@@ -232,7 +232,8 @@ Neo4j 쪽 확인(1차 판): Neo4j 5에서 Studio 대표 질의 22건 통과(APOC
 - 상류 `ontological-db` `work/fabric-split`의 푸시와 병합. 상류에 반영하면 Ontologic Platform도 `og_fabric`을 설치해야 한다. 상류 튜토리얼의 MySQL 예제에서 "`count`는 내려가지 않습니다"라는 설명은 지금 동작과 다르므로 함께 고친다.
 - macOS·Windows 빌드 확인(CI).
   - Windows는 2026-12-16 엔진 교체부터 컴파일되지 않았다. PostgreSQL 열거형을 `u32`로 고정해 비교한 한 줄이 원인이다(MSVC에서는 `i32`). 엔진 패치 0026으로 수정했다.
-  - Linux에서 열거형을 `i32`로 바꾼 바인딩으로 재현하고 확인했다. 설치 파일 생성과 실행 시험은 CI 결과로 확인한다.
+  - 수정 후 CI에서 설치 파일 생성, 실행 시험(E2E), 커넥터 로드까지 통과했다(2026-12-30, `3956404`).
+  - macOS Intel은 `7fc4216`에서 E2E까지 통과했다. Apple Silicon은 GitHub가 실행 장비를 배정하지 못해 취소됐다(12-28, 12-30). 다시 실행해 확인해야 한다.
 - 0.1.5 분기를 병합할 때 패브릭 기능(약 2,350줄)을 `og_fabric`으로 옮긴다. 접속 정보를 재등록 없이 바꾸는 `ALTER DATASOURCE … SET CREDENTIALS`가 여기에 있다.
 
 ### 9-3. 분리 과정에서 찾은 기존 결함
