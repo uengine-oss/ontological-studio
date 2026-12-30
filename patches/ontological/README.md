@@ -14,6 +14,7 @@ ontological-db `main` (`patch -p1 --forward`, in file-name order).
 | 0023 | `count(e)` over virtual nodes is counted at the source: by the key column, not by the id the engine makes of it, which had every joined row sent over (1.7 million rows, 12–21 s → about 1 s). `count(DISTINCT e)` too for integer keys, and text keys of `postgres_fdw`/`databricks_fdw`; `count(r)` of a virtual relationship without building its value. No change to a project database |
 | 0024 | Rows of virtual nodes are grouped at the source after a `WITH` too: by the columns themselves, not by their JSON (`WITH o.nm AS k, count(e)`: 13.6 s → 2.1 s for 1.7 million rows), and a node by its key and properties (`WITH o, count(e)`, `RETURN o, count(e)`: 54 s → 5 s). A `WHERE` on the groups stays above them. Not for text of `mysql_fdw`, whose source takes `a` and `A` for one. Needs the connectors built with `sort.rs` of `fdw/vendor/supabase-wrappers-0.2.4.patch`: before it, grouping by a `numeric(p,s)` column ended the server process. No change to a project database |
 | 0025 | Groups sorted by a constant (`RETURN 'x' AS a, count(*) ORDER BY a`) are no longer an error. No change to a project database |
+| 0026 | The engine compiles with MSVC again: an enum was compared as `u32`, which is `i32` there. The Windows build had failed since the engine update of 2026-12-16. Nothing changes on Linux and macOS |
 
 Patches 0001–0016 (fabric statements and engines, one FDW server per
 connection, Bolt reconnect, temporal and string functions, plain columns in projections, …) went

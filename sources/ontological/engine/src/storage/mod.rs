@@ -1548,7 +1548,9 @@ fn echo_of(tid: i32, edge: bool) -> Option<Echo> {
     let (oid, edge_oid) = (oid?, edge_oid?);
     let name = types::try_type_name(tid)?;
     let visible = |rel: pg_sys::Oid| unsafe {
-        pg_sys::check_enable_rls(rel, pg_sys::InvalidOid, false) as u32 != pg_sys::CheckEnableRlsResult::RLS_ENABLED
+        // The enum is `u32` with gcc and clang, `i32` with MSVC: a fixed type does not compile on Windows.
+        pg_sys::check_enable_rls(rel, pg_sys::InvalidOid, false) as pg_sys::CheckEnableRlsResult::Type
+            != pg_sys::CheckEnableRlsResult::RLS_ENABLED
             && pg_sys::pg_class_aclcheck(rel, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode)
                 == pg_sys::AclResult::ACLCHECK_OK
     };
