@@ -1,0 +1,273 @@
+diff --git a/engine/src/cypher/compile.rs b/engine/src/cypher/compile.rs
+index df2392b..eccf8c5 100644
+--- a/engine/src/cypher/compile.rs
++++ b/engine/src/cypher/compile.rs
+@@ -270,9 +270,10 @@ pub struct Compiler {
+     virtuals: std::cell::RefCell<Option<std::rc::Rc<crate::fabric::Virtuals>>>,
+     /// Type names looked up: see [`Compiler::type_named`].
+     named: std::cell::RefCell<HashMap<String, Option<i32>>>,
+-    /// The values of virtual relationships, by their SQL: the name of the type,
+-    /// and whether the relationship is there in every row (`type(r)`).
+-    virtual_values: HashMap<String, (String, bool)>,
++    /// The values of virtual relationships, by their SQL: the name of the type
++    /// (`type(r)`), and, when an OPTIONAL MATCH may have left a row without the
++    /// relationship, the condition that it is there.
++    virtual_values: HashMap<String, (String, Option<String>)>,
+     /// `WITH` columns (by their SQL) that carry a node of a known type.
+     carried_types: HashMap<String, i32>,
+     /// What the last `WITH` made of the clauses before it: the SQL, and the
+@@ -3293,7 +3294,7 @@ impl Compiler {
+             None => rel_json,
+         };
+         if let Some(var) = &rel.var {
+-            self.virtual_values.insert(rel_json.clone(), (rname.clone(), self.optional.is_none()));
++            self.virtual_values.insert(rel_json.clone(), (rname.clone(), self.optional.is_some().then_some(held)));
+             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
+         }
+         Ok(rel_json)
+@@ -3423,6 +3424,23 @@ impl Compiler {
+         Some((self.horizon_cte.clone()?, read_as))
+     }
+ 
++    /// What to count the nodes `alias` stands for by, when they are the rows of one
++    /// virtual type: the key column. Their id is null where it is and, being made
++    /// here, had every row sent over to be counted. For `count(DISTINCT n)`, only
++    /// a key whose values the source tells apart as ids do.
++    fn counted_by(&self, alias: &str, distinct: bool) -> Option<String> {
++        let t = self.alias_tid.get(alias).copied().flatten()?;
++        let virtuals = self.virtuals();
++        let (prop, apart) = virtuals.counted_by.get(&t)?;
++        if (distinct && !apart) || self.subtypes_of(t).len() != 1 {
++            return None;
++        }
++        match self.prop_sql(alias, Some(t), prop) {
++            (column, Some(_)) => Some(column),
++            _ => None,
++        }
++    }
++
+     fn node_key(&self, aliases: &[&str]) -> impl Fn(&str) -> String {
+         let tid = |x: &str| self.alias_tid.get(x).copied().flatten();
+         let col = tid(aliases[0])
+@@ -6595,8 +6613,19 @@ impl Compiler {
+                 // (an OPTIONAL MATCH miss leaves it NULL) and, being unique,
+                 // counts DISTINCT the same — without building each node's json.
+                 if let Some(Expr::Var(v)) = args.first() {
+-                    if let Some(Bind::Node { alias, .. }) = self.binds.get(v) {
+-                        return Ok(format!("count({d}{alias}.id)"));
++                    match self.binds.get(v) {
++                        Some(Bind::Node { alias, .. }) => {
++                            let what = self.counted_by(alias, distinct).unwrap_or_else(|| format!("{alias}.id"));
++                            return Ok(format!("count({d}{what})"));
++                        }
++                        // A virtual relationship: that it is there is what a
++                        // source can count, not the value made of it here.
++                        Some(Bind::Scalar { sql }) if !distinct => match self.virtual_values.get(sql) {
++                            Some((_, None)) => return Ok("count(*)".into()),
++                            Some((_, Some(held))) => return Ok(format!("count(CASE WHEN {held} THEN 1 END)")),
++                            None => {}
++                        },
++                        _ => {}
+                     }
+                 }
+                 // A JSON null in a value typed at run time is a null too (D34).
+@@ -6968,9 +6997,9 @@ impl Compiler {
+                 };
+                 // A virtual one's type is in the pattern.
+                 if let Some(Bind::Scalar { sql }) = self.binds.get(v) {
+-                    if let Some((name, always)) = self.virtual_values.get(sql) {
++                    if let Some((name, held)) = self.virtual_values.get(sql) {
+                         let name = format!("{}::text", sql_str(name));
+-                        return Ok(if *always { name } else { format!("(CASE WHEN {sql} IS NOT NULL THEN {name} END)") });
++                        return Ok(if held.is_none() { name } else { format!("(CASE WHEN {sql} IS NOT NULL THEN {name} END)") });
+                     }
+                 }
+                 let tid = self.type_id_sql(v, "type")?;
+diff --git a/engine/src/cypher/ways.rs b/engine/src/cypher/ways.rs
+index ec6b8fd..2c6b3ea 100644
+--- a/engine/src/cypher/ways.rs
++++ b/engine/src/cypher/ways.rs
+@@ -602,7 +602,7 @@ impl Compiler {
+             Expr::List(xs) => xs.iter().all(|x| self.fixed(x)),
+             Expr::Func { name, args, .. } => match (name.to_ascii_lowercase().as_str(), args.as_slice()) {
+                 ("type", [Expr::Var(v)]) => matches!(self.binds.get(v), Some(Bind::Scalar { sql })
+-                    if self.virtual_values.get(sql).is_some_and(|(_, always)| *always)),
++                    if self.virtual_values.get(sql).is_some_and(|(_, held)| held.is_none())),
+                 ("labels", [Expr::Var(v)]) => {
+                     matches!(self.binds.get(v), Some(Bind::Node { tid: Some(t), .. }) if self.subtypes_of(*t).len() == 1)
+                 }
+diff --git a/engine/src/fabric/mod.rs b/engine/src/fabric/mod.rs
+index b25906e..91678e4 100644
+--- a/engine/src/fabric/mod.rs
++++ b/engine/src/fabric/mod.rs
+@@ -466,6 +466,9 @@ pub struct Virtuals {
+     /// while the query runs. Anywhere else such a list would be compared here,
+     /// row by row.
+     pub asked_by_key: std::collections::HashSet<i32>,
++    /// For each, the property to count its nodes by, and whether that also tells
++    /// them apart (`DISTINCT`): see `Compiler::counted_by`.
++    pub counted_by: std::collections::HashMap<i32, (String, bool)>,
+ }
+ 
+ pub fn virtuals(gid: i32) -> Virtuals {
+@@ -516,6 +519,31 @@ pub fn virtuals(gid: i32) -> Virtuals {
+             Some(())
+         },
+     );
++    // A property that is null where the key is and nowhere else, and that can be
++    // read wherever the key can: its type, declared by hand perhaps, is the key's.
++    rows(
++        "SELECT DISTINCT ON (m.type_id) m.type_id, d.name,
++                a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype),
++                a.atttypid IN ('text'::regtype, 'varchar'::regtype)
++           FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
++           JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
++           JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
++           JOIN jsonb_each_text(m.property_map) p(name, col) ON p.col = m.id_column
++           JOIN og_catalog.property d ON d.type_id = m.type_id AND d.name = p.name
++          WHERE t.graph_id = $1 AND c.relkind = 'v'
++            AND (to_regtype(d.data_type) = a.atttypid OR d.data_type = 'text'
++                 OR (a.atttypid IN ('int2'::regtype, 'int4'::regtype) AND d.data_type IN ('int4', 'int8')))
++          ORDER BY m.type_id, p.name <> p.col, p.name",
++        &mut |r| {
++            let t = r.get::<i32>(1).ok()??;
++            let (integer, text) = (r.get::<bool>(3).ok()??, r.get::<bool>(4).ok()??);
++            // Ids are made of the bytes of a text key. A source that takes 'a' and
++            // 'A' for one value would count them once.
++            let apart = integer || (text && out.asked_by_key.contains(&t));
++            out.counted_by.insert(t, (r.get::<String>(2).ok()??, apart));
++            Some(())
++        },
++    );
+     out
+ }
+ 
+diff --git a/engine/tests/sql/70_counts_over_virtual_nodes.sql b/engine/tests/sql/70_counts_over_virtual_nodes.sql
+new file mode 100644
+index 0000000..06ac993
+--- /dev/null
++++ b/engine/tests/sql/70_counts_over_virtual_nodes.sql
+@@ -0,0 +1,123 @@
++-- `count(e)` over virtual nodes is counted at the source. The id of a virtual node is made here
++-- from its key, so `count(e.id)` had every joined row sent over to be counted: 1.7 million of
++-- them for seven groups. The key column says the same (a row without a key has no id), and a
++-- relationship a MATCH crossed is there in every row.
++--
++-- The answers are those of the same rows stored; the source is this database again, through a
++-- postgres_fdw loopback, as in 13. These tables are small enough for PostgreSQL to rather join and
++-- count them itself, whatever is asked: a row sent costs more here, and joins made here are off
++-- when a plan is looked at.
++\set ON_ERROR_STOP 1
++CREATE SCHEMA src;
++CREATE TABLE src.office (id bigint PRIMARY KEY, nm text, upper_id bigint);
++CREATE TABLE src.equip (id int PRIMARY KEY, office_id bigint, kind text);
++CREATE TABLE src.part (code text PRIMARY KEY, equip_id int);
++INSERT INTO src.office SELECT i, 'o' || i % 7, i / 2 FROM generate_series(1, 40) i;
++INSERT INTO src.equip SELECT i, i % 60, 'k' || i % 3 FROM generate_series(1, 3000) i;
++INSERT INTO src.part SELECT CASE WHEN i % 2 = 0 THEN 'a' ELSE 'A' END || i / 2, i % 3100 FROM generate_series(1, 4000) i;
++-- a view whose key is not one: missing in some rows, and the same in others
++CREATE TABLE src.loose (id bigint, code text, office_id bigint);
++INSERT INTO src.loose VALUES (1, 'x', 1), (1, 'x', 2), (2, 'X', 2), (NULL, NULL, 3), (NULL, NULL, 1);
++ANALYZE src.office; ANALYZE src.equip; ANALYZE src.part;
++
++CREATE EXTENSION IF NOT EXISTS postgres_fdw;
++CREATE SCHEMA loop;
++DO $$ BEGIN
++    EXECUTE format('CREATE SERVER loop_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''localhost'', port %L, dbname %L, fdw_tuple_cost ''1'')',
++                   current_setting('port'), current_database());
++    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER loop_srv OPTIONS (user %L, password '''')', current_user);
++END $$;
++IMPORT FOREIGN SCHEMA src FROM SERVER loop_srv INTO loop;
++ANALYZE loop.office; ANALYZE loop.equip; ANALYZE loop.part;
++
++SELECT og_create_graph('st') \gset
++SELECT og_create_graph('vi') \gset
++SELECT og_map_relation('vi', 'Office', 'loop.office', 'id')->>'type' AS a, og_map_relation('vi', 'Equip', 'loop.equip', 'id')->>'type' AS b,
++       og_map_relation('vi', 'Part', 'loop.part', 'code')->>'type' AS c, og_map_relation('vi', 'Loose', 'loop.loose', 'id')->>'type' AS d,
++       og_map_relation('vi', 'LooseCode', 'loop.loose', 'code')->>'type' AS e, og_map_relation('vi', 'Here', 'src.loose', 'code')->>'type' AS f \gset
++SELECT og_create_virtual_rel('vi', 'AT', 'Equip', 'office_id', 'Office', 'id') \gset
++SELECT og_create_virtual_rel('vi', 'OF', 'Part', 'equip_id', 'Equip', 'id') \gset
++SELECT og_create_virtual_rel('vi', 'UPPER', 'Office', 'upper_id', 'Office', 'id') \gset
++DO $$
++DECLARE r jsonb; t text;
++BEGIN
++    FOREACH t IN ARRAY ARRAY['Office', 'Equip', 'Part'] LOOP
++        PERFORM og_cypher('st', format('UNWIND $rows AS r CREATE (n:%s) SET n += r', t), jsonb_build_object('rows', x.j))
++           FROM (SELECT CASE t WHEN 'Office' THEN (SELECT jsonb_agg(to_jsonb(o)) FROM src.office o)
++                               WHEN 'Equip' THEN (SELECT jsonb_agg(to_jsonb(o)) FROM src.equip o)
++                               ELSE (SELECT jsonb_agg(to_jsonb(o)) FROM src.part o) END AS j) x;
++    END LOOP;
++END $$;
++SELECT count(*) AS a FROM og_cypher('st', 'MATCH (a:Equip), (b:Office) WHERE a.office_id = b.id CREATE (a)-[:AT]->(b)') \gset
++SELECT count(*) AS a FROM og_cypher('st', 'MATCH (a:Part), (b:Equip) WHERE a.equip_id = b.id CREATE (a)-[:OF]->(b)') \gset
++SELECT count(*) AS a FROM og_cypher('st', 'MATCH (a:Office), (b:Office) WHERE a.upper_id = b.id CREATE (a)-[:UPPER]->(b)') \gset
++
++CREATE FUNCTION pg_temp.answer(g text, q text) RETURNS jsonb LANGUAGE sql AS
++$$ SELECT coalesce(jsonb_agg(r ORDER BY r), '[]') FROM og_cypher(g, q) r $$;
++-- the same answer as over stored nodes, and it is not empty; `at_source`: one statement, already
++-- counted, is all that the source is asked for
++CREATE FUNCTION pg_temp.counted(q text, at_source boolean DEFAULT true) RETURNS void LANGUAGE plpgsql AS $$
++DECLARE s jsonb; v jsonb; p text;
++BEGIN
++    s := pg_temp.answer('st', q); v := pg_temp.answer('vi', q);
++    IF s <> v OR s = '[]' THEN RAISE EXCEPTION '%: stored %, virtual %', q, left(s::text, 300), left(v::text, 300); END IF;
++    IF NOT at_source THEN RETURN; END IF;
++    SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
++    SELECT string_agg(place || ' ' || operation || ': ' || detail, E'\n') INTO p FROM og_fabric_explain('vi', q);
++    RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_nestloop;
++    IF p !~ '^[^\n]*aggregate: [^\n]*$' THEN RAISE EXCEPTION '% is not counted at the source: %', q, p; END IF;
++END $$;
++
++-- 1. grouped, whole, DISTINCT, of either end, over one type, one hop and two
++SELECT pg_temp.counted('MATCH (e:Equip)-[:AT]->(o:Office) RETURN o.nm AS k, count(e) AS n');
++SELECT pg_temp.counted('MATCH (e:Equip)-[:AT]->(o:Office) RETURN o.nm AS k, count(DISTINCT e) AS n, count(DISTINCT o) AS m');
++SELECT pg_temp.counted('MATCH (e:Equip)-[:AT]->(o:Office) RETURN count(e) AS n');
++SELECT pg_temp.counted('MATCH (e:Equip) RETURN e.kind AS k, count(e) AS n');
++SELECT pg_temp.counted('MATCH (e:Equip) WHERE e.id > 7 RETURN count(DISTINCT e) AS n');
++SELECT pg_temp.counted('MATCH (p:Part)-[:OF]->(e:Equip)-[:AT]->(o:Office) RETURN o.nm AS k, count(p) AS n, count(DISTINCT p) AS d, count(DISTINCT e) AS m');
++SELECT pg_temp.counted('MATCH (p:Part) RETURN count(p) AS n, count(DISTINCT p) AS d');
++-- 2. used in an expression, an ORDER BY and a condition on the groups
++SELECT pg_temp.counted('MATCH (e:Equip)-[:AT]->(o:Office) RETURN o.nm AS k, count(e) * 2 + 1 AS n');
++SELECT pg_temp.counted('MATCH (e:Equip)-[:AT]->(o:Office) WITH o.nm AS k, count(e) AS n WHERE n > 250 RETURN k, n', false); -- a WITH groups by to_jsonb(o.nm), whatever is counted
++SELECT pg_temp.counted('MATCH (e:Equip)-[:AT]->(o:Office) RETURN o.id AS k, count(e) AS n ORDER BY count(e) DESC, k LIMIT 3');
++-- 3. what an OPTIONAL MATCH left without a match is not counted
++SELECT pg_temp.counted('MATCH (e:Equip) OPTIONAL MATCH (e)-[:AT]->(o:Office) RETURN e.kind AS k, count(o) AS n, count(e) AS m, count(*) AS w');
++SELECT pg_temp.counted('MATCH (o:Office) OPTIONAL MATCH (o)<-[:AT]-(e:Equip {kind: ''k1''}) RETURN o.nm AS k, count(e) AS n, count(DISTINCT e) AS d');
++SELECT pg_temp.counted('MATCH (e:Equip) OPTIONAL MATCH (e)-[:AT]->(o:Office)-[:UPPER]->(u:Office) RETURN count(o) AS n, count(u) AS m, count(e) AS w', false);
++-- 4. relationships
++SELECT pg_temp.counted('MATCH (e:Equip)-[r:AT]->(o:Office) RETURN o.nm AS k, count(r) AS n');
++SELECT pg_temp.counted('MATCH (p:Part)-[q:OF]->(e:Equip)-[r:AT]->(o:Office) RETURN count(q) AS n, count(r) AS m');
++SELECT pg_temp.counted('MATCH (e:Equip) OPTIONAL MATCH (e)-[r:AT]->(o:Office) RETURN e.kind AS k, count(r) AS n, count(*) AS w');
++SELECT pg_temp.counted('MATCH (e:Equip), (o:Office) WHERE e.id < 90 AND o.id < 9 OPTIONAL MATCH (e)-[r:AT]->(o) RETURN o.id AS k, count(r) AS n, count(*) AS w', false);
++SELECT pg_temp.counted('MATCH (e:Equip) OPTIONAL MATCH (e)-[r:AT]->(o:Office)-[q:UPPER]->(u:Office) RETURN count(r) AS n, count(q) AS m, count(*) AS w', false);
++SELECT pg_temp.counted('MATCH (e:Equip)-[r:AT]->(o:Office) RETURN count(DISTINCT r) AS n', false);
++SELECT pg_temp.counted('MATCH (a:Office)-[r:UPPER]-(b:Office) RETURN a.id AS k, count(r) AS n, count(b) AS m, count(DISTINCT b) AS d', false);
++SELECT pg_temp.counted('MATCH (a:Office)-[r]-(b) RETURN count(r) AS n, count(b) AS m, count(DISTINCT b) AS d', false);
++SELECT pg_temp.counted('MATCH (e:Equip)-[r:AT]->(o:Office) WITH o, r, e WHERE o.id < 4 RETURN o.id AS k, count(r) AS n, count(e) AS m', false);
++SELECT pg_temp.counted('MATCH (n:Office|Equip) RETURN count(n) AS n, count(DISTINCT n) AS d', false);
++
++-- 5. a key that is missing, repeated, or text that a source may compare in its own way: counted as ids are
++DO $$
++DECLARE t text; q text; want jsonb; got jsonb; c text;
++BEGIN
++    FOREACH t IN ARRAY ARRAY['Loose', 'LooseCode', 'Here'] LOOP
++        FOREACH q IN ARRAY ARRAY['count(%s)', 'count(DISTINCT %s)'] LOOP
++            got := pg_temp.answer('vi', format('MATCH (n:%s) RETURN %s AS n', t, format(q, 'n')));
++            -- `id(n)` is what was counted before
++            want := pg_temp.answer('vi', format('MATCH (n:%s) RETURN %s AS n', t, format(q, 'id(n)')));
++            IF got <> want OR got = '[{"n": 0}]' THEN RAISE EXCEPTION '% of %: %, not %', q, t, got, want; END IF;
++        END LOOP;
++    END LOOP;
++    c := og_cypher_sql('vi', 'MATCH (n:Here) RETURN count(DISTINCT n) AS n');
++    IF c !~ 'DISTINCT n\d+\.id\)' THEN RAISE EXCEPTION 'distinct text keys of a source that may fold case: %', c; END IF;
++    c := og_cypher_sql('st', 'MATCH (n:Office) RETURN count(n) AS n');
++    IF c !~ 'count\(n\d+\.id\)' THEN RAISE EXCEPTION 'a stored node is counted by its id: %', c; END IF;
++END $$;
++-- 6. a property declared before with a type its key may not have is not read to count
++SELECT og_create_type('vi', 'Told', 'entity') \gset
++SELECT og_add_property('vi', 'Told', 'code', 'long') \gset
++SELECT og_map_relation('vi', 'Told', 'loop.part', 'code')->>'type' AS a \gset
++DO $$ BEGIN
++    IF pg_temp.answer('vi', 'MATCH (n:Told) RETURN count(n) AS n, count(DISTINCT n) AS d') <> '[{"n": 4000, "d": 4000}]' THEN RAISE EXCEPTION 'Told'; END IF;
++END $$;
++SELECT 'OG_TEST_END';

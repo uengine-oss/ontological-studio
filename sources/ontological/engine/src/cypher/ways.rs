@@ -602,7 +602,7 @@ impl Compiler {
             Expr::List(xs) => xs.iter().all(|x| self.fixed(x)),
             Expr::Func { name, args, .. } => match (name.to_ascii_lowercase().as_str(), args.as_slice()) {
                 ("type", [Expr::Var(v)]) => matches!(self.binds.get(v), Some(Bind::Scalar { sql })
-                    if self.virtual_values.get(sql).is_some_and(|(_, always)| *always)),
+                    if self.virtual_values.get(sql).is_some_and(|(_, held)| held.is_none())),
                 ("labels", [Expr::Var(v)]) => {
                     matches!(self.binds.get(v), Some(Bind::Node { tid: Some(t), .. }) if self.subtypes_of(*t).len() == 1)
                 }

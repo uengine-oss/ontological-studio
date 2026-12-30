@@ -270,9 +270,10 @@ pub struct Compiler {
     virtuals: std::cell::RefCell<Option<std::rc::Rc<crate::fabric::Virtuals>>>,
     /// Type names looked up: see [`Compiler::type_named`].
     named: std::cell::RefCell<HashMap<String, Option<i32>>>,
-    /// The values of virtual relationships, by their SQL: the name of the type,
-    /// and whether the relationship is there in every row (`type(r)`).
-    virtual_values: HashMap<String, (String, bool)>,
+    /// The values of virtual relationships, by their SQL: the name of the type
+    /// (`type(r)`), and, when an OPTIONAL MATCH may have left a row without the
+    /// relationship, the condition that it is there.
+    virtual_values: HashMap<String, (String, Option<String>)>,
     /// `WITH` columns (by their SQL) that carry a node of a known type.
     carried_types: HashMap<String, i32>,
     /// What the last `WITH` made of the clauses before it: the SQL, and the
@@ -3293,7 +3294,7 @@ impl Compiler {
             None => rel_json,
         };
         if let Some(var) = &rel.var {
-            self.virtual_values.insert(rel_json.clone(), (rname.clone(), self.optional.is_none()));
+            self.virtual_values.insert(rel_json.clone(), (rname.clone(), self.optional.is_some().then_some(held)));
             self.binds.insert(var.clone(), Bind::Scalar { sql: rel_json.clone() });
         }
         Ok(rel_json)
@@ -3421,6 +3422,23 @@ impl Compiler {
             self.horizon_cte = Some(name);
         }
         Some((self.horizon_cte.clone()?, read_as))
+    }
+
+    /// What to count the nodes `alias` stands for by, when they are the rows of one
+    /// virtual type: the key column. Their id is null where it is and, being made
+    /// here, had every row sent over to be counted. For `count(DISTINCT n)`, only
+    /// a key whose values the source tells apart as ids do.
+    fn counted_by(&self, alias: &str, distinct: bool) -> Option<String> {
+        let t = self.alias_tid.get(alias).copied().flatten()?;
+        let virtuals = self.virtuals();
+        let (prop, apart) = virtuals.counted_by.get(&t)?;
+        if (distinct && !apart) || self.subtypes_of(t).len() != 1 {
+            return None;
+        }
+        match self.prop_sql(alias, Some(t), prop) {
+            (column, Some(_)) => Some(column),
+            _ => None,
+        }
     }
 
     fn node_key(&self, aliases: &[&str]) -> impl Fn(&str) -> String {
@@ -6595,8 +6613,19 @@ impl Compiler {
                 // (an OPTIONAL MATCH miss leaves it NULL) and, being unique,
                 // counts DISTINCT the same — without building each node's json.
                 if let Some(Expr::Var(v)) = args.first() {
-                    if let Some(Bind::Node { alias, .. }) = self.binds.get(v) {
-                        return Ok(format!("count({d}{alias}.id)"));
+                    match self.binds.get(v) {
+                        Some(Bind::Node { alias, .. }) => {
+                            let what = self.counted_by(alias, distinct).unwrap_or_else(|| format!("{alias}.id"));
+                            return Ok(format!("count({d}{what})"));
+                        }
+                        // A virtual relationship: that it is there is what a
+                        // source can count, not the value made of it here.
+                        Some(Bind::Scalar { sql }) if !distinct => match self.virtual_values.get(sql) {
+                            Some((_, None)) => return Ok("count(*)".into()),
+                            Some((_, Some(held))) => return Ok(format!("count(CASE WHEN {held} THEN 1 END)")),
+                            None => {}
+                        },
+                        _ => {}
                     }
                 }
                 // A JSON null in a value typed at run time is a null too (D34).
@@ -6968,9 +6997,9 @@ impl Compiler {
                 };
                 // A virtual one's type is in the pattern.
                 if let Some(Bind::Scalar { sql }) = self.binds.get(v) {
-                    if let Some((name, always)) = self.virtual_values.get(sql) {
+                    if let Some((name, held)) = self.virtual_values.get(sql) {
                         let name = format!("{}::text", sql_str(name));
-                        return Ok(if *always { name } else { format!("(CASE WHEN {sql} IS NOT NULL THEN {name} END)") });
+                        return Ok(if held.is_none() { name } else { format!("(CASE WHEN {sql} IS NOT NULL THEN {name} END)") });
                     }
                 }
                 let tid = self.type_id_sql(v, "type")?;

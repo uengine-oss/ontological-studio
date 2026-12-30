@@ -466,6 +466,9 @@ pub struct Virtuals {
     /// while the query runs. Anywhere else such a list would be compared here,
     /// row by row.
     pub asked_by_key: std::collections::HashSet<i32>,
+    /// For each, the property to count its nodes by, and whether that also tells
+    /// them apart (`DISTINCT`): see `Compiler::counted_by`.
+    pub counted_by: std::collections::HashMap<i32, (String, bool)>,
 }
 
 pub fn virtuals(gid: i32) -> Virtuals {
@@ -513,6 +516,31 @@ pub fn virtuals(gid: i32) -> Virtuals {
             if r.get::<bool>(3).ok().flatten() == Some(true) {
                 out.asked_by_key.insert(t);
             }
+            Some(())
+        },
+    );
+    // A property that is null where the key is and nowhere else, and that can be
+    // read wherever the key can: its type, declared by hand perhaps, is the key's.
+    rows(
+        "SELECT DISTINCT ON (m.type_id) m.type_id, d.name,
+                a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype),
+                a.atttypid IN ('text'::regtype, 'varchar'::regtype)
+           FROM og_catalog.mapping m JOIN og_catalog.type t USING (type_id)
+           JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+           JOIN pg_attribute a ON a.attrelid = to_regclass(m.source_table) AND a.attname = m.id_column
+           JOIN jsonb_each_text(m.property_map) p(name, col) ON p.col = m.id_column
+           JOIN og_catalog.property d ON d.type_id = m.type_id AND d.name = p.name
+          WHERE t.graph_id = $1 AND c.relkind = 'v'
+            AND (to_regtype(d.data_type) = a.atttypid OR d.data_type = 'text'
+                 OR (a.atttypid IN ('int2'::regtype, 'int4'::regtype) AND d.data_type IN ('int4', 'int8')))
+          ORDER BY m.type_id, p.name <> p.col, p.name",
+        &mut |r| {
+            let t = r.get::<i32>(1).ok()??;
+            let (integer, text) = (r.get::<bool>(3).ok()??, r.get::<bool>(4).ok()??);
+            // Ids are made of the bytes of a text key. A source that takes 'a' and
+            // 'A' for one value would count them once.
+            let apart = integer || (text && out.asked_by_key.contains(&t));
+            out.counted_by.insert(t, (r.get::<String>(2).ok()??, apart));
             Some(())
         },
     );
