@@ -388,7 +388,8 @@ Lite 에서는 데이터 패브릭이 Ontological 안에 있으므로, 이 패�
 
 - 새 버전을 설치하면 프로젝트를 시작할 때 `ALTER EXTENSION og_fabric UPDATE`를 실행한다. 실패해도 기존 기능은 동작하고 다음 시작에 다시 시도한다.
 - 데이터소스나 `mindsdb` 뷰를 바꾸는 경로를 추가할 때는 `virtuals.without(<데이터소스>, 작업)`으로 실행하고 `virtuals.schedule()`을 호출한다. 그러지 않으면 자동 생성된 노드가 변경을 막는다.
-- 시험: `node --test test/fabric-virtual.test.js test/backend-fabric-mapping.test.js`, 확장은 `bash scripts/test-og-fabric.sh`.
+- 온톨로지 그래프의 「엔티티」 보기(`backend/…/ontology/virtual_graph.py`)도 조인 키를 같은 함수(`fabric_mapping.joins_of`)로 해석한다. 행만으로 판정할 수 없는 조인은 선을 그리지 않고 `GET /api/graph`의 `excluded`에 이유를 넣는다.
+- 시험: `node --test test/fabric-virtual.test.js test/backend-fabric-mapping.test.js test/backend-virtual-graph.test.js`, 확장은 `bash scripts/test-og-fabric.sh`.
 
 ### 바깥 데이터베이스 — 데이터 패브릭 엔진
 데이터 패브릭은 원천을 복사하지 않고 그 자리에서 읽는다. 원천이 어디 있든(같은 PC·사내망·인터넷) 접속만 되면 된다.
