@@ -28,7 +28,9 @@
 //!
 //! The ways of a hop exclude each other, so no row is found twice: they differ in
 //! the relationship's type or in its direction, and a node's relationship to
-//! itself is left to one of the two directions ([`Way::Back`]).
+//! itself is left to one of the two directions ([`Way::Back`]). A virtual
+//! relationship that is any of several joins is a way for each, which leaves out
+//! what the ones before it find ([`RelPat::via`]).
 //!
 //! An `OPTIONAL MATCH` with several ways is each of them as a `MATCH`, and the
 //! rows none of them matches (`NOT EXISTS`), its variables null.
@@ -1247,7 +1249,7 @@ impl Compiler {
     /// The ways to cross `rel` from a node to a node.
     fn steps(&self, rel: &RelPat, from: Is, to: Is) -> Result<Vec<Step>, Stop> {
         let as_is = || vec![Step { rel: rel.clone(), ends: None }];
-        if rel.way != Way::Any {
+        if rel.way != Way::Any || rel.via.is_some() {
             return Ok(as_is());
         }
         let virtuals = self.virtuals();
@@ -1279,15 +1281,19 @@ impl Compiler {
             let back = matches!(rel.dir, Dir::In | Dir::Both) && fits(v.dst_type, v.src_type);
             // Both, and a node can be at both ends: once.
             let twice = there && back && (self.is_subtype_of(v.src_type, v.dst_type) || self.is_subtype_of(v.dst_type, v.src_type));
-            let step = |dir: Dir, way: Way, ends| Step {
-                rel: RelPat { types: vec![v.name.clone()], dir, way, ..rel.clone() },
-                ends: Some(ends),
-            };
-            if there {
-                out.push(step(Dir::Out, Way::Any, (v.src_type, v.dst_type)));
-            }
-            if back {
-                out.push(step(Dir::In, if twice { Way::Back } else { Way::Any }, (v.dst_type, v.src_type)));
+            // Any of several joins: each on its own, as no source joins two large
+            // tables on an OR, and no two rows of them the same relationship.
+            for via in (0..v.joins.len()).map(|k| (v.joins.len() > 1).then_some(k)) {
+                let step = |dir: Dir, way: Way, ends| Step {
+                    rel: RelPat { types: vec![v.name.clone()], dir, way, via, ..rel.clone() },
+                    ends: Some(ends),
+                };
+                if there {
+                    out.push(step(Dir::Out, Way::Any, (v.src_type, v.dst_type)));
+                }
+                if back {
+                    out.push(step(Dir::In, if twice { Way::Back } else { Way::Any }, (v.dst_type, v.src_type)));
+                }
             }
         }
         let stored = self.stored_rels(wanted.as_deref(), &virtuals);

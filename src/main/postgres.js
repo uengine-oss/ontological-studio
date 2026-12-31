@@ -200,11 +200,17 @@ async function bootstrap(rt, dataDir, port, sec, log, { engine = true } = {}) {
  * a database keeps what it was created with until migrateFabric() moves it.
  */
 function engineUsesOgFabric(rt) {
-  const ext = [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
-    .find((d) => fs.existsSync(path.join(d, 'ontological.control')))
+  const ext = extensionDir(rt)
   if (!ext || !fs.existsSync(path.join(ext, 'og_fabric.control'))) return false
-  const scripts = fs.readdirSync(ext).filter((f) => /^ontological--[\d.]+\.sql$/.test(f))
-  return scripts.length > 0 && !scripts.some((f) => /CREATE TABLE og_catalog\.datasource\b/.test(fs.readFileSync(path.join(ext, f), 'utf8')))
+  const scripts = engineScripts(rt)
+  return scripts.length > 0 && !scripts.some((s) => /CREATE TABLE og_catalog\.datasource\b/.test(s))
+}
+const extensionDir = (rt) => [path.join(rt.pg, 'share', 'postgresql', 'extension'), path.join(rt.pg, 'share', 'extension')]
+  .find((d) => fs.existsSync(path.join(d, 'ontological.control')))
+/** The engine's install scripts, as text. */
+function engineScripts(rt) {
+  const ext = extensionDir(rt)
+  return ext ? fs.readdirSync(ext).filter((f) => /^ontological--[\d.]+\.sql$/.test(f)).map((f) => fs.readFileSync(path.join(ext, f), 'utf8')) : []
 }
 
 /**
@@ -232,6 +238,28 @@ async function migrateFabric(rt, port, sec, log) {
     const n = await scalar(rt, port, pw, GRAPH_DB, 'SELECT count(*) FROM fabric.datasource')
     log(`데이터소스 등록 정보 ${n}건을 og_fabric 으로 옮겼습니다 (${Date.now() - t0} ms)`)
   }
+  return true
+}
+
+/**
+ * What the engine keeps of a virtual relationship joined by several columns or on a condition: one catalog
+ * column and one function, which a database made before engine patch 0027 lacks (ontological-0007-….sql).
+ * They are only added. When that fails such relationships are not made, everything else works as before,
+ * and the next start tries again.
+ */
+async function migrateVirtualJoins(rt, port, sec, log) {
+  if (!engineScripts(rt).some((s) => /FUNCTION "og_create_virtual_join"/.test(s))) return false
+  const todo = await scalar(rt, port, sec.pgPassword, GRAPH_DB, `SELECT NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'og_create_virtual_join')
+    OR NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'og_catalog.virtual_rel'::regclass AND attname = 'joins' AND NOT attisdropped)`)
+  if (todo !== 't') return false
+  const t0 = Date.now()
+  try {
+    await psql(rt, port, sec.pgPassword, GRAPH_DB, path.join(rt.resources, 'migrations', 'ontological-0007-virtual-joins.sql'), { file: true })
+  } catch (e) {
+    log(`가상 관계의 복합 키·조건을 저장할 준비를 하지 못했습니다(변경 없음, 다음 시작에 다시 시도): ${e.message}`)
+    return false
+  }
+  log(`가상 관계의 복합 키·조건을 저장할 열과 함수를 추가했습니다 (${Date.now() - t0} ms)`)
   return true
 }
 
@@ -299,4 +327,4 @@ async function stopFast(rt, dataDir) {
   await run(bin(rt, 'pg_ctl'), ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '20']).catch(() => {})
 }
 
-module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, engineUsesOgFabric, migrateFabric, updateFabric, moveFabricPort, migrateServices, stopFast }
+module.exports = { SUPERUSER, GRAPH_DB, GRAPH, SAMPLE_DB, secrets, saveSecrets, scalar, initdb, start, waitReady, bootstrap, engineUsesOgFabric, migrateFabric, migrateVirtualJoins, updateFabric, moveFabricPort, migrateServices, stopFast }

@@ -29,6 +29,8 @@ pub struct RelPat {
     pub range: Option<(u32, Option<u32>)>,
     /// Which relationships it may cross, once decided (`compile/ways.rs`).
     pub way: Way,
+    /// The one join it is, of a virtual relationship that is any of several.
+    pub via: Option<usize>,
 }
 
 /// Between the parts of a name the compiler made up, which no query shows.

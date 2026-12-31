@@ -46,12 +46,31 @@ function conditionSql(c) {
   return ['=', '<>', '!=', '<', '<=', '>', '>=', 'LIKE', 'NOT LIKE'].includes(op) && v !== null ? `${id(c.column)} ${op} ${v}` : null
 }
 
+const TERM = /\(*\s*"?([\p{L}\p{N}_]+)"?\s*(?:(=|<>|!=)\s*(?:'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?))|IS\s+(NOT\s+)?NULL)\s*\)*\s*(?:AND\b\s*(?=\S)|$)/iuy
+/**
+ * The condition of a join, `A='x' AND B IS NOT NULL` → [{ column, op, value }]; null for anything else.
+ * What the entity view reads too (patches/studio-backend/0028, `_terms`).
+ */
+function joinTerms(text) {
+  const out = []
+  for (let at = 0, s = String(text || '').trim(); at < s.length; at = TERM.lastIndex) {
+    TERM.lastIndex = at
+    const m = TERM.exec(s)
+    if (!m) return null
+    const [, column, op, quoted, number, not] = m
+    if (!op) out.push({ column, op: not ? 'IS NOT NULL' : 'IS NULL' })
+    else out.push({ column, op: op === '=' ? '=' : '<>', value: quoted !== undefined ? quoted.replace(/''/g, "'") : number })
+  }
+  return out
+}
+
 /**
  * A mapping document → what to make. `relations`: class → { schema, table } it reads now (null: gone).
  * { graph, nodes: { name: { statement, datasource } }, rels: { name: { statement, ends } }, skipped: [{ kind, name, reason, detail }] }
  */
 function plan(doc, relations) {
   const graph = graphOf(doc.mapping), nodes = {}, rels = {}, skipped = [], props = {}
+  const columns = Object.fromEntries(doc.classes.map((c) => [c.class, new Set(c.properties.map((p) => p.column))]))
   const skip = (kind, name, reason, detail = '') => skipped.push({ kind, name, reason, detail })
   for (const c of doc.classes) {
     const at = relations[c.class], why = (reason, detail) => skip('class', c.class, reason, detail)
@@ -84,23 +103,38 @@ function plan(doc, relations) {
   for (const r of doc.relations) pairs.set(r.relation, (pairs.get(r.relation) || 0) + 1)
   for (const r of doc.relations) {
     const why = (reason, detail) => skip('relation', `${r.relation} (${r.from} → ${r.to})`, reason, detail)
-    const j = r.joins[0]
     if (!nameable(r.relation)) why('name')
     else if (pairs.get(r.relation) > 1) why('name_repeated') // the engine keeps one pair of node types per name
     else if (!nodes[r.from] || !nodes[r.to]) why('class_not_made', [r.from, r.to].filter((x) => !nodes[x]).join(', '))
     else if (nodes[r.relation]) why('name_is_class')
-    else if (!j) why('no_join')
+    else if (!r.joins.length || r.joins.some((j) => !j.on.length && !j.remark)) why('no_join')
     else if (r.joins.some((x) => x.remark)) why('join_unclear', r.joins.map((x) => x.remark).filter(Boolean).join('; '))
-    else if (r.joins.length > 1) why('either_or', r.joins.map((x) => x.on.map((p) => p[0]).join(', ')).join(' | '))
-    else if (j.condition) why('join_condition', j.condition)
-    else if (j.on.length !== 1) why('composite', j.on.map((p) => p.join(' = ')).join(', '))
     else {
-      const [a, b] = [props[r.from].get(j.on[0][0]), props[r.to].get(j.on[0][1])]
-      if (!a || !b) { why('column_not_property', !a ? `${r.from}.${j.on[0][0]}` : `${r.to}.${j.on[0][1]}`); continue }
-      rels[r.relation] = { ends: [r.from, r.to], statement: `CREATE VIRTUAL RELATIONSHIP ${id(r.relation)} IN ${id(graph)} FROM ${id(r.from)}(${id(a)}) TO ${id(r.to)}(${id(b)})` }
+      const joins = r.joins.map((j) => joinSql(r, j, props, columns)), not = joins.find((x) => x.reason)
+      if (not) { why(not.reason, not.detail); continue }
+      rels[r.relation] = { ends: [r.from, r.to], statement: `CREATE VIRTUAL RELATIONSHIP ${id(r.relation)} IN ${id(graph)} ${joins.map((x) => x.sql).join(' OR ')}` }
     }
   }
   return { graph, nodes, rels, skipped }
+}
+
+/** One join of a relationship, `FROM A(x, y) WHERE … TO B(u, v) WHERE …`, or why it cannot be said. */
+function joinSql(r, j, props, columns) {
+  const ends = [r.from, r.to], terms = joinTerms(j.condition), where = [[], []]
+  if (!terms) return { reason: 'join_condition', detail: j.condition }
+  const on = [0, 1].map((e) => j.on.map((p) => p[e]))
+  const hidden = (e, c) => (props[ends[e]].has(c) ? null : { reason: 'column_not_property', detail: `${ends[e]}.${c}` })
+  for (const e of [0, 1]) for (const c of on[e]) if (hidden(e, c)) return hidden(e, c)
+  for (const t of terms) {
+    // which end's column it is; when both have one of that name, the end that joins by it
+    let of = [0, 1].filter((e) => columns[ends[e]].has(t.column))
+    if (of.length === 2) of = of.filter((e) => on[e].includes(t.column))
+    if (of.length !== 1) return { reason: 'join_condition', detail: j.condition }
+    if (hidden(of[0], t.column)) return hidden(of[0], t.column)
+    where[of[0]].push(`${id(props[ends[of[0]]].get(t.column))} ${t.op}${t.value === undefined ? '' : ` ${lit(t.value)}`}`)
+  }
+  const end = (e) => `${id(ends[e])}(${on[e].map((c) => id(props[ends[e]].get(c))).join(', ')})${where[e].length ? ` WHERE ${where[e].join(' AND ')}` : ''}`
+  return { sql: `FROM ${end(0)} TO ${end(1)}` }
 }
 
 /**
@@ -219,4 +253,4 @@ function createVirtuals({ engine, mappings, file, dropGraph = async () => {}, lo
   }
 }
 
-module.exports = { createVirtuals, plan, conditionSql, graphOf }
+module.exports = { createVirtuals, plan, conditionSql, joinTerms, graphOf }

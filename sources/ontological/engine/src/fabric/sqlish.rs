@@ -23,6 +23,8 @@
 //! CREATE GRAPH scm               SHOW GRAPHS              USE GRAPH scm
 //! CREATE VIRTUAL NODE Item FROM erp.item KEY item_id [PROPERTIES (name, safety_stock AS safety)]
 //! CREATE VIRTUAL RELATIONSHIP SHIPS FROM Shipment(ref_po_no) TO PurchaseOrder(po_id)
+//! CREATE VIRTUAL RELATIONSHIP ENDS_AT FROM Cable(end_id) WHERE end_kind = 'OFFICE' TO Office(id)
+//!     -- several columns: FROM Log(equip, port) TO Port(equip, no); any of several: … OR FROM Log(peer) TO Port(id)
 //! SHOW VIRTUAL NODES             SHOW VIRTUAL RELATIONSHIPS
 //! DROP VIRTUAL NODE Item         DROP VIRTUAL RELATIONSHIP SHIPS
 //! MATERIALIZE VIRTUAL NODE Customer
@@ -513,15 +515,31 @@ fn translate(
                 let name = p.word("a relationship name")?;
                 let graph = p.graph()?;
                 p.expect_kw("FROM")?;
-                let (a, ap) = endpoint(&mut p)?;
-                p.expect_kw("TO")?;
-                let (b, bp) = endpoint(&mut p)?;
-                format!(
-                    "SELECT format('virtual relationship (:%s)-[:%s]->(:%s) on %s.%s = %s.%s', \
-                     {a}, {n}, {b}, {a}, {ap}, {b}, {bp}) AS result \
-                     FROM og_create_virtual_rel({g}, {n}, {a}, {ap}, {b}, {bp})",
-                    g = lit(&graph), n = lit(&name), a = lit(&a), ap = lit(&ap), b = lit(&b), bp = lit(&bp)
-                )
+                let (a, b, mut joins) = join(&mut p)?;
+                while p.kw("OR") {
+                    p.expect_kw("FROM")?;
+                    let (a2, b2, j) = join(&mut p)?;
+                    if (&a2, &b2) != (&a, &b) {
+                        return Err(format!("a relationship joins one pair of node types: {a} and {b}, not {a2} and {b2}"));
+                    }
+                    joins.extend(j);
+                }
+                let (g, n, ta, tb) = (lit(&graph), lit(&name), lit(&a), lit(&b));
+                let shown = lit(&format!(
+                    "virtual relationship (:{a})-[:{name}]->(:{b}) on {} = {}",
+                    format!("{a}.{}", super::shown_end(&joins, false)),
+                    format!("{b}.{}", super::shown_end(&joins, true))
+                ));
+                let make = match joins.as_slice() {
+                    [j] if j.plain() => {
+                        format!("og_create_virtual_rel({g}, {n}, {ta}, {}, {tb}, {})", lit(&j.on[0].0), lit(&j.on[0].1))
+                    }
+                    _ => format!(
+                        "og_create_virtual_join({g}, {n}, {ta}, {tb}, {}::jsonb)",
+                        lit(&serde_json::json!(joins).to_string())
+                    ),
+                };
+                format!("SELECT {shown}::text AS result FROM {make}")
             } else {
                 return Err(format!("expected NODE or RELATIONSHIP after CREATE VIRTUAL{}", p.near()));
             }
@@ -579,8 +597,7 @@ fn translate(
             } else if p.kw("RELATIONSHIPS") || p.kw("RELS") {
                 let graph = p.graph()?;
                 format!(
-                    "SELECT r.name AS relationship, s.name || '.' || v.src_prop AS \"from\", \
-                            d.name || '.' || v.dst_prop AS \"to\" \
+                    "SELECT r.name AS relationship, s.name || '.' || v.src_prop AS \"from\", d.name || '.' || v.dst_prop AS \"to\" \
                        FROM og_catalog.virtual_rel v JOIN og_catalog.type r ON r.type_id = v.type_id \
                        JOIN og_catalog.type s ON s.type_id = v.src_type \
                        JOIN og_catalog.type d ON d.type_id = v.dst_type \
@@ -601,13 +618,96 @@ fn translate(
     Ok(sql)
 }
 
-/// `Type(property)`.
-fn endpoint(p: &mut P) -> R<(String, String)> {
+/// `Type(property, …) [WHERE …] TO Type(property, …) [WHERE …]`.
+fn join(p: &mut P) -> R<(String, String, Vec<super::Join>)> {
+    let (a, ap, from) = endpoint(p)?;
+    p.expect_kw("TO")?;
+    let (b, bp, to) = endpoint(p)?;
+    if ap.len() != bp.len() {
+        return Err(format!("{a} and {b} are joined on pairs of properties: {} and {} given", ap.len(), bp.len()));
+    }
+    Ok((a, b, vec![super::Join { on: ap.into_iter().zip(bp).collect(), from, to }]))
+}
+
+/// `Type(property, …) [WHERE condition AND …]`.
+fn endpoint(p: &mut P) -> R<(String, Vec<String>, Vec<super::Term>)> {
     let ty = p.word("a node type name")?;
     p.expect_sym('(')?;
-    let prop = p.word("a property name")?;
+    let mut props = vec![p.word("a property name")?];
+    while p.sym(',') {
+        props.push(p.word("a property name")?);
+    }
     p.expect_sym(')')?;
-    Ok((ty, prop))
+    let mut terms = Vec::new();
+    if p.kw("WHERE") {
+        terms.push(term(p)?);
+        while p.kw("AND") {
+            terms.push(term(p)?);
+        }
+    }
+    Ok((ty, props, terms))
+}
+
+/// `property = 'x'`, and the like: a property, an operator and constants.
+fn term(p: &mut P) -> R<super::Term> {
+    let prop = p.word("a property name")?;
+    let not = |yes: bool, op: &str| if yes { format!("NOT {op}") } else { op.to_string() };
+    if p.kw("IS") {
+        let no = p.kw("NOT");
+        p.expect_kw("NULL")?;
+        return Ok(super::Term { prop, op: format!("IS {}", not(no, "NULL")), values: Vec::new() });
+    }
+    let no = p.kw("NOT");
+    if no || p.peek_kw("IN") {
+        p.expect_kw("IN")?;
+        p.expect_sym('(')?;
+        let mut values = vec![constant(p)?];
+        while p.sym(',') {
+            values.push(constant(p)?);
+        }
+        p.expect_sym(')')?;
+        return Ok(super::Term { prop, op: not(no, "IN"), values });
+    }
+    let op = if p.sym('=') {
+        "="
+    } else if p.sym('!') {
+        p.expect_sym('=')?;
+        "<>"
+    } else if p.sym('<') {
+        if p.sym('>') {
+            "<>"
+        } else if p.sym('=') {
+            "<="
+        } else {
+            "<"
+        }
+    } else if p.sym('>') {
+        if p.sym('=') { ">=" } else { ">" }
+    } else {
+        return Err(format!("expected =, <>, <, <=, >, >=, IN or IS NULL after '{prop}'{}", p.near()));
+    };
+    Ok(super::Term { prop, op: op.into(), values: vec![constant(p)?] })
+}
+
+/// `'text'`, `-1.5`, `true`: as written.
+fn constant(p: &mut P) -> R<String> {
+    if let Some(Tok::Str(s)) = p.t.get(p.i) {
+        let s = s.clone();
+        p.i += 1;
+        return Ok(s);
+    }
+    let mut out = if p.sym('-') { "-".to_string() } else { String::new() };
+    let w = p.word("a constant")?;
+    if !(w.starts_with(|c: char| c.is_ascii_digit()) || (out.is_empty() && ["true", "false"].contains(&w.to_ascii_lowercase().as_str()))) {
+        p.i -= 1;
+        return Err(format!("expected a constant, 'text' in quotes{}", p.near()));
+    }
+    out.push_str(&w);
+    if p.sym('.') {
+        out.push('.');
+        out.push_str(&p.word("the digits after the point")?);
+    }
+    Ok(out)
 }
 
 /// The SQL a fabric statement or a Cypher query stands for. Translating has no

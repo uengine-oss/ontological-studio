@@ -838,7 +838,7 @@ impl Parser {
             return Err(self.err("expected '->' or '-' to close the relationship pattern"));
         }
 
-        Ok(RelPat { var, types, dir, props, range, way: Way::Any })
+        Ok(RelPat { var, types, dir, props, range, way: Way::Any, via: None })
     }
 
     fn parse_prop_map(&mut self) -> PResult<Vec<(String, Expr)>> {

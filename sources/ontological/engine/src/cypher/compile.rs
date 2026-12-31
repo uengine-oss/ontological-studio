@@ -2172,7 +2172,8 @@ impl Compiler {
         // Names the segment exported, in the order the SELECT produced them.
         let quoted: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
 
-        let read_as = format!("{alias}({})", quoted.join(", "));
+        // Rows alone, when nothing of them is asked for (`RETURN 1`).
+        let read_as = if quoted.is_empty() { alias.clone() } else { format!("{alias}({})", quoted.join(", ")) };
         self.from = vec![format!("({sql}) AS {read_as}")];
         self.horizon = Some((sql, read_as));
         self.horizon_cte = None;
@@ -3345,7 +3346,7 @@ impl Compiler {
         }
         // `held`: what is not true of a row an OPTIONAL MATCH left without a match
         let (s, d, held) = if rel.dir == Dir::Both && runs(ft, tt) && runs(tt, ft) {
-            let forward = self.join_either_way((from_alias, ft), (to_alias, tt), &v)?;
+            let forward = self.join_either_way((from_alias, ft), (to_alias, tt), &v, rel.via)?;
             self.notes.push(format!(
                 "'{rname}' is virtual and crossed without a direction: read as two joins, one each way"
             ));
@@ -3366,20 +3367,31 @@ impl Compiler {
                 // Wrong endpoint types: the relationship cannot exist between them.
                 self.constrain("false".into());
             }
-            let lhs = self.key_sql(s_alias, s_tid, &v.src_prop);
-            let rhs = self.key_sql(d_alias, d_tid, &v.dst_prop);
-            self.constrain(format!("{lhs} = {rhs}"));
-            self.virtual_joins.insert(format!("{lhs} = {rhs}"), [lhs.clone(), rhs.clone()]);
+            let (pairs, rest) = self.joined_on(&v, rel.via, |far, t, prop| match far {
+                false => self.key_sql(s_alias, s_tid.or(Some(t)), prop),
+                true => self.key_sql(d_alias, d_tid.or(Some(t)), prop),
+            });
+            let on: Vec<String> = pairs.iter().map(|(_, l, r)| format!("{l} = {r}")).collect();
+            for (c, (_, l, r)) in on.iter().zip(&pairs) {
+                self.constrain(c.clone());
+                self.virtual_joins.insert(c.clone(), [l.clone(), r.clone()]);
+            }
+            for c in &rest {
+                self.constrain(c.clone());
+            }
             self.notes.push(format!(
-                "'{rname}' is virtual: compiled as the join {lhs} = {rhs}, no adjacency read"
+                "'{rname}' is virtual: compiled as the join {}, no adjacency read",
+                on.iter().chain(&rest).cloned().collect::<Vec<_>>().join(" AND ")
             ));
-            self.only_keys_of((s_alias, s_tid, &v.src_prop), (d_alias, d_tid, &rhs));
-            self.only_keys_of((d_alias, d_tid, &v.dst_prop), (s_alias, s_tid, &lhs));
+            for ((src_prop, dst_prop), lhs, rhs) in &pairs {
+                self.only_keys_of((s_alias, s_tid, src_prop), (d_alias, d_tid, rhs));
+                self.only_keys_of((d_alias, d_tid, dst_prop), (s_alias, s_tid, lhs));
+            }
             if rel.way == Way::Back {
                 let apart = self.nodes_differ(&End::Node(s_alias.into()), &End::Node(d_alias.into()));
                 self.constrain(apart);
             }
-            (End::Node(s_alias.into()), End::Node(d_alias.into()), format!("{lhs} = {rhs}"))
+            (End::Node(s_alias.into()), End::Node(d_alias.into()), [on, rest].concat().join(" AND "))
         };
         // It has no id to compare: between two nodes there is one relationship
         // of the type at most, so two hops are the same one when both their
@@ -3576,6 +3588,56 @@ impl Compiler {
         move |a| format!("{a}{col}")
     }
 
+    /// When `v` runs from one row to another: the pairs that are equal — the two
+    /// properties, and SQL for each — and what else holds. `read(far, type, prop)`
+    /// is a property of either row.
+    ///
+    /// Of several joins it is the one `via`, for pairs none of those before it
+    /// joins: two rows have one relationship of the type, however many of them
+    /// find it. Without `via` all of them are one condition, an OR.
+    fn joined_on(
+        &self,
+        v: &crate::fabric::VirtualRel,
+        via: Option<usize>,
+        read: impl Fn(bool, i32, &str) -> String,
+    ) -> (Vec<((String, String), String, String)>, Vec<String>) {
+        let pairs = |j: &crate::fabric::Join| -> Vec<((String, String), String, String)> {
+            j.on.iter()
+                .map(|(a, b)| ((a.clone(), b.clone()), read(false, v.src_type, a), read(true, v.dst_type, b)))
+                .collect()
+        };
+        let terms = |j: &crate::fabric::Join, fails: bool| -> Vec<String> {
+            let of = |far: bool, t: i32, terms: &[crate::fabric::Term]| -> Vec<String> {
+                terms
+                    .iter()
+                    .map(|c| {
+                        let ty = self.type_props(t).get(&c.prop).map(|(_, ty)| ty.clone()).unwrap_or_else(|| "text".into());
+                        let column = read(far, t, &c.prop);
+                        if fails { c.fails_sql(&column, &ty) } else { c.sql(&column, &ty) }
+                    })
+                    .collect()
+            };
+            [of(false, v.src_type, &j.from), of(true, v.dst_type, &j.to)].concat()
+        };
+        let whole = |j: &crate::fabric::Join| -> String {
+            pairs(j).iter().map(|(_, l, r)| format!("{l} = {r}")).chain(terms(j, false)).collect::<Vec<_>>().join(" AND ")
+        };
+        let k = match via {
+            Some(k) if k < v.joins.len() => k,
+            _ if v.joins.len() == 1 => 0,
+            _ => {
+                let all: Vec<String> = v.joins.iter().map(|j| format!("({})", whole(j))).collect();
+                return (Vec::new(), vec![format!("({})", all.join(" OR "))]);
+            }
+        };
+        let mut rest = terms(&v.joins[k], false);
+        for j in &v.joins[..k] {
+            let apart = pairs(j).into_iter().map(|(_, l, r)| format!("{l} IS NULL OR {r} IS NULL OR {l} <> {r}"));
+            rest.push(format!("({})", apart.chain(terms(j, true)).collect::<Vec<_>>().join(" OR ")));
+        }
+        (pairs(&v.joins[k]), rest)
+    }
+
     /// Join `a` and `b` over a virtual relationship crossed without a direction,
     /// where it can run either way (both ends of one type). Returns the
     /// condition under which a row crossed it from `a` to `b`.
@@ -3590,6 +3652,7 @@ impl Compiler {
         (a, at): (&str, Option<i32>),
         (b, bt): (&str, Option<i32>),
         v: &crate::fabric::VirtualRel,
+        via: Option<usize>,
     ) -> CResult<String> {
         let read_as = [a, b].iter().all(|x| self.alias_tid.get(*x).copied().flatten().is_some());
         let link = |slf: &Self, s: &str, st: Option<i32>, d: &str, dt: Option<i32>| {
@@ -3598,7 +3661,8 @@ impl Compiler {
                 true => slf.key_sql(alias, t, prop),
                 false => slf.prop_sql(alias, t, prop).0,
             };
-            format!("{} = {}", key(s, st, &v.src_prop), key(d, dt, &v.dst_prop))
+            let (pairs, rest) = slf.joined_on(v, via, |far, _, prop| if far { key(d, dt, prop) } else { key(s, st, prop) });
+            pairs.iter().map(|(_, l, r)| format!("{l} = {r}")).chain(rest).collect::<Vec<_>>().join(" AND ")
         };
         let key = self.node_key(&[a, b]);
         let (Some(av), Some(bv)) = (at, bt) else { return Err("both ends need a type".into()) };

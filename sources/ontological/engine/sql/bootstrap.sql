@@ -400,13 +400,17 @@ CREATE TABLE og_catalog.mapping (
 -- extension's (schema `fabric`, ADR-030).
 -- ---------------------------------------------------------------------------
 -- A virtual relationship is a join predicate, not stored adjacency:
--- (a:src_type)-[:R]->(b:dst_type) holds when a.src_prop = b.dst_prop.
+-- (a:src_type)-[:R]->(b:dst_type) holds when a.src_prop = b.dst_prop — or, where
+-- that does not say it all, when any of `joins` does: a list of {"on": [[src_prop,
+-- dst_prop], …], "from": [conditions], "to": [conditions]} (fabric/mod.rs, `Join`),
+-- and src_prop and dst_prop then say it to people and name no property.
 CREATE TABLE og_catalog.virtual_rel (
     type_id   int4 PRIMARY KEY REFERENCES og_catalog.type(type_id) ON DELETE CASCADE,
     src_type  int4 NOT NULL REFERENCES og_catalog.type(type_id) ON DELETE CASCADE,
     src_prop  text NOT NULL,
     dst_type  int4 NOT NULL REFERENCES og_catalog.type(type_id) ON DELETE CASCADE,
-    dst_prop  text NOT NULL
+    dst_prop  text NOT NULL,
+    joins     jsonb
 );
 
 -- ---------------------------------------------------------------------------

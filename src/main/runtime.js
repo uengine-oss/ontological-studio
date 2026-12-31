@@ -137,7 +137,7 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
       progress('bootstrap', store ? '첫 실행 — 데이터 패브릭과 예제 DB 준비' : '첫 실행 — Ontological 확장과 예제 DB 준비')
       await pg.bootstrap(rt, dirs.dataDir, ports.pg, sec, log, { engine: !store }); mark('bootstrap')
     }
-    if (!store) await pg.migrateFabric(rt, ports.pg, sec, log)
+    if (!store) { await pg.migrateFabric(rt, ports.pg, sec, log); await pg.migrateVirtualJoins(rt, ports.pg, sec, log) }
     await pg.updateFabric(rt, ports.pg, sec, log)
     const servicesMigrated = await pg.migrateServices(rt, dirs.dataDir, ports.pg, sec, log)
 

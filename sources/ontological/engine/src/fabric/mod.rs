@@ -16,7 +16,7 @@
 //! | MindsDB                                   | here                       |
 //! |-------------------------------------------|----------------------------|
 //! | a table of a connected database           | `og_map_relation` → a label |
-//! | `CREATE VIEW … JOIN …` across databases   | `og_create_virtual_rel`    |
+//! | `CREATE VIEW … JOIN …` across databases   | `og_create_virtual_rel`, `og_create_virtual_join` |
 //!
 //! Connecting the database itself — `CREATE DATASOURCE`, its foreign tables, their protection —
 //! is the `og_fabric` extension's (`source.rs`, ADR-030).
@@ -34,6 +34,7 @@ use std::panic::AssertUnwindSafe;
 pub mod source;
 pub mod sqlish;
 use pgrx::JsonB;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// 36 bits: the local part of a node identifier (see `id.rs`).
@@ -266,55 +267,97 @@ fn og_create_virtual_rel(
     dst_type: &str,
     dst_prop: &str,
 ) -> i32 {
+    let on = vec![(src_prop.to_string(), dst_prop.to_string())];
+    create_virtual_rel(graph, rel_name, src_type, dst_type, &[Join { on, ..Default::default() }])
+}
+
+/// The same for what one pair of properties does not say: `joins` is a list of
+/// `{"on": [[src_prop, dst_prop], …], "from": [conditions], "to": [conditions]}`,
+/// each of which holds when all of its pairs are equal and the rows of each end
+/// meet its conditions (`{"prop": …, "op": …, "values": […]}`). The relationship
+/// holds when any of them does. What `CREATE VIRTUAL RELATIONSHIP … FROM T(a, b)
+/// WHERE … TO U(c, d) WHERE … OR FROM …` runs.
+#[pg_extern]
+fn og_create_virtual_join(graph: &str, rel_name: &str, src_type: &str, dst_type: &str, joins: JsonB) -> i32 {
+    let joins: Vec<Join> = serde_json::from_value(joins.0).unwrap_or_else(|e| error!("the joins of '{rel_name}': {e}"));
+    create_virtual_rel(graph, rel_name, src_type, dst_type, &joins)
+}
+
+fn create_virtual_rel(graph: &str, rel_name: &str, src_type: &str, dst_type: &str, joins: &[Join]) -> i32 {
+    if joins.is_empty() || joins.iter().any(|j| j.on.is_empty()) {
+        error!("'{rel_name}' needs a pair of properties to join on");
+    }
     let gid = types::graph_id(graph);
     crate::catalog::labeling::lock_graph_catalog(gid);
     let s = types::type_id(gid, src_type);
     let d = types::type_id(gid, dst_type);
-    let mut declared = Vec::with_capacity(2);
-    for (t, tn, p) in [(s, src_type, src_prop), (d, dst_type, dst_prop)] {
-        let dtype = one::<String>(
-            "SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2",
-            &[t.into(), p.into()],
-        )
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| error!("'{tn}' has no declared property '{p}' to join on"));
-        declared.push(dtype);
+    let declared = |t: i32, tn: &str, p: &str, what: &str| {
+        one::<String>("SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2", &[t.into(), p.into()])
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| error!("'{tn}' has no declared property '{p}' to {what}"))
+    };
+    for (src_prop, dst_prop) in joins.iter().flat_map(|j| &j.on) {
+        let (st, dt) = (declared(s, src_type, src_prop, "join on"), declared(d, dst_type, dst_prop, "join on"));
+        // The compiler joins the two ends with a bare `lhs = rhs`, no cast
+        // (`join_virtual_rel`). Where PostgreSQL has no `=` between the two types —
+        // text against int4, '00031' against 31 — every query that crosses the
+        // relationship fails with "operator does not exist", and the cause is far
+        // from the query that shows it. So it is refused here. Asking PostgreSQL
+        // rather than keeping a table of "families" keeps every pair it can compare
+        // (int4 = int8, int4 = numeric, date = timestamptz) accepted, as before.
+        if let Err(why) = comparable(&st, &dt) {
+            error!(
+                "{src_type}.{src_prop} ({st}) and {dst_type}.{dst_prop} ({dt}) cannot be compared ({why}), so a \
+                 relationship joining them on equal values cannot run. Give one side a converted column with \
+                 a view node — CREATE VIRTUAL NODE … KEY … AS SELECT <converted> AS <column>, … FROM … — \
+                 and join on that"
+            );
+        }
     }
-    // The compiler joins the two ends with a bare `lhs = rhs`, no cast
-    // (`join_virtual_rel`). Where PostgreSQL has no `=` between the two types —
-    // text against int4, '00031' against 31 — every query that crosses the
-    // relationship fails with "operator does not exist", and the cause is far
-    // from the query that shows it. So it is refused here. Asking PostgreSQL
-    // rather than keeping a table of "families" keeps every pair it can compare
-    // (int4 = int8, int4 = numeric, date = timestamptz) accepted, as before.
-    if let Err(why) = comparable(&declared[0], &declared[1]) {
-        error!(
-            "{src_type}.{src_prop} ({}) and {dst_type}.{dst_prop} ({}) cannot be compared ({why}), so a \
-             relationship joining them on equal values cannot run. Give one side a converted column with \
-             a view node — CREATE VIRTUAL NODE … KEY … AS SELECT <converted> AS <column>, … FROM … — \
-             and join on that",
-            declared[0], declared[1]
-        );
+    for (t, tn, term) in joins
+        .iter()
+        .flat_map(|j| j.from.iter().map(|c| (s, src_type, c)).chain(j.to.iter().map(|c| (d, dst_type, c))))
+    {
+        if let Err(why) = term.check(&declared(t, tn, &term.prop, "put a condition on")) {
+            error!("the condition on {tn}.{} cannot be read: {why}", term.prop);
+        }
     }
     let rid = match types::try_type_id(gid, rel_name) {
         Some(r) => r,
         None => types::create_type_inner(graph, rel_name, "relation", &[], false),
     };
+    // `joins` is null where the two columns say it all, and a database from
+    // before it was there has no such column to name.
+    let plain = joins.len() == 1 && joins[0].plain();
+    Spi::run_with_args("DELETE FROM og_catalog.virtual_rel WHERE type_id = $1", &[rid.into()])
+        .expect("virtual relationship registration failed");
+    // With `joins` the two columns are what people read, and no property's name:
+    // an engine from before it then finds no rows, not those of a part of a join.
+    let shown = (shown_end(joins, false), shown_end(joins, true));
     Spi::run_with_args(
-        "INSERT INTO og_catalog.virtual_rel (type_id, src_type, src_prop, dst_type, dst_prop)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (type_id) DO UPDATE SET src_type = EXCLUDED.src_type,
-             src_prop = EXCLUDED.src_prop, dst_type = EXCLUDED.dst_type, dst_prop = EXCLUDED.dst_prop",
-        &[rid.into(), s.into(), src_prop.into(), d.into(), dst_prop.into()],
+        &format!(
+            "INSERT INTO og_catalog.virtual_rel (type_id, src_type, src_prop, dst_type, dst_prop{}) VALUES ($1, $2, $3, $4, $5{})",
+            if plain { "" } else { ", joins" },
+            if plain { "" } else { ", $6" }
+        ),
+        &[
+            rid.into(),
+            s.into(),
+            shown.0.as_str().into(),
+            d.into(),
+            shown.1.as_str().into(),
+            JsonB(json!(joins)).into(),
+        ][..if plain { 5 } else { 6 }],
     )
     .expect("virtual relationship registration failed");
+    let shown = (format!("{src_type}.{}", shown.0), format!("{dst_type}.{}", shown.1));
     // Catalog rows only; no union view reads `virtual_rel` (D37).
     crate::catalog::labeling::record_schema_version(
         gid,
-        &format!("virtual relationship {src_type}.{src_prop} -[{rel_name}]-> {dst_type}.{dst_prop}"),
+        &format!("virtual relationship {} -[{rel_name}]-> {}", shown.0, shown.1),
     );
-    probe_virtual_rel(graph, rel_name, src_type, src_prop, dst_type, dst_prop);
+    probe_virtual_rel(graph, rel_name, src_type, dst_type, &shown);
     rid
 }
 
@@ -352,8 +395,8 @@ fn comparable(a: &str, b: &str) -> Result<(), String> {
 /// subtransaction of its own and a failure becomes a WARNING. What it cannot
 /// bound is how long an unreachable host takes to refuse a connection; that is
 /// the server's `connect_timeout`, when it has one.
-fn probe_virtual_rel(graph: &str, rel: &str, src: &str, src_prop: &str, dst: &str, dst_prop: &str) {
-    let what = format!("{src}.{src_prop} -[{rel}]-> {dst}.{dst_prop}");
+fn probe_virtual_rel(graph: &str, rel: &str, src: &str, dst: &str, (from, to): &(String, String)) {
+    let what = format!("{from} -[{rel}]-> {to}");
     // The lexer reads a back-quoted name up to the next back quote, with no
     // escape for one inside it. Such a name cannot be written as Cypher, so it
     // cannot be probed this way either.
@@ -387,7 +430,7 @@ fn probe_virtual_rel(graph: &str, rel: &str, src: &str, src_prop: &str, dst: &st
     match found {
         Ok(true) => {}
         Ok(false) => notice!(
-            "virtual relationship {what} joins no rows: no {src}.{src_prop} equals any {dst}.{dst_prop} \
+            "virtual relationship {what} joins no rows: no {from} equals any {to} \
              right now. If the keys are right and the data is just not there yet, ignore this"
         ),
         Err(why) => warning!(
@@ -446,9 +489,95 @@ pub struct VirtualRel {
     pub rel_type: i32,
     pub name: String,
     pub src_type: i32,
-    pub src_prop: String,
     pub dst_type: i32,
-    pub dst_prop: String,
+    /// Any of them; one at least.
+    pub joins: Vec<Join>,
+}
+
+/// When a virtual relationship runs from one row to another: each pair of
+/// properties is equal, and the row at each end meets its conditions.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Join {
+    pub on: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<Term>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<Term>,
+}
+
+impl Join {
+    fn plain(&self) -> bool {
+        self.on.len() == 1 && self.from.is_empty() && self.to.is_empty()
+    }
+}
+
+/// `prop op values`, a condition on the rows of one end. The values are as
+/// written, and read at the property's type.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Term {
+    pub prop: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+}
+
+impl Term {
+    /// Over `column`, SQL of type `ty`.
+    pub fn sql(&self, column: &str, ty: &str) -> String {
+        let vs: Vec<String> = self.values.iter().map(|v| format!("{}::{ty}", lit(v))).collect();
+        match self.op.as_str() {
+            "IN" | "NOT IN" => format!("{column} {} ({})", self.op, vs.join(", ")),
+            op => format!("{column} {op}{}", vs.first().map(|v| format!(" {v}")).unwrap_or_default()),
+        }
+    }
+
+    /// That this is not true of a row — nor is it where it is null. Written with
+    /// what every source reads.
+    pub fn fails_sql(&self, column: &str, ty: &str) -> String {
+        match self.op.as_str() {
+            "IS NULL" => format!("{column} IS NOT NULL"),
+            "IS NOT NULL" => format!("{column} IS NULL"),
+            _ => format!("({column} IS NULL OR NOT ({}))", self.sql(column, ty)),
+        }
+    }
+
+    /// Whether it is a condition at all, and its values are of `ty`.
+    fn check(&self, ty: &str) -> Result<(), String> {
+        let wants = match self.op.as_str() {
+            "=" | "<>" | "<" | "<=" | ">" | ">=" => 1..=1,
+            "IN" | "NOT IN" => 1..=usize::MAX,
+            "IS NULL" | "IS NOT NULL" => 0..=0,
+            op => return Err(format!("'{op}' is not one of =, <>, <, <=, >, >=, IN, NOT IN, IS NULL, IS NOT NULL")),
+        };
+        if !wants.contains(&self.values.len()) {
+            return Err(format!("{} takes {} values, not {}", self.op, if *wants.end() == 0 { "no" } else { "other" }, self.values.len()));
+        }
+        let ty = one::<String>("SELECT to_regtype($1)::text", &[ty.into()]).ok().flatten().ok_or(format!("no type {ty}"))?;
+        in_subtransaction(|| Spi::run(&format!("SELECT {}", self.sql(&format!("NULL::{ty}"), &ty))).map_err(|e| e.to_string()))
+            .and_then(|r| r)
+    }
+}
+
+/// One end of a virtual relationship as it is told to people, after its type's
+/// name: `equip_id`, `(equip_id, slot) WHERE kind = 'P'`, `up_a OR up_b`. It is
+/// what `src_prop` and `dst_prop` of `og_catalog.virtual_rel` hold.
+pub fn shown_end(joins: &[Join], far: bool) -> String {
+    let one = |j: &Join| {
+        let props: Vec<&str> = j.on.iter().map(|(a, b)| if far { b.as_str() } else { a.as_str() }).collect();
+        let terms: Vec<String> = if far { &j.to } else { &j.from }
+            .iter()
+            .map(|t| {
+                let vs: Vec<String> = t.values.iter().map(|v| lit(v).trim_start().to_string()).collect();
+                match t.op.as_str() {
+                    "IN" | "NOT IN" => format!("{} {} ({})", t.prop, t.op, vs.join(", ")),
+                    _ => format!("{} {}{}", t.prop, t.op, vs.first().map(|v| format!(" {v}")).unwrap_or_default()),
+                }
+            })
+            .collect();
+        let props = if props.len() == 1 { props[0].to_string() } else { format!("({})", props.join(", ")) };
+        format!("{props}{}{}", if terms.is_empty() { "" } else { " WHERE " }, terms.join(" AND "))
+    };
+    joins.iter().map(one).collect::<Vec<_>>().join(" OR ")
 }
 
 /// What of a graph is virtual.
@@ -504,17 +633,21 @@ pub fn virtuals(gid: i32) -> Virtuals {
     };
     let mut out = Virtuals::default();
     rows(
-        "SELECT v.type_id, t.name, v.src_type, v.src_prop, v.dst_type, v.dst_prop
+        "SELECT v.type_id, t.name, v.src_type, v.src_prop, v.dst_type, v.dst_prop, nullif(to_jsonb(v) -> 'joins', 'null')
            FROM og_catalog.virtual_rel v JOIN og_catalog.type t USING (type_id)
           WHERE t.graph_id = $1 ORDER BY v.type_id",
         &mut |r| {
+            let name = r.get::<String>(2).ok()??;
+            let joins = match r.get::<JsonB>(7).ok()? {
+                Some(j) => serde_json::from_value(j.0).unwrap_or_else(|e| error!("the joins of virtual relationship '{name}': {e}")),
+                None => vec![Join { on: vec![(r.get::<String>(4).ok()??, r.get::<String>(6).ok()??)], ..Default::default() }],
+            };
             out.rels.push(VirtualRel {
                 rel_type: r.get::<i32>(1).ok()??,
-                name: r.get::<String>(2).ok()??,
+                name,
                 src_type: r.get::<i32>(3).ok()??,
-                src_prop: r.get::<String>(4).ok()??,
                 dst_type: r.get::<i32>(5).ok()??,
-                dst_prop: r.get::<String>(6).ok()??,
+                joins,
             });
             Some(())
         },

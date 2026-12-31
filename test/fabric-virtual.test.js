@@ -5,7 +5,7 @@
 const test = require('node:test')
 const assert = require('node:assert')
 const fs = require('fs'), os = require('os'), path = require('path')
-const { createVirtuals, plan, conditionSql, graphOf } = require('../src/main/fabric-virtual')
+const { createVirtuals, plan, conditionSql, joinTerms, graphOf } = require('../src/main/fabric-virtual')
 
 const cls = (name, keys, props, more = {}) => ({ class: name, datasource: 'net', schema: 'net', table: 'tb_' + name.toLowerCase(), keys, label_property: '', conditions: [],
   properties: props.map((p) => (typeof p === 'string' ? { property: p, column: p.toUpperCase(), type: 'string', pii: false } : { type: 'string', pii: false, ...p })), ...more })
@@ -40,17 +40,35 @@ test('노드 — 만들지 않는 경우와 사유', () => {
   assert.doesNotMatch(p.nodes.Person.statement, /phone/i)
 })
 
-test('관계 — 한 쌍의 열로 완전히 표현되는 것만', () => {
+test('관계 — 열과 조건으로 완전히 표현되는 것만', () => {
   const d = doc([cls('A', ['ID'], ['id', 'ref', 'other']), cls('B', ['ID'], ['id', { property: 'phone', column: 'PHONE', pii: true }]), cls('Gone', ['ID'], ['id'])], [
     rel('OK', 'A', 'B', [['REF', 'ID']]), rel('TWO', 'A', 'B', [['REF', 'ID'], ['OTHER', 'ID']]), rel('OR', 'A', 'B', [['REF', 'ID']], [['OTHER', 'ID']]),
     rel('COND', 'A', 'B', { on: [['REF', 'ID']], condition: "T='B'" }), rel('NOTE', 'A', 'B', { on: [['REF', 'ID']], remark: 'transform: …' }), rel('NONE', 'A', 'B'),
     rel('TWICE', 'A', 'B', [['REF', 'ID']]), rel('TWICE', 'B', 'A', [['ID', 'REF']]), rel('LOST', 'A', 'Gone', [['REF', 'ID']]), rel('PII', 'A', 'B', [['REF', 'PHONE']]), rel('A', 'A', 'B', [['REF', 'ID']]),
   ])
   const p = plan(d, { ...at(d), Gone: null })
-  assert.deepEqual(Object.keys(p.rels), ['OK'])
+  assert.deepEqual(Object.keys(p.rels), ['OK', 'TWO', 'OR'])
+  assert.match(p.rels.TWO.statement, / FROM "A"\("ref", "other"\) TO "B"\("id", "id"\)$/)
+  assert.match(p.rels.OR.statement, / FROM "A"\("ref"\) TO "B"\("id"\) OR FROM "A"\("other"\) TO "B"\("id"\)$/)
   assert.equal(p.rels.OK.statement, 'CREATE VIRTUAL RELATIONSHIP "OK" IN "src_ab_12" FROM "A"("ref") TO "B"("id")')
   assert.deepEqual(p.skipped.filter((s) => s.kind === 'relation').map((s) => `${s.name.split(' ')[0]} ${s.reason}`),
-    ['TWO composite', 'OR either_or', 'COND join_condition', 'NOTE join_unclear', 'NONE no_join', 'TWICE name_repeated', 'TWICE name_repeated', 'LOST class_not_made', 'PII column_not_property', 'A name_is_class'])
+    ['COND join_condition', 'NOTE join_unclear', 'NONE no_join', 'TWICE name_repeated', 'TWICE name_repeated', 'LOST class_not_made', 'PII column_not_property', 'A name_is_class'])
+})
+
+test('관계의 조건 — 어느 쪽 열인지 정해지는 것만', () => {
+  const d = doc([cls('Cable', ['ID'], ['id', 'end_id', 'end_ty', 'cd', 'ref', { property: 'memo', column: 'MEMO', pii: true }]), cls('Code', ['CD'], ['cd', 'grp_cd', 'id'])], [
+    ['FROM_SIDE', [['END_ID', 'CD']], "END_TY='OFC'"], ['TO_SIDE', [['REF', 'CD']], "(GRP_CD = 'O''K') AND (REF IS NOT NULL)"], ['BOTH_JOINS', [['CD', 'ID']], 'CD <> 3'],
+    ['BOTH', [['REF', 'GRP_CD']], "ID='1'"], ['NOWHERE', [['REF', 'CD']], "NOPE='1'"], ['HIDDEN', [['REF', 'CD']], "MEMO='1'"], ['OTHER_FORM', [['REF', 'CD']], "END_TY='A' OR END_TY='B'"], ['CALL', [['REF', 'CD']], "upper(REF)='A'"],
+  ].map(([n, on, condition]) => rel(n, 'Cable', 'Code', { on, condition })))
+  const p = plan(d, at(d))
+  assert.deepEqual(Object.fromEntries(Object.entries(p.rels).map(([n, x]) => [n, x.statement.split(' IN "src_ab_12" ')[1]])), {
+    FROM_SIDE: 'FROM "Cable"("end_id") WHERE "end_ty" = \'OFC\' TO "Code"("cd")',
+    TO_SIDE: 'FROM "Cable"("ref") WHERE "ref" IS NOT NULL TO "Code"("cd") WHERE "grp_cd" = \'O\'\'K\'',
+    BOTH_JOINS: 'FROM "Cable"("cd") WHERE "cd" <> \'3\' TO "Code"("id")',
+  })
+  assert.deepEqual(reasons(p), Object.fromEntries([['BOTH', 'join_condition'], ['NOWHERE', 'join_condition'], ['HIDDEN', 'column_not_property'], ['OTHER_FORM', 'join_condition'], ['CALL', 'join_condition']].map(([n, r]) => [`${n} (Cable → Code)`, r])))
+  assert.deepEqual(joinTerms(''), [])
+  for (const bad of ["A='1' AND", "A='1' B='2'", "A='1", 'A=B', "A='1'; DROP", "A LIKE 'x'"]) assert.equal(joinTerms(bad), null, bad)
 })
 
 test('조건 — 값은 정해진 형식만 SQL 로 쓴다', () => {
