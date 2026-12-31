@@ -238,6 +238,32 @@ function renderStatus(neo) {
 }
 $('status').addEventListener('click', (e) => { if (e.target.closest('[data-settings]') && S) S.open('settings') })
 
+// ── virtual nodes and relationships being made from the ontologies (src/main/fabric-virtual.js) ──
+// Minutes for a large source, in the background: said while it goes on, and when it stopped halfway.
+const WORK_NOTE = '온톨로지의 클래스와 관계를 Cypher로 조회할 수 있도록 생성하고 있습니다. 다른 작업은 계속할 수 있습니다. 아직 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다.'
+const WORK_STOPPED = '생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다. 다음에 프로젝트를 시작하거나 온톨로지를 발행하면 이어서 생성합니다.'
+let workTimer = null
+async function watchWork() {
+  clearTimeout(workTimer)
+  const r = document.hidden ? undefined : await getJSON('/app/mapped-nodes')
+  if (r) {
+    const w = r.working, stopped = (r.failed || []).join(', ')
+    $('work').hidden = $('strip-work').hidden = !w && !stopped
+    $('work').classList.toggle('stopped', !w)
+    $('work').title = $('strip-work').title = w ? WORK_NOTE : WORK_STOPPED
+    if (w) {
+      $('work').innerHTML = `<b>가상 노드·관계 생성 중</b><small>${esc(w.name)}</small><progress max="${w.total}" value="${w.done}"></progress><small>${w.done} / ${w.total}</small>`
+      $('strip-work').textContent = `가상 노드·관계 생성 중 ${w.done} / ${w.total}`
+    } else if (stopped) {
+      $('work').innerHTML = `<b>가상 노드·관계 생성 중단</b><small>${esc(stopped)}</small>`
+      $('strip-work').textContent = '가상 노드·관계 생성 중단'
+    }
+  }
+  workTimer = setTimeout(watchWork, r && r.working ? 3000 : 20000)
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) watchWork() })
+watchWork()
+
 async function getJSON(u) {
   try { const r = await fetch(u, { cache: 'no-store' }); return r.ok ? await r.json() : null } catch { return null }
 }

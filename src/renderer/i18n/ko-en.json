@@ -1788,12 +1788,25 @@
   "이 경로는 브리지에 없습니다.": "The bridge has no such route.",
   "설치된 og_fabric 이 연결 정보를 저장하지 않는 버전입니다(0.2.0 이상 필요).": "The installed og_fabric does not store mappings (0.2.0 or later is needed).",
   "저장된 연결 정보가 없습니다.": "No mapping is stored.",
-  "JSON 문서가 필요합니다.": "A JSON document is expected."
+  "JSON 문서가 필요합니다.": "A JSON document is expected.",
+  "가상 노드·관계 생성 중": "Creating virtual nodes and relationships",
+  "가상 노드·관계 생성 중단": "Virtual nodes and relationships: stopped",
+  "가상 노드·관계 생성 완료": "Virtual nodes and relationships are ready",
+  "관계 생성 중": "Creating relationships",
+  "관계 생성 중단": "Creation stopped",
+  "아직 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다.": "A query over a relationship not created yet may return no rows.",
+  "다음에 프로젝트를 시작하거나 온톨로지를 발행하면 이어서 생성합니다.": "It continues the next time the project starts or an ontology is published.",
+  "온톨로지의 클래스와 관계를 Cypher로 조회할 수 있도록 생성하고 있습니다. 다른 작업은 계속할 수 있습니다. 아직 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다.": "The classes and relationships of the ontology are being made available to Cypher. You can keep working. A query over a relationship not created yet may return no rows.",
+  "생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다. 다음에 프로젝트를 시작하거나 온톨로지를 발행하면 이어서 생성합니다.": "A query over a relationship not created may return no rows. It continues the next time the project starts or an ontology is published."
  },
  "patterns": [
   [
    "프로젝트 「{0}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\nNeo4j 데이터베이스에 저장된 데이터는 삭제하지 않습니다.\n지우려면 프로젝트 이름을 입력하세요.",
    "This deletes the project \"{0}\" and all its data (data sources, ontologies, conversations, apps, registered systems, run history). This cannot be undone.\nData stored in the Neo4j database is not deleted.\nType the project name to delete it."
+  ],
+  [
+   "{0}: 온톨로지의 클래스와 관계를 Cypher로 조회할 수 있도록 생성하고 있습니다. 다른 작업은 계속할 수 있습니다. 아직 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다.",
+   "{0}: the classes and relationships of the ontology are being made available to Cypher. You can keep working. A query over a relationship not created yet may return no rows."
   ],
   [
    "이 데이터베이스에는 이미 노드가 {0}개 있습니다.\n그중 {1}개는 Studio가 저장한 노드입니다. 이 프로젝트의 그래프에 함께 표시되며, 같은 ID의 노드는 갱신됩니다.\n계속하시겠습니까?",
@@ -1814,6 +1827,10 @@
   [
    "Neo4j 서버에 접속하지 못했습니다: {0} — 주소, 포트, 방화벽, 서버 실행 여부를 확인하세요. 단일 서버이면 bolt:// 주소를 사용하세요.",
    "Could not connect to the Neo4j server: {0} — check the address, port, firewall, and that the server is running. For a single server, use a bolt:// address."
+  ],
+  [
+   "{0}: 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다. 다음에 프로젝트를 시작하거나 온톨로지를 발행하면 이어서 생성합니다.",
+   "{0}: a query over a relationship not created may return no rows. It continues the next time the project starts or an ontology is published."
   ],
   [
    "다음 항목이 초기화됩니다:\n- {0}\n- Neo4j에 Studio가 저장한 데이터 (다른 데이터는 유지)\n\n정말 초기화하시겠습니까?",
@@ -1978,6 +1995,10 @@
   [
    "코드 앱 파일이 {0}개를 넘습니다: {1}",
    "A code app has more than {0} files: {1}"
+  ],
+  [
+   "가상 노드·관계 생성 중 {0} / {1}",
+   "Creating virtual nodes and relationships {0} / {1}"
   ],
   [
    "예상하지 못한 오류입니다 ({0})",

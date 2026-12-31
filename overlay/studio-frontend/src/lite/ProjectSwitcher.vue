@@ -5,6 +5,11 @@
       <LiteIcon class="lite-proj-icon" name="project" />
       <span class="lite-proj-name">{{ current.name }}</span>
     </button>
+    <!-- virtual nodes and relationships being made from the ontologies, in the background (src/main/fabric-virtual.js) -->
+    <div v-if="work.working" class="lite-work" role="status" :title="`${work.working.name}: ${WORK_NOTE}`">
+      관계 생성 중<span class="lite-work-bar"><i :style="{ width: `${(100 * work.working.done) / work.working.total}%` }" /></span>{{ work.working.done }} / {{ work.working.total }}
+    </div>
+    <div v-else-if="work.failed.length" class="lite-work stopped" role="status" :title="`${work.failed.join(', ')}: ${WORK_STOPPED}`">관계 생성 중단</div>
     <div v-if="open" class="lite-proj-pop" :style="popStyle">
       <div class="lite-proj-label">프로젝트</div>
       <button
@@ -52,6 +57,22 @@ const publishing = ref(false)
 const current = computed(() => state.value.projects.find((p) => p.id === state.value.running))
 const isDesktop = !!window.liteShell
 
+const WORK_NOTE = '온톨로지의 클래스와 관계를 Cypher로 조회할 수 있도록 생성하고 있습니다. 다른 작업은 계속할 수 있습니다. 아직 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다.'
+const WORK_STOPPED = '생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다. 다음에 프로젝트를 시작하거나 온톨로지를 발행하면 이어서 생성합니다.'
+const work = ref({ working: null, failed: [] })
+let workTimer = null
+async function watchWork() {
+  clearTimeout(workTimer)
+  if (!document.hidden) {
+    try {
+      const r = await fetch('/app/mapped-nodes', { cache: 'no-store' })
+      if (r.ok) { const j = await r.json(); work.value = { working: j.working || null, failed: j.failed || [] } }
+    } catch { /* asked again */ }
+  }
+  workTimer = setTimeout(watchWork, work.value.working ? 3000 : 20000)
+}
+const seen = () => { if (!document.hidden) watchWork() }
+
 async function load() {
   try { state.value = (await listProjects()) || state.value } catch {}
 }
@@ -84,8 +105,8 @@ function openPublish() { open.value = false; publishing.value = true }
 
 const outside = (e) => { if (open.value && root.value && !root.value.contains(e.target)) open.value = false }
 const esc = (e) => { if (e.key === 'Escape') open.value = false }
-onMounted(() => { load(); document.addEventListener('mousedown', outside); document.addEventListener('keydown', esc) })
-onUnmounted(() => { document.removeEventListener('mousedown', outside); document.removeEventListener('keydown', esc) })
+onMounted(() => { load(); if (!IS_NEO4J) { watchWork(); document.addEventListener('visibilitychange', seen) } document.addEventListener('mousedown', outside); document.addEventListener('keydown', esc) })
+onUnmounted(() => { clearTimeout(workTimer); document.removeEventListener('visibilitychange', seen); document.removeEventListener('mousedown', outside); document.removeEventListener('keydown', esc) })
 </script>
 
 <style scoped>
@@ -97,6 +118,10 @@ onUnmounted(() => { document.removeEventListener('mousedown', outside); document
 .lite-proj-btn:hover, .lite-proj-btn.open { border-color: var(--accent-line); }
 .lite-proj-icon { width: 16px; height: 16px; color: var(--accent); }
 .lite-proj-name { max-width: 100%; font-size: 10.5px; line-height: 1.25; overflow: hidden; word-break: break-all; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.lite-work { margin-top: 5px; font-size: 10px; line-height: 1.35; text-align: center; color: var(--text-muted); }
+.lite-work-bar { display: block; height: 4px; margin: 3px 0 2px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.lite-work-bar i { display: block; height: 100%; background: var(--accent); }
+.lite-work.stopped { color: var(--danger, #e0554c); }
 .lite-proj-pop {
   position: fixed; z-index: 1000; width: 280px; padding: 6px; border: 1px solid var(--border); border-radius: 10px;
   background: var(--surface); box-shadow: 0 10px 28px rgba(0, 0, 0, .3);

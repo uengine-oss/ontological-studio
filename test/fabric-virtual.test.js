@@ -103,7 +103,7 @@ function stand(docs) {
   }
   const mappings = { list: async () => Object.keys(docs).map((mapping) => ({ mapping })), document: async (k) => ({ document: docs[k] }), relations: async (k) => at(docs[k]) }
   const dropped = [], make = () => createVirtuals({ engine: async (s) => ({ rows: await run(s), notices: say[names(s)[0]] || [] }), mappings, file, dropGraph: async (g) => { dropped.push(g); delete graphs[g] } })
-  return { graphs, ran, say, refuse, cut, make, dropped, took: () => ran.splice(0), file }
+  return { run, mappings, graphs, ran, say, refuse, cut, make, dropped, took: () => ran.splice(0), file }
 }
 const two = () => doc([cls('A', ['ID'], ['id', 'ref']), cls('B', ['ID'], ['id'], { datasource: 'erp' })], [rel('R', 'A', 'B', [['REF', 'ID']])], 'm')
 
@@ -121,6 +121,20 @@ test('맞추기 — 처음에 만들고, 같으면 아무것도 하지 않고, �
   await v.schedule()
   assert.equal(e.took().length, 4)
   assert.equal(fs.statSync(e.file).mode & 0o777, 0o600)
+})
+
+test('진행 상태 — 만드는 동안만 있고, 중단되면 다음에 이어서 만들 때까지 표시한다', async () => {
+  const docs = { m: two() }, e = stand(docs), idle = { working: null, failed: [] }
+  let v; const seen = [], make = () => { const x = createVirtuals({ engine: async (s) => { seen.push(x.progress().working); return { rows: await e.run(s), notices: [] } }, mappings: e.mappings, file: e.file }); return x }
+  v = make(); assert.deepEqual(v.progress(), idle)
+  e.cut.add('B'); await v.schedule() // the connection is lost at the second of three
+  assert.deepEqual(seen.filter(Boolean).map((w) => `${w.name} ${w.done}/${w.total}`), ['통신 0/3', '통신 0/3', '통신 1/3'])
+  assert.deepEqual(v.progress(), { working: null, failed: ['통신'] })
+  seen.length = 0; v = make(); assert.deepEqual(v.progress().failed, ['통신']) // the next start
+  await v.schedule()
+  assert.deepEqual([seen.filter(Boolean).at(-1).done, v.progress()], [2, idle])
+  seen.length = 0; await v.schedule()
+  assert.deepEqual(seen.filter(Boolean), []) // nothing to make: nothing to say
 })
 
 test('맞추기 — 온톨로지가 없어지면 만든 것만 삭제한다', async () => {

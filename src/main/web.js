@@ -88,6 +88,7 @@ function createHandler({ frontend, ports, graph, store = 'ontological', bridge, 
       return res.end(JSON.stringify({ error: '앱에서는 쓸 수 없는 경로입니다.', code: 'app_forbidden' }))
     }
     if (u === '/app/status') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(status())) }
+    if (u === '/app/mapped-nodes') return bridge(req, res, '/fabric/mapped-nodes/progress')
     if (u.startsWith('/fabric-bridge/')) return bridge(req, res, u.slice('/fabric-bridge'.length))
     // code apps (codeapps.js): their API and the apps themselves
     if (codeapps && u.startsWith('/codeapps/api/')) return codeapps.handle(req, res, u.slice('/codeapps/api'.length))

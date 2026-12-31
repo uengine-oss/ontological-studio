@@ -282,6 +282,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
   const remade = async (r) => { const x = await r; if (virtuals) virtuals.schedule(); return x }
   if (mappings) {
     if (virtuals) GET.push([/^\/fabric\/mapped-nodes$/, async () => ({ graphs: virtuals.made() })])
+    GET.push([/^\/fabric\/mapped-nodes\/progress$/, async () => (virtuals ? virtuals.progress() : { working: null, failed: [] })]) // from memory: screens ask every few seconds
     GET.push([/^\/fabric\/mappings$/, async () => ({ mappings: await mappings.list() })],
       [/^\/fabric\/mappings\/([^/]+)$/, async (m) => mappings.document(m[1])])
   }

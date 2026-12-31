@@ -301,10 +301,20 @@ function readyWorker(req, res) {
 const capGate = createCodeAppGate({ secret: () => authSecret(), projects, workers, worker, track, proxy, DEFAULT,
   signUser: (u) => signUser(u, USER_KEY), userHeader: USER_HEADER })
 
+// How far the virtual nodes and relationships of the project's ontologies are (fabric-virtual.js). Every open
+// screen asks again and again, so asking neither starts a project nor keeps one from idling out.
+function mappedNodes(req, res) {
+  const w = workers.get(projectOf(req))
+  if (req.method !== 'GET' || !w || w.phase !== 'ready') return json(res, 200, { working: null, failed: [] })
+  req.url = '/app/mapped-nodes'
+  return proxy(req, res, w.ports.web)
+}
+
 // Studio, as the browser sees it: this person's project's local origin, with what only made sense inside the app changed.
 async function studioHandler(req, res) {
   const p = req.url.split('?')[0]
   if (p === '/app/projects') return projectsApi(req, res)
+  if (p === '/app/mapped-nodes') return mappedNodes(req, res)
   // where the screen opens a code app: a key in the path (codeapp-gate.js) — the sandboxed app has no cookies
   if (capGate.launch(req, res, p, () => projectOf(req))) return
   // a project that does not start: back to the start project
@@ -341,6 +351,7 @@ async function studioHandler(req, res) {
 // The portal, plus natural language → Cypher (the desktop does it over preload IPC; lite-nl.js asks here).
 async function portalHandler(req, res) {
   const p = req.url.split('?')[0]
+  if (p === '/lite/mapped-nodes') return mappedNodes(req, res)
   const mine = projects.get(projectOf(req))
   if (mine && mine.store === graphStore.NEO4J) {
     if (!/text\/html/.test(req.headers.accept || '')) return json(res, 404, { error: NO_PORTAL })

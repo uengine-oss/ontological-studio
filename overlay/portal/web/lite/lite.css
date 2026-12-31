@@ -50,3 +50,10 @@
 .lite-credit:hover { color: var(--fg, #e6edf3); }
 .lite-credit-mark { width: 52px; height: 13px; transform: rotate(-90deg); background: currentColor;
   -webkit-mask: url(uengine-logo.svg) center / contain no-repeat; mask: url(uengine-logo.svg) center / contain no-repeat; }
+/* virtual nodes and relationships being made (lite-cypher.js) */
+#work-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 6px 16px 0; padding: 7px 12px; border: 1px solid var(--accent, #18b6a0);
+  border-radius: 8px; font-size: 12.5px; line-height: 1.5; color: var(--fg-dim, #93a0b0); }
+#work-bar[hidden] { display: none; }
+#work-bar b { color: var(--fg, #e6eaf0); font-weight: 600; }
+#work-bar progress { width: 120px; height: 5px; accent-color: var(--accent, #18b6a0); }
+#work-bar.warn { border-color: var(--warn); }

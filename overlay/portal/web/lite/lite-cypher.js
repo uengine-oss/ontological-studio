@@ -49,6 +49,35 @@
   if (graphSel) graphSel.addEventListener('change', loadSchema)
   setTimeout(loadSchema, 600) // after the portal has filled the graph list
 
+  // Virtual nodes and relationships are made from an ontology in the background (src/main/fabric-virtual.js):
+  // until then a query over one finds nothing, which looks like an answer. Said here while it goes on.
+  // Server mode only (/lite/mapped-nodes, src/server); the desktop says it in the tab strip.
+  const work = document.createElement('div')
+  work.id = 'work-bar'; work.hidden = true; work.setAttribute('role', 'status')
+  wrap.insertAdjacentElement('afterend', work)
+  let making = false
+  async function watchWork() {
+    let r = null
+    if (!document.hidden) {
+      try {
+        const res = await fetch('/lite/mapped-nodes', { cache: 'no-store' })
+        if (res.status === 404) return // the portal on its own
+        r = await res.json()
+      } catch { /* asked again */ }
+    }
+    if (r) {
+      const w = r.working, stopped = (r.failed || []).join(', ')
+      work.className = !w && stopped ? 'warn' : ''
+      if (w) work.innerHTML = `<b>가상 노드·관계 생성 중 ${w.done} / ${w.total}</b><progress max="${w.total}" value="${w.done}"></progress><span>${esc(w.name)}</span><span>아직 생성되지 않은 관계는 조회 결과가 0건으로 표시될 수 있습니다.</span>`
+      else if (stopped) work.innerHTML = `<b>가상 노드·관계 생성 중단</b><span>${esc(stopped)}</span><span>다음에 프로젝트를 시작하거나 온톨로지를 발행하면 이어서 생성합니다.</span>`
+      else if (making) work.innerHTML = '<b>가상 노드·관계 생성 완료</b>'
+      work.hidden = !w && !stopped && !making
+      if (making && !w) loadSchema() // the new names, for completion
+      making = !!w
+    }
+    setTimeout(watchWork, r && (r.working || !work.hidden) ? 3000 : 20000)
+  }
+
   // ── colours: a <pre> under the textarea, same box, same text ──
   const box = document.createElement('div')
   box.className = 'cy-box'
@@ -57,7 +86,8 @@
   mirror.id = 'cy-mirror'; mirror.setAttribute('aria-hidden', 'true')
   box.append(mirror, editor) // the same textarea, moved: its listeners stay
   wrap.classList.add('cy-assist')
-  const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])
+  watchWork()
   function paint() {
     const text = editor.value
     if (text.startsWith(':sql ') || !isCypherish(text)) { mirror.innerHTML = esc(text) + '\n'; return }

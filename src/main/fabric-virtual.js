@@ -147,6 +147,7 @@ function createVirtuals({ engine, mappings, file, dropGraph = async () => {}, lo
   try { state = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { /* nothing made yet */ }
   const save = () => { fs.writeFileSync(file + '.new', JSON.stringify(state, null, 1), { mode: 0o600 }); fs.renameSync(file + '.new', file) }
   let queue = Promise.resolve(), waiting = null, holds = 0, closed = false
+  let working = null // what is being made now, for people to see: minutes, for a large source
   const halted = () => closed || holds > 0
   const inTurn = (f) => { const r = queue.then(f); queue = r.catch(() => {}); return r }
   const gone = (e) => /does not exist|is not a virtual|is not virtual|no (such )?(type|virtual)/i.test(String(e.message))
@@ -181,14 +182,16 @@ function createVirtuals({ engine, mappings, file, dropGraph = async () => {}, lo
     const graphs = (await run('SHOW GRAPHS')).map((r) => r.graph)
     await check(m, graphs)
     const dropped = await drop(m, (kind, n, x) => x.pending || (kind === 'node' ? want.nodes : want.rels)[n]?.statement !== x.statement)
-    const skipped = [...want.skipped]
+    const skipped = [...want.skipped], count = (x) => Object.keys(x.nodes).length + Object.keys(x.rels).length
     let made = 0
+    if (count(m) < count(want)) working = { name: doc.name, graph: m.graph, done: count(m), total: count(want), since: new Date().toISOString() }
+    const step = () => { if (working) working.done++ }
     if (!graphs.includes(m.graph) && Object.keys(want.nodes).length) await run(`CREATE GRAPH ${id(m.graph)}`)
     for (const [kind, all, have] of [['class', want.nodes, m.nodes], ['relation', want.rels, m.rels]]) {
       for (const [n, x] of Object.entries(all)) {
         if (have[n]) continue
         if (halted()) return false
-        if (x.ends && x.ends.some((e) => !m.nodes[e])) { skipped.push({ kind, name: n, reason: 'class_not_made', detail: x.ends.filter((e) => !m.nodes[e]).join(', ') }); continue }
+        if (x.ends && x.ends.some((e) => !m.nodes[e])) { skipped.push({ kind, name: n, reason: 'class_not_made', detail: x.ends.filter((e) => !m.nodes[e]).join(', ') }); step(); continue }
         have[n] = { ...x, pending: true }; save() // recorded first: made and not recorded would never be dropped
         try {
           const { notices } = await engine(x.statement, kind === 'relation' ? CHECK_MS : STATEMENT_MS)
@@ -199,9 +202,10 @@ function createVirtuals({ engine, mappings, file, dropGraph = async () => {}, lo
           delete have[n]; save()
           skipped.push({ kind, name: n, reason: 'refused', detail: String(e.message).slice(0, 400) })
         }
+        step()
       }
     }
-    Object.assign(m, { revision: doc.revision, skipped, at: new Date().toISOString() }); save()
+    Object.assign(m, { revision: doc.revision, skipped, at: new Date().toISOString() }); delete m.failed; save()
     if (made || dropped) log(`가상 노드 — ${doc.name}: 노드 ${Object.keys(m.nodes).length}개 · 관계 ${Object.keys(m.rels).length}개 (${made}개 생성, ${dropped}개 삭제, 제외 ${skipped.length}개, ${Date.now() - t0} ms)`)
     return true
   }
@@ -221,7 +225,10 @@ function createVirtuals({ engine, mappings, file, dropGraph = async () => {}, lo
     }
     for (const k of have) {
       if (halted()) return
-      await make(k).catch((e) => log(`가상 노드를 만들지 못했습니다(${k}): ${e.message}`))
+      await make(k).catch((e) => {
+        log(`가상 노드를 만들지 못했습니다(${k}): ${e.message}`)
+        if (state[k] && !closed) { state[k].failed = true; save() } // until the next run, which goes on from here
+      }).finally(() => { working = null })
     }
   }
 
@@ -247,6 +254,8 @@ function createVirtuals({ engine, mappings, file, dropGraph = async () => {}, lo
     schedule, without,
     made: () => Object.fromEntries(Object.entries(state).map(([k, m]) => [m.graph, { mapping: k, name: m.name, nodes: Object.keys(m.nodes).length, rels: Object.keys(m.rels).length, skipped: m.skipped || [],
       notes: Object.entries(m.rels).filter(([, x]) => x.note).map(([name, x]) => ({ name, note: x.note })), at: m.at || null }])),
+    /** What is being made now, and the ontologies whose last run stopped halfway. */
+    progress: () => ({ working: working && { ...working }, failed: working ? [] : Object.values(state).filter((m) => m.failed).map((m) => m.name) }),
     isMade: (graph) => Object.values(state).some((m) => m.graph === graph),
     idle: () => queue,
     close: () => { closed = true; return queue },
