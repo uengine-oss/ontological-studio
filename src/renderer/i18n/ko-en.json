@@ -1788,7 +1788,57 @@
   "이 경로는 브리지에 없습니다.": "The bridge has no such route.",
   "설치된 og_fabric 이 연결 정보를 저장하지 않는 버전입니다(0.2.0 이상 필요).": "The installed og_fabric does not store mappings (0.2.0 or later is needed).",
   "저장된 연결 정보가 없습니다.": "No mapping is stored.",
-  "JSON 문서가 필요합니다.": "A JSON document is expected."
+  "JSON 문서가 필요합니다.": "A JSON document is expected.",
+  "테이블은 조회할 때마다 원천에서 읽습니다. 온톨로지 클래스에 테이블을 바인딩하면 질의와 액션에서 사용할 수 있고, 발행한 뒤에는 Neo4j에 적재할 수 있습니다.": "Tables are read from the source each time. Bind a table to an ontology class to use it in questions and actions; once the ontology is published, its rows can be loaded into Neo4j.",
+  "Neo4j 적재": "Neo4j load",
+  "연결 정보가 없는 적재본": "Loaded copies with no mapping",
+  "선택한 클래스 적재": "Load selected classes",
+  "행 수 확인 중…": "Counting rows…",
+  "적재본 삭제": "Delete copies",
+  "삭제 실행": "Delete now",
+  "Neo4j의 적재본만 삭제합니다. 원천은 변경되지 않습니다.": "Only the copies in Neo4j are deleted. The source is not changed.",
+  "테이블의 행을 Neo4j에 복사하여 관계와 경로를 Cypher로 조회할 수 있게 합니다. 적재한 뒤 원천에서 변경된 내용은 다시 적재해야 반영됩니다. 개인정보로 지정된 속성은 적재하지 않으며, 이 데이터베이스의 다른 데이터는 변경하지 않습니다.": "Copies the rows of the tables into Neo4j, so that relationships and paths can be queried with Cypher. Later changes at the source appear only after another load. Properties marked as personal data are not loaded, and other data in this database is not changed.",
+  "데이터소스 SQL 조회(FABRIC_BRIDGE_SQL)가 중지되어 있어 적재할 수 없습니다.": "SQL queries on data sources (FABRIC_BRIDGE_SQL) are turned off, so nothing can be loaded.",
+  "적재 확인": "Confirm the load",
+  "예상 시간": "Expected time",
+  "확인하지 못함": "Not known",
+  "행": "Rows",
+  "행 수를 확인하지 못한 테이블이 있습니다. 시간이 오래 걸릴 수 있음을 확인했습니다.": "The rows of some tables could not be counted. I understand that this may take a long time.",
+  "적재 실행": "Start loading",
+  "적재 취소": "Cancel the load",
+  "행 수 확인 중": "Counting rows",
+  "적재 중": "Loading",
+  "적재 완료": "Loaded",
+  "적재 취소됨": "Load cancelled",
+  "적재 중단됨": "Load stopped",
+  "조회 위치가 원천이면 조회할 때마다 테이블을 읽고, 적재본이면 적재한 시각의 값을 읽습니다.": "Source: the table is read on every query. Copy: the values at the time of loading are read.",
+  "적재된 행": "Loaded rows",
+  "적재된 관계": "Loaded relationships",
+  "적재 시각": "Loaded at",
+  "조회 위치": "Read from",
+  "비고": "Notes",
+  "적재본": "Copy",
+  "전체 선택": "Select all",
+  "양쪽 클래스를 적재하면 함께 적재합니다.": "Loaded together with the classes at both ends.",
+  "발행본에서 삭제되었거나 이름이 변경된 클래스의 적재본입니다.": "Copies of classes that were removed from the published ontology or renamed.",
+  "모두 삭제": "Delete all",
+  "이전 적재본을 유지합니다.": "The previous copy is kept.",
+  "저장된 행을 삭제했습니다.": "The rows written so far were deleted.",
+  "일부 행이 남아 있습니다. 다시 적재하거나 적재본을 삭제하세요.": "Some rows remain. Load again, or delete the copy.",
+  "실행하지 않음": "Not run",
+  "키 열이 지정되지 않아 제외": "Left out: no key column",
+  "적재할 속성이 없어 제외": "Left out: no property to load",
+  "연결 열이 지정되지 않아 제외": "Left out: no join columns",
+  "연결 정보가 변경되었습니다. 다시 적재하세요.": "The mapping has changed. Load again.",
+  "적재가 끝나지 않았습니다. 다시 적재하세요.": "The load did not finish. Load again.",
+  "적재할 수 있는 클래스가 없습니다.": "There is no class to load.",
+  "적재 또는 적재본 삭제가 실행 중입니다. 끝난 뒤에 실행하세요.": "A load or a deletion is under way. Try again when it has finished.",
+  "행 수를 확인하지 못한 테이블이 있습니다. 확인한 뒤 실행하세요.": "The rows of some tables could not be counted. Confirm before loading.",
+  "실행 중인 적재가 없습니다.": "No load is under way.",
+  "적재가 끝난 클래스만 적재본에서 조회할 수 있습니다.": "Only a class that has been loaded can be read from its copy.",
+  "조회 위치는 원천(source) 또는 적재본(copy) 중에서 선택하세요.": "Choose source or copy as the place to read from.",
+  "이 데이터소스의 테이블을 Neo4j에 적재하고 있습니다. 적재가 끝난 뒤에 실행하거나 적재를 취소하세요.": "Tables of this data source are being loaded into Neo4j. Wait until the load has finished, or cancel it.",
+  "연결 클래스": "Between"
  },
  "patterns": [
   [
@@ -1798,6 +1848,10 @@
   [
    "이 데이터베이스에는 이미 노드가 {0}개 있습니다.\n그중 {1}개는 Studio가 저장한 노드입니다. 이 프로젝트의 그래프에 함께 표시되며, 같은 ID의 노드는 갱신됩니다.\n계속하시겠습니까?",
    "This database already has {0} nodes.\n{1} of them were stored by Studio. They appear in this project's graph, and nodes with the same ID are updated.\nContinue?"
+  ],
+  [
+   "Neo4j의 고유 제약과 맞지 않아 「{0}」을(를) 적재하지 못했습니다. 온톨로지를 다시 발행한 뒤 실행하세요. 다시 발생하면 같은 클래스에 직접 만든 고유 제약이 있는지 확인하세요.",
+   "“{0}” could not be loaded because of a unique constraint in Neo4j. Publish the ontology again and retry. If it happens again, check for a unique constraint someone made on the same class."
   ],
   [
    "프로젝트 「{0}」 와 그 데이터(데이터소스·온톨로지·대화·앱·시스템 등록·실행 기록)를 모두 지웁니다. 되돌릴 수 없습니다.\n지우려면 프로젝트 이름을 입력하세요.",
@@ -1850,6 +1904,10 @@
   [
    "「{0}」 프로젝트를 엽니다.\n이 서버를 쓰는 모든 사람의 화면이 이 프로젝트로 바뀝니다.",
    "Opening the project \"{0}\".\nEveryone using this server will switch to this project."
+  ],
+  [
+   "{0}행을 넘는 적재입니다. 원천과 Neo4j에 부하가 발생할 수 있음을 확인했습니다.",
+   "This load is over {0} rows. I understand that it puts load on the source and on Neo4j."
   ],
   [
    "발행된 온톨로지가 없습니다 — Studio 에서 먼저 발행하세요 (제외: {0})",
@@ -1908,12 +1966,24 @@
    "This user is not allowed to store data. ({0})"
   ],
   [
+   "마지막 적재가 중단되어 이전 적재본을 유지합니다: {0}",
+   "The last load stopped and the previous copy is kept: {0}"
+  ],
+  [
+   "{0}행입니다. {1}행을 넘는 적재는 확인한 뒤 실행하세요.",
+   "{0} rows. A load over {1} rows needs confirmation."
+  ],
+  [
    "충돌 {0}건은 Platform 의 값으로 바꿨습니다.",
    "{0} conflict(s) were set to Platform's values."
   ],
   [
    "발행 도구를 실행하지 못했습니다 (exit {0}).",
    "Could not run the publisher (exit {0})."
+  ],
+  [
+   "원천에 없지만 다른 관계가 연결되어 남긴 노드 {0}",
+   "Nodes kept although gone at the source, other relationships use them: {0}"
   ],
   [
    "비밀처럼 보이는 값이 있어 내보내지 않습니다:{0}",
@@ -1928,6 +1998,10 @@
    "The publisher did not finish (exit {0})"
   ],
   [
+   "이름에 사용할 수 없는 문자가 있어 제외: {0}",
+   "Left out: a name has characters that cannot be used: {0}"
+  ],
+  [
    "Platform 의 s{0} 까지 받아왔습니다.",
    "Pulled up to Platform's s{0}."
   ],
@@ -1940,6 +2014,18 @@
    "Neo4j has no database named \"{0}\"."
   ],
   [
+   "적재할 수 없는 클래스와 연결되어 제외: {0}",
+   "Left out: it joins a class that cannot be loaded: {0}"
+  ],
+  [
+   "연결 방법이 설명으로만 되어 있어 제외: {0}",
+   "Left out: how to join is only described in words: {0}"
+  ],
+  [
+   "같은 ID의 기존 노드가 있어 제외한 행 {0}",
+   "Rows left out, a node with the same ID exists: {0}"
+  ],
+  [
    "코드 앱 파일이 1 MB 를 넘습니다: {0}",
    "A code app file is larger than 1 MB: {0}"
   ],
@@ -1950,6 +2036,10 @@
   [
    "「{0}」 데이터베이스가 실행 중이 아닙니다.",
    "The database \"{0}\" is not running."
+  ],
+  [
+   "조건을 SQL로 변환할 수 없어 제외: {0}",
+   "Left out: the condition cannot be turned into SQL: {0}"
   ],
   [
    "Platform: 고침 · 이 PC: {0}",
@@ -1976,12 +2066,40 @@
    "{0} rows · data fabric → {1} → source"
   ],
   [
+   "데이터소스에 테이블이 없어 제외: {0}",
+   "Left out: the data source has no such table: {0}"
+  ],
+  [
    "코드 앱 파일이 {0}개를 넘습니다: {1}",
    "A code app has more than {0} files: {1}"
   ],
   [
+   "키가 개인정보로 지정되어 제외: {0}",
+   "Left out: the key is personal data: {0}"
+  ],
+  [
+   "연결 정보에 없는 클래스입니다: {0}",
+   "No such class in the mapping: {0}"
+  ],
+  [
+   "적재할 수 없는 클래스입니다: {0}",
+   "This class cannot be loaded: {0}"
+  ],
+  [
    "예상하지 못한 오류입니다 ({0})",
    "Unexpected error ({0})"
+  ],
+  [
+   "테이블에 열이 없어 제외: {0}",
+   "Left out: the table has no such column: {0}"
+  ],
+  [
+   "키가 비어 있어 제외한 행 {0}",
+   "Rows left out, empty key: {0}"
+  ],
+  [
+   "키가 중복되어 제외한 행 {0}",
+   "Rows left out, duplicate key: {0}"
   ],
   [
    "데이터베이스 {0} · 버전 {1}",
@@ -1992,8 +2110,20 @@
    "Neo4j {0} · {1} nodes"
   ],
   [
+   "연결할 노드가 없는 행 {0}",
+   "Rows with no node to connect: {0}"
+  ],
+  [
    "{0}행 · {1} → {2} → 원천",
    "{0} rows · {1} → {2} → source"
+  ],
+  [
+   "저장할 수 없는 날짜 {0}",
+   "Dates that cannot be stored: {0}"
+  ],
+  [
+   "연결이 끊어졌습니다: {0}",
+   "The connection was lost: {0}"
   ],
   [
    "📐 연결 규칙 위반 {0}",
@@ -2010,6 +2140,10 @@
   [
    "역할 변경 실패 — {0}",
    "Could not change the role — {0}"
+  ],
+  [
+   "클래스 {0} · 적재됨 {1}",
+   "Classes {0} · loaded {1}"
   ],
   [
    "🔢 형식 틀림 {0}",
@@ -2040,6 +2174,10 @@
    "Project: {0}"
   ],
   [
+   "{0} 조회 위치",
+   "Where {0} is read from"
+  ],
+  [
    "대상 {0}건:",
    "Targets ({0}):"
   ],
@@ -2058,6 +2196,10 @@
   [
    "{0} (⌘{1})",
    "{0} (⌘{1})"
+  ],
+  [
+   "{0}시간 {1}분",
+   "{0} h {1} min"
   ],
   [
    "오늘 {0}",
@@ -4854,6 +4996,10 @@
   [
    "{0} — {1}",
    "{0} — {1}"
+  ],
+  [
+   "예: {0}",
+   "e.g. {0}"
   ],
   [
    "{0}속성",
