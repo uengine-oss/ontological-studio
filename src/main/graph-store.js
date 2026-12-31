@@ -10,6 +10,7 @@
 //
 // The address, account and database name are in projects.json; the password is in the project
 // folder's secrets.json (0600) and never in an answer or a log line.
+const diagnostics = require('node:diagnostics_channel')
 const neo4j = require('neo4j-driver')
 
 const ONTOLOGICAL = 'ontological'
@@ -19,7 +20,7 @@ const MIN_VERSION = [5, 15]
 const CONNECT_MS = 8000
 const SCHEMES = new Set(['bolt', 'bolt+s', 'bolt+ssc', 'neo4j', 'neo4j+s', 'neo4j+ssc'])
 /** Labels Studio writes: instances, document chunks and the published registry (ontology/graph_store.py has the same list). */
-const STUDIO_LABELS = ['_Entity', 'Document', 'Chunk', '_OntologyModel', '_OntologyClass', '_OntologyBinding', '_OntologyBehavior', '_OntologyRelationship']
+const STUDIO_LABELS = ['_Entity', 'Document', 'Chunk', '_OntologyModel', '_OntologyClass', '_OntologyBinding', '_OntologyBehavior', '_OntologyRelationship', '_OntologyLoad']
 
 const bad = (message, code) => Object.assign(new Error(message), { status: 400, ...(code ? { code } : {}) })
 
@@ -48,7 +49,11 @@ function clean({ uri, user, password, database } = {}) {
 /** Two projects on one database would mix their graphs — the scheme and account do not tell them apart. */
 const sameTarget = (a, b) => !!a && !!b && a.uri.replace(/^[^:]+:/, '') === b.uri.replace(/^[^:]+:/, '') && a.database === b.database
 
+// The driver writes a message in pieces of 1400 bytes and leaves the socket's delay on: the last piece waits for the
+// acknowledgement of the one before, 40 ms for every statement with more than a few parameters (neo4j-load.js).
+let prompt = false
 function connect(conn, options = {}) {
+  if (!prompt) { prompt = true; diagnostics.subscribe('net.client.socket', ({ socket }) => socket.setNoDelay(true)) }
   return neo4j.driver(conn.uri, neo4j.auth.basic(conn.user, conn.password), {
     maxConnectionPoolSize: 8, connectionTimeout: CONNECT_MS, connectionAcquisitionTimeout: CONNECT_MS + 2000,
     maxTransactionRetryTime: 2000, disableLosslessIntegers: false, userAgent: 'ontological-studio', ...options,

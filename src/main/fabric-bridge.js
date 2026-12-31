@@ -58,7 +58,7 @@ const engineMessage = (e) => String(e && e.message || e).replace(/^.*?(ERROR:\s*
 // `graph` is the graph Studio builds ontologies in; virtual types may live in any graph
 // (the sample's are in their own, `sampleGraph`), so reads look across graphs and writes
 // name theirs with `IN <graph>`.
-function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null, mappings = null, virtuals = null } = {}) {
+function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, sql = null, fabric = null, mappings = null, virtuals = null, loads = null } = {}) {
   async function run(cypher, params = {}, mode = 'READ', g = graph) {
     if (fabric) return fabric.run(cypher, plain(params))
     const s = getDriver().session({ database: g, defaultAccessMode: neo4j.session[mode] })
@@ -246,6 +246,7 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     const st = statements[kind](body || {})
     const shown = st.shown || st.text
     if (body && body.dry) return { statement: shown }
+    if (loads && /^(drop|refresh)Datasource$/.test(kind) && loads.reading(body.name)) throw bad('이 데이터소스의 테이블을 Neo4j에 적재하고 있습니다. 적재가 끝난 뒤에 실행하거나 적재를 취소하세요.', 409)
     const datasource = virtuals && /Datasource$/.test(kind)
     try {
       // a datasource is neither dropped nor registered anew under a node that reads it; a refresh only adds tables
@@ -285,9 +286,18 @@ function createBridge(getDriver, graph, { sampleGraph = graph, engines = null, s
     GET.push([/^\/fabric\/mappings$/, async () => ({ mappings: await mappings.list() })],
       [/^\/fabric\/mappings\/([^/]+)$/, async (m) => mappings.document(m[1])])
   }
+  // loading the classes' rows into the project's Neo4j (neo4j-load.js)
+  if (loads) GET.push([/^\/fabric\/loads$/, () => loads.list()], [/^\/fabric\/loads\/job$/, async () => ({ job: loads.progress() })])
   const WRITE = [
+    ...(loads ? [
+      ['POST', /^\/fabric\/loads\/estimate$/, (m, b) => loads.estimate(b.mapping, b.classes)],
+      ['POST', /^\/fabric\/loads\/cancel$/, async () => loads.cancel()],
+      ['POST', /^\/fabric\/loads$/, (m, b) => loads.start(b.mapping, b)],
+      ['PUT', /^\/fabric\/loads\/read$/, (m, b) => loads.read(b.mapping, b.class, b.read)],
+      ['DELETE', /^\/fabric\/loads$/, (m, b) => loads.drop(b.mapping, b.classes, b.loads)],
+    ] : []),
     ...(mappings ? [
-      ['PUT', /^\/fabric\/mappings$/, (m, b) => remade(mappings.put(b)), mappings.MAX_BODY],
+      ['PUT', /^\/fabric\/mappings$/, async (m, b) => { const x = await remade(mappings.put(b)); if (loads) loads.mapped(b.mapping); return x }, mappings.MAX_BODY],
       ['DELETE', /^\/fabric\/mappings\/([^/]+)$/, (m) => remade(mappings.drop(m[1]))],
     ] : []),
     ['POST', /^\/fabric\/datasources$/, (m, b) => write('createDatasource', b)],
