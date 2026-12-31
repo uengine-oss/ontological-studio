@@ -1,0 +1,627 @@
+diff --git a/backend/src/modules/ontology/api.py b/backend/src/modules/ontology/api.py
+index 5e9f624..8cea2d3 100644
+--- a/backend/src/modules/ontology/api.py
++++ b/backend/src/modules/ontology/api.py
+@@ -115,7 +115,8 @@ async def upsert_class(body: ClassBody):
+         # Rename Neo4j entity labels: remove old label, add new label
+         try:
+             _run_query(
+-                f"MATCH (n:_Entity:{body.original_name}) REMOVE n:{body.original_name} SET n:{body.name}",
++                f"MATCH (n:_Entity:{body.original_name}) "
++                + graph_store.in_batches(f"REMOVE n:{body.original_name} SET n:{body.name}"),
+             )
+         except Exception:
+             pass  # entities may not exist yet
+@@ -541,8 +542,16 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+                 return {"nodes": [], "edges": []}
+ 
+         driver = get_driver()
++        # a row loaded into a Neo4j is shown below, with its class's other rows (virtual_graph), not twice
++        asked = [class_name] if class_name else filter_classes
++        stored = graph_store.match_stored(asked) if asked else None
+         with driver.session(**session_kwargs()) as session:
+-            if class_name:
++            if stored:
++                result = session.run(
++                    f"{stored}OPTIONAL MATCH (n)-[r]->(m:_Entity) RETURN n, r, m LIMIT $limit",
++                    {"limit": limit},
++                )
++            elif class_name:
+                 result = session.run(
+                     "MATCH (n:_Entity) WHERE $class IN labels(n) "
+                     "OPTIONAL MATCH (n)-[r]->(m:_Entity) "
+@@ -559,7 +568,7 @@ async def get_graph(class_name: str = "", schema_name: str = "", limit: int = 10
+                 )
+             else:
+                 result = session.run(
+-                    "MATCH (n:_Entity) "
++                    f"MATCH (n:_Entity){graph_store.not_loaded('n')}"
+                     "OPTIONAL MATCH (n)-[r]->(m:_Entity) "
+                     "RETURN n, r, m LIMIT $limit",
+                     {"limit": limit},
+diff --git a/backend/src/modules/ontology/graph_store.py b/backend/src/modules/ontology/graph_store.py
+index a8012b5..866cd20 100644
+--- a/backend/src/modules/ontology/graph_store.py
++++ b/backend/src/modules/ontology/graph_store.py
+@@ -10,6 +10,8 @@ Studio 는 Neo4j 드라이버로 Bolt 만 말하므로 대부분의 코드는 
+ - **노드의 클래스.** Neo4j 의 `labels(n)` 은 순서에 뜻이 없다. 가장 좁은 라벨이 그 노드의 클래스다.
+ - **전체 삭제.** 사용자가 운영하는 데이터베이스이므로 Studio 가 만든 라벨만 지운다.
+ - **시점 조회.** Neo4j 는 `validAt` / `systemAt` 을 조용히 무시한다 — 틀린 답 대신 오류를 낸다.
++- **적재본.** 원천 테이블에 연결된 클래스의 행을 앱이 이 Neo4j 에 적재할 수 있다(src/main/neo4j-load.js).
++  바인딩은 그대로 두고, 클래스마다 원천을 조회할지 적재본을 조회할지를 정한다.
+ - **호출 제한.** Neo4j 에는 파일·주소를 읽거나 문자열로 받은 질의를 실행하는 프로시저·함수가 있다.
+ """
+ 
+@@ -26,6 +28,7 @@ logger = logging.getLogger(__name__)
+ STUDIO_LABELS = (
+     "_Entity", "Document", "Chunk",
+     "_OntologyModel", "_OntologyClass", "_OntologyBinding", "_OntologyBehavior", "_OntologyRelationship",
++    "_OntologyLoad",
+ )
+ 
+ AS_OF_UNSUPPORTED = (
+@@ -175,6 +178,95 @@ def labels_of(node) -> list[str]:
+     return [first, *(x for x in labels if x != first)] if first else labels
+ 
+ 
++# ── 원천 테이블의 적재본 (앱의 src/main/neo4j-load.js) ────────────────────────
++
++#: 적재한 노드·관계의 표식. 온톨로지의 속성이 아니다.
++LOAD_MARKS = ("_load", "_load_run", "_load_gone")
++
++LOADED_NOTE = (
++    "loaded_copy 가 있는 클래스와 관계는 loaded_at 시각에 원천에서 적재한 사본이 그래프에 있어 "
++    "Cypher(MATCH (n:_Entity:클래스))로 조회할 수 있습니다. 그 뒤에 원천에서 바뀐 값은 들어 있지 않습니다. "
++    "적재본으로 답할 때는 적재 시각을 함께 밝히고, 최신 값이 필요하면 behavior 를 실행하세요."
++)
++
++
++def loads() -> dict[tuple, dict]:
++    """(온톨로지 ID, 클래스) 또는 (온톨로지 ID, 관계, 출발, 도착) → 적재본. 적재가 끝난 적이 없는 것은 없다."""
++
++    if not is_neo4j():
++        return {}
++    from .tools import _run_query
++
++    rows = _run_query("MATCH (l:_OntologyLoad) WHERE l.loaded_at IS NOT NULL RETURN properties(l) AS l")
++    return {
++        (l["mapping"], l["name"]) if l["kind"] == "class" else (l["mapping"], l["name"], l["from"], l["to"]): l
++        for l in (r["l"] for r in rows)
++    }
++
++
++def loaded(binding: dict | None, known: dict[tuple, dict] | None = None) -> dict | None:
++    """이 바인딩의 적재본. 적재한 뒤에 다른 테이블로 연결을 바꾸었으면 이 클래스의 것이 아니다."""
++
++    if not binding or not is_neo4j():
++        return None
++    found = (loads() if known is None else known).get((binding.get("schema_id"), binding.get("class_name")))
++    source = ".".join(str(binding.get(k) or "") for k in ("datasource", "source_schema", "table_name"))
++    return found if found and found.get("source") == source else None
++
++
++def copy_info(load: dict) -> dict:
++    """적재본에 대해 에이전트에게 알리는 것."""
++
++    out = {"loaded_at": load["loaded_at"], "loaded_rows": load.get("rows", 0)}
++    if load.get("kind") == "class":
++        out["read_from"] = "copy" if load.get("read") == "copy" else "source"
++    if load.get("state") != "ready":
++        out["note"] = "이후의 재적재가 끝나지 않아 일부 행은 loaded_at 보다 새 값입니다."
++    return out
++
++
++def not_loaded(var: str, joiner: str = "WHERE") -> str:
++    """적재한 노드를 제외하는 조건. 같은 행을 원천에서도 조회하는 곳에서 두 번 나오지 않게 한다."""
++
++    return f" {joiner} {var}._load IS NULL " if is_neo4j() else " "
++
++
++def stored_classes(names) -> list[str]:
++    """이 가운데 적재본이 아닌 노드가 있는 클래스. 적재한 행을 모두 읽어 하나씩 제외하지 않도록 먼저 고른다.
++
++    라벨의 노드 수는 노드를 읽지 않고 알 수 있다. 상위 클래스의 라벨에는 하위 클래스의 적재본도 센다.
++    """
++
++    names = list(names)
++    here: dict[str, int] = {}
++    for (_, name, *ends), load in loads().items():
++        for label in () if ends else (name, *ancestors_of(name)):
++            here[label] = here.get(label, 0) + load.get("rows", 0) + load.get("kept", 0)
++    if not here:
++        return names
++    from .tools import _run_query
++
++    return [
++        n for n in names
++        if n not in here or _run_query(f"MATCH (n:`{n.replace('`', '')}`) RETURN count(n) AS c")[0]["c"] != here[n]
++    ]
++
++
++def match_stored(names) -> str | None:
++    """이 클래스들의 노드 가운데 적재본이 아닌 것을 찾는 MATCH 절. 적재본이 없으면 None(평소의 질의를 쓴다)."""
++
++    if not loads():
++        return None
++    labels = "|".join(f"`{n.replace('`', '')}`" for n in stored_classes(names))
++    return f"MATCH (n:{labels}) WHERE n:_Entity AND n._load IS NULL " if labels else "MATCH (n:_Entity) WHERE false "
++
++
++def in_batches(action: str, var: str = "n") -> str:
++    """노드를 바꾸거나 지우는 절. 적재본은 한 트랜잭션으로 처리하면 Neo4j 의 메모리 한도를 넘을 수 있다."""
++
++    return f"CALL {{ WITH {var} {action} }} {_BATCHES}" if is_neo4j() else action
++
++
+ # ── 전체 삭제 ────────────────────────────────────────────────────────────────
+ 
+ def clear_studio_data(session, constraint_prefix: str) -> int:
+diff --git a/backend/src/modules/ontology/publish.py b/backend/src/modules/ontology/publish.py
+index f826137..7bf681d 100644
+--- a/backend/src/modules/ontology/publish.py
++++ b/backend/src/modules/ontology/publish.py
+@@ -204,6 +204,8 @@ def plan(schema_id: str) -> dict:
+             "action_count": len(actions.get(name, [])),
+             "constraint": _constraint_name(name),
+             "key_property": _key_property(binding, cls),
++            # Neo4j 에는 이 클래스의 행을 적재할 수 있다 — 복합 키의 한 열만으로 유일하다고 하면 적재가 거부된다
++            "key_properties": [str(k) for k in (binding or {}).get("key_columns") or []] if graph_store.is_neo4j() else [],
+             "source": (
+                 f"{binding['datasource']}.{binding.get('source_schema') or ''}."
+                 f"{binding.get('table_name') or ''}"
+@@ -551,6 +553,11 @@ def _project_native_schema(session, planned: list[dict], issues: list[str] | Non
+     """
+ 
+     created: list[str] = []
++    existing = {}
++    if graph_store.is_neo4j():
++        existing = {r["name"]: r["properties"] for r in session.run(
++            "SHOW CONSTRAINTS YIELD name, properties WHERE name STARTS WITH $prefix RETURN name, properties",
++            {"prefix": CONSTRAINT_PREFIX})}
+     for entry in planned:
+         label = entry["class_name"]
+ 
+@@ -570,9 +577,14 @@ def _project_native_schema(session, planned: list[dict], issues: list[str] | Non
+             # 있으면 어차피 라벨이 보이고, 없으면 보일 것도 없다.
+             continue
+         name = entry["constraint"]
++        keys = [k for k in entry.get("key_properties") or [] if _LABEL_PATTERN.match(k)]
++        keys = keys if len(keys) > 1 and len(keys) == len(entry["key_properties"]) else [str(key)]
++        if name in existing and existing[name] != keys:     # 이름이 같으면 IF NOT EXISTS 가 예전 것을 남긴다
++            session.run(f"DROP CONSTRAINT {name} IF EXISTS").consume()
++        required = f"n.`{keys[0]}`" if len(keys) == 1 else "(" + ", ".join(f"n.`{k}`" for k in keys) + ")"
+         session.run(
+             f"CREATE CONSTRAINT {name} IF NOT EXISTS "
+-            f"FOR (n:`{label}`) REQUIRE n.`{key}` IS UNIQUE"
++            f"FOR (n:`{label}`) REQUIRE {required} IS UNIQUE"
+         )
+         created.append(name)
+     return created
+diff --git a/backend/src/modules/ontology/tools.py b/backend/src/modules/ontology/tools.py
+index f4baf71..75d875a 100644
+--- a/backend/src/modules/ontology/tools.py
++++ b/backend/src/modules/ontology/tools.py
+@@ -395,7 +395,7 @@ def schema_delete_class(name: str) -> str:
+         )
+         entity_count = count_rows[0]["cnt"] if count_rows else 0
+         if entity_count > 0:
+-            _run_query(f"MATCH (n:_Entity:{name}) DETACH DELETE n", {})
++            _run_query(f"MATCH (n:_Entity:{name}) {graph_store.in_batches('DETACH DELETE n')}", {})
+ 
+         # Remove from SQLite (source of truth)
+         before = graph_store.hierarchy()
+@@ -480,6 +480,7 @@ def schema_get() -> str:
+         seen_classes: dict[str, dict] = {}
+         seen_rels: set[tuple] = set()
+         all_relationships: list[dict] = []
++        copies = graph_store.loads()
+ 
+         for schema in sqlite_schemas:
+             bindings = {
+@@ -518,6 +519,9 @@ def schema_get() -> str:
+                     entry["behaviors"] = [
+                         _public_behavior(behavior) for behavior in behaviors.get(name, [])
+                     ]
++                    copy = graph_store.loaded(binding, copies)
++                    if copy:
++                        entry["loaded_copy"] = graph_store.copy_info(copy)
+                 seen_classes[name] = entry
+             for rel in schema.get("relationships", []):
+                 key = (rel["name"], rel["from_class"], rel["to_class"])
+@@ -530,6 +534,8 @@ def schema_get() -> str:
+                         "description": rel.get("description", ""),
+                         "properties": rel.get("properties", []),
+                         **({"iri": rel["iri"]} if rel.get("iri") else {}),
++                        **({"loaded_copy": graph_store.copy_info(copies[(schema["id"], *key)])}
++                           if (schema["id"], *key) in copies else {}),
+                     })
+ 
+         schema_classes = sorted(seen_classes.values(), key=lambda c: c["name"])
+@@ -544,6 +550,7 @@ def schema_get() -> str:
+                      "class_names": [c["class_name"] for c in s.get("classes", [])]}
+                     for s in sqlite_schemas
+                 ],
++                **({"loaded_note": graph_store.LOADED_NOTE} if copies else {}),
+             },
+             ensure_ascii=False,
+             default=str,
+@@ -881,7 +888,7 @@ def _embed_entity_nodes(batch_size: int = 20) -> int:
+ 
+     # Get nodes without embeddings
+     rows = _run_query("""
+-        MATCH (n:_Entity) WHERE n.embedding IS NULL
++        MATCH (n:_Entity) WHERE n.embedding IS NULL""" + graph_store.not_loaded("n", "AND") + """
+         RETURN elementId(n) AS eid,
+                n.name AS name, n.title AS title,
+                substring(toString(n.content), 0, 1500) AS content
+@@ -939,6 +946,7 @@ def _virtual_class_stats() -> list[dict]:
+     try:
+         from ..agent_session.session_store import list_all_bindings, list_behaviors_for_class
+ 
++        copies = graph_store.loads()
+         return [
+             {
+                 "class": binding["class_name"],
+@@ -947,6 +955,8 @@ def _virtual_class_stats() -> list[dict]:
+                 "behaviors": len(
+                     list_behaviors_for_class(binding["schema_id"], binding["class_name"])
+                 ),
++                **({"loaded_copy": graph_store.copy_info(copy)}
++                   if (copy := graph_store.loaded(binding, copies)) else {}),
+             }
+             for binding in list_all_bindings()
+         ]
+@@ -2562,7 +2572,7 @@ def _range_operand(key: str, value: Any, stored: Any) -> Any:
+             return value
+         raise ValueError(f"'{key}' 은 문자로 저장된 속성입니다(예: '{stored[:40]}'). 비교할 값도 문자열로 주세요.")
+     if hasattr(stored, "iso_format"):  # neo4j.time — DateTime · Date · Time
+-        from datetime import date, datetime
++        from datetime import date, datetime, timezone
+ 
+         try:
+             if hasattr(stored, "hour") and hasattr(stored, "year"):
+@@ -2570,7 +2580,11 @@ def _range_operand(key: str, value: Any, stored: Any) -> Any:
+                 zone = stored.tzinfo
+                 if zone is not None and moment.tzinfo is None:
+                     return zone.localize(moment) if hasattr(zone, "localize") else moment.replace(tzinfo=zone)
+-                return moment.replace(tzinfo=None) if zone is None else moment
++                # in the stored zone: of two equal moments in different zones Cypher calls one the greater
++                if zone is None:
++                    return moment.replace(tzinfo=None)
++                # datetime.timezone: pytz's UTC would be sent as the zone "UTC", stored is the offset +00:00
++                return moment.astimezone(zone if stored.utcoffset() else timezone.utc)
+             if hasattr(stored, "year"):
+                 return date.fromisoformat(str(value))
+         except ValueError:
+@@ -2587,13 +2601,50 @@ def _same_operand(key: str, value: Any, stored: Any) -> Any:
+         return value
+ 
+ 
++def _source_value(value: Any) -> Any:
++    """A date-time of a loaded node, written as a read at the source gives it (`2026-01-31 09:00:00`,
++    with a zone `2026-01-31T00:00:00.000Z`)."""
++
++    if not hasattr(value, "iso_format"):
++        return value
++    text = value.iso_format()
++    if "T" not in text:
++        return text
++    if value.tzinfo is not None:
++        from datetime import timezone
++
++        return value.to_native().astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
++    day, clock = text.split("T", 1)
++    clock, _, fraction = clock.partition(".")
++    return f"{day} {clock}" + (f".{fraction.rstrip('0')}" if fraction.strip("0") else "")
++
++
++def _copy_answers(copy: dict | None, column_map: list[dict], filters: Any, order_by: str, group_by: str) -> bool:
++    """Whether a fetch goes to the loaded copy: the class is set to be read there, and the copy has every
++    property it names. One it does not have (personal data, a property mapped since) is asked at the source."""
++
++    if not copy or copy.get("read") != "copy":
++        return False
++    try:
++        parsed = json.loads(filters) if isinstance(filters, str) and filters.strip() else (filters or {})
++    except ValueError:
++        return False
++    named = {*parsed, *(g.strip() for g in str(group_by or "").split(",")), str(order_by or "").strip()} - {"", "_count"}
++    mapped = {str(m.get("property") or m.get("column")) for m in column_map if not m.get("pii")}
++    return named <= (mapped & set(copy.get("properties") or []))
++
++
+ def _materialized_fetch(
+     class_name: str, filters, limit, order_by: str = "", descending: bool = False, group_by: str = "",
++    binding: dict | None = None, copy: dict | None = None, preview: bool = False,
+ ) -> str:
+     """`entity_fetch` for a class whose instances are graph nodes. Takes what a virtual class takes:
+     a value, a list ("one of"), a range `{"gte": …}`; an optional sort; `group_by` for one row per
+     group with its node count in `_count`. A property the class does not have is an error — an
+-    empty answer would read as "no such data"."""
++    empty answer would read as "no such data".
++
++    With `copy` (graph_store.loaded) it reads what was loaded from the table of `binding`, and answers
++    in the form of a read at the source, with the time the rows are from."""
+ 
+     try:
+         crit = json.loads(filters) if isinstance(filters, str) and filters.strip() else (filters or {})
+@@ -2624,19 +2675,23 @@ def _materialized_fetch(
+     except (TypeError, ValueError):
+         cap = 50
+     match = f"MATCH (n:_Entity:{q(class_name)})"
++    if copy:
++        match += " WHERE n._load = $_load AND n._load_gone IS NULL"
++    own = {"_load": copy["load"]} if copy else {}
++    also = " AND " if copy else " WHERE "
+ 
+     try:
+         # One stored value per property the caller names: it tells whether the class has the
+         # property at all, and the type a range bound must have.
+         stored = {}
+         for key in dict.fromkeys([*crit, *groups, *([order] if order and order != "_count" else [])]):
+-            found = _run_query(f"{match} WHERE n.{q(key)} IS NOT NULL RETURN n.{q(key)} AS v LIMIT 1")
++            found = _run_query(f"{match}{also}n.{q(key)} IS NOT NULL RETURN n.{q(key)} AS v LIMIT 1", own)
+             stored[key] = found[0]["v"] if found else None
+         absent = [key for key, value in stored.items() if value is None]
+         if absent:
+             declared = _declared_properties(class_name)
+             unknown = [key for key in absent if key not in declared]
+-            sample = _run_query(f"{match} RETURN n LIMIT 1") if unknown else []
++            sample = _run_query(f"{match} RETURN n LIMIT 1", own) if unknown else []
+             if unknown and (sample or declared):
+                 present = dict(sample[0]["n"]) if sample else {}
+                 names = declared | {k for k in present if not k.startswith("_") and k != "embedding"}
+@@ -2648,7 +2703,7 @@ def _materialized_fetch(
+                     ensure_ascii=False,
+                 )
+ 
+-        params: dict = {}
++        params: dict = dict(own)
+         conditions = []
+ 
+         def compare(key: str, operator: str, value: Any) -> None:
+@@ -2667,7 +2722,7 @@ def _materialized_fetch(
+ 
+         query = match
+         if conditions:
+-            query += " WHERE " + " AND ".join(conditions)
++            query += also + " AND ".join(conditions)
+         if groups:
+             query += " RETURN " + ", ".join(f"n.{q(g)} AS {q(g)}" for g in groups) + ", count(*) AS _count"
+         else:
+@@ -2681,6 +2736,21 @@ def _materialized_fetch(
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+     except Exception as exc:  # pragma: no cover - passthrough error handling
+         return json.dumps({"error": str(exc)}, ensure_ascii=False)
++    if copy:
++        shown = [str(m.get("property") or m.get("column")) for m in (binding or {}).get("column_map") or [] if not m.get("pii")]
++        entities = [
++            {k: _source_value(v) for k, v in e.items()} if groups
++            else {**{p: _source_value(e.get(p)) for p in shown}, "_virtual_id": e.get("_source_id")}
++            for e in entities
++        ]
++        few, truncated = _agent_row_preview(entities) if preview else (entities, False)
++        return json.dumps({
++            "status": "ok", "class": class_name, "binding_kind": "virtual", "entities": few, "count": len(few),
++            "row_count": len(entities), "truncated_for_agent": truncated,
++            "source": {"datasource": binding["datasource"], "schema": binding["source_schema"], "table": binding["table_name"]},
++            **graph_store.copy_info(copy),
++            "hint": "원천 테이블이 아니라 loaded_at 시각에 적재한 사본의 값입니다. 최신 값은 behavior 로 조회하세요.",
++        }, ensure_ascii=False, default=str)
+     out = {
+         "status": "ok",
+         "class": class_name,
+@@ -2720,6 +2790,8 @@ def entity_fetch(
+     row per group with its row count in `_count`.
+     `preview=False` returns every row up to the cap — the HTTP path for code
+     apps; the agent keeps the short preview.
++    With a Neo4j, a class set to be read from its loaded copy is read there: the
++    answer has `read_from: "copy"` and `loaded_at`.
+     """
+ 
+     from ..agent_session.session_store import find_binding_for_class
+@@ -2735,6 +2807,10 @@ def entity_fetch(
+             return _materialized_fetch(class_name, filters, limit, order_by, descending, group_by)
+ 
+         column_map = binding.get("column_map") or []
++        copy = graph_store.loaded(binding)
++        if _copy_answers(copy, column_map, filters, order_by, group_by):
++            return _materialized_fetch(
++                class_name, filters, limit or binding.get("default_limit"), order_by, descending, group_by, binding, copy, preview)
+         by_property = {str(m.get("property") or m.get("column")): m for m in column_map}
+         visible = [m for m in column_map if not m.get("pii")]
+         if not visible:
+diff --git a/backend/src/modules/ontology_mcp/adapters.py b/backend/src/modules/ontology_mcp/adapters.py
+index 3270779..04f7660 100644
+--- a/backend/src/modules/ontology_mcp/adapters.py
++++ b/backend/src/modules/ontology_mcp/adapters.py
+@@ -12,7 +12,9 @@ import uuid
+ 
+ from ...shared.kernel.settings import get_settings
+ from ..agent_session.session_store import find_binding_for_class
++from ..ontology import graph_store
+ from ..ontology.tools import (
++    _copy_answers,
+     _run_readonly_query,
+     entity_fetch,
+     entity_search,
+@@ -337,7 +339,9 @@ def _list_virtual_entities(class_name: str, criteria, limit: int, binding: dict)
+     )
+     source = {"datasource": binding.get("datasource", ""), "table": table}
+ 
+-    if not get_settings().mcp_allow_datasource_expansion:
++    copy = graph_store.loaded(binding)      # rows in the graph: reading them does not reach the source
++    copied = _copy_answers(copy, binding.get("column_map") or [], criteria, "", "")
++    if not copied and not get_settings().mcp_allow_datasource_expansion:
+         return {
+             "entities": [],
+             "count": 0,
+@@ -360,7 +364,9 @@ def _list_virtual_entities(class_name: str, criteria, limit: int, binding: dict)
+         "limit": limit,
+         "binding_kind": "virtual",
+         "source": source,
+-        "note": "이 결과는 저장된 그래프가 아니라 데이터소스에서 조회 시점에 인출한 실데이터입니다.",
++        **(graph_store.copy_info(copy) if parsed.get("read_from") == "copy" else {}),
++        "note": "이 결과는 원천이 아니라 loaded_at 시각에 그래프로 적재한 사본입니다." if parsed.get("read_from") == "copy"
++        else "이 결과는 저장된 그래프가 아니라 데이터소스에서 조회 시점에 인출한 실데이터입니다.",
+     }
+ 
+ 
+diff --git a/backend/src/modules/ontology_mcp/runtime_adapters.py b/backend/src/modules/ontology_mcp/runtime_adapters.py
+index b0f7215..f8700a2 100644
+--- a/backend/src/modules/ontology_mcp/runtime_adapters.py
++++ b/backend/src/modules/ontology_mcp/runtime_adapters.py
+@@ -148,6 +148,7 @@ def graph_schema_resource() -> dict:
+         "models": models,
+         "classes": classes,
+         "relationships": relationships,
++        **({"loaded_note": graph_store.LOADED_NOTE} if any(c.get("loaded_copy") for c in classes) else {}),
+         "counts": {
+             "classes": len(classes),
+             "virtual_classes": sum(1 for c in classes if c.get("binding_kind") == "virtual"),
+@@ -205,6 +206,7 @@ def _datasource_refs_by_class() -> dict[str, list[dict]]:
+                 **(entry.get("source") or {}),
+                 "via_relationship": None,
+                 "join_on": "",
++                **({"loaded_copy": entry["loaded_copy"]} if entry.get("loaded_copy") else {}),
+             })
+     return refs
+ 
+@@ -366,6 +368,8 @@ def graph_cypher(query: str, params: str = "{}", as_of: str = "", known_at: str
+             "수치·시계열이 필요하면 ontology_get_datasource_schema(class) 로 "
+             "해당 클래스의 컬럼을 먼저 받으세요."
+         )
++        if any(r.get("loaded_copy") for r in top_refs):
++            result["_loaded_note"] = graph_store.LOADED_NOTE
+     return result
+ 
+ 
+diff --git a/backend/src/modules/ontology_runtime/entity_resolution.py b/backend/src/modules/ontology_runtime/entity_resolution.py
+index 7dbbdc1..1820cc9 100644
+--- a/backend/src/modules/ontology_runtime/entity_resolution.py
++++ b/backend/src/modules/ontology_runtime/entity_resolution.py
+@@ -212,7 +212,7 @@ def resolve(text: str, class_name: str | None = None, limit: int = 5, context: s
+     # 2-a) 어휘 — 그래프 노드 (문장 전체 + 토큰)
+     searchable = gs._searchable_properties(targets)
+     lex_n = 0
+-    for target in targets:
++    for target in graph_store.stored_classes(targets):
+         names = searchable.get(target) or []
+         if not names:
+             continue
+@@ -221,7 +221,8 @@ def resolve(text: str, class_name: str | None = None, limit: int = 5, context: s
+             f"toLower(toString(n.`{p}`)) CONTAINS toLower(t)" for p in names
+         )
+         rows = gs._read(
+-            f"UNWIND $terms AS t MATCH (n:_Entity:`{target}`) WHERE {clause} "
++            # 적재본의 행은 아래에서 원천의 행으로 찾는다
++            f"UNWIND $terms AS t MATCH (n:_Entity:`{target}`) WHERE ({clause}){graph_store.not_loaded('n', 'AND')}"
+             "WITH n, count(DISTINCT t) AS hits RETURN n, elementId(n) AS _element_id, hits "
+             "ORDER BY hits DESC LIMIT $limit",
+             {"terms": terms, "limit": PER_SOURCE},
+diff --git a/backend/src/modules/ontology_runtime/graph_schema.py b/backend/src/modules/ontology_runtime/graph_schema.py
+index 654c523..0f39ea3 100644
+--- a/backend/src/modules/ontology_runtime/graph_schema.py
++++ b/backend/src/modules/ontology_runtime/graph_schema.py
+@@ -213,6 +213,13 @@ def schema_api_properties() -> dict[str, list[str]]:
+     """
+ 
+     props: dict[str, list[str]] = {}
++    if graph_store.loads():
++        # 이 프로시저는 모든 노드를 읽는다 — 적재본이 100만 행이면 질의마다 4초다. 적재한 클래스의
++        # 속성은 발행 레지스트리에 있으므로 나머지 라벨만, 노드 몇 개씩 본다.
++        for label in graph_store.stored_classes(sorted(x for x in graph_labels() if not x.startswith("_"))):
++            rows = _read(f"MATCH (n:`{label}`) WHERE n._load IS NULL WITH n LIMIT 1000 UNWIND keys(n) AS k RETURN DISTINCT k")
++            props[label] = [str(r["k"]) for r in rows]
++        return props
+     try:
+         rows = _read(
+             "CALL db.schema.nodeTypeProperties() YIELD nodeLabels, propertyName "
+@@ -229,7 +236,7 @@ def schema_api_properties() -> dict[str, list[str]]:
+ 
+ 
+ #: 적재가 붙이는 관리용 속성 — 온톨로지의 속성이 아니다 (Ontological Studio 패치).
+-SYSTEM_PROPERTY_NAMES = frozenset({"_id", "_type", "_source_id", "_parent_source_id",
++SYSTEM_PROPERTY_NAMES = frozenset({"_id", "_type", "_source_id", "_parent_source_id", *graph_store.LOAD_MARKS,
+                                    "created_at", "updated_at", "embedding"})
+ 
+ 
+@@ -322,13 +329,14 @@ def list_classes(schema_name: str | None = None) -> list[dict]:
+ 
+     native_keys = schema_api_classes()
+     native_props = schema_api_properties()
++    copies = graph_store.loads()
+ 
+     rows = _read(
+         f"MATCH (m:{MODEL_LABEL})-[:HAS_CLASS]->(c:{CLASS_LABEL}) "
+         "WHERE $schema_name IS NULL OR m.name = $schema_name "
+         f"OPTIONAL MATCH (c)-[:HAS_BINDING]->(b:{BINDING_LABEL}) "
+         f"OPTIONAL MATCH (b)-[:HAS_BEHAVIOR]->(h:{BEHAVIOR_LABEL}) "
+-        "RETURN m.name AS schema_name, c.class_name AS class_name, "
++        "RETURN m.name AS schema_name, m.schema_id AS schema_id, c.class_name AS class_name, "
+         "       c.description AS description, c.binding_kind AS binding_kind, "
+         "       c.properties AS properties, "
+         "       b.datasource AS datasource, b.source_schema AS source_schema, "
+@@ -345,7 +353,7 @@ def list_classes(schema_name: str | None = None) -> list[dict]:
+         seen.add(name)
+         # 속성은 스키마 API 를 먼저 본다. 가상 클래스는 노드가 0건이라 거기 없으므로
+         # 레지스트리가 채운다 — 어느 쪽에서 왔는지 `property_source` 로 밝힌다.
+-        sampled = sorted(set(native_props.get(name, [])))
++        sampled = [] if copies and row.get("datasource") else sorted(set(native_props.get(name, [])))  # 적재본의 표식은 속성이 아니다
+         registry_props = [
+             p.get("name")
+             for p in _loads(row.get("properties"), [])
+@@ -372,6 +380,9 @@ def list_classes(schema_name: str | None = None) -> list[dict]:
+                 "table": row.get("table_name") or "",
+             }
+             entry["key_columns"] = _loads(row.get("key_columns"), [])
++            copy = graph_store.loaded(row, copies)
++            if copy:
++                entry["loaded_copy"] = graph_store.copy_info(copy)
+         classes.append(entry)
+ 
+     # 스키마 API 에는 있는데 레지스트리에 없는 클래스 — 발행이 반쯤 적용됐거나 레지스트리가
+@@ -407,7 +418,7 @@ def list_relationships(schema_name: str | None = None) -> list[dict]:
+     rows = _read(
+         f"MATCH (m:{MODEL_LABEL})-[:HAS_RELATIONSHIP]->(r:{RELATIONSHIP_LABEL}) "
+         "WHERE $schema_name IS NULL OR m.name = $schema_name "
+-        "RETURN m.name AS schema_name, r.name AS name, r.from_class AS from_class, "
++        "RETURN m.name AS schema_name, m.schema_id AS schema_id, r.name AS name, r.from_class AS from_class, "
+         "       r.to_class AS to_class, r.description AS description, "
+         "       r.properties AS properties ORDER BY r.name",
+         {"schema_name": schema_name},
+@@ -416,6 +427,8 @@ def list_relationships(schema_name: str | None = None) -> list[dict]:
+     # 스키마 API 가 실제로 확인해 준 엣지. 인스턴스에서 유추하므로 가상 클래스가 걸린 관계는
+     # 여기 없다 — 그래서 이것을 **대체가 아니라 표시**로만 쓴다.
+     observed = set(schema_api_relationships())
++    copies = graph_store.loads()
++    copy_of = lambda row: copies.get(tuple(row.get(k) for k in ("schema_id", "name", "from_class", "to_class")))
+ 
+     result = [
+         {
+@@ -432,6 +445,7 @@ def list_relationships(schema_name: str | None = None) -> list[dict]:
+                 str(row.get("name") or ""),
+                 str(row.get("to_class") or ""),
+             ) in observed,
++            **({"loaded_copy": graph_store.copy_info(copy)} if (copy := copy_of(row)) else {}),
+         }
+         for row in rows
+     ]
+@@ -594,7 +608,7 @@ def resolve_entities(
+     #   대신 **발행된 속성 이름**으로 정적 접근을 펼친다 — 어차피 온톨로지가 선언한
+     #   속성만 검색 대상이어야 맞다.
+     searchable = _searchable_properties(targets)
+-    for target in targets:
++    for target in graph_store.stored_classes(targets):
+         names = searchable.get(target) or []
+         if not names:
+             continue
+@@ -602,7 +616,7 @@ def resolve_entities(
+             f"toLower(toString(n.`{name}`)) CONTAINS toLower($text)" for name in names
+         )
+         rows = _read(
+-            f"MATCH (n:_Entity:`{target}`) WHERE {clause} "
++            f"MATCH (n:_Entity:`{target}`) WHERE ({clause}){graph_store.not_loaded('n', 'AND')}"
+             "RETURN n, elementId(n) AS _element_id LIMIT $limit",
+             {"text": query, "limit": cap},
+         )

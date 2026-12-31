@@ -31,6 +31,23 @@
         </span>
       </button>
 
+      <template v-if="loadList.length">
+        <h3>Neo4j 적재</h3>
+        <button
+          v-for="o in loadList"
+          :key="o.mapping"
+          class="fds-ds"
+          :class="{ active: sel.kind === 'load' && sel.name === o.mapping }"
+          @click="selectLoad(o.mapping)"
+        >
+          <LiteIcon name="download" class="fds-ds-icon" />
+          <span class="fds-ds-body">
+            <span class="fds-ds-name">{{ o.name }}</span>
+            <span class="fds-ds-meta">클래스 {{ o.classes.length }} · 적재됨 {{ o.classes.filter((c) => c.loaded?.at).length }}</span>
+          </span>
+        </button>
+      </template>
+
       <h3 v-if="!onNeo4j">가상 그래프</h3>
       <button
         v-for="g in graphList"
@@ -47,7 +64,7 @@
       </button>
 
       <div class="fds-side-foot">
-        <p v-if="onNeo4j">데이터는 복사하지 않습니다. 테이블은 조회할 때마다 원천에서 읽습니다. 온톨로지 클래스에 테이블을 바인딩하면 질의와 액션에서 사용할 수 있습니다.</p>
+        <p v-if="onNeo4j">테이블은 조회할 때마다 원천에서 읽습니다. 온톨로지 클래스에 테이블을 바인딩하면 질의와 액션에서 사용할 수 있고, 발행한 뒤에는 Neo4j에 적재할 수 있습니다.</p>
         <p v-else>데이터는 복사하지 않습니다. 가상 노드는 질의할 때마다 원천을 그 자리에서 읽습니다.</p>
         <button v-if="!onNeo4j" class="fds-linkbtn" @click="openPortal">
           Ontological Portal 에서 질의 <LiteIcon name="external" class="fds-inline-icon" />
@@ -213,6 +230,8 @@
       </template>
 
       <!-- virtual graph -->
+      <FabricLoadPanel v-else-if="sel.kind === 'load'" :state="loads" :mapping="sel.name" @reload="reloadLoads" />
+
       <template v-else-if="sel.kind === 'graph'">
         <header class="fds-head">
           <div class="fds-head-text">
@@ -447,6 +466,8 @@
  */
 import { computed, defineComponent, h, onMounted, reactive, ref, watch } from 'vue'
 import LiteIcon from './LiteIcon.vue'
+import FabricLoadPanel from './FabricLoadPanel.vue'
+import { api } from './fabric-api'
 import { IS_NEO4J as onNeo4j } from './graph-store'
 
 const emit = defineEmits(['open-portal'])
@@ -456,19 +477,6 @@ const emit = defineEmits(['open-portal'])
 function openPortal() {
   if (window.liteShell?.openTab) window.liteShell.openTab({ kind: 'portal' })
   else emit('open-portal')
-}
-
-const BASE = '/fabric-bridge/fabric'
-
-async function api(method, path, body) {
-  const res = await fetch(BASE + path, {
-    method,
-    headers: body ? { 'content-type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  })
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { statement: data.statement })
-  return data
 }
 
 // ── statement highlighting (portal: keywords blue, names teal, literals amber) ──
@@ -549,6 +557,7 @@ const preview = ref({ columns: [], rows: [] })
 const previewLoading = ref(false)
 const log = ref([])
 const logOpen = ref(false)
+const loads = reactive({ available: false, ontologies: [], left: [], job: null }) // rows loaded into the Neo4j
 const nodeProps = reactive({}) // node -> [property names]
 
 const currentDs = computed(() => overview.datasources.find((d) => d.name === sel.name) || null)
@@ -575,7 +584,16 @@ function record(statement, ok, text) {
   if (log.value.length > 30) log.value.length = 30
 }
 
+// copies of what is not published any more need a place too when no ontology has one
+const loadList = computed(() => (loads.ontologies.length || !loads.left.length ? loads.ontologies : [{ mapping: '', name: '연결 정보가 없는 적재본', classes: [], relations: [] }]))
+async function reloadLoads() {
+  if (!onNeo4j) return
+  try { Object.assign(loads, await api('GET', '/loads')) } catch (e) { loadError.value = e.message }
+  if (sel.kind === 'load' && !loadList.value.some((o) => o.mapping === sel.name)) sel.kind = ''
+}
+
 async function reload() {
+  reloadLoads()
   loading.value = true
   loadError.value = ''
   try {
@@ -623,6 +641,13 @@ function selectGraph(g) {
   sel.kind = 'graph'
   sel.name = g
   actionError.value = ''
+}
+
+function selectLoad(mapping) {
+  sel.kind = 'load'
+  sel.name = mapping
+  actionError.value = ''
+  reloadLoads() // published, or loaded in another tab, since
 }
 
 async function jumpToTable(source) {

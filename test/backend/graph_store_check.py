@@ -119,6 +119,44 @@ if URI:
     rels = graph_schema.schema_api_relationships()
     check("스키마 API 가 클래스와 상위 클래스의 관계를 확인한다", {("Pump", "PART_OF", "Equipment"), ("Equipment", "PART_OF", "LogicalResource")} <= set(rels), rels)
 
+    # 원천 테이블의 적재본 (앱의 src/main/neo4j-load.js 가 만든 것과 같은 모양)
+    src = ss.create_schema("원천")
+    ss.add_class_to_schema(src["id"], "Port", "", "[]")
+    ss.upsert_class_binding(src["id"], "Port", "src", "port", key_columns=["ne", "aid"], column_map=[
+        {"property": "ne", "column": "ne"}, {"property": "aid", "column": "aid"}, {"property": "at", "column": "at"}, {"property": "tel", "column": "tel", "pii": True}])
+    ss.set_class_binding_kind(src["id"], "Port", "virtual")
+    publish.publish(src["id"])
+    keys = [r["properties"] for r in q("SHOW CONSTRAINTS YIELD labelsOrTypes, properties WHERE labelsOrTypes = ['Port'] RETURN properties")]
+    check("복합 키 클래스의 고유 제약은 모든 키에 건다", keys == [["ne", "aid"]], keys)
+    check("적재하지 않은 클래스에는 적재본이 없다", gs.loaded(ss.find_binding_for_class("Port")) is None)
+    q("""CREATE (:_OntologyLoad {load: 'mark', kind: 'class', mapping: $m, name: 'Port', source: 'src..port', properties: ['ne', 'aid', 'at'],
+             state: 'ready', loaded_at: '2026-01-02T00:00:00.000Z', rows: 2, read: 'source'})
+         CREATE (:_Entity:Port {_source_id: 'Port:N1|1', _load: 'mark', _load_run: 1, ne: 'N1', aid: '1', at: localdatetime('2026-01-01T10:00:00')})
+         CREATE (:_Entity:Port {_source_id: 'Port:N1|2', _load: 'mark', _load_run: 1, ne: 'N1', aid: '2'})
+         CREATE (:_Entity:Port {_source_id: 'Port:N1|3', _load: 'mark', _load_run: 0, _load_gone: true, ne: 'N1', aid: '3'})
+         CREATE (:_Entity:Port {_source_id: 'hand', ne: 'N1', aid: '9'})""", m=src["id"])
+    port = ss.find_binding_for_class("Port")
+    check("다른 테이블로 연결을 바꾸면 적재본이 아니다", gs.loaded(port) and gs.loaded({**port, "table_name": "other"}) is None)
+    check("Ontological DB 에서는 적재본을 찾지 않는다", ontological(gs.loads) == {} and ontological(lambda: gs.not_loaded("n")) == " ")
+    asked = lambda f, **k: tools._copy_answers(gs.loaded(port), port["column_map"], json.dumps(f), k.get("order_by", ""), k.get("group_by", ""))  # noqa: E731
+    check("조회 위치가 원천이면 적재본을 읽지 않는다", not asked({"ne": "N1"}))
+    q("MATCH (l:_OntologyLoad) SET l.read = 'copy'")
+    check("적재본에 없는 속성은 원천에 묻는다", asked({"ne": "N1"}) and not asked({"tel": "1"}) and not asked({}, order_by="new"))
+    got = json.loads(tools.entity_fetch("Port", json.dumps({"ne": "N1"}), order_by="aid"))
+    check("적재본의 행은 원천의 행과 같은 모양이다", got.get("entities") == [
+        {"ne": "N1", "aid": "1", "at": "2026-01-01 10:00:00", "_virtual_id": "Port:N1|1"}, {"ne": "N1", "aid": "2", "at": None, "_virtual_id": "Port:N1|2"}], got)
+    check("적재 시각을 알린다", got.get("read_from") == "copy" and got.get("loaded_at", "").startswith("2026-01-02"), got)
+    check("적재본이 아닌 노드가 있는 클래스를 고른다", gs.stored_classes(["Port", "Pump"]) == ["Port", "Pump"], gs.stored_classes(["Port", "Pump"]))
+    seen = q(gs.match_stored(["Port"]) + "RETURN n._source_id AS i")
+    check("적재한 행은 원천의 행으로 한 번만 보인다", [r["i"] for r in seen] == ["hand"], seen)
+    q("MATCH (n:Port {_source_id: 'hand'}) DELETE n")
+    q("MATCH (l:_OntologyLoad) SET l.kept = 1")
+    check("모두 적재본이면 노드를 읽지 않는다", gs.stored_classes(["Port", "Pump"]) == ["Pump"] and q(gs.match_stored(["Port"]) + "RETURN n") == [])
+    props = graph_schema.schema_api_properties()
+    check("적재본이 있어도 다른 클래스의 속성은 노드에서 확인한다", "name" in props.get("Pump", []) and "Port" not in props, props)
+    listed = next(c for c in graph_schema.list_classes("원천") if c["class_name"] == "Port")
+    check("클래스 목록에 적재본이 있고 표식은 속성이 아니다", listed.get("loaded_copy", {}).get("loaded_rows") == 2 and not {*gs.LOAD_MARKS} & {*listed["property_names"]}, listed)
+
     with tools.get_driver().session(**tools.session_kwargs()) as s:
         node = s.run("MATCH (n:_Entity {_source_id: 'p1'}) RETURN n").single()["n"]
         check("화면에 보내는 라벨은 클래스가 먼저", gs.labels_of(node)[0] == "Pump", gs.labels_of(node))

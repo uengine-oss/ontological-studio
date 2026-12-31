@@ -18,6 +18,7 @@ const { createFabricSql } = require('./fabric-sql')
 const { createFabricDirect } = require('./fabric-direct')
 const { createMappings } = require('./fabric-mapping')
 const { createVirtuals } = require('./fabric-virtual')
+const { createLoads } = require('./neo4j-load')
 const graphStore = require('./graph-store')
 const kinetic = require('./kinetic')
 const nl2cypher = require('./nl2cypher')
@@ -88,6 +89,7 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
     fabricDirect: null, // og_fabric itself (fabric-direct.js): the ontologies' mappings
     fabric: null, // the same, for datasource statements too: with a Neo4j there is no Bolt in front of it
     virtuals: null, // virtual nodes made from the ontologies' mappings (fabric-virtual.js), with Ontological DB
+    loads: null, // loading source tables into the project's Neo4j (neo4j-load.js)
     neo4jVersion: null,
     agent: null, // who runs Studio's agent turns — services.resolveAgent
     kineticEnv: null, // Studio's KINETIC_* for the bundled kinetic-action (null: studio.env names another)
@@ -179,7 +181,8 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
         superuser: pg.SUPERUSER, superPassword: sec.pgPassword, password: sec.fabricSqlPassword, timezone: userEnv.FABRIC_BRIDGE_SQL_TIMEZONE || 'UTC', log })
       log('fabric bridge: SQL 허용 (FABRIC_BRIDGE_SQL) — 읽기 전용 역할 og_fabric_sql')
     }
-    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric, mappings, virtuals: s.virtuals })
+    if (store) s.loads = createLoads({ driver: () => s.driver, database: store.database, mappings, query: s.fabricDirect.query, each: s.fabricSql ? s.fabricSql.each : null, log })
+    const bridge = createBridge(() => s.driver, graph, { sampleGraph: services.SAMPLE_GRAPH, engines: fabricEngines(), sql: s.fabricSql || null, fabric: s.fabric, mappings, virtuals: s.virtuals, loads: s.loads })
     const externalKinetic = !!services.readUserEnv(dirs.userEnv).KINETIC_URL
     // code apps: the ontology app written as code by the CLI agent (src/main/codeapps.js)
     s.codeapps = createCodeApps({
@@ -336,6 +339,8 @@ function createRuntime({ rt, dirs: folders, log, hooks = {}, sample = true, stor
       try { if (s.server) { s.server.close(); s.server.closeAllConnections() } } catch {}
       // a node being made is given a moment; one cut off is recorded as unsure and settled at the next start
       try { if (s.virtuals) await Promise.race([s.virtuals.close(), new Promise((r) => setTimeout(r, 2000))]) } catch {}
+      // a load under way stops as if it was cancelled; the rows that were there before stay
+      try { if (s.loads) await s.loads.close() } catch {}
       try { if (s.driver) await s.driver.close() } catch {}
       try { if (s.fabricSql) await s.fabricSql.close() } catch {}
       try { if (s.fabricDirect) await Promise.race([s.fabricDirect.close(), new Promise((r) => setTimeout(r, 1000))]) } catch {}

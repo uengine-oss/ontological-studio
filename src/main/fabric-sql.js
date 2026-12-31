@@ -208,6 +208,48 @@ function createFabricSql({ pg, host, port, database, superuser, superPassword, p
     return { columns: r.fields.map((f) => f.name), rows: r.rows, row_count: r.rowCount, execution_time_ms: Date.now() - t0 }
   }
 
+  /**
+   * Every row of a SELECT made in here (neo4j-load.js; never a caller's text), `size` at a time — query() stops at
+   * maxRows. take(rows) gets each row as an array of the text PostgreSQL writes; the next ones are read meanwhile.
+   * `seconds` is for one FETCH: the first may be all of the work at the source. Aborting `signal` cancels what runs.
+   * { rows, read_ms }: read_ms is the time DECLARE (a warehouse runs its query in it) and the FETCHes took, part of it while take() was at work.
+   */
+  async function each(text, { size = 5000, seconds = 1800, signal } = {}, take) {
+    await refresh(true) // a datasource registered a moment ago is readable too
+    const raw = { getTypeParser: () => (v) => v }, done = { rows: 0, read_ms: 0 }
+    return withRole(true, 60, VIEWS, async (c) => {
+      const stop = () => admin.query('SELECT pg_cancel_backend($1)', [c.processID]).catch(() => {})
+      const fetch = async () => {
+        const t0 = Date.now(), r = await c.query({ text: `FETCH ${size} FROM og_each`, rowMode: 'array', types: raw })
+        done.read_ms += Date.now() - t0
+        return r.rows
+      }
+      if (signal) { signal.throwIfAborted(); signal.addEventListener('abort', stop) }
+      let next = null
+      try {
+        await c.query(`SET LOCAL statement_timeout = ${seconds * 1000}; SET LOCAL datestyle = 'ISO'; SET LOCAL cursor_tuple_fraction = 1`)
+        const t0 = Date.now()
+        await c.query(`DECLARE og_each NO SCROLL CURSOR FOR ${text}`)
+        done.read_ms += Date.now() - t0
+        next = fetch()
+        for (;;) {
+          const rows = await next
+          next = null
+          if (!rows.length) return done
+          if (rows.length === size) { next = fetch(); next.catch(() => {}) } // its error is met at the next await
+          done.rows += rows.length
+          await take(rows)
+          if (!next) return done
+          if (signal) signal.throwIfAborted()
+        }
+      } catch (e) {
+        if (next) await stop() // the rollback waits for the FETCH that is still running
+        if (signal && signal.aborted) throw signal.reason
+        throw e
+      } finally { if (signal) signal.removeEventListener('abort', stop) }
+    })
+  }
+
   // One statement run whole on a Databricks warehouse (databricks_fdw_remote_query). Studio sends
   // Databricks SQL it translated from a query whose tables are all on `server`; the rows come
   // back as the warehouse typed them. Errors go back to Studio, which then runs the original
@@ -263,7 +305,7 @@ function createFabricSql({ pg, host, port, database, superuser, superPassword, p
 
   async function close() { await Promise.allSettled([admin.end(), ro.end()]) }
 
-  return { query, remote, remoteCatalog, statement, close, normalize }
+  return { query, each, remote, remoteCatalog, statement, close, normalize }
 }
 
 module.exports = { createFabricSql, ROLE, VIEWS }

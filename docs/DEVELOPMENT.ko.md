@@ -138,6 +138,7 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
 | 만들기 전 확인 | 버전, 쓰기 권한(트랜잭션을 되돌린다), 이미 있는 노드 수. 데이터가 있으면 확인을 받는다. 프로젝트마다 데이터베이스 하나 | `graph-store.js` `check`·`requested` |
 | 기동 | Neo4j 접속을 먼저 확인하고, 실패하면 이유를 표시하고 기동하지 않는다. Bolt 게이트웨이와 포털은 띄우지 않는다 | `runtime.js` |
 | 데이터소스 | 목록·등록·갱신·삭제·미리보기는 `og_fabric` 직접 호출. SQL 조회(`FABRIC_BRIDGE_SQL`)가 기본으로 켜진다. 가상 노드·가상 관계 없음 | `fabric-direct.js`, `fabric-bridge.js` |
+| 원천 테이블 적재 | 발행한 온톨로지의 클래스와 관계를 원천에서 묶음으로 적재한다. 바인딩은 유지하고 클래스마다 조회 위치(원천·적재본)를 정한다. 아래 「원천 테이블 적재」 | `src/main/neo4j-load.js`, 화면 `src/lite/FabricLoadPanel.vue`, 백엔드 `patches/studio-backend/0029` |
 | 상위 클래스 조회 | 노드에 상위 클래스의 라벨을 함께 붙인다(기준 온톨로지가 있는 스키마). 상위 클래스를 바꾸거나 발행하면 다시 맞춘다 | 백엔드 `ontology/graph_store.py` |
 | 전체 삭제 | Studio가 만든 라벨의 노드와 `ont_pub_*` 제약만 삭제한다. 다른 프로그램의 데이터는 유지한다 | 〃 |
 | 시점 조회 | `as_of`, `known_at`을 오류로 거부한다(Neo4j는 조건을 무시하고 현재 값을 반환한다) | 〃 |
@@ -150,8 +151,19 @@ ontology-studio 의 `scripts/ontological-entrypoint.sh` 가 컨테이너에서 �
   비밀번호는 인자로 받지 않는다. 주소 변경은 `project neo4j <id> --neo4j …`.
 - 프로젝트를 삭제해도 Neo4j의 데이터는 삭제하지 않는다.
 - 연결 방법, 연동 확인용 조회문과 정답, 적재 시간: [Neo4j 연동](neo4j-mode.ko.md)
-- 시험: `NEO4J_TEST_URI=bolt://… NEO4J_TEST_PASSWORD=… node --test test/graph-store.test.js test/backend-graph-store.test.js`
-  — 뒤의 시험은 그 데이터베이스의 **모든 데이터를 삭제**하므로 시험용 Neo4j만 지정한다. 지정하지 않으면 접속이 필요 없는 항목만 검사한다.
+- 시험: `NEO4J_TEST_URI=bolt://… NEO4J_TEST_PASSWORD=… node --test --test-concurrency=1 test/graph-store.test.js test/neo4j-load.test.js test/backend-graph-store.test.js`
+  — 마지막 시험은 그 데이터베이스의 **모든 데이터를 삭제**하므로 시험용 Neo4j만 지정한다. 지정하지 않으면 접속이 필요 없는 항목만 검사한다.
+
+**원천 테이블 적재**(`src/main/neo4j-load.js`) — 사용법과 실측 시간은 [Neo4j 연동](neo4j-mode.ko.md) §4, §5.
+
+- **무엇을**: `fabric.mapped_*`(연결 정보)에서 클래스와 관계마다 SELECT를 만든다(`plan()`). 관계의 조건은 사람이 온톨로지에 쓴 SQL이므로, 열과 상수의 비교만 남기고 다시 조립한다(`relationCondition()`). 함수 호출이나 하위 질의가 있으면 제외하고 사유를 표시한다.
+- **읽기**: `fabric-sql.js` `each()` — 읽기 전용 역할의 커서로 5,000행씩, 쓰는 동안 다음 묶음을 읽는다. 취소하면 실행 중인 질의를 중단한다.
+- **쓰기**: `_source_id` 색인으로 기존 노드를 찾은 뒤 자기 것은 갱신하고 없는 것은 만든다. 5,000행이 한 트랜잭션이고 4개를 동시에 쓴다. 메시지는 1,000행씩 나눈다(변환하는 동안 화면 요청이 대기하기 때문이다). 다시 적재하는 관계만 `MERGE`로 하나씩 쓴다.
+- **표식**: 노드와 관계의 `_load`(클래스 또는 관계마다 고유), `_load_run`(실행 번호). 재적재의 마지막에 이전 실행 번호의 것만 삭제한다. 적재 시각·행 수·조회 위치는 같은 데이터베이스의 `(:_OntologyLoad)`에 있어 데이터와 어긋나지 않는다.
+- **API**(`/fabric-bridge/fabric/loads`): `GET` 목록, `GET …/job` 진행, `POST …/estimate` 행 수와 예상 시간, `POST` 실행(`accept` 없이 100만 행을 넘으면 `confirm`으로 거부), `POST …/cancel`, `PUT …/read` 조회 위치, `DELETE` 적재본 삭제. 적재 중에는 그 데이터소스를 갱신하거나 해제할 수 없다(409).
+- **백엔드**(`graph_store.py`): `loaded()`(클래스의 적재본), `stored_classes()`·`match_stored()`(적재본이 아닌 노드가 있는 클래스). 스키마 조회, 이름 검색, 그래프 화면은 적재한 행을 읽지 않는다. `db.schema.nodeTypeProperties()`는 모든 노드를 읽으므로(100만 노드에 4초) 적재본이 있으면 호출하지 않는다.
+- **복합 키**: Neo4j 프로젝트에서 발행하면 복합 키 클래스의 고유 제약을 모든 키에 만든다. 이전에 첫 번째 키에만 만든 제약은 다시 발행할 때 교체한다.
+- **소켓 지연**: `graph-store.js` `connect()`가 TCP 지연을 끈다. 드라이버가 메시지를 1,400바이트씩 나누어 보내 매 요청에 40ms가 더해졌다(1,000행 요청 47ms → 3ms).
 
 ### Platform 으로 발행 — 이 프로젝트를 Ontologic Platform 에 올리기
 Studio 는 만드는 곳이고, 만든 것을 사람들이 쓰는 곳은 서버 제품 **Ontologic Platform** 이다. 지금 열린 프로젝트를 Platform 이 불러올 수 있게
